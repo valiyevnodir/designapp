@@ -2,7 +2,7 @@
 //! 72 points = 1 inch. Display units (mm, inch, pt) never change stored data.
 
 /// A length stored as a whole number of 1/1000 point (no rounding drift).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Length(i64);
 
 impl Length {

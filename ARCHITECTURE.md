@@ -1,0 +1,1 @@
+- File extension: plain .pdf for the working file (valid PDF with embedded editable data, recognized by the app via the embedded data). A custom extension may be added later as an optional setting.

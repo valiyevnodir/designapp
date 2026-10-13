@@ -17,3 +17,12 @@ Notes:
 - The package in `crates/app` is named `designapp` (not `app`). Use `cargo run -p designapp -- ...`.
 - Licenses allowed in `deny.toml`: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, Unicode-3.0. Check with `cargo deny check licenses` after adding any library.
 - Command line (temporary, until the UI exists): `designapp sample <file.pdf>` and `designapp info <file.pdf>`.
+
+## Step 3: first window (decisions)
+
+- **GUI library:** egui via eframe. Chosen for the fastest path to a visible canvas. The model and file code live in `crates/document`, so the UI can be replaced later without touching saved files.
+- **Step 3 scope:** read-only window that shows the page and its rectangle. No editing yet.
+- **Screen drawing:** the window draws the model directly (not a rendered PDF), so zoom is instant and always sharp. Geometry is identical to the PDF because both use the same integer `Length` values. Differences can appear later in text smoothing, font substitution, color conversion and transparency.
+- **Zoom and pan:** mouse-wheel zoom and drag to pan, from the start, so exact sizes can be inspected.
+- **Rejected for now:** showing the exported PDF rendered by a PDF renderer (slow, awkward for editing). Possible future idea: an optional "exact view" mode that renders the exported PDF with hayro (pure Rust, MIT/Apache per its docs) and/or a comparison tool that flags differences between the screen and the PDF. Not a commitment.
+- **Avoid:** MuPDF (AGPL, incompatible with MIT). `zenpdf` (commercial license).

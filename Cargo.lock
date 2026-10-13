@@ -225,6 +225,9 @@ dependencies = [
 [[package]]
 name = "designapp"
 version = "0.1.0"
+dependencies = [
+ "document",
+]
 
 [[package]]
 name = "digest"

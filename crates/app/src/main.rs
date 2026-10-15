@@ -1,3 +1,5 @@
+mod gui;
+
 use document::file::{open_from_path, save_to_path};
 use document::model::Document;
 use std::path::Path;
@@ -37,12 +39,31 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [cmd] if cmd.as_str() == "window" => run_window(Document::sample()),
+        [cmd, path] if cmd.as_str() == "window" => match open_from_path(Path::new(path)) {
+            Ok(doc) => run_window(doc),
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
             println!("DesignApp (early development)");
             println!("Usage:");
-            println!("  app sample <file.pdf>   write a sample document");
-            println!("  app info <file.pdf>     open a file and show a summary");
+            println!("  designapp sample <file.pdf>   write a sample document");
+            println!("  designapp info <file.pdf>     open a file and show a summary");
+            println!("  designapp window [file.pdf]   open a window (sample document if no file)");
             ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_window(doc: Document) -> ExitCode {
+    match gui::run(doc) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Could not open the window: {e}");
+            ExitCode::FAILURE
         }
     }
 }

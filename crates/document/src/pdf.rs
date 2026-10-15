@@ -27,6 +27,8 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
     let mut pdf = PdfDoc::with_version("1.7");
     let pages_id = pdf.new_object_id();
 
+    // The model measures y from the top; PDF measures from the bottom. The flip happens
+    // here, in one place: pdf_y = page_height - y - object_height.
     // One PDF page per document page; rectangles are drawn so any viewer shows them.
     let mut kids: Vec<Object> = Vec::new();
     for page in &doc.pages {
@@ -40,7 +42,9 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
                         r.fill.g as f64 / 255.0,
                         r.fill.b as f64 / 255.0,
                         fmt_pt(r.x),
-                        fmt_pt(r.y),
+                        fmt_pt(Length::from_units(
+                            page.height.units() - r.y.units() - r.height.units()
+                        )),
                         fmt_pt(r.width),
                         fmt_pt(r.height),
                     ));

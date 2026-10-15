@@ -1,5 +1,5 @@
 //! The document model: a document has pages, a page has objects.
-//! Origin is the bottom-left corner of the page, y increases upward (PDF convention).
+//! Origin is the top-left corner of the page, y increases downward (like most design apps).
 
 use crate::units::Length;
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,7 @@ impl Document {
             height: Length::from_mm(297.0),
             objects: vec![Object::Rect(RectObject {
                 x: Length::from_mm(20.0),
-                y: Length::from_mm(30.0),
+                y: Length::from_mm(217.0),
                 width: Length::from_mm(100.0),
                 height: Length::from_mm(50.0),
                 fill: Color { r: 40, g: 90, b: 200 },

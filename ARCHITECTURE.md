@@ -8,7 +8,7 @@ Decisions (Step 2):
 - **PDF library:** lopdf (reads and writes). It pulls in many dependencies (e.g. chrono). Revisit only if compile time becomes a problem.
 - **Measurements:** whole numbers of 1/1000 PDF point (`Length` type, no rounding drift). Display units (mm, inch, pt) are a UI setting and never change stored data.
 - **Model scope:** documents have pages, pages have objects. Only a rectangle object exists so far. Text comes in a later step.
-- **Coordinates:** origin at the bottom-left of the page, y increases upward (PDF convention).
+- **Coordinates:** origin at the top-left of the page, y increases downward (like Scribus and most design apps). Changed in Step 3.5 from the original bottom-left choice. The PDF export flips y in one place (`pdf.rs`), because PDF itself measures from the bottom-left.
 - **Code structure:** `crates/document` is a library with no UI code (model, PDF save, load, file access). `crates/app` uses it.
 - **Safe saving:** write to a hidden temporary file next to the target, flush to disk, then rename over the target. A failed save never damages the existing file.
 - **Opening non-app PDFs:** refused with a clear message for now. Importing ordinary PDFs is a possible later feature.

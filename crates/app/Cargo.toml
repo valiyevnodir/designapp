@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 document = { version = "0.1.0", path = "../document" }
+eframe = "0.36.2"

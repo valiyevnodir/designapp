@@ -49,3 +49,16 @@ Notes:
 - **Consequences:** GTK is a system library (LGPL, believed; not yet verified) that `cargo deny` cannot see; list it in the future third-party notices. Packaging on Windows and macOS must bundle GTK. On KDE the look is GTK-style, not native Qt.
 - **egui:** to be removed in Step 3.8 (eframe dependency, its font license exceptions in `deny.toml`, `gui.rs`). History keeps it.
 - **Pinch semantics:** GTK reports a scale relative to the start of each gesture (1.0 at start). The app must apply only the change between consecutive values.
+
+## Step 3.8: egui removed, GTK4 window is the viewer
+
+- **Removed:** eframe/egui, `gui.rs`, and the font license exceptions in `deny.toml` (they existed only for egui's bundled fonts).
+- **Command line:** `designapp window [file.pdf]` opens the GTK window (the sample document if no file is given). `sample` and `info` are unchanged.
+- **Final window controls** (supersede the Step 3.5 list): pinch zooms around the point between the fingers; two-finger drag or mouse wheel pans; Ctrl + two-finger drag or Ctrl + wheel zooms; middle-drag or Space + left-drag pans; key `0` fits the page. The status line shows the mouse position in mm (origin top-left) and the zoom percentage.
+- **Tuning:** speeds are named constants at the top of `crates/app/src/gtk_gui.rs` (`PINCH_SPEED`, `TOUCHPAD_PAN_SPEED`, `WHEEL_PAN_STEP`, `TOUCHPAD_ZOOM_SPEED`, `WHEEL_ZOOM_STEP`).
+- **Open items:**
+  - The canvas widget does not declare the GTK `Accessible` interface (the name was not found in this gtk4-rs version); screen-reader support needs a closer look later.
+  - The look is GTK-style on KDE, not native Qt.
+  - GTK itself is a system library, not covered by `cargo deny`. Add it to the future third-party notices file.
+  - Packaging on Windows and macOS must bundle GTK.
+  - Trackpad direction and speed were tuned by feel on one system (KDE Wayland, LMDE 7); other platforms may need different values.

@@ -1,5 +1,4 @@
 mod gtk_gui;
-mod gui;
 
 use document::file::{open_from_path, save_to_path};
 use document::model::Document;
@@ -48,37 +47,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        [cmd] if cmd.as_str() == "gtk" => run_gtk(Document::sample()),
-        [cmd, path] if cmd.as_str() == "gtk" => match open_from_path(Path::new(path)) {
-            Ok(doc) => run_gtk(doc),
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        },
         _ => {
             println!("DesignApp (early development)");
             println!("Usage:");
             println!("  designapp sample <file.pdf>   write a sample document");
             println!("  designapp info <file.pdf>     open a file and show a summary");
-            println!("  designapp window [file.pdf]   open the egui window (to be removed)");
-            println!("  designapp gtk [file.pdf]      open the GTK window (sample document if no file)");
+            println!("  designapp window [file.pdf]   open a window (sample document if no file)");
             ExitCode::SUCCESS
         }
     }
 }
 
 fn run_window(doc: Document) -> ExitCode {
-    match gui::run(doc) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("Could not open the window: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run_gtk(doc: Document) -> ExitCode {
     gtk_gui::run(doc);
     ExitCode::SUCCESS
 }

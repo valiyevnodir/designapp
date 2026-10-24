@@ -10,7 +10,3 @@ allow = [
     "BSL-1.0",
     "Apache-2.0 WITH LLVM-exception",
 ]
-# Font licenses, allowed only for egui's bundled default fonts.
-exceptions = [
-    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
-]

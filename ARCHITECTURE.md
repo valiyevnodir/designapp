@@ -40,3 +40,12 @@ Notes:
 - **Window controls:** two-finger drag or mouse wheel pans; Ctrl + wheel / Ctrl + two-finger drag zooms; middle-drag or Space + left-drag pans; key `0` fits the page. A status line shows the mouse position in mm and the zoom.
 - **Requirement:** trackpad pinch-to-zoom must work on KDE (the main developer's system). Currently only the Ctrl fallback arrives; being investigated (depends on whether eframe's windowing layer, winit, delivers pinch events on Linux).
 - **Idea, not a commitment:** an optional "exact view" that renders the exported PDF (for example with hayro) to compare with the on-screen drawing.
+
+## Step 3.6: GUI toolkit changed from egui to GTK4
+
+- **Why:** trackpad pinch-to-zoom is a must-have (KDE Plasma on Wayland). Wayland pinch support was added to winit in 0.31.0-beta.1; eframe/egui still uses winit 0.30.x, and its winit 0.31 migration was only in draft when checked (Oct 2026). Iced and Slint are also winit-based by default.
+- **Test:** a minimal GTK4 window (gtk4-rs `GestureZoom` and scroll controller) received both pinch and two-finger scroll on KDE Wayland (LMDE 7).
+- **Decision:** GTK4 through `gtk4-rs` (MIT bindings), drawing with GTK's Snapshot API in a custom widget. Qt via cxx-qt was rejected for now: no QWidgets bindings (would need QML/C++), and Qt's LGPL/GPL licensing needs a careful review for an MIT project.
+- **Consequences:** GTK is a system library (LGPL, believed; not yet verified) that `cargo deny` cannot see; list it in the future third-party notices. Packaging on Windows and macOS must bundle GTK. On KDE the look is GTK-style, not native Qt.
+- **egui:** to be removed in Step 3.8 (eframe dependency, its font license exceptions in `deny.toml`, `gui.rs`). History keeps it.
+- **Pinch semantics:** GTK reports a scale relative to the start of each gesture (1.0 at start). The app must apply only the change between consecutive values.

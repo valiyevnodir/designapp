@@ -159,7 +159,7 @@ impl eframe::App for ViewerApp {
             _ => "x        -        y        -".to_string(),
         };
         let text = format!(
-            "{position}   zoom {:.0}%   |   two-finger drag: pan   pinch or Ctrl+wheel: zoom   0: fit page",
+            "{position}   zoom {:.0}%   |   two-finger drag: pan   Ctrl+two-finger drag: zoom   0: fit page",
             self.scale * 100.0
         );
         let strip = egui::Rect::from_min_max(

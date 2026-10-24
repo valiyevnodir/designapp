@@ -26,3 +26,17 @@ Notes:
 - **Zoom and pan:** mouse-wheel zoom and drag to pan, from the start, so exact sizes can be inspected.
 - **Rejected for now:** showing the exported PDF rendered by a PDF renderer (slow, awkward for editing). Possible future idea: an optional "exact view" mode that renders the exported PDF with hayro (pure Rust, MIT/Apache per its docs) and/or a comparison tool that flags differences between the screen and the PDF. Not a commitment.
 - **Avoid:** MuPDF (AGPL, incompatible with MIT). `zenpdf` (commercial license).
+
+## Step 3.5 notes (supersede earlier entries where they differ)
+
+- **Coordinates:** the model's origin is the top-left corner of the page, y increases downward (like Scribus and most design apps). This replaces the Step 2 choice of bottom-left. The PDF export flips y in one place (`pdf.rs`), because PDF itself measures from the bottom-left. The screen conversion is in one place too (`PageView` in `gui.rs`).
+- **Window controls:** two-finger drag or mouse wheel pans; Ctrl + wheel / Ctrl + two-finger drag zooms; middle-drag or Space + left-drag pans; key `0` fits the page. A status line shows the mouse position in mm and the zoom.
+- **Requirement:** trackpad pinch-to-zoom must work on KDE (the main developer's system). Currently only the Ctrl fallback arrives; being investigated (depends on whether eframe's windowing layer, winit, delivers pinch events on Linux).
+- **Idea, not a commitment:** an optional "exact view" that renders the exported PDF (for example with hayro) to compare with the on-screen drawing.
+
+## Step 3.5 notes (supersede earlier entries where they differ)
+
+- **Coordinates:** the model's origin is the top-left corner of the page, y increases downward (like Scribus and most design apps). This replaces the Step 2 choice of bottom-left. The PDF export flips y in one place (`pdf.rs`), because PDF itself measures from the bottom-left. The screen conversion is in one place too (`PageView` in `gui.rs`).
+- **Window controls:** two-finger drag or mouse wheel pans; Ctrl + wheel / Ctrl + two-finger drag zooms; middle-drag or Space + left-drag pans; key `0` fits the page. A status line shows the mouse position in mm and the zoom.
+- **Requirement:** trackpad pinch-to-zoom must work on KDE (the main developer's system). Currently only the Ctrl fallback arrives; being investigated (depends on whether eframe's windowing layer, winit, delivers pinch events on Linux).
+- **Idea, not a commitment:** an optional "exact view" that renders the exported PDF (for example with hayro) to compare with the on-screen drawing.

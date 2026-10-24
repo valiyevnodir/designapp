@@ -20,7 +20,7 @@ fn model_y_is_measured_from_the_top_and_flipped_for_pdf() {
 
     let pdf = lopdf::Document::load_mem(&bytes).unwrap();
     let page_id = *pdf.get_pages().values().next().unwrap();
-    let content = pdf.get_page_content(page_id).unwrap();
+    let content = pdf.get_page_content(page_id);
     let text = String::from_utf8_lossy(&content);
 
     // 10 pt from the top of a 200 pt page, 20 pt tall => bottom edge at 170 pt in PDF.

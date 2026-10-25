@@ -1,13 +1,16 @@
-//! GTK4 window (replaces the egui window). Draws the page and its objects with
-//! GTK's Snapshot API, with zoom, pan and a status line for measuring.
+//! GTK4 window. Draws the page and its objects with GTK's Snapshot API, with
+//! zoom, pan, a status line for measuring, and a menu bar for file handling.
 
+use document::file::{open_from_path, save_to_path};
 use document::model::{Document, Page};
 use document::units::Length;
 use gtk::gdk;
+use gtk::gio;
 use gtk::graphene;
 use gtk::prelude::*;
 use gtk4 as gtk;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Zoom limits, in screen pixels per PDF point.
@@ -171,7 +174,7 @@ mod canvas {
     glib::wrapper! {
         pub struct Canvas(ObjectSubclass<imp::Canvas>)
             @extends gtk::Widget,
-            @implements gtk::Buildable, gtk::ConstraintTarget;
+            @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
     }
 
     impl Canvas {
@@ -179,6 +182,18 @@ mod canvas {
             let canvas: Self = glib::Object::new();
             canvas.imp().doc.replace(Some(doc));
             canvas
+        }
+
+        /// A copy of the document being shown.
+        pub(crate) fn document(&self) -> Option<Document> {
+            self.imp().doc.borrow().clone()
+        }
+
+        /// Show a different document, fit to the window.
+        pub(crate) fn set_document(&self, doc: Document) {
+            self.imp().doc.replace(Some(doc));
+            self.imp().user_view.set(None);
+            self.queue_draw();
         }
 
         /// Size of the canvas widget in pixels.
@@ -241,11 +256,187 @@ mod canvas {
 
 use canvas::Canvas;
 
-pub fn run(doc: Document) {
+// ---------------------------------------------------------------------------
+// File handling and menu bar
+// ---------------------------------------------------------------------------
+
+/// A new, empty document: one A4 page.
+fn blank_document() -> Document {
+    let mut doc = Document::new();
+    doc.pages.push(Page {
+        width: Length::from_mm(210.0),
+        height: Length::from_mm(297.0),
+        objects: Vec::new(),
+    });
+    doc
+}
+
+fn window_title(path: Option<&Path>) -> String {
+    let name = path
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Untitled".to_string());
+    format!("{name} \u{2014} DesignApp")
+}
+
+fn show_error(window: &gtk::ApplicationWindow, message: &str, detail: &str) {
+    let dialog = gtk::AlertDialog::builder()
+        .message(message)
+        .detail(detail)
+        .modal(true)
+        .build();
+    dialog.show(Some(window));
+}
+
+/// A file dialog that lists PDF files, starting in the current file's folder.
+fn pdf_dialog(title: &str, current: Option<&Path>) -> gtk::FileDialog {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("PDF files"));
+    filter.add_suffix("pdf");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+
+    let dialog = gtk::FileDialog::new();
+    dialog.set_title(title);
+    dialog.set_modal(true);
+    dialog.set_filters(Some(&filters));
+    dialog.set_default_filter(Some(&filter));
+    if let Some(dir) = current.and_then(|p| p.parent()) {
+        dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+    }
+    dialog
+}
+
+/// Everything the menu actions need, bundled so it is easy to hand around.
+#[derive(Clone)]
+struct Shell {
+    window: gtk::ApplicationWindow,
+    canvas: Canvas,
+    /// Where the current document is saved. None = never saved ("Untitled").
+    path: Rc<RefCell<Option<PathBuf>>>,
+    /// Redraws the status line.
+    refresh: Rc<dyn Fn()>,
+}
+
+impl Shell {
+    fn set_path(&self, path: Option<PathBuf>) {
+        let title = window_title(path.as_deref());
+        self.window.set_title(Some(title.as_str()));
+        *self.path.borrow_mut() = path;
+    }
+
+    fn new_document(&self) {
+        self.canvas.set_document(blank_document());
+        self.set_path(None);
+        (self.refresh)();
+    }
+
+    fn open(&self) {
+        let dialog = pdf_dialog("Open", self.path.borrow().as_deref());
+        let shell = self.clone();
+        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            // An error here means the dialog was cancelled.
+            let Ok(file) = result else { return };
+            let Some(path) = file.path() else { return };
+            match open_from_path(&path) {
+                Ok(doc) => {
+                    shell.canvas.set_document(doc);
+                    shell.set_path(Some(path));
+                    (shell.refresh)();
+                }
+                Err(e) => show_error(&shell.window, "Could not open the file", &e.to_string()),
+            }
+        });
+    }
+
+    fn save(&self) {
+        let path = self.path.borrow().clone();
+        match path {
+            Some(p) => self.write_to(p),
+            None => self.save_as(),
+        }
+    }
+
+    fn save_as(&self) {
+        let dialog = pdf_dialog("Save As", self.path.borrow().as_deref());
+        let suggested = self
+            .path
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled.pdf".to_string());
+        dialog.set_initial_name(Some(suggested.as_str()));
+        let shell = self.clone();
+        dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            let Ok(file) = result else { return };
+            let Some(mut path) = file.path() else { return };
+            if path.extension().is_none() {
+                path.set_extension("pdf");
+                // The dialog did not ask about overwriting this name, so refuse here.
+                if path.exists() {
+                    show_error(
+                        &shell.window,
+                        "Could not save the file",
+                        &format!(
+                            "{} already exists. Please choose a different name.",
+                            path.display()
+                        ),
+                    );
+                    return;
+                }
+            }
+            shell.write_to(path);
+        });
+    }
+
+    fn write_to(&self, path: PathBuf) {
+        let Some(doc) = self.canvas.document() else {
+            return;
+        };
+        match save_to_path(&doc, &path) {
+            Ok(()) => self.set_path(Some(path)),
+            Err(e) => show_error(&self.window, "Could not save the file", &e.to_string()),
+        }
+    }
+}
+
+/// Register a menu action with a keyboard shortcut.
+fn add_action(app: &gtk::Application, name: &str, accel: &str, f: impl Fn() + 'static) {
+    let action = gio::SimpleAction::new(name, None);
+    action.connect_activate(move |_, _| f());
+    app.add_action(&action);
+    app.set_accels_for_action(&format!("app.{name}"), &[accel]);
+}
+
+fn build_menu_bar() -> gio::Menu {
+    let main_section = gio::Menu::new();
+    main_section.append(Some("_New"), Some("app.new"));
+    main_section.append(Some("_Open\u{2026}"), Some("app.open"));
+    main_section.append(Some("_Save"), Some("app.save"));
+    main_section.append(Some("Save _As\u{2026}"), Some("app.save-as"));
+
+    let quit_section = gio::Menu::new();
+    quit_section.append(Some("_Quit"), Some("app.quit"));
+
+    let file_menu = gio::Menu::new();
+    file_menu.append_section(None, &main_section);
+    file_menu.append_section(None, &quit_section);
+
+    let menubar = gio::Menu::new();
+    menubar.append_submenu(Some("_File"), &file_menu);
+    menubar
+}
+
+// ---------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------
+
+pub fn run(doc: Document, path: Option<PathBuf>) {
     let app = gtk::Application::builder()
         .application_id("org.designapp.DesignApp")
         .build();
-    app.connect_activate(move |app| build_ui(app, doc.clone()));
+    app.connect_activate(move |app| build_ui(app, doc.clone(), path.clone()));
     // Pass no command-line arguments on to GTK; our own commands are handled in main.rs.
     let _ = app.run_with_args(&["designapp"]);
 }
@@ -261,7 +452,7 @@ fn anchor(pointer: &Cell<Option<(f64, f64)>>, canvas: &Canvas) -> (f32, f32) {
     }
 }
 
-fn build_ui(app: &gtk::Application, doc: Document) {
+fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
     let canvas = Canvas::new(doc);
     canvas.set_hexpand(true);
     canvas.set_vexpand(true);
@@ -276,6 +467,7 @@ fn build_ui(app: &gtk::Application, doc: Document) {
     status.add_css_class("monospace");
 
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    layout.append(&gtk::PopoverMenuBar::from_model(Some(&build_menu_bar())));
     layout.append(&canvas);
     layout.append(&status);
 
@@ -425,6 +617,35 @@ fn build_ui(app: &gtk::Application, doc: Document) {
         .child(&layout)
         .build();
 
+    // File menu and its keyboard shortcuts.
+    let shell = Shell {
+        window: window.clone(),
+        canvas: canvas.clone(),
+        path: Rc::new(RefCell::new(None)),
+        refresh: update_status.clone(),
+    };
+    shell.set_path(path);
+    {
+        let s = shell.clone();
+        add_action(app, "new", "<Control>n", move || s.new_document());
+    }
+    {
+        let s = shell.clone();
+        add_action(app, "open", "<Control>o", move || s.open());
+    }
+    {
+        let s = shell.clone();
+        add_action(app, "save", "<Control>s", move || s.save());
+    }
+    {
+        let s = shell.clone();
+        add_action(app, "save-as", "<Control><Shift>s", move || s.save_as());
+    }
+    {
+        let a = app.clone();
+        add_action(app, "quit", "<Control>q", move || a.quit());
+    }
+
     // Keyboard: Space is remembered (for Space + drag); 0 fits the page.
     let keys = gtk::EventControllerKey::new();
     {
@@ -455,4 +676,5 @@ fn build_ui(app: &gtk::Application, doc: Document) {
     window.add_controller(keys);
 
     window.present();
+    update_status();
 }

@@ -2,7 +2,7 @@ mod gtk_gui;
 
 use document::file::{open_from_path, save_to_path};
 use document::model::Document;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -39,9 +39,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        [cmd] if cmd.as_str() == "window" => run_window(Document::sample()),
+        [cmd] if cmd.as_str() == "window" => run_window(Document::sample(), None),
         [cmd, path] if cmd.as_str() == "window" => match open_from_path(Path::new(path)) {
-            Ok(doc) => run_window(doc),
+            Ok(doc) => run_window(doc, Some(PathBuf::from(path))),
             Err(e) => {
                 eprintln!("{e}");
                 ExitCode::FAILURE
@@ -58,7 +58,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_window(doc: Document) -> ExitCode {
-    gtk_gui::run(doc);
+fn run_window(doc: Document, path: Option<PathBuf>) -> ExitCode {
+    gtk_gui::run(doc, path);
     ExitCode::SUCCESS
 }

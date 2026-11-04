@@ -1,8 +1,8 @@
-//! Loading a Document from a PDF made by this app (reads the embedded JSON).
+//! Loading a Document from a PDF made by this app (reads the embedded source data).
 
-use crate::model::{Document, FORMAT_VERSION};
-use crate::pdf::EMBEDDED_NAME;
-use lopdf::{Dictionary, Document as PdfDoc, Object};
+use crate::model::{Document, Page, FORMAT_VERSION};
+use crate::pdf::{fingerprint, EMBEDDED_NAME};
+use lopdf::{Dictionary, Document as PdfDoc, Object, ObjectId};
 use std::fmt;
 
 #[derive(Debug)]
@@ -36,54 +36,164 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// Whether the pages still look the way DesignApp saved them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentStatus {
+    /// The pages are exactly as DesignApp saved them.
+    Unchanged,
+    /// Another program changed the pages after DesignApp saved the file.
+    ChangedOutside,
+}
+
+/// A loaded document and what we know about its pages.
+#[derive(Debug)]
+pub struct Loaded {
+    pub document: Document,
+    pub status: ContentStatus,
+}
+
 /// Follow a reference if needed, then expect a dictionary.
 fn dict<'a>(pdf: &'a PdfDoc, obj: &'a Object) -> Option<&'a Dictionary> {
     let (_, resolved) = pdf.dereference(obj).ok()?;
     resolved.as_dict().ok()
 }
 
-/// Find the embedded JSON bytes, or None if this PDF has none.
-fn find_embedded_json(pdf: &PdfDoc) -> Option<Vec<u8>> {
-    let catalog = dict(pdf, pdf.trailer.get(b"Root").ok()?)?;
+/// The data of our embedded file, if this file specification is ours.
+fn stream_of_filespec(pdf: &PdfDoc, spec: &Dictionary) -> Option<Vec<u8>> {
+    let name_matches = ["UF", "F"].iter().any(|key| {
+        spec.get(key.as_bytes())
+            .ok()
+            .and_then(|o| o.as_str().ok())
+            .map(|s| s == EMBEDDED_NAME.as_bytes())
+            .unwrap_or(false)
+    });
+    if !name_matches {
+        return None;
+    }
+    let ef = dict(pdf, spec.get(b"EF").ok()?)?;
+    let file_ref = ef.get(b"F").ok().or_else(|| ef.get(b"UF").ok())?;
+    let (_, file_obj) = pdf.dereference(file_ref).ok()?;
+    let stream = file_obj.as_stream().ok()?;
+    Some(
+        stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone()),
+    )
+}
+
+/// Find our embedded JSON: first through the catalog's /AF list, then through the
+/// ordinary embedded-files name tree.
+fn find_embedded(pdf: &PdfDoc) -> Option<Vec<u8>> {
+    let catalog = pdf.catalog().ok()?;
+
+    if let Ok(af) = catalog.get(b"AF") {
+        if let Ok((_, resolved)) = pdf.dereference(af) {
+            if let Ok(list) = resolved.as_array() {
+                for item in list {
+                    if let Some(spec) = dict(pdf, item) {
+                        if let Some(bytes) = stream_of_filespec(pdf, spec) {
+                            return Some(bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let names = dict(pdf, catalog.get(b"Names").ok()?)?;
     let embedded = dict(pdf, names.get(b"EmbeddedFiles").ok()?)?;
     let (_, list) = pdf.dereference(embedded.get(b"Names").ok()?).ok()?;
-    let list = list.as_array().ok()?;
-
-    for pair in list.chunks(2) {
-        if pair.len() != 2 {
-            continue;
+    for pair in list.as_array().ok()?.chunks(2) {
+        if pair.len() == 2 {
+            if let Some(spec) = dict(pdf, &pair[1]) {
+                if let Some(bytes) = stream_of_filespec(pdf, spec) {
+                    return Some(bytes);
+                }
+            }
         }
-        let name_matches = pair[0]
-            .as_str()
-            .map(|n| n == EMBEDDED_NAME.as_bytes())
-            .unwrap_or(false);
-        if !name_matches {
-            continue;
-        }
-        let filespec = dict(pdf, &pair[1])?;
-        let ef = dict(pdf, filespec.get(b"EF").ok()?)?;
-        let (_, file_obj) = pdf.dereference(ef.get(b"F").ok()?).ok()?;
-        let stream = file_obj.as_stream().ok()?;
-        return Some(
-            stream
-                .decompressed_content()
-                .unwrap_or_else(|_| stream.content.clone()),
-        );
     }
     None
 }
 
-/// Rebuild a Document from the bytes of a PDF saved by this app.
-pub fn from_pdf_bytes(bytes: &[u8]) -> Result<Document, LoadError> {
+/// Look up a page attribute, following /Parent links (page attributes can be inherited).
+fn inherited<'a>(pdf: &'a PdfDoc, start: ObjectId, key: &[u8]) -> Option<&'a Object> {
+    let mut id = start;
+    for _ in 0..32 {
+        let d = pdf.get_dictionary(id).ok()?;
+        if let Ok(o) = d.get(key) {
+            return Some(o);
+        }
+        id = d.get(b"Parent").ok()?.as_reference().ok()?;
+    }
+    None
+}
+
+/// Does the page's size in the PDF match the size in our data?
+fn media_box_matches(pdf: &PdfDoc, page_id: ObjectId, page: &Page) -> bool {
+    let Some(obj) = inherited(pdf, page_id, b"MediaBox") else {
+        return false;
+    };
+    let Ok((_, resolved)) = pdf.dereference(obj) else {
+        return false;
+    };
+    let Ok(array) = resolved.as_array() else {
+        return false;
+    };
+    let numbers: Vec<f64> = array
+        .iter()
+        .filter_map(|o| match o {
+            Object::Integer(i) => Some(*i as f64),
+            Object::Real(r) => Some(*r as f64),
+            _ => None,
+        })
+        .collect();
+    if numbers.len() != 4 {
+        return false;
+    }
+    let width = numbers[2] - numbers[0];
+    let height = numbers[3] - numbers[1];
+    (width - page.width.to_pt()).abs() < 0.01 && (height - page.height.to_pt()).abs() < 0.01
+}
+
+/// Do the pages in the PDF still match what DesignApp saved?
+fn content_unchanged(pdf: &PdfDoc, doc: &Document, stored: Option<&str>) -> bool {
+    let Some(stored) = stored else {
+        return false;
+    };
+    let pages = pdf.get_pages();
+    if pages.len() != doc.pages.len() {
+        return false;
+    }
+    let mut contents: Vec<Vec<u8>> = Vec::new();
+    for (page_id, page) in pages.values().zip(&doc.pages) {
+        if !media_box_matches(pdf, *page_id, page) {
+            return false;
+        }
+        contents.push(pdf.get_page_content(*page_id));
+    }
+    fingerprint(&contents) == stored
+}
+
+/// Rebuild a Document from the bytes of a PDF saved by this app, and report
+/// whether another program changed its pages since.
+pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
     let pdf = PdfDoc::load_mem(bytes).map_err(|e| LoadError::NotAPdf(e.to_string()))?;
-    let json = find_embedded_json(&pdf).ok_or(LoadError::NotAppFile)?;
+    let json = find_embedded(&pdf).ok_or(LoadError::NotAppFile)?;
+
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&json).map_err(|e| LoadError::BadData(e.to_string()))?;
+    let stored_fingerprint = envelope
+        .get("fingerprint")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let doc_value = envelope
+        .get_mut("document")
+        .map(|v| v.take())
+        .ok_or_else(|| LoadError::BadData("missing document".to_string()))?;
 
     // Check the version first, so a newer file gives a clear message
     // instead of a confusing parse error.
-    let value: serde_json::Value =
-        serde_json::from_slice(&json).map_err(|e| LoadError::BadData(e.to_string()))?;
-    let version = value
+    let version = doc_value
         .get("format_version")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| LoadError::BadData("missing format_version".to_string()))?;
@@ -91,14 +201,32 @@ pub fn from_pdf_bytes(bytes: &[u8]) -> Result<Document, LoadError> {
         return Err(LoadError::UnsupportedVersion(version));
     }
 
-    serde_json::from_value(value).map_err(|e| LoadError::BadData(e.to_string()))
+    let document: Document =
+        serde_json::from_value(doc_value).map_err(|e| LoadError::BadData(e.to_string()))?;
+    let status = if content_unchanged(&pdf, &document, stored_fingerprint.as_deref()) {
+        ContentStatus::Unchanged
+    } else {
+        ContentStatus::ChangedOutside
+    };
+    Ok(Loaded { document, status })
+}
+
+/// Like `from_pdf_bytes_checked`, without the status.
+pub fn from_pdf_bytes(bytes: &[u8]) -> Result<Document, LoadError> {
+    from_pdf_bytes_checked(bytes).map(|loaded| loaded.document)
+}
+
+/// The raw embedded JSON of a PDF saved by this app (for inspection).
+pub fn extract_json(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
+    let pdf = PdfDoc::load_mem(bytes).map_err(|e| LoadError::NotAPdf(e.to_string()))?;
+    find_embedded(&pdf).ok_or(LoadError::NotAppFile)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pdf::to_pdf_bytes;
-    use lopdf::dictionary;
+    use lopdf::{dictionary, Stream};
 
     #[test]
     fn sample_survives_save_and_load() {
@@ -106,6 +234,54 @@ mod tests {
         let bytes = to_pdf_bytes(&original).unwrap();
         let loaded = from_pdf_bytes(&bytes).unwrap();
         assert_eq!(original, loaded);
+    }
+
+    #[test]
+    fn fresh_save_is_unchanged() {
+        let bytes = to_pdf_bytes(&Document::sample()).unwrap();
+        let loaded = from_pdf_bytes_checked(&bytes).unwrap();
+        assert_eq!(loaded.status, ContentStatus::Unchanged);
+    }
+
+    #[test]
+    fn changed_page_content_is_detected() {
+        let original = Document::sample();
+        let bytes = to_pdf_bytes(&original).unwrap();
+
+        // Simulate another program that keeps our data but changes the page.
+        let mut pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let page_id = *pdf.get_pages().values().next().unwrap();
+        let content_id = pdf
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Contents")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        pdf.objects.insert(
+            content_id,
+            Object::Stream(Stream::new(
+                dictionary! {},
+                b"1 0 0 rg\n0 0 50 50 re\nf\n".to_vec(),
+            )),
+        );
+        let mut changed = Vec::new();
+        pdf.save_to(&mut changed).unwrap();
+
+        let loaded = from_pdf_bytes_checked(&changed).unwrap();
+        assert_eq!(loaded.status, ContentStatus::ChangedOutside);
+        assert_eq!(loaded.document, original);
+    }
+
+    #[test]
+    fn extract_returns_the_envelope() {
+        let original = Document::sample();
+        let bytes = to_pdf_bytes(&original).unwrap();
+        let json = extract_json(&bytes).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let back: Document = serde_json::from_value(value["document"].clone()).unwrap();
+        assert_eq!(original, back);
+        assert!(value["fingerprint"].as_str().unwrap().starts_with("fnv1a64:"));
     }
 
     #[test]

@@ -62,3 +62,35 @@ Notes:
   - GTK itself is a system library, not covered by `cargo deny`. Add it to the future third-party notices file.
   - Packaging on Windows and macOS must bundle GTK.
   - Trackpad direction and speed were tuned by feel on one system (KDE Wayland, LMDE 7); other platforms may need different values.
+
+## Step 4.2: editable data as a standard Associated File, change detection (supersedes the Step 2 attachment details)
+
+- **Where:** the editable data is an embedded file `designapp-document.json` (MIME `application/json`), declared as an Associated File with `AFRelationship /Source` in the catalog's `/AF` list (the PDF 2.0 / PDF/A-3 mechanism for "the source of this PDF"), and also listed in the normal embedded-files name tree so any viewer shows it. Nothing is hidden: the project is open and uses standards, not private keys. (A /PieceInfo variant was considered and rejected: it is private by definition.)
+- **Envelope:** the JSON has `generator`, `fingerprint` and `document` (the model, with its own `format_version`).
+- **Fingerprint:** FNV-1a 64 (`fnv1a64:`) over the drawing instructions of all pages after collapsing whitespace. The loader recomputes it from the PDF's actual pages and also compares page sizes (MediaBox, inheritance followed, tolerance 0.01 pt). Mismatch = "changed outside". Detection only, not security. Strict: a tool that rewrites numbers or reorders instructions triggers the warning even if nothing visible changed; the survival test shows how often.
+- **Changed outside:** the window asks first (Cancel is the default; "Open DesignApp version" discards the outside edits). Once PDF import exists the choice becomes "import the PDF as it is now". The command line prints a warning.
+- **Honest limits:** no placement survives programs that rebuild the PDF (verified: Scribus drops it). Optimizers can strip embedded files and other private data. Which programs keep it is measured in the table below.
+- **Working file vs export:** the working PDF is the master file; a separate print export (PDF/X, planned) carries no editable data. File extension stays plain `.pdf`.
+- **Format version:** stays 1 until the first public release. PDFs made before Step 4.2 no longer open (regenerate).
+- **Tools:** `designapp extract <file.pdf>` prints the JSON. `cargo run -p document --example tamper -- in.pdf out.pdf` simulates another program that keeps our data but changes a page.
+- **Also resolved:** the canvas widget declares the GTK `Accessible` interface (needed once the `v4_10` feature is on).
+- **Open items:** the error dialog uses GTK's own look (GNOME-style on KDE); colors are RGB only until the color work.
+
+## Interchange layers (plan, agreed with the owner)
+
+1. **Working file (now):** PDF + exact data as Associated File + fingerprint.
+2. **Source-visible PDF export (later, built together with the PDF importer):** an optional export where everything normally hidden is visible and labeled (masters as labeled pages, guides on a non-printing layer, swatch and style sample pages, and so on) so other programs can open and edit it as ordinary PDF content. DesignApp's tolerant importer recognizes the conventions and rebuilds objects (merging text lines into paragraphs by position). Naming idea: `name-source.pdf`, distinct from the print PDF.
+3. **Structured exports (after an experiment):** ODF Drawing (ISO standard; masters, styles, layers as structure) and SVG, for programs that read them.
+4. **Other open formats (later):** Scribus `.sla`, IDML (open spec; roadmap v1.x), and other open-source art/craft formats to be named by the owner. Each is judged on spec openness and license before it is listed.
+
+**Rule for the model:** every feature added to the model (guides, masters, styles, text frames...) must come with (a) its normal PDF output, (b) its fallback visible encoding for layer 2, and (c) the importer rule, decided when the feature is added.
+
+**Experiment planned before text and master pages:** write small test files (PDF with shapes, text lines, a guide layer and labeled pages; SVG with layers; flat ODF drawing with a master page) and record what Scribus, Inkscape and LibreOffice Draw make of them.
+
+**Facts gathered so far:** Affinity's PDF import is one-way and offers editability-versus-fidelity and line-grouping options; LibreOffice Draw imports PDF text runs as separate text boxes; Scribus can open and import ODG, and supports SVG layers when opening; one unverified source says Scribus imports a single PDF page at a time.
+
+### Survival table (which programs keep the embedded data)
+
+| Program / action | Data kept? |
+|---|---|
+| Scribus: open and export as PDF | No (verified) |

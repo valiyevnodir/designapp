@@ -1,7 +1,8 @@
 //! GTK4 window. Draws the page and its objects with GTK's Snapshot API, with
 //! zoom, pan, a status line for measuring, and a menu bar for file handling.
 
-use document::file::{open_from_path, save_to_path};
+use document::file::{open_checked_from_path, save_to_path};
+use document::load::{ContentStatus, Loaded};
 use document::model::{Document, Page};
 use document::units::Length;
 use gtk::gdk;
@@ -338,11 +339,9 @@ impl Shell {
             // An error here means the dialog was cancelled.
             let Ok(file) = result else { return };
             let Some(path) = file.path() else { return };
-            match open_from_path(&path) {
-                Ok(doc) => {
-                    shell.canvas.set_document(doc);
-                    shell.set_path(Some(path));
-                    (shell.refresh)();
+            match open_checked_from_path(&path) {
+                Ok(loaded) => {
+                    shell.open_loaded(path, loaded);
                 }
                 Err(e) => show_error(&shell.window, "Could not open the file", &e.to_string()),
             }
@@ -677,4 +676,42 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
 
     window.present();
     update_status();
+}
+
+impl Shell {
+    /// Show a document that was just read from `path`. If another program changed
+    /// the pages after DesignApp saved them, ask first.
+    fn open_loaded(&self, path: PathBuf, loaded: Loaded) {
+        if loaded.status == ContentStatus::Unchanged {
+            self.show_loaded(path, loaded.document);
+            return;
+        }
+        let dialog = gtk::AlertDialog::builder()
+            .message("This file was changed in another program")
+            .detail(
+                "The pages of this PDF were changed after DesignApp saved it. \
+                 DesignApp can open the version it saved, but the changes made in \
+                 the other program will not be shown, and they will be lost if you \
+                 save over this file.",
+            )
+            .modal(true)
+            .build();
+        let labels: &[&str] = &["Cancel", "Open DesignApp version"];
+        dialog.set_buttons(labels);
+        dialog.set_cancel_button(0);
+        dialog.set_default_button(0);
+        let shell = self.clone();
+        let document = loaded.document;
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            if let Ok(1) = result {
+                shell.show_loaded(path, document);
+            }
+        });
+    }
+
+    fn show_loaded(&self, path: PathBuf, doc: Document) {
+        self.canvas.set_document(doc);
+        self.set_path(Some(path));
+        (self.refresh)();
+    }
 }

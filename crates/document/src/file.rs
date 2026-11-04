@@ -2,7 +2,7 @@
 //! Saving is safe: write a temporary file next to the target, flush it to disk,
 //! then rename it over the target. The old file is never half-overwritten.
 
-use crate::load::{from_pdf_bytes, LoadError};
+use crate::load::{from_pdf_bytes, from_pdf_bytes_checked, LoadError, Loaded};
 use crate::model::Document;
 use crate::pdf::to_pdf_bytes;
 use std::ffi::OsString;
@@ -165,4 +165,11 @@ mod tests {
         assert!(matches!(open_from_path(&path), Err(OpenError::Io(_))));
         fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// Open a PDF made by this app, and also report whether another program changed
+/// its pages after DesignApp saved it.
+pub fn open_checked_from_path(path: &Path) -> Result<Loaded, OpenError> {
+    let bytes = fs::read(path).map_err(OpenError::Io)?;
+    from_pdf_bytes_checked(&bytes).map_err(OpenError::Load)
 }

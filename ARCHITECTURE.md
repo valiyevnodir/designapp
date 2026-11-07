@@ -94,3 +94,6 @@ Notes:
 | Program / action | Data kept? |
 |---|---|
 | Scribus: open and export as PDF | No (verified) |
+| Ghostscript 10.05.1: pdfwrite re-write | No (verified) |
+
+Note: the Scribus row was measured with the earlier attachment layout (before Step 4.2); to be repeated with the Associated File layout. Not yet tested: qpdf, pdftk, Okular annotations.

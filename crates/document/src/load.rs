@@ -189,7 +189,7 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
     let doc_value = envelope
         .get_mut("document")
         .map(|v| v.take())
-        .ok_or_else(|| LoadError::BadData("missing document".to_string()))?;
+        .ok_or_else(|| LoadError::BadData("it was probably saved by an older test version of DesignApp; please create it again".to_string()))?;
 
     // Check the version first, so a newer file gives a clear message
     // instead of a confusing parse error.

@@ -696,7 +696,7 @@ impl Shell {
             )
             .modal(true)
             .build();
-        let labels: &[&str] = &["Cancel", "Open DesignApp version"];
+        let labels: &[&str] = &["Do not open", "Open saved version"];
         dialog.set_buttons(labels);
         dialog.set_cancel_button(0);
         dialog.set_default_button(0);

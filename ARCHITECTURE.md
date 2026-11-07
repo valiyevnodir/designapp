@@ -97,3 +97,10 @@ Notes:
 | Ghostscript 10.05.1: pdfwrite re-write | No (verified) |
 
 Note: the Scribus row was measured with the earlier attachment layout (before Step 4.2); to be repeated with the Associated File layout. Not yet tested: qpdf, pdftk, Okular annotations.
+
+## Step 4.3: page navigation
+
+- The window shows one page at a time. The canvas remembers the page number (counting from 0); opening or creating a document goes back to page 1; changing page fits the new page to the window (zoom resets, because pages can differ in size).
+- **Keys and menu:** Page Up / Page Down (previous / next page), Home / End (first / last page), `Ctrl+0` or `0` (fit page). The View menu has the same items. The status line shows "page N of M".
+- **Testing:** `designapp sample <file.pdf> <pages>` writes a document of 1 to 500 A4 pages whose blue rectangle sits lower on each page.
+- **Later:** a pages panel (add, delete, reorder, duplicate), per-page zoom memory, and "go to page" are not built yet. The page number lives inside the canvas for now; selection and undo (next step) will move it into proper app state.

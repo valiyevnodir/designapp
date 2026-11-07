@@ -21,6 +21,24 @@ fn main() -> ExitCode {
                 }
             }
         }
+        [cmd, path, count] if cmd.as_str() == "sample" => match count.parse::<usize>() {
+            Ok(n) if (1..=500).contains(&n) => {
+                match save_to_path(&Document::sample_pages(n), Path::new(path)) {
+                    Ok(()) => {
+                        println!("Saved {path} ({n} pages)");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            _ => {
+                eprintln!("The page count must be a whole number from 1 to 500.");
+                ExitCode::FAILURE
+            }
+        },
         [cmd, path] if cmd.as_str() == "info" => match open_checked_from_path(Path::new(path)) {
             Ok(loaded) => {
                 let doc = &loaded.document;
@@ -85,7 +103,7 @@ fn main() -> ExitCode {
         _ => {
             println!("DesignApp (early development)");
             println!("Usage:");
-            println!("  designapp sample <file.pdf>    write a sample document");
+            println!("  designapp sample <file.pdf> [pages]   write a sample document");
             println!("  designapp info <file.pdf>      open a file and show a summary");
             println!("  designapp extract <file.pdf>   print the embedded editable data (JSON)");
             println!("  designapp window [file.pdf]    open a window (sample document if no file)");

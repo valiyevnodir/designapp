@@ -101,3 +101,36 @@ mod tests {
         assert!(json.contains("\"width\":595276"), "got: {json}");
     }
 }
+
+impl Document {
+    /// A test document with `count` A4 pages (at least 1). On each page the blue
+    /// rectangle sits lower than on the page before, so the pages can be told apart.
+    pub fn sample_pages(count: usize) -> Self {
+        let mut doc = Document::new();
+        for k in 0..count.max(1) {
+            doc.pages.push(Page {
+                width: Length::from_mm(210.0),
+                height: Length::from_mm(297.0),
+                objects: vec![Object::Rect(RectObject {
+                    x: Length::from_mm(20.0),
+                    y: Length::from_mm(20.0 + (k as f64 * 30.0) % 220.0),
+                    width: Length::from_mm(100.0),
+                    height: Length::from_mm(50.0),
+                    fill: Color { r: 40, g: 90, b: 200 },
+                })],
+            });
+        }
+        doc
+    }
+}
+
+#[cfg(test)]
+mod sample_pages_tests {
+    use super::*;
+
+    #[test]
+    fn sample_pages_makes_the_requested_number_of_pages() {
+        assert_eq!(Document::sample_pages(3).pages.len(), 3);
+        assert_eq!(Document::sample_pages(0).pages.len(), 1);
+    }
+}

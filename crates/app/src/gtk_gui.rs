@@ -114,6 +114,7 @@ mod canvas {
             /// (scale, page left, page top) once the user has zoomed or panned.
             /// None means: fit the page to the window.
             pub user_view: Cell<Option<(f32, f32, f32)>>,
+            pub page_index: Cell<usize>,
         }
 
         #[glib::object_subclass]
@@ -141,7 +142,7 @@ mod canvas {
                     return;
                 };
                 let doc = self.doc.borrow();
-                let Some(page) = doc.as_ref().and_then(|d| d.pages.first()) else {
+                let Some(page) = doc.as_ref().and_then(|d| d.pages.get(self.page_index.get())) else {
                     return;
                 };
 
@@ -172,6 +173,44 @@ mod canvas {
         }
     }
 
+    impl Canvas {
+        /// Number of pages in the document.
+        pub(crate) fn page_count(&self) -> usize {
+            self.imp()
+                .doc
+                .borrow()
+                .as_ref()
+                .map(|d| d.pages.len())
+                .unwrap_or(0)
+        }
+
+        /// The page being shown, counting from 0.
+        pub(crate) fn current_page(&self) -> usize {
+            self.imp().page_index.get()
+        }
+
+        /// Text for the status line, for example "page 2 of 5".
+        pub(crate) fn page_label(&self) -> String {
+            match self.page_count() {
+                0 => "no pages".to_string(),
+                n => format!("page {} of {}", self.current_page() + 1, n),
+            }
+        }
+
+        /// Show another page. A number that is too small or too large is moved to
+        /// the first or last page. The page is fitted to the window again.
+        pub(crate) fn show_page(&self, target: i64) {
+            let count = self.page_count();
+            if count == 0 {
+                return;
+            }
+            let index = target.clamp(0, count as i64 - 1) as usize;
+            self.imp().page_index.set(index);
+            self.imp().user_view.set(None);
+            self.queue_draw();
+        }
+    }
+
     glib::wrapper! {
         pub struct Canvas(ObjectSubclass<imp::Canvas>)
             @extends gtk::Widget,
@@ -192,7 +231,7 @@ mod canvas {
 
         /// Show a different document, fit to the window.
         pub(crate) fn set_document(&self, doc: Document) {
-            self.imp().doc.replace(Some(doc));
+            self.imp().doc.replace(Some(doc)); self.imp().page_index.set(0);
             self.imp().user_view.set(None);
             self.queue_draw();
         }
@@ -208,7 +247,7 @@ mod canvas {
         /// The current view: the user's zoom/pan, or the page fit to the window.
         pub(crate) fn view(&self) -> Option<PageView> {
             let doc = self.imp().doc.borrow();
-            let page = doc.as_ref()?.pages.first()?;
+            let page = doc.as_ref()?.pages.get(self.imp().page_index.get())?;
             let (w, h) = self.canvas_size();
             Some(match self.imp().user_view.get() {
                 Some((scale, x, y)) => PageView::new(page, scale, x, y),
@@ -424,6 +463,17 @@ fn build_menu_bar() -> gio::Menu {
 
     let menubar = gio::Menu::new();
     menubar.append_submenu(Some("_File"), &file_menu);
+    let view_pages = gio::Menu::new();
+    view_pages.append(Some("_Previous page"), Some("app.prev-page"));
+    view_pages.append(Some("_Next page"), Some("app.next-page"));
+    view_pages.append(Some("_First page"), Some("app.first-page"));
+    view_pages.append(Some("_Last page"), Some("app.last-page"));
+    let view_zoom = gio::Menu::new();
+    view_zoom.append(Some("_Fit page"), Some("app.fit-page"));
+    let view_menu = gio::Menu::new();
+    view_menu.append_section(None, &view_pages);
+    view_menu.append_section(None, &view_zoom);
+    menubar.append_submenu(Some("_View"), &view_menu);
     menubar
 }
 
@@ -481,12 +531,13 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
         let pointer = pointer.clone();
         Rc::new(move || {
             let zoom = canvas.zoom_percent().unwrap_or(0.0);
+            let page = canvas.page_label();
             match pointer.get().and_then(|(x, y)| canvas.readout(x, y)) {
                 Some((mx, my)) => status.set_text(&format!(
-                    "x {mx:8.2} mm   y {my:8.2} mm   zoom {zoom:.0}%"
+                    "x {mx:8.2} mm   y {my:8.2} mm   zoom {zoom:.0}%   {page}"
                 )),
                 None => status.set_text(&format!(
-                    "x        -        y        -    zoom {zoom:.0}%"
+                    "x        -        y        -    zoom {zoom:.0}%   {page}"
                 )),
             }
         })
@@ -645,6 +696,28 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
         add_action(app, "quit", "<Control>q", move || a.quit());
     }
 
+    // View menu: moving between pages, and fitting the page.
+    {
+        let s = shell.clone();
+        add_action(app, "prev-page", "Page_Up", move || s.step_page(-1));
+    }
+    {
+        let s = shell.clone();
+        add_action(app, "next-page", "Page_Down", move || s.step_page(1));
+    }
+    {
+        let s = shell.clone();
+        add_action(app, "first-page", "Home", move || s.go_to_page(0));
+    }
+    {
+        let s = shell.clone();
+        add_action(app, "last-page", "End", move || s.go_to_page(i64::MAX));
+    }
+    {
+        let s = shell.clone();
+        add_action(app, "fit-page", "<Control>0", move || s.fit_page());
+    }
+
     // Keyboard: Space is remembered (for Space + drag); 0 fits the page.
     let keys = gtk::EventControllerKey::new();
     {
@@ -712,6 +785,26 @@ impl Shell {
     fn show_loaded(&self, path: PathBuf, doc: Document) {
         self.canvas.set_document(doc);
         self.set_path(Some(path));
+        (self.refresh)();
+    }
+}
+
+impl Shell {
+    /// Go forward or back by some pages.
+    fn step_page(&self, delta: i64) {
+        self.canvas
+            .show_page(self.canvas.current_page() as i64 + delta);
+        (self.refresh)();
+    }
+
+    /// Go to a given page (counting from 0).
+    fn go_to_page(&self, page: i64) {
+        self.canvas.show_page(page);
+        (self.refresh)();
+    }
+
+    fn fit_page(&self) {
+        self.canvas.fit_page();
         (self.refresh)();
     }
 }

@@ -1,0 +1,74 @@
+# DesignApp: instructions for Claude
+
+Read this whole file before doing anything. ARCHITECTURE.md is the older decision log. Where the two disagree, this file wins.
+
+## The project
+
+DesignApp is an open-source desktop-publishing app written in Rust, licensed MIT. Think Figma, but for print. The core is DTP (desktop publishing: page layout). Vector and raster editing come later, as tools inside the same window, the way Affinity does it. Goal: simple enough for a complete beginner, but complete. Order: DTP first (v1.0), then vector tools, then raster and photo tools. ROADMAP.md is a draft that the owner has not approved yet.
+
+Hard rules:
+- **Pure Rust wherever possible.** Every dependency must allow the app to stay MIT: MIT, Apache-2.0, BSD, Zlib, ISC and similar. No GPL, no AGPL, no commercial licenses. `deny.toml` holds the allow-list; the check is `cargo deny check licenses`.
+- **The owner decides on new licenses.** If a dependency brings in a license that is not on the list, explain it in plain words, recommend, and wait. Never edit `deny.toml` without permission.
+- **Open standards only.** Nothing hidden, no private formats. No Pantone, no Adobe formats beyond open PDF. Still open: IDML yes, PSD only after a license review, `.indd` no.
+- **Precision.** Exact millimetres and exact page sizes. The owner checks results in Scribus.
+
+## Working rules (how to work with the owner)
+
+- **The owner is not a developer, and wants to understand everything except writing the code itself.** Use simple words. Explain each technical term the first time it comes up. Teach git and the tools as you go.
+- **The owner does ALL git commits. Never run `git commit`, `git push`, `git reset`, `git checkout`, `git rebase` or anything else that changes history or branches.** Reading is fine (`git status`, `git diff`, `git log`). After each verified step: summarize the change in plain words, say what to try in the app, and suggest a commit message plus the exact commands (`git add -A` and `git commit -m "..."`).
+- **Design questions come before code.** At the start of each step, ask the questions the owner must decide, each with options (A, B, C), short pros and cons, and a recommendation. The owner answers with letters, or with "go with your recommendations".
+- **Small, complete steps.** Build and test before you report: `cargo build`, `cargo test --workspace`, `cargo clippy`, and `cargo deny check licenses` when dependencies change. Report results honestly. Only the owner can judge how things feel (trackpad, zoom speed, looks), so say exactly what to try.
+- **Facts that can change must be checked:** library versions and APIs, licenses, what other programs do. Search the web or read the crate's documentation. Mark anything unverified as "I believe" or "unverified". If you were wrong, say so briefly and fix it.
+- **Keep replies short and focused.** The owner reads on a laptop.
+- Run the app as `cargo run -p designapp -- window`. The package is named `designapp`, not `app`.
+
+## Owner's setup
+
+LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Okular and Ghostscript are installed; qpdf and pdftk are not. Every GTK run prints a harmless warning, `Unknown key gtk-modules in ~/.config/gtk-4.0/settings.ini`. Ignore it.
+
+## Repository layout
+
+- `crates/document`: library with the model, units, PDF save and load. NO UI code.
+- `crates/app`: package `designapp`, with `main.rs` (command line) and `gtk_gui.rs` (window).
+- Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]`.
+- Last state: Step 4.3 done and committed (page navigation). Tests: 23 in `document`, 1 in `tests/pdf_origin.rs`.
+
+## Decisions that stand
+
+- **Units:** whole numbers of 1/1000 PDF point (`Length`), so values never drift from rounding. mm, inch and pt are display only. A4 = 595276 x 841890.
+- **Coordinates:** origin at the TOP-LEFT of the page, y increases downward. The PDF export flips y in exactly one place (`page_content` in `pdf.rs`). The screen conversion lives in exactly one place (`PageView`).
+- **Working file:** a normal `.pdf`. The editable data is the JSON file `designapp-document.json`, embedded as an Associated File (`AFRelationship /Source`, listed in the catalog's `/AF`) and also in the embedded-files name tree. The JSON envelope is `generator`, `fingerprint`, `document`. `format_version` stays 1 until the first public release. The fingerprint is FNV-1a 64 over the page contents, plus a MediaBox check. A mismatch means the pages were changed in another program, and a dialog appears with "Do not open" / "Open saved version".
+- **Safe save:** write a hidden temporary file, flush it to disk, then rename it over the target.
+- **Interchange plan:** (1) the working file (done); (2) later, a "source-visible" PDF export plus a tolerant PDF importer; (3) ODF Drawing and SVG; (4) Scribus .sla, IDML, and other open formats the owner will name. Every new model feature must come with its normal PDF output, a visible fallback encoding, and an importer rule.
+- **Survival facts measured so far:** Scribus and Ghostscript re-saves lose the embedded data.
+
+## Decisions from 8 Nov 2026 (architecture review)
+
+1. **Keep the project and remake two foundations**, instead of starting over.
+2. **GTK4 stays, but only as a thin, replaceable frame:** window, menus, file dialogs, input events. All drawing, hit-testing, tools and document logic go in pure-Rust crates that do not depend on GTK. Reason: GTK is C and LGPL (allowed, because it is linked as a separate library, but not pure Rust). Winit 0.31 has Wayland pinch, pan and rotate gestures, but was still a beta in Oct 2026. Swapping GTK for a pure-Rust frame must stay a small job.
+3. **Renderer: Vello CPU** (`vello_cpu`, MIT/Apache, pure Rust, still alpha with an unstable API). It renders the scene to a pixel buffer, which GTK shows as a texture. GTK Snapshot drawing goes away.
+4. **RAW photo files: out for now.** All mature pure-Rust RAW decoders (rawloader, rawler) are LGPL-2.1. Photo adjustments will cover JPEG, PNG and TIFF.
+5. **Planned libraries, each verified when it is introduced:** krilla for PDF writing (fonts and subsetting; it does NOT do PDF/X, so PDF/X stays our own work), with lopdf kept for reading; parley for text layout (bidi, all scripts); moxcms for ICC and CMYK color (BSD-3/Apache; no spot colors yet). Large binary data such as images goes into separate embedded files, not inside the JSON.
+6. Worth knowing: Graphite (graphite.art) is a Rust editor with a similar goal. Its license is believed to be Apache-2.0 (verify before reusing anything).
+
+## Step 5 (next): object model, undo, renderer, selecting and moving
+
+The owner's answers to the design questions:
+1. **Model:** each page holds a TREE of objects (group, rectangle, ellipse, path; text and image later). Every object has a permanent unique ID.
+2. **Old files:** change the format and keep `format_version` 1. Old test PDFs may stop opening (with a clear message).
+3. **Undo:** small reversible commands, not whole-document snapshots. A drag counts as one command. Ctrl+Z undoes, Ctrl+Shift+Z redoes. The history lives only while the app is open and is not saved in the file.
+4. **Selection, Figma-style:** click selects the top-most object; Shift+click adds or removes; dragging on empty space draws a selection box; double-click enters a group. Visible selection feedback. The status line shows position and size in mm.
+5. **Nudge:** arrow keys move 1 mm, Shift+arrow 10 mm (a setting later). All values stay whole `Length` units.
+6. **Snapping:** later, together with guides.
+
+Also part of Step 5: move the document out of the canvas widget into an application state (document, history, "changed since saved" flag). Show an unsaved-changes marker in the title, and warn before New, Open and Quit when there are unsaved changes.
+
+Suggested order, one commit each: 5a model tree plus IDs plus tests; 5b command and undo system in `document`, with tests; 5c Vello CPU renderer in a new crate, with GTK showing its pixels; 5d app state plus unsaved-changes handling; 5e selection, moving, nudge, undo keys.
+
+## Open to-dos
+
+- Clean up ARCHITECTURE.md: mark the superseded entries (old attachment layout, bottom-left origin, egui section, the Accessible open item).
+- Survival tests still to run: qpdf, pdftk, Okular annotation-save, Scribus with the new layout.
+- Roadmap questions the owner has not answered yet: (1) is the v1.0 list right, (2) are tables, footnotes and the TOC required in 1.0, (3) poster/flyer or book interior first (ask before the text work), (4) spell check early, (5) UI languages.
+- Before the text work: research how to make screen layout and PDF output match exactly, for all scripts, with fonts embedded.
+- Third-party notices file (GTK and others) before any release.

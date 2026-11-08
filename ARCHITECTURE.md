@@ -115,3 +115,11 @@ Note: the Scribus row was measured with the earlier attachment layout (before St
 - **Old files:** files without `next_id` get a clear "older development version" message. `format_version` stays 1.
 - **Screen:** until the Vello renderer (5c), the window draws only filled rectangles (also inside groups).
 - **Interchange rule (proposal, to confirm when the source-visible export is built):** shapes are already visible in the PDF. Groups need a visible encoding, probably marked content tagged with the group's name. The importer turns paths into paths, recognizes a 4-curve ellipse as an ellipse, and recognizes `re` as a rectangle.
+
+## Step 5b: commands and undo history
+
+- **Commands** (`edit.rs`): `Move` (a list of objects by a distance; an object whose group is also listed moves once), `Insert` (an object into a page or group at a stacking position), `Delete`. Applying a command returns its exact reverse, so undo and redo are the same operation. A command that cannot be applied changes nothing and returns an error.
+- **History** (`history.rs`): undo and redo lists, unlimited, kept only while the app is open. `record_done` records a change that was already made live (a drag). A saved point follows undo/redo: undoing back to the saved state counts as unchanged.
+- **Test rule:** every command passes `assert_reversible`: apply, undo, redo must give exactly the documents before and after.
+- **Precision note:** distances in mm are rounded to whole units, so ten moves of 0.5 mm (10 × 1417) are not exactly one move of 5 mm (14173). A drag must record the distance actually moved; nudging needs a decision in 5e.
+- **Not yet:** page commands (add, remove, resize) and style changes come when a feature needs them.

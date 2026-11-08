@@ -43,6 +43,27 @@ impl Length {
     }
 }
 
+impl std::ops::Add for Length {
+    type Output = Length;
+    fn add(self, other: Length) -> Length {
+        Length(self.0 + other.0)
+    }
+}
+
+impl std::ops::Sub for Length {
+    type Output = Length;
+    fn sub(self, other: Length) -> Length {
+        Length(self.0 - other.0)
+    }
+}
+
+impl std::ops::Neg for Length {
+    type Output = Length;
+    fn neg(self) -> Length {
+        Length(-self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +91,13 @@ mod tests {
         let original = Length::from_mm(123.456);
         let again = Length::from_units(original.units());
         assert_eq!(original, again);
+    }
+
+    #[test]
+    fn adding_and_subtracting_is_exact() {
+        let a = Length::from_mm(10.0);
+        let b = Length::from_mm(0.1);
+        assert_eq!((a + b) - b, a);
+        assert_eq!(-(-a), a);
     }
 }

@@ -31,7 +31,7 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 - `crates/document`: library with the model, units, PDF save and load. NO UI code.
 - `crates/app`: package `designapp`, with `main.rs` (command line) and `gtk_gui.rs` (window).
 - Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]`.
-- Last state: Step 5a done (object tree with IDs), waiting for the owner's commit. Tests: 36 in `document`, 1 in `tests/pdf_origin.rs`.
+- Last state: Step 5b done (commands, undo history), waiting for the owner's commit. Tests: 52 in `document`, 1 in `tests/pdf_origin.rs`.
 
 ## Decisions that stand
 
@@ -62,6 +62,10 @@ The owner's answers to the design questions:
 6. **Snapping:** later, together with guides.
 
 Also part of Step 5: move the document out of the canvas widget into an application state (document, history, "changed since saved" flag). Show an unsaved-changes marker in the title, and warn before New, Open and Quit when there are unsaved changes.
+
+Step 5b answers (8 Nov 2026): one reversible command per action (applying a command returns its exact reverse; commands with no simple reverse keep a copy of only what they replace); drags change the document live and are recorded as one step on release (Esc puts everything back); unlimited history (maybe a setting later); the Edit menu says just "Undo" / "Redo", without step names.
+
+**Images are always embedded in the working file, never linked** (owner's decision: linked files get lost). Large image data goes in separate embedded files inside the same PDF, not in the JSON.
 
 Suggested order, one commit each: 5a model tree plus IDs plus tests; 5b command and undo system in `document`, with tests; 5c Vello CPU renderer in a new crate, with GTK showing its pixels; 5d app state plus unsaved-changes handling; 5e selection, moving, nudge, undo keys.
 

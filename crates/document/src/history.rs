@@ -1,0 +1,241 @@
+//! Undo and redo. The history keeps, for every step, the command that reverses it.
+//! It lives only while the app is open and is never saved in the file.
+//! It has no size limit (a setting may come later).
+
+use crate::edit::{Command, EditError};
+use crate::model::Document;
+
+#[derive(Debug, Default)]
+pub struct History {
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// Every step gets a new serial number, never reused (0 = "no step").
+    last_serial: u64,
+    /// The serial of the step the saved file matches (0 = the starting state).
+    saved: u64,
+}
+
+#[derive(Debug)]
+struct Step {
+    serial: u64,
+    /// The command that takes the document to the other side of this step.
+    command: Command,
+}
+
+impl History {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Apply a command as a new step. Anything that could be redone is dropped.
+    pub fn execute(&mut self, doc: &mut Document, command: Command) -> Result<(), EditError> {
+        let undo = command.apply(doc)?;
+        self.record_done(undo);
+        Ok(())
+    }
+
+    /// Record a change that was already made (for example a whole drag, which
+    /// moves the objects live), given the command that reverses it.
+    pub fn record_done(&mut self, undo: Command) {
+        self.last_serial += 1;
+        self.undo.push(Step {
+            serial: self.last_serial,
+            command: undo,
+        });
+        self.redo.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Take back the latest step. Returns false if there was nothing to undo.
+    pub fn undo(&mut self, doc: &mut Document) -> Result<bool, EditError> {
+        Self::shift(doc, &mut self.undo, &mut self.redo)
+    }
+
+    /// Repeat the latest undone step. Returns false if there was nothing to redo.
+    pub fn redo(&mut self, doc: &mut Document) -> Result<bool, EditError> {
+        Self::shift(doc, &mut self.redo, &mut self.undo)
+    }
+
+    /// Apply the top step of `from` and put its reverse on `to`. If it cannot be
+    /// applied, the document is unchanged but no longer matches the history,
+    /// so the whole history is forgotten.
+    fn shift(doc: &mut Document, from: &mut Vec<Step>, to: &mut Vec<Step>) -> Result<bool, EditError> {
+        let Some(step) = from.pop() else {
+            return Ok(false);
+        };
+        match step.command.apply(doc) {
+            Ok(reverse) => {
+                to.push(Step {
+                    serial: step.serial,
+                    command: reverse,
+                });
+                Ok(true)
+            }
+            Err(e) => {
+                from.clear();
+                to.clear();
+                Err(e)
+            }
+        }
+    }
+
+    /// The serial of the step the document is at now.
+    fn current(&self) -> u64 {
+        // After undoing step N, the document is at the step before it, which is
+        // the top of the undo list; the step serials make each state unique.
+        self.undo.last().map_or(0, |s| s.serial)
+    }
+
+    /// Remember that the document as it is now was saved.
+    pub fn mark_saved(&mut self) {
+        self.saved = self.current();
+    }
+
+    /// Does the document match the saved file? (Undoing back to the saved
+    /// state counts; a different change that ends up looking the same does not.)
+    pub fn is_at_saved_point(&self) -> bool {
+        self.current() == self.saved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Id;
+    use crate::units::Length;
+
+    fn move_by(id: Id, mm: f64) -> Command {
+        Command::Move {
+            ids: vec![id],
+            dx: Length::from_mm(mm),
+            dy: Length::from_mm(0.0),
+        }
+    }
+
+    fn setup() -> (Document, Id, History) {
+        let doc = Document::sample();
+        let rect = doc.pages[0].objects[0].id;
+        (doc, rect, History::new())
+    }
+
+    #[test]
+    fn undo_and_redo_walk_through_the_steps() {
+        let (mut doc, rect, mut history) = setup();
+        let start = doc.clone();
+        history.execute(&mut doc, move_by(rect, 1.0)).unwrap();
+        let after_one = doc.clone();
+        history.execute(&mut doc, move_by(rect, 2.0)).unwrap();
+        let after_two = doc.clone();
+
+        assert!(history.undo(&mut doc).unwrap());
+        assert_eq!(doc, after_one);
+        assert!(history.undo(&mut doc).unwrap());
+        assert_eq!(doc, start);
+        assert!(!history.undo(&mut doc).unwrap(), "nothing left to undo");
+        assert_eq!(doc, start);
+
+        assert!(history.redo(&mut doc).unwrap());
+        assert!(history.redo(&mut doc).unwrap());
+        assert_eq!(doc, after_two);
+        assert!(!history.redo(&mut doc).unwrap(), "nothing left to redo");
+    }
+
+    #[test]
+    fn a_new_step_drops_the_redo_steps() {
+        let (mut doc, rect, mut history) = setup();
+        history.execute(&mut doc, move_by(rect, 1.0)).unwrap();
+        history.undo(&mut doc).unwrap();
+        assert!(history.can_redo());
+        history.execute(&mut doc, move_by(rect, 3.0)).unwrap();
+        assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn a_failed_command_is_not_recorded() {
+        let (mut doc, _, mut history) = setup();
+        let missing = doc.new_id();
+        let start = doc.clone();
+        assert!(history.execute(&mut doc, move_by(missing, 1.0)).is_err());
+        assert!(!history.can_undo());
+        assert_eq!(doc, start);
+    }
+
+    #[test]
+    fn a_drag_is_one_step() {
+        let (mut doc, rect, mut history) = setup();
+        let start = doc.clone();
+        // The drag moves the object live in small pieces, without recording...
+        let piece = Length::from_mm(0.5);
+        let mut total = Length::from_units(0);
+        for _ in 0..10 {
+            let zero = Length::from_units(0);
+            Command::Move { ids: vec![rect], dx: piece, dy: zero }
+                .apply(&mut doc)
+                .unwrap();
+            total = total + piece;
+        }
+        // ...and on release records one step for the distance actually moved
+        // (the sum of the pieces, not 5 mm: 0.5 mm is not a whole number of units).
+        history.record_done(Command::Move {
+            ids: vec![rect],
+            dx: -total,
+            dy: Length::from_units(0),
+        });
+        let dragged = doc.clone();
+        history.undo(&mut doc).unwrap();
+        assert_eq!(doc, start);
+        history.redo(&mut doc).unwrap();
+        assert_eq!(doc, dragged);
+    }
+
+    #[test]
+    fn saved_point_follows_undo_and_redo() {
+        let (mut doc, rect, mut history) = setup();
+        assert!(history.is_at_saved_point(), "a freshly opened file is saved");
+        history.execute(&mut doc, move_by(rect, 1.0)).unwrap();
+        assert!(!history.is_at_saved_point());
+        history.mark_saved();
+        assert!(history.is_at_saved_point());
+        history.execute(&mut doc, move_by(rect, 1.0)).unwrap();
+        assert!(!history.is_at_saved_point());
+        history.undo(&mut doc).unwrap();
+        assert!(history.is_at_saved_point(), "undo back to the saved state");
+        history.undo(&mut doc).unwrap();
+        assert!(!history.is_at_saved_point());
+        history.redo(&mut doc).unwrap();
+        assert!(history.is_at_saved_point(), "redo forward to the saved state");
+    }
+
+    #[test]
+    fn saved_point_is_lost_when_its_step_is_dropped() {
+        let (mut doc, rect, mut history) = setup();
+        history.execute(&mut doc, move_by(rect, 1.0)).unwrap();
+        history.mark_saved();
+        history.undo(&mut doc).unwrap();
+        // A different change replaces the saved step: the saved state is gone.
+        history.execute(&mut doc, move_by(rect, 2.0)).unwrap();
+        history.undo(&mut doc).unwrap();
+        assert!(!history.is_at_saved_point());
+        history.redo(&mut doc).unwrap();
+        assert!(!history.is_at_saved_point());
+    }
+
+    #[test]
+    fn history_that_no_longer_fits_the_document_is_forgotten() {
+        let (mut doc, rect, mut history) = setup();
+        history.execute(&mut doc, move_by(rect, 1.0)).unwrap();
+        // Something outside the history removes the object (a bug in the app).
+        doc.pages[0].objects.remove(0);
+        let before = doc.clone();
+        assert!(history.undo(&mut doc).is_err());
+        assert_eq!(doc, before);
+        assert!(!history.can_undo() && !history.can_redo());
+    }
+}

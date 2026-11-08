@@ -93,9 +93,17 @@ pub fn open_from_path(path: &Path) -> Result<Document, OpenError> {
     from_pdf_bytes(&bytes).map_err(OpenError::Load)
 }
 
+/// Open a PDF made by this app, and also report whether another program changed
+/// its pages after DesignApp saved it.
+pub fn open_checked_from_path(path: &Path) -> Result<Loaded, OpenError> {
+    let bytes = fs::read(path).map_err(OpenError::Io)?;
+    from_pdf_bytes_checked(&bytes).map_err(OpenError::Load)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::units::Length;
 
     /// A fresh empty folder for one test.
     fn fresh_dir(name: &str) -> PathBuf {
@@ -122,7 +130,7 @@ mod tests {
         save_to_path(&Document::sample(), &path).unwrap();
 
         let mut changed = Document::sample();
-        changed.pages.push(changed.pages[0].clone());
+        changed.add_page(Length::from_mm(100.0), Length::from_mm(100.0));
         save_to_path(&changed, &path).unwrap();
 
         assert_eq!(open_from_path(&path).unwrap(), changed);
@@ -165,11 +173,4 @@ mod tests {
         assert!(matches!(open_from_path(&path), Err(OpenError::Io(_))));
         fs::remove_dir_all(&dir).unwrap();
     }
-}
-
-/// Open a PDF made by this app, and also report whether another program changed
-/// its pages after DesignApp saved it.
-pub fn open_checked_from_path(path: &Path) -> Result<Loaded, OpenError> {
-    let bytes = fs::read(path).map_err(OpenError::Io)?;
-    from_pdf_bytes_checked(&bytes).map_err(OpenError::Load)
 }

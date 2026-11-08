@@ -15,6 +15,8 @@ pub enum LoadError {
     BadData(String),
     /// Saved by a newer version of the app than this one.
     UnsupportedVersion(u64),
+    /// Saved by an earlier development version, before objects had IDs (Step 5a).
+    OldDevelopmentFormat,
 }
 
 impl fmt::Display for LoadError {
@@ -29,6 +31,10 @@ impl fmt::Display for LoadError {
             LoadError::UnsupportedVersion(v) => write!(
                 f,
                 "This file was saved by a newer version of the app (format {v}, this app understands up to {FORMAT_VERSION})."
+            ),
+            LoadError::OldDevelopmentFormat => write!(
+                f,
+                "This file was made by an older development version of DesignApp, whose data this version no longer reads. Please create it again."
             ),
         }
     }
@@ -201,8 +207,14 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
         return Err(LoadError::UnsupportedVersion(version));
     }
 
+    // Files from before Step 5a have no ID counter (and no object IDs).
+    if doc_value.get("next_id").is_none() {
+        return Err(LoadError::OldDevelopmentFormat);
+    }
+
     let document: Document =
         serde_json::from_value(doc_value).map_err(|e| LoadError::BadData(e.to_string()))?;
+    document.check_ids().map_err(LoadError::BadData)?;
     let status = if content_unchanged(&pdf, &document, stored_fingerprint.as_deref()) {
         ContentStatus::Unchanged
     } else {
@@ -327,5 +339,54 @@ mod tests {
         let bytes = to_pdf_bytes(&doc).unwrap();
         let err = from_pdf_bytes(&bytes).unwrap_err();
         assert!(matches!(err, LoadError::UnsupportedVersion(999)), "got: {err}");
+    }
+
+    /// A saved sample whose embedded document data was changed by `edit`,
+    /// the way a damaged or old file would look.
+    fn bytes_with_edited_json(edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+        let bytes = to_pdf_bytes(&Document::sample()).unwrap();
+        let mut pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let json = find_embedded(&pdf).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        edit(&mut value["document"]);
+        let new_json = serde_json::to_vec(&value).unwrap();
+        // Replace the embedded file's stream with the edited JSON.
+        let id = pdf
+            .objects
+            .iter()
+            .find(|(_, o)| {
+                o.as_stream()
+                    .map(|s| s.dict.get(b"Type").ok().and_then(|t| t.as_name().ok()) == Some(&b"EmbeddedFile"[..]))
+                    .unwrap_or(false)
+            })
+            .map(|(id, _)| *id)
+            .unwrap();
+        pdf.objects.insert(
+            id,
+            Object::Stream(Stream::new(dictionary! { "Type" => "EmbeddedFile" }, new_json)),
+        );
+        let mut out = Vec::new();
+        pdf.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn old_development_files_get_a_clear_message() {
+        let bytes = bytes_with_edited_json(|doc| {
+            doc.as_object_mut().unwrap().remove("next_id");
+        });
+        let err = from_pdf_bytes(&bytes).unwrap_err();
+        assert!(matches!(err, LoadError::OldDevelopmentFormat), "got: {err}");
+    }
+
+    #[test]
+    fn duplicate_ids_are_refused() {
+        let bytes = bytes_with_edited_json(|doc| {
+            let objects = doc["pages"][0]["objects"].as_array_mut().unwrap();
+            let copy = objects[0].clone();
+            objects.push(copy);
+        });
+        let err = from_pdf_bytes(&bytes).unwrap_err();
+        assert!(matches!(&err, LoadError::BadData(m) if m.contains("used twice")), "got: {err}");
     }
 }

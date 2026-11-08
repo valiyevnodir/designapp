@@ -101,7 +101,7 @@ mod canvas {
     use gtk4 as gtk;
 
     mod imp {
-        use document::model::{Document, Object};
+        use document::model::{for_each_object, Document, ObjectKind};
         use gtk::prelude::*;
         use gtk::subclass::prelude::*;
         use gtk::{gdk, glib, graphene};
@@ -151,13 +151,15 @@ mod canvas {
 
                 // The page, then its objects.
                 snapshot.append_color(&gdk::RGBA::new(1.0, 1.0, 1.0, 1.0), &view.page_rect());
-                for object in &page.objects {
-                    match object {
-                        Object::Rect(r) => {
+                // Temporary until the Vello renderer (Step 5c): only filled rectangles
+                // are drawn on screen; ellipses, paths and outlines appear in the PDF only.
+                for_each_object(&page.objects, &mut |object| {
+                    if let ObjectKind::Rect(r) = &object.kind {
+                        if let Some(fill) = r.style.fill {
                             let color = gdk::RGBA::new(
-                                r.fill.r as f32 / 255.0,
-                                r.fill.g as f32 / 255.0,
-                                r.fill.b as f32 / 255.0,
+                                fill.r as f32 / 255.0,
+                                fill.g as f32 / 255.0,
+                                fill.b as f32 / 255.0,
                                 1.0,
                             );
                             snapshot.append_color(
@@ -166,7 +168,7 @@ mod canvas {
                             );
                         }
                     }
-                }
+                });
 
                 snapshot.pop();
             }
@@ -303,11 +305,7 @@ use canvas::Canvas;
 /// A new, empty document: one A4 page.
 fn blank_document() -> Document {
     let mut doc = Document::new();
-    doc.pages.push(Page {
-        width: Length::from_mm(210.0),
-        height: Length::from_mm(297.0),
-        objects: Vec::new(),
-    });
+    doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
     doc
 }
 

@@ -31,7 +31,7 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 - `crates/document`: library with the model, units, PDF save and load. NO UI code.
 - `crates/app`: package `designapp`, with `main.rs` (command line) and `gtk_gui.rs` (window).
 - Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]`.
-- Last state: Step 4.3 done and committed (page navigation). Tests: 23 in `document`, 1 in `tests/pdf_origin.rs`.
+- Last state: Step 5a done (object tree with IDs), waiting for the owner's commit. Tests: 36 in `document`, 1 in `tests/pdf_origin.rs`.
 
 ## Decisions that stand
 

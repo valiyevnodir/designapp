@@ -1,7 +1,7 @@
 //! Saving a Document as a valid PDF. The editable data is embedded as a standard
 //! PDF "Associated File" (relationship: Source), so the PDF carries its own source.
 
-use crate::model::{Document, Object as DocObject, Page};
+use crate::model::{BoxShape, Color, Document, Object as DocObject, ObjectKind, Page, Point, Segment, Style};
 use crate::units::Length;
 use lopdf::{dictionary, Document as PdfDoc, Object, Stream};
 
@@ -21,30 +21,133 @@ fn fmt_pt(l: Length) -> String {
     format!("{:.3}", l.to_pt())
 }
 
-/// The drawing instructions of one page (what any PDF viewer shows).
-/// The model measures y from the top; PDF measures from the bottom. The flip
-/// happens here, in one place: pdf_y = page_height - y - object_height.
-pub(crate) fn page_content(page: &Page) -> String {
-    let mut content = String::new();
-    for obj in &page.objects {
-        match obj {
-            DocObject::Rect(r) => {
-                content.push_str(&format!(
-                    "q\n{:.4} {:.4} {:.4} rg\n{} {} {} {} re\nf\nQ\n",
-                    r.fill.r as f64 / 255.0,
-                    r.fill.g as f64 / 255.0,
-                    r.fill.b as f64 / 255.0,
-                    fmt_pt(r.x),
-                    fmt_pt(Length::from_units(
-                        page.height.units() - r.y.units() - r.height.units()
-                    )),
-                    fmt_pt(r.width),
-                    fmt_pt(r.height),
-                ));
+/// How far the Bézier control points sit from an ellipse's axis ends, as a share of
+/// the radius. The standard value: four curves then match a true ellipse within 0.03 %.
+const ELLIPSE_KAPPA: f64 = 0.552_284_749_8;
+
+/// Writes one page's drawing instructions. The model measures y from the top;
+/// PDF measures from the bottom. The flip happens here, in one place (`y`).
+struct PageWriter<'a> {
+    page: &'a Page,
+    out: String,
+}
+
+impl PageWriter<'_> {
+    /// A model y (from the top) as a PDF y (from the bottom).
+    fn y(&self, y: Length) -> Length {
+        Length::from_units(self.page.height.units() - y.units())
+    }
+
+    fn point(&mut self, p: Point, op: &str) {
+        let y = self.y(p.y);
+        self.out.push_str(&format!("{} {} {op}\n", fmt_pt(p.x), fmt_pt(y)));
+    }
+
+    fn color(&mut self, c: Color, op: &str) {
+        self.out.push_str(&format!(
+            "{:.4} {:.4} {:.4} {op}\n",
+            c.r as f64 / 255.0,
+            c.g as f64 / 255.0,
+            c.b as f64 / 255.0,
+        ));
+    }
+
+    /// Set the colors, let `shape` write the outline, then fill and/or stroke it.
+    fn painted(&mut self, style: &Style, shape: impl FnOnce(&mut Self)) {
+        let op = match (style.fill.is_some(), style.stroke.is_some()) {
+            (true, true) => "B",
+            (true, false) => "f",
+            (false, true) => "S",
+            (false, false) => return, // invisible: write nothing
+        };
+        self.out.push_str("q\n");
+        if let Some(fill) = style.fill {
+            self.color(fill, "rg");
+        }
+        if let Some(stroke) = style.stroke {
+            self.color(stroke.color, "RG");
+            self.out.push_str(&format!("{} w\n", fmt_pt(stroke.width)));
+        }
+        shape(self);
+        self.out.push_str(op);
+        self.out.push_str("\nQ\n");
+    }
+
+    fn objects(&mut self, objects: &[DocObject]) {
+        for object in objects {
+            match &object.kind {
+                ObjectKind::Group(g) => self.objects(&g.children),
+                ObjectKind::Rect(r) => self.painted(&r.style, |w| {
+                    let bottom = w.y(Length::from_units(r.y.units() + r.height.units()));
+                    w.out.push_str(&format!(
+                        "{} {} {} {} re\n",
+                        fmt_pt(r.x),
+                        fmt_pt(bottom),
+                        fmt_pt(r.width),
+                        fmt_pt(r.height),
+                    ));
+                }),
+                ObjectKind::Ellipse(e) => self.painted(&e.style, |w| w.ellipse(e)),
+                ObjectKind::Path(p) => self.painted(&p.style, |w| {
+                    for segment in &p.segments {
+                        match *segment {
+                            Segment::Move { to } => w.point(to, "m"),
+                            Segment::Line { to } => w.point(to, "l"),
+                            Segment::Curve { c1, c2, to } => w.curve(c1, c2, to),
+                            Segment::Close => w.out.push_str("h\n"),
+                        }
+                    }
+                }),
             }
         }
     }
-    content
+
+    /// Four Bézier curves, starting at the right end and going round.
+    /// All points are rounded to whole length units, like every stored value.
+    fn ellipse(&mut self, e: &BoxShape) {
+        let u = Length::from_units;
+        let (x, y, w, h) = (e.x.units(), e.y.units(), e.width.units(), e.height.units());
+        let (cx, cy) = (x + w / 2, y + h / 2);
+        let (left, right, top, bottom) = (x, x + w, y, y + h);
+        let kx = ((w as f64 / 2.0) * ELLIPSE_KAPPA).round() as i64;
+        let ky = ((h as f64 / 2.0) * ELLIPSE_KAPPA).round() as i64;
+        let p = |px: i64, py: i64| Point { x: u(px), y: u(py) };
+        self.point(p(right, cy), "m");
+        let curves = [
+            (p(right, cy + ky), p(cx + kx, bottom), p(cx, bottom)),
+            (p(cx - kx, bottom), p(left, cy + ky), p(left, cy)),
+            (p(left, cy - ky), p(cx - kx, top), p(cx, top)),
+            (p(cx + kx, top), p(right, cy - ky), p(right, cy)),
+        ];
+        for (c1, c2, to) in curves {
+            self.curve(c1, c2, to);
+        }
+        self.out.push_str("h\n");
+    }
+
+    fn curve(&mut self, c1: Point, c2: Point, to: Point) {
+        let (y1, y2, y3) = (self.y(c1.y), self.y(c2.y), self.y(to.y));
+        self.out.push_str(&format!(
+            "{} {} {} {} {} {} c\n",
+            fmt_pt(c1.x),
+            fmt_pt(y1),
+            fmt_pt(c2.x),
+            fmt_pt(y2),
+            fmt_pt(to.x),
+            fmt_pt(y3),
+        ));
+    }
+}
+
+/// The drawing instructions of one page (what any PDF viewer shows).
+/// Objects are written back to front; groups are written as their children.
+pub(crate) fn page_content(page: &Page) -> String {
+    let mut writer = PageWriter {
+        page,
+        out: String::new(),
+    };
+    writer.objects(&page.objects);
+    writer.out
 }
 
 fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -208,5 +311,119 @@ mod tests {
         let c = fingerprint(&[b"q 1 0 0 rg 0 0 6 5 re f Q".to_vec()]);
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    use crate::model::{BoxShape, Group, ObjectKind, PathShape, Stroke};
+
+    fn page_with(doc: &mut Document, kinds: Vec<ObjectKind>) -> Page {
+        let mut page = Page {
+            id: doc.new_id(),
+            width: Length::from_pt(100.0),
+            height: Length::from_pt(200.0),
+            objects: Vec::new(),
+        };
+        for kind in kinds {
+            page.objects.push(DocObject::new(doc.new_id(), kind));
+        }
+        page
+    }
+
+    fn rect(x: f64, color: Color) -> ObjectKind {
+        ObjectKind::Rect(BoxShape {
+            x: Length::from_pt(x),
+            y: Length::from_pt(0.0),
+            width: Length::from_pt(10.0),
+            height: Length::from_pt(10.0),
+            style: Style::fill(color),
+        })
+    }
+
+    const RED: Color = Color { r: 255, g: 0, b: 0 };
+    const BLUE: Color = Color { r: 0, g: 0, b: 255 };
+
+    #[test]
+    fn groups_are_written_as_their_children_back_to_front() {
+        let mut doc = Document::new();
+        let inner = vec![
+            DocObject::new(doc.new_id(), rect(1.0, RED)),
+            DocObject::new(doc.new_id(), rect(2.0, BLUE)),
+        ];
+        let page = page_with(
+            &mut doc,
+            vec![
+                ObjectKind::Group(Group { children: inner }),
+                rect(3.0, RED),
+            ],
+        );
+        let text = page_content(&page);
+        let a = text.find("1.000 190.000").unwrap();
+        let b = text.find("2.000 190.000").unwrap();
+        let c = text.find("3.000 190.000").unwrap();
+        assert!(a < b && b < c, "page content was: {text}");
+    }
+
+    #[test]
+    fn ellipse_is_four_curves_touching_its_box() {
+        let mut doc = Document::new();
+        let page = page_with(
+            &mut doc,
+            vec![ObjectKind::Ellipse(BoxShape {
+                x: Length::from_pt(10.0),
+                y: Length::from_pt(20.0),
+                width: Length::from_pt(40.0),
+                height: Length::from_pt(20.0),
+                style: Style::fill(RED),
+            })],
+        );
+        let text = page_content(&page);
+        // Box: x 10..50, model y 20..40, so PDF y 160..180; centre (30, 170).
+        assert!(text.contains("50.000 170.000 m\n"), "page content was: {text}");
+        assert_eq!(text.matches(" c\n").count(), 4, "page content was: {text}");
+        // Radii 20 and 10 pt, times kappa: 11.046 and 5.523 pt. The model's bottom
+        // edge (y 40) is the lowest PDF y (160).
+        assert!(text.contains("50.000 164.477 41.046 160.000 30.000 160.000 c"), "page content was: {text}");
+        assert!(text.contains("h\nf\n"), "page content was: {text}");
+    }
+
+    #[test]
+    fn path_with_fill_and_stroke() {
+        let mut doc = Document::new();
+        let p = |x: f64, y: f64| Point { x: Length::from_pt(x), y: Length::from_pt(y) };
+        let page = page_with(
+            &mut doc,
+            vec![ObjectKind::Path(PathShape {
+                segments: vec![
+                    Segment::Move { to: p(0.0, 0.0) },
+                    Segment::Line { to: p(10.0, 0.0) },
+                    Segment::Curve { c1: p(10.0, 5.0), c2: p(5.0, 10.0), to: p(0.0, 10.0) },
+                    Segment::Close,
+                ],
+                style: Style {
+                    fill: Some(RED),
+                    stroke: Some(Stroke { color: BLUE, width: Length::from_pt(0.5) }),
+                },
+            })],
+        );
+        let text = page_content(&page);
+        let expected = "q\n1.0000 0.0000 0.0000 rg\n0.0000 0.0000 1.0000 RG\n0.500 w\n\
+            0.000 200.000 m\n10.000 200.000 l\n\
+            10.000 195.000 5.000 190.000 0.000 190.000 c\nh\nB\nQ\n";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn shapes_without_fill_or_stroke_write_nothing() {
+        let mut doc = Document::new();
+        let page = page_with(
+            &mut doc,
+            vec![ObjectKind::Rect(BoxShape {
+                x: Length::from_pt(0.0),
+                y: Length::from_pt(0.0),
+                width: Length::from_pt(10.0),
+                height: Length::from_pt(10.0),
+                style: Style { fill: None, stroke: None },
+            })],
+        );
+        assert_eq!(page_content(&page), "");
     }
 }

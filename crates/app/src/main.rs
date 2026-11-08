@@ -2,7 +2,7 @@ mod gtk_gui;
 
 use document::file::{open_checked_from_path, save_to_path};
 use document::load::{extract_json, ContentStatus};
-use document::model::Document;
+use document::model::{for_each_object, Document};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -44,12 +44,15 @@ fn main() -> ExitCode {
                 let doc = &loaded.document;
                 println!("{path}: {} page(s)", doc.pages.len());
                 for (i, page) in doc.pages.iter().enumerate() {
+                    let mut all = 0;
+                    for_each_object(&page.objects, &mut |_| all += 1);
                     println!(
-                        "  Page {}: {:.1} x {:.1} mm, {} object(s)",
+                        "  Page {}: {:.1} x {:.1} mm, {} object(s), {} counting those inside groups",
                         i + 1,
                         page.width.to_mm(),
                         page.height.to_mm(),
-                        page.objects.len()
+                        page.objects.len(),
+                        all
                     );
                 }
                 match loaded.status {

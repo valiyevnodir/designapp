@@ -104,3 +104,14 @@ Note: the Scribus row was measured with the earlier attachment layout (before St
 - **Keys and menu:** Page Up / Page Down (previous / next page), Home / End (first / last page), `Ctrl+0` or `0` (fit page). The View menu has the same items. The status line shows "page N of M".
 - **Testing:** `designapp sample <file.pdf> <pages>` writes a document of 1 to 500 A4 pages whose blue rectangle sits lower on each page.
 - **Later:** a pages panel (add, delete, reorder, duplicate), per-page zoom memory, and "go to page" are not built yet. The page number lives inside the canvas for now; selection and undo (next step) will move it into proper app state.
+
+## Step 5a: object tree with permanent IDs
+
+- **Model:** a page holds a list of objects, back to front (last = on top). An object is a `Group` (with children), `Rect`, `Ellipse` (the ellipse inside its box) or `Path` (move / line / cubic curve / close). Every object has an optional `name`.
+- **IDs:** whole numbers from one counter per document (`next_id`), shared by pages and objects, never reused. Page numbers shown to the user come from the page's position, never from its ID. Loading refuses ID 0, duplicate IDs, and IDs at or above `next_id`.
+- **Positions:** every shape stores page positions, also inside groups. Groups have no position of their own; rotation will need an extra field later.
+- **Style:** optional fill and optional stroke (color + width). RGB until the color work.
+- **PDF output:** groups are written as their children; ellipses as four Bézier curves (standard kappa 0.5523, error below 0.03 %), control points rounded to whole length units.
+- **Old files:** files without `next_id` get a clear "older development version" message. `format_version` stays 1.
+- **Screen:** until the Vello renderer (5c), the window draws only filled rectangles (also inside groups).
+- **Interchange rule (proposal, to confirm when the source-visible export is built):** shapes are already visible in the PDF. Groups need a visible encoding, probably marked content tagged with the group's name. The importer turns paths into paths, recognizes a 4-curve ellipse as an ellipse, and recognizes `re` as a rectangle.

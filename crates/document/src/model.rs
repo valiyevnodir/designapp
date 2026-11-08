@@ -1,38 +1,114 @@
-//! The document model: a document has pages, a page has objects.
+//! The document model: a document has pages, a page holds a tree of objects.
 //! Origin is the top-left corner of the page, y increases downward (like most design apps).
+//! Every page and every object has a permanent ID that is never reused.
+//! All positions are page positions (also inside groups): groups have no position of their own.
 
 use crate::units::Length;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
-/// Version of the saved data layout. Increase it when the format changes.
+/// Version of the saved data layout. Stays 1 until the first public release.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// A permanent ID, unique within one document (pages and objects share the same counter).
+/// Shown to the user nowhere; page numbers come from the page's place in the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Id(u64);
+
+impl Id {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub format_version: u32,
+    /// The next free ID. Only ever grows, so a deleted object's ID is never handed out again.
+    pub next_id: u64,
     pub pages: Vec<Page>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
+    pub id: Id,
     pub width: Length,
     pub height: Length,
+    /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum Object {
-    Rect(RectObject),
+pub struct Object {
+    pub id: Id,
+    /// Optional name for a future layers panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub kind: ObjectKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RectObject {
+#[serde(tag = "type")]
+pub enum ObjectKind {
+    Group(Group),
+    Rect(BoxShape),
+    Ellipse(BoxShape),
+    Path(PathShape),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    /// Back to front, like the objects of a page.
+    pub children: Vec<Object>,
+}
+
+/// A shape defined by its bounding box: a rectangle, or the ellipse that fits inside it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoxShape {
     pub x: Length,
     pub y: Length,
     pub width: Length,
     pub height: Length,
-    pub fill: Color,
+    #[serde(flatten)]
+    pub style: Style,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PathShape {
+    pub segments: Vec<Segment>,
+    #[serde(flatten)]
+    pub style: Style,
+}
+
+/// One step of a path. Curves are cubic Bézier curves (the kind PDF uses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op")]
+pub enum Segment {
+    Move { to: Point },
+    Line { to: Point },
+    Curve { c1: Point, c2: Point, to: Point },
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Point {
+    pub x: Length,
+    pub y: Length,
+}
+
+/// Fill and outline. Either can be missing; with neither, the shape is invisible.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Style {
+    pub fill: Option<Color>,
+    pub stroke: Option<Stroke>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stroke {
+    pub color: Color,
+    pub width: Length,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,29 +118,249 @@ pub struct Color {
     pub b: u8,
 }
 
+impl Point {
+    pub fn mm(x: f64, y: f64) -> Self {
+        Point {
+            x: Length::from_mm(x),
+            y: Length::from_mm(y),
+        }
+    }
+}
+
+impl Style {
+    pub fn fill(color: Color) -> Self {
+        Style {
+            fill: Some(color),
+            stroke: None,
+        }
+    }
+}
+
+impl Object {
+    pub fn new(id: Id, kind: ObjectKind) -> Self {
+        Object {
+            id,
+            name: None,
+            kind,
+        }
+    }
+
+    /// The objects inside this one (empty unless it is a group).
+    pub fn children(&self) -> &[Object] {
+        match &self.kind {
+            ObjectKind::Group(g) => &g.children,
+            _ => &[],
+        }
+    }
+}
+
+/// Depth-first search for an object in a list of objects and their groups.
+fn find_in(objects: &[Object], id: Id) -> Option<&Object> {
+    for object in objects {
+        if object.id == id {
+            return Some(object);
+        }
+        if let Some(found) = find_in(object.children(), id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_in_mut(objects: &mut [Object], id: Id) -> Option<&mut Object> {
+    for object in objects {
+        if object.id == id {
+            return Some(object);
+        }
+        if let ObjectKind::Group(g) = &mut object.kind {
+            if let Some(found) = find_in_mut(&mut g.children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Call `f` for every object in the list, including those inside groups (parents first).
+pub fn for_each_object(objects: &[Object], f: &mut impl FnMut(&Object)) {
+    for object in objects {
+        f(object);
+        for_each_object(object.children(), f);
+    }
+}
+
 impl Document {
     /// An empty document with no pages.
     pub fn new() -> Self {
         Document {
             format_version: FORMAT_VERSION,
+            next_id: 1,
             pages: Vec::new(),
         }
     }
 
-    /// A small example: one A4 page with one blue rectangle.
+    /// Hand out a new ID. IDs start at 1 and are never reused.
+    pub fn new_id(&mut self) -> Id {
+        let id = Id(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    /// Add an empty page at the end and return it.
+    pub fn add_page(&mut self, width: Length, height: Length) -> &mut Page {
+        let id = self.new_id();
+        self.pages.push(Page {
+            id,
+            width,
+            height,
+            objects: Vec::new(),
+        });
+        self.pages.last_mut().expect("a page was just added")
+    }
+
+    /// Where the page with this ID is (0 = first page), if it exists.
+    pub fn page_index(&self, id: Id) -> Option<usize> {
+        self.pages.iter().position(|p| p.id == id)
+    }
+
+    /// The object with this ID, on any page, at any depth.
+    pub fn find_object(&self, id: Id) -> Option<&Object> {
+        self.pages.iter().find_map(|p| find_in(&p.objects, id))
+    }
+
+    pub fn find_object_mut(&mut self, id: Id) -> Option<&mut Object> {
+        self.pages
+            .iter_mut()
+            .find_map(|p| find_in_mut(&mut p.objects, id))
+    }
+
+    /// Check the IDs: none is 0, none appears twice, and all are below `next_id`
+    /// (otherwise a new object could get an ID that is already taken).
+    pub fn check_ids(&self) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        let mut problem = None;
+        let mut check = |id: Id| {
+            if problem.is_some() {
+                return;
+            }
+            if id.0 == 0 {
+                problem = Some("an object has ID 0".to_string());
+            } else if id.0 >= self.next_id {
+                problem = Some(format!(
+                    "ID {} is not below next_id {}",
+                    id.0, self.next_id
+                ));
+            } else if !seen.insert(id) {
+                problem = Some(format!("ID {} is used twice", id.0));
+            }
+        };
+        for page in &self.pages {
+            check(page.id);
+            for_each_object(&page.objects, &mut |o| check(o.id));
+        }
+        match problem {
+            Some(p) => Err(p),
+            None => Ok(()),
+        }
+    }
+
+    /// A small example: one A4 page with a blue rectangle, a group (an orange
+    /// ellipse and a green triangle with a dark outline) and a dark line.
     pub fn sample() -> Self {
+        let blue = Color { r: 40, g: 90, b: 200 };
+        let orange = Color { r: 240, g: 140, b: 30 };
+        let green = Color { r: 60, g: 170, b: 90 };
+        let dark = Color { r: 30, g: 30, b: 30 };
+        let outline = Stroke {
+            color: dark,
+            width: Length::from_pt(1.0),
+        };
+
         let mut doc = Document::new();
-        doc.pages.push(Page {
-            width: Length::from_mm(210.0),
-            height: Length::from_mm(297.0),
-            objects: vec![Object::Rect(RectObject {
+        let page_id = doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0)).id;
+        let rect = Object::new(
+            doc.new_id(),
+            ObjectKind::Rect(BoxShape {
                 x: Length::from_mm(20.0),
                 y: Length::from_mm(217.0),
                 width: Length::from_mm(100.0),
                 height: Length::from_mm(50.0),
-                fill: Color { r: 40, g: 90, b: 200 },
-            })],
-        });
+                style: Style::fill(blue),
+            }),
+        );
+        let ellipse = Object::new(
+            doc.new_id(),
+            ObjectKind::Ellipse(BoxShape {
+                x: Length::from_mm(30.0),
+                y: Length::from_mm(30.0),
+                width: Length::from_mm(80.0),
+                height: Length::from_mm(50.0),
+                style: Style::fill(orange),
+            }),
+        );
+        let triangle = Object::new(
+            doc.new_id(),
+            ObjectKind::Path(PathShape {
+                segments: vec![
+                    Segment::Move { to: Point::mm(130.0, 80.0) },
+                    Segment::Line { to: Point::mm(160.0, 30.0) },
+                    Segment::Line { to: Point::mm(190.0, 80.0) },
+                    Segment::Close,
+                ],
+                style: Style {
+                    fill: Some(green),
+                    stroke: Some(outline),
+                },
+            }),
+        );
+        let mut group = Object::new(
+            doc.new_id(),
+            ObjectKind::Group(Group {
+                children: vec![ellipse, triangle],
+            }),
+        );
+        group.name = Some("Shapes".to_string());
+        let line = Object::new(
+            doc.new_id(),
+            ObjectKind::Path(PathShape {
+                segments: vec![
+                    Segment::Move { to: Point::mm(20.0, 120.0) },
+                    Segment::Curve {
+                        c1: Point::mm(70.0, 90.0),
+                        c2: Point::mm(140.0, 150.0),
+                        to: Point::mm(190.0, 120.0),
+                    },
+                ],
+                style: Style {
+                    fill: None,
+                    stroke: Some(outline),
+                },
+            }),
+        );
+        let page_index = doc.page_index(page_id).expect("page exists");
+        doc.pages[page_index].objects = vec![rect, group, line];
+        doc
+    }
+
+    /// A test document with `count` A4 pages (at least 1). On each page the blue
+    /// rectangle sits lower than on the page before, so the pages can be told apart.
+    pub fn sample_pages(count: usize) -> Self {
+        let mut doc = Document::new();
+        for k in 0..count.max(1) {
+            let rect = Object::new(
+                doc.new_id(),
+                ObjectKind::Rect(BoxShape {
+                    x: Length::from_mm(20.0),
+                    y: Length::from_mm(20.0 + (k as f64 * 30.0) % 220.0),
+                    width: Length::from_mm(100.0),
+                    height: Length::from_mm(50.0),
+                    style: Style::fill(Color { r: 40, g: 90, b: 200 }),
+                }),
+            );
+            doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0))
+                .objects
+                .push(rect);
+        }
         doc
     }
 }
@@ -79,11 +375,20 @@ impl Default for Document {
 mod tests {
     use super::*;
 
+    fn count_all(doc: &Document) -> usize {
+        let mut n = 0;
+        for page in &doc.pages {
+            for_each_object(&page.objects, &mut |_| n += 1);
+        }
+        n
+    }
+
     #[test]
-    fn sample_has_one_page_and_one_object() {
+    fn sample_has_one_page_and_a_tree() {
         let doc = Document::sample();
         assert_eq!(doc.pages.len(), 1);
-        assert_eq!(doc.pages[0].objects.len(), 1);
+        assert_eq!(doc.pages[0].objects.len(), 3);
+        assert_eq!(count_all(&doc), 5);
         assert_eq!(doc.format_version, FORMAT_VERSION);
     }
 
@@ -100,37 +405,80 @@ mod tests {
         let json = serde_json::to_string(&Document::sample()).unwrap();
         assert!(json.contains("\"width\":595276"), "got: {json}");
     }
-}
 
-impl Document {
-    /// A test document with `count` A4 pages (at least 1). On each page the blue
-    /// rectangle sits lower than on the page before, so the pages can be told apart.
-    pub fn sample_pages(count: usize) -> Self {
-        let mut doc = Document::new();
-        for k in 0..count.max(1) {
-            doc.pages.push(Page {
-                width: Length::from_mm(210.0),
-                height: Length::from_mm(297.0),
-                objects: vec![Object::Rect(RectObject {
-                    x: Length::from_mm(20.0),
-                    y: Length::from_mm(20.0 + (k as f64 * 30.0) % 220.0),
-                    width: Length::from_mm(100.0),
-                    height: Length::from_mm(50.0),
-                    fill: Color { r: 40, g: 90, b: 200 },
-                })],
-            });
-        }
-        doc
+    #[test]
+    fn objects_are_saved_readably() {
+        let json = serde_json::to_string(&Document::sample()).unwrap();
+        assert!(json.contains("\"type\":\"Rect\""), "got: {json}");
+        assert!(json.contains("\"type\":\"Group\""), "got: {json}");
+        assert!(json.contains("\"name\":\"Shapes\""), "got: {json}");
+        assert!(json.contains("\"op\":\"Close\""), "got: {json}");
+        assert!(json.contains("\"stroke\":null"), "got: {json}");
     }
-}
-
-#[cfg(test)]
-mod sample_pages_tests {
-    use super::*;
 
     #[test]
     fn sample_pages_makes_the_requested_number_of_pages() {
         assert_eq!(Document::sample_pages(3).pages.len(), 3);
         assert_eq!(Document::sample_pages(0).pages.len(), 1);
+    }
+
+    #[test]
+    fn ids_are_unique_and_the_counter_only_grows() {
+        let mut doc = Document::sample_pages(4);
+        assert_eq!(doc.check_ids(), Ok(()));
+        let before = doc.next_id;
+        let a = doc.new_id();
+        let b = doc.new_id();
+        assert_eq!(a.get(), before);
+        assert_eq!(b.get(), before + 1);
+        assert_eq!(doc.next_id, before + 2);
+    }
+
+    #[test]
+    fn deleted_ids_are_not_reused() {
+        let mut doc = Document::sample();
+        let last = doc.pages[0].objects.pop().unwrap();
+        let fresh = doc.new_id();
+        assert!(fresh > last.id);
+    }
+
+    #[test]
+    fn duplicate_ids_are_found() {
+        let mut doc = Document::sample();
+        let copy = doc.pages[0].objects[0].clone();
+        doc.pages[0].objects.push(copy);
+        assert!(doc.check_ids().unwrap_err().contains("used twice"));
+    }
+
+    #[test]
+    fn ids_at_or_above_next_id_are_found() {
+        let mut doc = Document::sample();
+        doc.next_id -= 1;
+        assert!(doc.check_ids().unwrap_err().contains("not below next_id"));
+    }
+
+    #[test]
+    fn objects_are_found_at_any_depth() {
+        let mut doc = Document::sample();
+        let group = &doc.pages[0].objects[1];
+        let inner_id = group.children()[1].id;
+        assert!(matches!(
+            doc.find_object(inner_id).unwrap().kind,
+            ObjectKind::Path(_)
+        ));
+        doc.find_object_mut(inner_id).unwrap().name = Some("Triangle".into());
+        assert_eq!(
+            doc.find_object(inner_id).unwrap().name.as_deref(),
+            Some("Triangle")
+        );
+        assert!(doc.find_object(Id(9999)).is_none());
+    }
+
+    #[test]
+    fn page_number_follows_position_not_id() {
+        let mut doc = Document::sample_pages(3);
+        let first = doc.pages[0].id;
+        doc.pages.swap(0, 2);
+        assert_eq!(doc.page_index(first), Some(2));
     }
 }

@@ -3,7 +3,7 @@
 //! Every page and every object has a permanent ID that is never reused.
 //! All positions are page positions (also inside groups): groups have no position of their own.
 
-use crate::units::Length;
+use crate::units::{Length, LENGTH_UNIT};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -25,6 +25,8 @@ impl Id {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub format_version: u32,
+    /// What one length number means; always `LENGTH_UNIT` ("1/360000 mm").
+    pub length_unit: String,
     /// The next free ID. Only ever grows, so a deleted object's ID is never handed out again.
     pub next_id: u64,
     pub pages: Vec<Page>,
@@ -194,6 +196,7 @@ impl Document {
     pub fn new() -> Self {
         Document {
             format_version: FORMAT_VERSION,
+            length_unit: LENGTH_UNIT.to_string(),
             next_id: 1,
             pages: Vec::new(),
         }
@@ -403,7 +406,8 @@ mod tests {
     #[test]
     fn lengths_are_saved_as_plain_whole_numbers() {
         let json = serde_json::to_string(&Document::sample()).unwrap();
-        assert!(json.contains("\"width\":595276"), "got: {json}");
+        assert!(json.contains("\"width\":75600000"), "got: {json}");
+        assert!(json.contains("\"length_unit\":\"1/360000 mm\""), "got: {json}");
     }
 
     #[test]

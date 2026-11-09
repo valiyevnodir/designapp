@@ -31,11 +31,11 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 - `crates/document`: library with the model, units, PDF save and load. NO UI code.
 - `crates/app`: package `designapp`, with `main.rs` (command line) and `gtk_gui.rs` (window).
 - Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]`.
-- Last state: Step 5b done (commands, undo history), waiting for the owner's commit. Tests: 52 in `document`, 1 in `tests/pdf_origin.rs`.
+- Last state: Step 5b committed; unit change to 1/360,000 mm done, waiting for the owner's commit; 5c (renderer) next. Tests: 54 in `document`, 1 in `tests/pdf_origin.rs`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
 
 ## Decisions that stand
 
-- **Units:** whole numbers of 1/1000 PDF point (`Length`), so values never drift from rounding. mm, inch and pt are display only. A4 = 595276 x 841890.
+- **Units (changed 9 Nov 2026):** whole numbers of 1/360,000 mm (`Length`). Then 1 mm = 360,000, 1 pt = 127,000 and 1 inch = 9,144,000 are all whole numbers (1 inch = 25.4 mm = 72 pt exactly), so values typed in mm (4 decimals), pt or inches (3 decimals) are stored exactly and never drift. The saved data names its unit (`"length_unit": "1/360000 mm"`). A4 = 75,600,000 x 106,920,000. The PDF is written in points with up to 5 decimals (the only place values are cut; under 0.000002 mm; the page size goes through lopdf's 7-digit numbers, about 0.00001 mm). Owner's rule: 0.01 mm off is already a mistake. `/UserUnit` was rejected: Okular, Scribus and others ignore it. **Display unit: mm by default**; the user can switch a document to inches, points and others (display only; nothing stored changes).
 - **Coordinates:** origin at the TOP-LEFT of the page, y increases downward. The PDF export flips y in exactly one place (`page_content` in `pdf.rs`). The screen conversion lives in exactly one place (`PageView`).
 - **Working file:** a normal `.pdf`. The editable data is the JSON file `designapp-document.json`, embedded as an Associated File (`AFRelationship /Source`, listed in the catalog's `/AF`) and also in the embedded-files name tree. The JSON envelope is `generator`, `fingerprint`, `document`. `format_version` stays 1 until the first public release. The fingerprint is FNV-1a 64 over the page contents, plus a MediaBox check. A mismatch means the pages were changed in another program, and a dialog appears with "Do not open" / "Open saved version".
 - **Safe save:** write a hidden temporary file, flush it to disk, then rename it over the target.
@@ -66,6 +66,8 @@ Also part of Step 5: move the document out of the canvas widget into an applicat
 Step 5b answers (8 Nov 2026): one reversible command per action (applying a command returns its exact reverse; commands with no simple reverse keep a copy of only what they replace); drags change the document live and are recorded as one step on release (Esc puts everything back); unlimited history (maybe a setting later); the Edit menu says just "Undo" / "Redo", without step names.
 
 **Images are always embedded in the working file, never linked** (owner's decision: linked files get lost). Large image data goes in separate embedded files inside the same PDF, not in the JSON.
+
+Step 5c answers (9 Nov 2026): objects outside the page are shown in full on the gray area (they are always saved in the data too); Vello renders with several cores (multithreading); no page shadow.
 
 Suggested order, one commit each: 5a model tree plus IDs plus tests; 5b command and undo system in `document`, with tests; 5c Vello CPU renderer in a new crate, with GTK showing its pixels; 5d app state plus unsaved-changes handling; 5e selection, moving, nudge, undo keys.
 

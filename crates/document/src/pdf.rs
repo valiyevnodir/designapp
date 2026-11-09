@@ -16,9 +16,23 @@ fn real(pt: f64) -> Object {
     Object::Real(pt as f32)
 }
 
-/// Format a length as points with 3 decimals (exact, since we store 1/1000 pt).
+/// Format a length as PDF points with up to 5 decimals (trailing zeros dropped).
+/// A point is 127,000 units, so most values have endless decimals: this is the one
+/// place where they are cut, at most 0.000005 pt (0.0000018 mm) from the exact value.
+/// Whole-number arithmetic, so the same length always gives the same text.
 fn fmt_pt(l: Length) -> String {
-    format!("{:.3}", l.to_pt())
+    // Hundred-thousandths of a point, rounded half away from zero.
+    let scaled = l.units().abs() as i128 * 100_000;
+    let per = Length::UNITS_PER_POINT as i128;
+    let rounded = (scaled * 2 + per) / (per * 2);
+    let sign = if l.units() < 0 && rounded != 0 { "-" } else { "" };
+    let whole = rounded / 100_000;
+    let fraction = rounded % 100_000;
+    if fraction == 0 {
+        return format!("{sign}{whole}");
+    }
+    let digits = format!("{fraction:05}");
+    format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
 }
 
 /// How far the Bézier control points sit from an ellipse's axis ends, as a share of
@@ -356,9 +370,9 @@ mod tests {
             ],
         );
         let text = page_content(&page);
-        let a = text.find("1.000 190.000").unwrap();
-        let b = text.find("2.000 190.000").unwrap();
-        let c = text.find("3.000 190.000").unwrap();
+        let a = text.find("\n1 190 10 10 re").unwrap();
+        let b = text.find("\n2 190 10 10 re").unwrap();
+        let c = text.find("\n3 190 10 10 re").unwrap();
         assert!(a < b && b < c, "page content was: {text}");
     }
 
@@ -377,11 +391,11 @@ mod tests {
         );
         let text = page_content(&page);
         // Box: x 10..50, model y 20..40, so PDF y 160..180; centre (30, 170).
-        assert!(text.contains("50.000 170.000 m\n"), "page content was: {text}");
+        assert!(text.contains("50 170 m\n"), "page content was: {text}");
         assert_eq!(text.matches(" c\n").count(), 4, "page content was: {text}");
-        // Radii 20 and 10 pt, times kappa: 11.046 and 5.523 pt. The model's bottom
-        // edge (y 40) is the lowest PDF y (160).
-        assert!(text.contains("50.000 164.477 41.046 160.000 30.000 160.000 c"), "page content was: {text}");
+        // Radii 20 and 10 pt, times kappa: 11.04569 and 5.52285 pt. The model's
+        // bottom edge (y 40) is the lowest PDF y (160).
+        assert!(text.contains("50 164.47715 41.04569 160 30 160 c"), "page content was: {text}");
         assert!(text.contains("h\nf\n"), "page content was: {text}");
     }
 
@@ -405,9 +419,9 @@ mod tests {
             })],
         );
         let text = page_content(&page);
-        let expected = "q\n1.0000 0.0000 0.0000 rg\n0.0000 0.0000 1.0000 RG\n0.500 w\n\
-            0.000 200.000 m\n10.000 200.000 l\n\
-            10.000 195.000 5.000 190.000 0.000 190.000 c\nh\nB\nQ\n";
+        let expected = "q\n1.0000 0.0000 0.0000 rg\n0.0000 0.0000 1.0000 RG\n0.5 w\n\
+            0 200 m\n10 200 l\n\
+            10 195 5 190 0 190 c\nh\nB\nQ\n";
         assert_eq!(text, expected);
     }
 
@@ -425,5 +439,17 @@ mod tests {
             })],
         );
         assert_eq!(page_content(&page), "");
+    }
+
+    #[test]
+    fn points_are_written_with_up_to_five_decimals() {
+        assert_eq!(fmt_pt(Length::from_pt(12.0)), "12");
+        assert_eq!(fmt_pt(Length::from_pt(-0.5)), "-0.5");
+        assert_eq!(fmt_pt(Length::from_mm(210.0)), "595.27559");
+        assert_eq!(fmt_pt(Length::from_mm(297.0)), "841.88976");
+        assert_eq!(fmt_pt(Length::from_mm(1.0)), "2.83465");
+        assert_eq!(fmt_pt(Length::from_units(1)), "0.00001");
+        assert_eq!(fmt_pt(Length::from_units(-1)), "-0.00001");
+        assert_eq!(fmt_pt(Length::from_units(0)), "0");
     }
 }

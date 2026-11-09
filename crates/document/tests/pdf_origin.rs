@@ -27,7 +27,7 @@ fn model_y_is_measured_from_the_top_and_flipped_for_pdf() {
 
     // 10 pt from the top of a 200 pt page, 20 pt tall => bottom edge at 170 pt in PDF.
     assert!(
-        text.contains("5.000 170.000 30.000 20.000 re"),
+        text.contains("5 170 30 20 re"),
         "page content was: {text}"
     );
 }

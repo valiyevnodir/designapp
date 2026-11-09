@@ -2,6 +2,7 @@
 
 use crate::model::{Document, Page, FORMAT_VERSION};
 use crate::pdf::{fingerprint, EMBEDDED_NAME};
+use crate::units::LENGTH_UNIT;
 use lopdf::{Dictionary, Document as PdfDoc, Object, ObjectId};
 use std::fmt;
 
@@ -207,8 +208,11 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
         return Err(LoadError::UnsupportedVersion(version));
     }
 
-    // Files from before Step 5a have no ID counter (and no object IDs).
-    if doc_value.get("next_id").is_none() {
+    // Files from before Step 5a have no ID counter (and no object IDs); files from
+    // before the 1/360000 mm unit have no length_unit and would open at the wrong size.
+    if doc_value.get("next_id").is_none()
+        || doc_value.get("length_unit").and_then(|v| v.as_str()) != Some(LENGTH_UNIT)
+    {
         return Err(LoadError::OldDevelopmentFormat);
     }
 
@@ -374,6 +378,15 @@ mod tests {
     fn old_development_files_get_a_clear_message() {
         let bytes = bytes_with_edited_json(|doc| {
             doc.as_object_mut().unwrap().remove("next_id");
+        });
+        let err = from_pdf_bytes(&bytes).unwrap_err();
+        assert!(matches!(err, LoadError::OldDevelopmentFormat), "got: {err}");
+    }
+
+    #[test]
+    fn files_in_the_old_length_unit_are_refused() {
+        let bytes = bytes_with_edited_json(|doc| {
+            doc.as_object_mut().unwrap().remove("length_unit");
         });
         let err = from_pdf_bytes(&bytes).unwrap_err();
         assert!(matches!(err, LoadError::OldDevelopmentFormat), "got: {err}");

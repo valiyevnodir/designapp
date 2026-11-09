@@ -1,14 +1,21 @@
-//! Measurements are stored as whole numbers of 1/1000 PDF point.
-//! 72 points = 1 inch. Display units (mm, inch, pt) never change stored data.
+//! Measurements are stored as whole numbers of 1/360,000 millimetre.
+//! On this scale a millimetre (360,000), a point (127,000) and an inch (9,144,000)
+//! are all whole numbers, because 1 inch = 25.4 mm = 72 points exactly. So any
+//! value typed in mm (up to 4 decimals), points or inches (up to 3 decimals) is
+//! stored exactly, and adding or subtracting never drifts.
+//! Display units are a UI matter and never change stored data.
 
-/// A length stored as a whole number of 1/1000 point (no rounding drift).
+/// The name of the unit, written into the saved data so the numbers explain themselves.
+pub const LENGTH_UNIT: &str = "1/360000 mm";
+
+/// A length stored as a whole number of 1/360,000 mm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Length(i64);
 
 impl Length {
-    pub const UNITS_PER_POINT: i64 = 1000;
-    const POINTS_PER_INCH: f64 = 72.0;
-    const MM_PER_INCH: f64 = 25.4;
+    pub const UNITS_PER_MM: i64 = 360_000;
+    pub const UNITS_PER_POINT: i64 = 127_000;
+    pub const UNITS_PER_INCH: i64 = 9_144_000;
 
     pub const fn from_units(units: i64) -> Self {
         Length(units)
@@ -18,6 +25,16 @@ impl Length {
         self.0
     }
 
+    /// The nearest mark on the scale (exact for up to 4 decimals of a mm).
+    pub fn from_mm(mm: f64) -> Self {
+        Length((mm * Self::UNITS_PER_MM as f64).round() as i64)
+    }
+
+    pub fn to_mm(self) -> f64 {
+        self.0 as f64 / Self::UNITS_PER_MM as f64
+    }
+
+    /// The nearest mark on the scale (exact for up to 3 decimals of a point).
     pub fn from_pt(pt: f64) -> Self {
         Length((pt * Self::UNITS_PER_POINT as f64).round() as i64)
     }
@@ -26,20 +43,13 @@ impl Length {
         self.0 as f64 / Self::UNITS_PER_POINT as f64
     }
 
+    /// The nearest mark on the scale (exact for up to 3 decimals of an inch).
     pub fn from_inch(inch: f64) -> Self {
-        Self::from_pt(inch * Self::POINTS_PER_INCH)
+        Length((inch * Self::UNITS_PER_INCH as f64).round() as i64)
     }
 
     pub fn to_inch(self) -> f64 {
-        self.to_pt() / Self::POINTS_PER_INCH
-    }
-
-    pub fn from_mm(mm: f64) -> Self {
-        Self::from_inch(mm / Self::MM_PER_INCH)
-    }
-
-    pub fn to_mm(self) -> f64 {
-        self.to_inch() * Self::MM_PER_INCH
+        self.0 as f64 / Self::UNITS_PER_INCH as f64
     }
 }
 
@@ -69,34 +79,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_inch_is_72000_units() {
-        assert_eq!(Length::from_inch(1.0).units(), 72_000);
+    fn mm_point_and_inch_are_whole_numbers_of_units() {
+        assert_eq!(Length::from_mm(25.4), Length::from_inch(1.0));
+        assert_eq!(Length::from_pt(72.0), Length::from_inch(1.0));
+        assert_eq!(Length::from_inch(1.0).units(), 9_144_000);
     }
 
     #[test]
-    fn points_round_trip_exactly() {
-        assert_eq!(Length::from_pt(595.276).units(), 595_276);
-        assert_eq!(Length::from_units(595_276).to_pt(), 595.276);
+    fn a4_is_exact() {
+        assert_eq!(Length::from_mm(210.0).units(), 75_600_000);
+        assert_eq!(Length::from_mm(297.0).units(), 106_920_000);
+        assert_eq!(Length::from_mm(210.0).to_mm(), 210.0);
     }
 
     #[test]
-    fn a4_width_in_mm() {
-        let w = Length::from_mm(210.0);
-        assert_eq!(w.units(), 595_276);
-        assert!((w.to_mm() - 210.0).abs() < 0.001);
+    fn small_typed_values_are_exact() {
+        assert_eq!(Length::from_mm(0.0001).units(), 36);
+        assert_eq!(Length::from_pt(0.001).units(), 127);
+        assert_eq!(Length::from_inch(0.001).units(), 9_144);
+        assert_eq!(Length::from_mm(123.4567).units(), 44_444_412);
     }
 
     #[test]
-    fn stored_value_never_drifts() {
-        let original = Length::from_mm(123.456);
-        let again = Length::from_units(original.units());
-        assert_eq!(original, again);
+    fn repeated_moves_never_drift() {
+        let step = Length::from_mm(1.0);
+        let mut x = Length::from_mm(20.0);
+        for _ in 0..100 {
+            x = x + step;
+        }
+        assert_eq!(x, Length::from_mm(120.0));
+
+        let step = Length::from_mm(0.1);
+        let mut y = Length::from_mm(0.0);
+        for _ in 0..1000 {
+            y = y + step;
+        }
+        assert_eq!(y, Length::from_mm(100.0));
     }
 
     #[test]
     fn adding_and_subtracting_is_exact() {
         let a = Length::from_mm(10.0);
-        let b = Length::from_mm(0.1);
+        let b = Length::from_pt(0.5);
         assert_eq!((a + b) - b, a);
         assert_eq!(-(-a), a);
     }

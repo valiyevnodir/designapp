@@ -123,3 +123,13 @@ Note: the Scribus row was measured with the earlier attachment layout (before St
 - **Test rule:** every command passes `assert_reversible`: apply, undo, redo must give exactly the documents before and after.
 - **Precision note:** distances in mm are rounded to whole units, so ten moves of 0.5 mm (10 × 1417) are not exactly one move of 5 mm (14173). A drag must record the distance actually moved; nudging needs a decision in 5e.
 - **Not yet:** page commands (add, remove, resize) and style changes come when a feature needs them.
+
+## Units changed to 1/360,000 mm (supersedes "1/1000 PDF point")
+
+- **Why:** 1 mm is 2834.6457… thousandths of a point, so every mm value was rounded (up to 0.00018 mm), and repeated moves added up (100 nudges of 1 mm = 0.0125 mm off). The owner's rule: 0.01 mm off is a mistake.
+- **New scale:** 1 mm = 360,000, 1 pt = 127,000, 1 inch = 9,144,000 (all whole, because 1 inch = 25.4 mm = 72 pt exactly). Values typed in mm (4 decimals), pt or inches (3 decimals) are exact; sums never drift. Same idea as Microsoft Office's EMU (36,000 per mm), 10 times finer so 0.001 pt is exact too.
+- **Saved data** names its unit: `"length_unit": "1/360000 mm"`. Files without it (made before this change) get the "older development version" message instead of opening at the wrong size.
+- **PDF output:** points with up to 5 decimals, computed with whole numbers (at most 0.000005 pt = 0.0000018 mm off). MediaBox goes through lopdf's 32-bit reals (about 7 digits): A4 is written as 595.2756 x 841.8898, at most about 0.000013 mm off.
+- **Compared:** Scribus stores points as 64-bit floating-point numbers (doubles); DXF (CAD) stores coordinates as doubles. Doubles were option C: precise enough, but +d then -d may not return the exact same number, which complicates undo and change detection.
+- **Rejected:** PDF `/UserUnit`. Okular, Scribus, Firefox, Chromium and Inkscape are reported to ignore it (Launchpad bug 1943366), and 1 mm in points has endless decimals anyway.
+- **Display unit:** mm by default; inches, points and others selectable later. Display only.

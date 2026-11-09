@@ -3,6 +3,7 @@
 
 pub mod edit;
 pub mod file;
+pub mod geometry;
 pub mod history;
 pub mod load;
 pub mod model;

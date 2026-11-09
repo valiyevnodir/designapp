@@ -1,0 +1,11 @@
+[package]
+name = "render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+document = { version = "0.1.0", path = "../document" }
+# Pure-Rust 2D renderer (still alpha: expect API changes on updates).
+# Text and PNG features are left out until we need them.
+vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }

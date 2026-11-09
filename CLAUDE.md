@@ -29,14 +29,17 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 ## Repository layout
 
 - `crates/document`: library with the model, units, PDF save and load. NO UI code.
-- `crates/app`: package `designapp`, with `main.rs` (command line) and `gtk_gui.rs` (window).
+- `crates/render`: pure-Rust renderer (Vello CPU). Draws a page into pixels and holds `View`, the one place that converts between page and window positions. NO GTK.
+- `crates/app`: package `designapp`, with `main.rs` (command line) and `gtk_gui.rs` (window: a thin GTK frame that shows the renderer's pixels).
+- Shape outlines (rectangle, the 4-curve ellipse) are built once in `document/src/geometry.rs`, used by both the PDF and the screen.
+- Normal builds optimize libraries and `render` (`[profile.dev.package]` in `Cargo.toml`), because unoptimized Vello took about 100 ms per redraw. Timing check: `cargo run --release -p render --example timing`.
 - Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]`.
-- Last state: Step 5b committed; unit change to 1/360,000 mm done, waiting for the owner's commit; 5c (renderer) next. Tests: 54 in `document`, 1 in `tests/pdf_origin.rs`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
+- Last state: Step 5c done (Vello renderer), waiting for the owner's window check and commit; 5d (app state, unsaved changes) next. Tests: 54 in `document`, 1 in `tests/pdf_origin.rs`, 8 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
 
 ## Decisions that stand
 
 - **Units (changed 9 Nov 2026):** whole numbers of 1/360,000 mm (`Length`). Then 1 mm = 360,000, 1 pt = 127,000 and 1 inch = 9,144,000 are all whole numbers (1 inch = 25.4 mm = 72 pt exactly), so values typed in mm (4 decimals), pt or inches (3 decimals) are stored exactly and never drift. The saved data names its unit (`"length_unit": "1/360000 mm"`). A4 = 75,600,000 x 106,920,000. The PDF is written in points with up to 5 decimals (the only place values are cut; under 0.000002 mm; the page size goes through lopdf's 7-digit numbers, about 0.00001 mm). Owner's rule: 0.01 mm off is already a mistake. `/UserUnit` was rejected: Okular, Scribus and others ignore it. **Display unit: mm by default**; the user can switch a document to inches, points and others (display only; nothing stored changes).
-- **Coordinates:** origin at the TOP-LEFT of the page, y increases downward. The PDF export flips y in exactly one place (`page_content` in `pdf.rs`). The screen conversion lives in exactly one place (`PageView`).
+- **Coordinates:** origin at the TOP-LEFT of the page, y increases downward. The PDF export flips y in exactly one place (`page_content` in `pdf.rs`). The screen conversion lives in exactly one place (`View` in `crates/render`).
 - **Working file:** a normal `.pdf`. The editable data is the JSON file `designapp-document.json`, embedded as an Associated File (`AFRelationship /Source`, listed in the catalog's `/AF`) and also in the embedded-files name tree. The JSON envelope is `generator`, `fingerprint`, `document`. `format_version` stays 1 until the first public release. The fingerprint is FNV-1a 64 over the page contents, plus a MediaBox check. A mismatch means the pages were changed in another program, and a dialog appears with "Do not open" / "Open saved version".
 - **Safe save:** write a hidden temporary file, flush it to disk, then rename it over the target.
 - **Interchange plan:** (1) the working file (done); (2) later, a "source-visible" PDF export plus a tolerant PDF importer; (3) ODF Drawing and SVG; (4) Scribus .sla, IDML, and other open formats the owner will name. Every new model feature must come with its normal PDF output, a visible fallback encoding, and an importer rule.

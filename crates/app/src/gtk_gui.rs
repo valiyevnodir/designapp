@@ -1,120 +1,58 @@
-//! GTK4 window. Draws the page and its objects with GTK's Snapshot API, with
-//! zoom, pan, a status line for measuring, and a menu bar for file handling.
+//! GTK4 window: a thin frame around the pure-Rust renderer (crate `render`).
+//! GTK provides the window, menus, dialogs and input; the page is drawn by the
+//! renderer into pixels, which GTK only shows. Zoom, pan, status line, menu bar.
 
 use document::file::{open_checked_from_path, save_to_path};
 use document::load::{ContentStatus, Loaded};
-use document::model::{Document, Page};
+use document::model::Document;
 use document::units::Length;
 use gtk::gdk;
 use gtk::gio;
-use gtk::graphene;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// Zoom limits, in screen pixels per PDF point.
-const MIN_SCALE: f32 = 0.05;
-const MAX_SCALE: f32 = 60.0;
+/// Zoom limits, in window pixels per PDF point.
+const MIN_SCALE: f64 = 0.05;
+const MAX_SCALE: f64 = 60.0;
 /// Pinch zoom strength. Higher = faster.
-const PINCH_SPEED: f32 = 1.8;
+const PINCH_SPEED: f64 = 1.8;
 /// Two-finger pan strength on a touchpad. Higher = faster.
-const TOUCHPAD_PAN_SPEED: f32 = 3.0;
+const TOUCHPAD_PAN_SPEED: f64 = 3.0;
 /// Pixels moved per notch of a mouse wheel.
-const WHEEL_PAN_STEP: f32 = 60.0;
+const WHEEL_PAN_STEP: f64 = 60.0;
 /// Ctrl + two-finger zoom strength on a touchpad. Higher = faster.
-const TOUCHPAD_ZOOM_SPEED: f32 = 0.009;
+const TOUCHPAD_ZOOM_SPEED: f64 = 0.009;
 /// Ctrl + mouse wheel zoom per notch (0.1 is about 10 %).
-const WHEEL_ZOOM_STEP: f32 = 0.1;
-
-/// Where the page sits in the widget, and how many widget pixels one PDF point is.
-/// The model and the screen both measure from the top-left with y pointing down.
-/// Keep every model-to-screen conversion in this one place.
-pub(crate) struct PageView {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    scale: f32,
-}
-
-impl PageView {
-    fn new(page: &Page, scale: f32, x: f32, y: f32) -> Self {
-        PageView {
-            x,
-            y,
-            width: page.width.to_pt() as f32 * scale,
-            height: page.height.to_pt() as f32 * scale,
-            scale,
-        }
-    }
-
-    /// Fit the page into a widget of the given size, keeping its proportions.
-    fn fit(widget_w: f32, widget_h: f32, page: &Page) -> Self {
-        let page_w = page.width.to_pt() as f32;
-        let page_h = page.height.to_pt() as f32;
-        let margin = 24.0;
-        let scale = ((widget_w - 2.0 * margin) / page_w)
-            .min((widget_h - 2.0 * margin) / page_h)
-            .max(0.01);
-        let width = page_w * scale;
-        let height = page_h * scale;
-        PageView::new(
-            page,
-            scale,
-            (widget_w - width) / 2.0,
-            (widget_h - height) / 2.0,
-        )
-    }
-
-    fn page_rect(&self) -> graphene::Rect {
-        graphene::Rect::new(self.x, self.y, self.width, self.height)
-    }
-
-    fn rect(&self, x: Length, y: Length, w: Length, h: Length) -> graphene::Rect {
-        graphene::Rect::new(
-            self.x + x.to_pt() as f32 * self.scale,
-            self.y + y.to_pt() as f32 * self.scale,
-            w.to_pt() as f32 * self.scale,
-            h.to_pt() as f32 * self.scale,
-        )
-    }
-
-    /// Widget position to page position in mm (origin top-left, y down).
-    fn screen_to_mm(&self, px: f32, py: f32) -> (f64, f64) {
-        let x = (px - self.x) / self.scale;
-        let y = (py - self.y) / self.scale;
-        (
-            Length::from_pt(x as f64).to_mm(),
-            Length::from_pt(y as f64).to_mm(),
-        )
-    }
-}
+const WHEEL_ZOOM_STEP: f64 = 0.1;
 
 mod canvas {
-    use super::{PageView, MAX_SCALE, MIN_SCALE};
+    use super::{MAX_SCALE, MIN_SCALE};
     use document::model::Document;
+    use render::View;
     use gtk::glib;
     use gtk::prelude::*;
     use gtk::subclass::prelude::*;
     use gtk4 as gtk;
 
     mod imp {
-        use document::model::{for_each_object, Document, ObjectKind};
+        use document::model::Document;
         use gtk::prelude::*;
         use gtk::subclass::prelude::*;
         use gtk::{gdk, glib, graphene};
         use gtk4 as gtk;
+        use render::{Renderer, View};
         use std::cell::{Cell, RefCell};
 
         #[derive(Default)]
         pub struct Canvas {
             pub doc: RefCell<Option<Document>>,
-            /// (scale, page left, page top) once the user has zoomed or panned.
-            /// None means: fit the page to the window.
-            pub user_view: Cell<Option<(f32, f32, f32)>>,
+            /// The user's zoom and pan. None means: fit the page to the window.
+            pub user_view: Cell<Option<View>>,
             pub page_index: Cell<usize>,
+            pub renderer: RefCell<Renderer>,
         }
 
         #[glib::object_subclass]
@@ -129,15 +67,8 @@ mod canvas {
         impl WidgetImpl for Canvas {
             fn snapshot(&self, snapshot: &gtk::Snapshot) {
                 let obj = self.obj();
-                let w = WidgetExt::width(&*obj) as f32;
-                let h = WidgetExt::height(&*obj) as f32;
-
-                // Gray background.
-                snapshot.append_color(
-                    &gdk::RGBA::new(0.35, 0.35, 0.35, 1.0),
-                    &graphene::Rect::new(0.0, 0.0, w, h),
-                );
-
+                let w = WidgetExt::width(&*obj) as f64;
+                let h = WidgetExt::height(&*obj) as f64;
                 let Some(view) = obj.view() else {
                     return;
                 };
@@ -146,31 +77,36 @@ mod canvas {
                     return;
                 };
 
-                // Keep drawing inside the widget.
-                snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w, h));
+                // Real screen pixels per window pixel (for example 1.25 or 2 on
+                // high-resolution screens), so the picture is sharp.
+                let factor = obj
+                    .native()
+                    .and_then(|n| n.surface())
+                    .map(|s| s.scale())
+                    .filter(|f| *f > 0.0)
+                    .unwrap_or(1.0);
+                let real_w = (w * factor).ceil().clamp(0.0, u16::MAX as f64) as u16;
+                let real_h = (h * factor).ceil().clamp(0.0, u16::MAX as f64) as u16;
+                if real_w == 0 || real_h == 0 {
+                    return;
+                }
 
-                // The page, then its objects.
-                snapshot.append_color(&gdk::RGBA::new(1.0, 1.0, 1.0, 1.0), &view.page_rect());
-                // Temporary until the Vello renderer (Step 5c): only filled rectangles
-                // are drawn on screen; ellipses, paths and outlines appear in the PDF only.
-                for_each_object(&page.objects, &mut |object| {
-                    if let ObjectKind::Rect(r) = &object.kind {
-                        if let Some(fill) = r.style.fill {
-                            let color = gdk::RGBA::new(
-                                fill.r as f32 / 255.0,
-                                fill.g as f32 / 255.0,
-                                fill.b as f32 / 255.0,
-                                1.0,
-                            );
-                            snapshot.append_color(
-                                &color,
-                                &view.rect(r.x, r.y, r.width, r.height),
-                            );
-                        }
-                    }
-                });
-
-                snapshot.pop();
+                let mut renderer = self.renderer.borrow_mut();
+                let pixels = renderer.render(page, view, factor, real_w, real_h);
+                let texture = gdk::MemoryTexture::new(
+                    real_w as i32,
+                    real_h as i32,
+                    gdk::MemoryFormat::R8g8b8a8Premultiplied,
+                    &glib::Bytes::from(pixels),
+                    real_w as usize * 4,
+                );
+                let bounds = graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    (real_w as f64 / factor) as f32,
+                    (real_h as f64 / factor) as f32,
+                );
+                snapshot.append_texture(&texture, &bounds);
             }
         }
     }
@@ -238,23 +174,25 @@ mod canvas {
             self.queue_draw();
         }
 
-        /// Size of the canvas widget in pixels.
-        pub(crate) fn canvas_size(&self) -> (f32, f32) {
+        /// Size of the canvas widget in window pixels.
+        pub(crate) fn canvas_size(&self) -> (f64, f64) {
             (
-                WidgetExt::width(self) as f32,
-                WidgetExt::height(self) as f32,
+                WidgetExt::width(self) as f64,
+                WidgetExt::height(self) as f64,
             )
         }
 
         /// The current view: the user's zoom/pan, or the page fit to the window.
-        pub(crate) fn view(&self) -> Option<PageView> {
+        pub(crate) fn view(&self) -> Option<View> {
             let doc = self.imp().doc.borrow();
             let page = doc.as_ref()?.pages.get(self.imp().page_index.get())?;
             let (w, h) = self.canvas_size();
-            Some(match self.imp().user_view.get() {
-                Some((scale, x, y)) => PageView::new(page, scale, x, y),
-                None => PageView::fit(w, h, page),
-            })
+            Some(
+                self.imp()
+                    .user_view
+                    .get()
+                    .unwrap_or_else(|| View::fit(w, h, page)),
+            )
         }
 
         /// Fit the whole page into the window again.
@@ -264,34 +202,37 @@ mod canvas {
         }
 
         /// Zoom by `factor`, keeping the point (px, py) under the same spot.
-        pub(crate) fn zoom_at(&self, factor: f32, px: f32, py: f32) {
+        pub(crate) fn zoom_at(&self, factor: f64, px: f64, py: f64) {
             let Some(v) = self.view() else {
                 return;
             };
-            let new_scale = (v.scale * factor).clamp(MIN_SCALE, MAX_SCALE);
-            let ratio = new_scale / v.scale;
-            let x = px - (px - v.x) * ratio;
-            let y = py - (py - v.y) * ratio;
-            self.imp().user_view.set(Some((new_scale, x, y)));
+            let scale = (v.scale * factor).clamp(MIN_SCALE, MAX_SCALE);
+            let ratio = scale / v.scale;
+            self.imp().user_view.set(Some(View {
+                scale,
+                left: px - (px - v.left) * ratio,
+                top: py - (py - v.top) * ratio,
+            }));
             self.queue_draw();
         }
 
-        /// Move the page's top-left corner to (x, y), keeping the zoom.
-        pub(crate) fn move_view_to(&self, x: f32, y: f32) {
+        /// Move the page's top-left corner to (left, top), keeping the zoom.
+        pub(crate) fn move_view_to(&self, left: f64, top: f64) {
             let Some(v) = self.view() else {
                 return;
             };
-            self.imp().user_view.set(Some((v.scale, x, y)));
+            self.imp().user_view.set(Some(View { left, top, ..v }));
             self.queue_draw();
         }
 
-        /// For a point in widget pixels: its position on the page in mm.
+        /// For a point in window pixels: its position on the page in mm.
         pub(crate) fn readout(&self, x: f64, y: f64) -> Option<(f64, f64)> {
-            Some(self.view()?.screen_to_mm(x as f32, y as f32))
+            let (px, py) = self.view()?.to_page(x, y);
+            Some((px.to_mm(), py.to_mm()))
         }
 
         pub(crate) fn zoom_percent(&self) -> Option<f64> {
-            Some(self.view()?.scale as f64 * 100.0)
+            Some(self.view()?.scale * 100.0)
         }
     }
 }
@@ -489,9 +430,9 @@ pub fn run(doc: Document, path: Option<PathBuf>) {
 }
 
 /// The point that zoom should keep fixed: the mouse pointer, or the canvas center.
-fn anchor(pointer: &Cell<Option<(f64, f64)>>, canvas: &Canvas) -> (f32, f32) {
+fn anchor(pointer: &Cell<Option<(f64, f64)>>, canvas: &Canvas) -> (f64, f64) {
     match pointer.get() {
-        Some((x, y)) => (x as f32, y as f32),
+        Some((x, y)) => (x, y),
         None => {
             let (w, h) = canvas.canvas_size();
             (w / 2.0, h / 2.0)
@@ -586,10 +527,10 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
                 return;
             }
             let (px, py) = match gesture.bounding_box_center() {
-                Some((x, y)) => (x as f32, y as f32),
+                Some((x, y)) => (x, y),
                 None => anchor(&pointer, &canvas),
             };
-            canvas.zoom_at((step as f32).powf(PINCH_SPEED), px, py);
+            canvas.zoom_at(step.powf(PINCH_SPEED), px, py);
             update();
         });
     }
@@ -612,7 +553,7 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
                 } else {
                     TOUCHPAD_ZOOM_SPEED
                 };
-                let factor = (-(dy as f32) * k).exp();
+                let factor = (-dy * k).exp();
                 let (px, py) = anchor(&pointer, &canvas);
                 canvas.zoom_at(factor, px, py);
             } else if let Some(v) = canvas.view() {
@@ -621,7 +562,7 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
                 } else {
                     TOUCHPAD_PAN_SPEED
                 };
-                canvas.move_view_to(v.x - dx as f32 * speed, v.y - dy as f32 * speed);
+                canvas.move_view_to(v.left - dx * speed, v.top - dy * speed);
             }
             update();
             gtk::glib::Propagation::Stop
@@ -631,13 +572,13 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
 
     // Middle-button drag, or Space + left-button drag, pans.
     let drag = gtk::GestureDrag::builder().button(0).build();
-    let drag_origin: Rc<Cell<(f32, f32)>> = Rc::new(Cell::new((0.0, 0.0)));
+    let drag_origin: Rc<Cell<(f64, f64)>> = Rc::new(Cell::new((0.0, 0.0)));
     {
         let canvas = canvas.clone();
         let origin = drag_origin.clone();
         drag.connect_drag_begin(move |_, _, _| {
             if let Some(v) = canvas.view() {
-                origin.set((v.x, v.y));
+                origin.set((v.left, v.top));
             }
         });
     }
@@ -650,7 +591,7 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
             let button = gesture.current_button();
             if button == 2 || (button == 1 && space.get()) {
                 let (ox, oy) = origin.get();
-                canvas.move_view_to(ox + dx as f32, oy + dy as f32);
+                canvas.move_view_to(ox + dx, oy + dy);
                 update();
             }
         });

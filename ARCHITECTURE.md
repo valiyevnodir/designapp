@@ -133,3 +133,12 @@ Note: the Scribus row was measured with the earlier attachment layout (before St
 - **Compared:** Scribus stores points as 64-bit floating-point numbers (doubles); DXF (CAD) stores coordinates as doubles. Doubles were option C: precise enough, but +d then -d may not return the exact same number, which complicates undo and change detection.
 - **Rejected:** PDF `/UserUnit`. Okular, Scribus, Firefox, Chromium and Inkscape are reported to ignore it (Launchpad bug 1943366), and 1 mm in points has endless decimals anyway.
 - **Display unit:** mm by default; inches, points and others selectable later. Display only.
+
+## Step 5c: Vello CPU renderer
+
+- **New crate `crates/render`** (no GTK): `Renderer::render(page, view, pixel_factor, width, height)` returns premultiplied RGBA pixels; the GTK canvas wraps them in a `gdk::MemoryTexture`. GTK Snapshot drawing is gone.
+- **`View`** (scale in window pixels per point, page top-left position) replaces `PageView` and is the one place for page-to-window conversion, both ways. On high-resolution or fractionally scaled screens the picture is drawn at the real pixel count (GTK surface scale, gtk4 feature `v4_12`).
+- **Shared geometry** (`document/src/geometry.rs`): rectangle and ellipse outlines are built once for PDF and screen. Outlines use PDF defaults (miter joins, miter limit 10, butt caps); fill uses the nonzero rule, like PDF's `f`.
+- **Owner's choices:** objects off the page are drawn in full on the gray; Vello uses several cores (feature `multithreading`, Vello's default thread count); no page shadow.
+- **Libraries:** vello_cpu 0.3.0 with features std, u8_pipeline, multithreading (text and PNG off). It brought 20 crates, all MIT, Apache-2.0 or Zlib.
+- **Speed:** A4 sample plus 300 rectangles: about 1 ms per redraw at 2400 x 1600 pixels (12-core machine). Unoptimized builds took about 100 ms, so normal builds now optimize libraries and `render`.

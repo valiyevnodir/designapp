@@ -1,8 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/app", "crates/document"]
+members = ["crates/app", "crates/document", "crates/render"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+
+# Optimize the libraries and the renderer even in normal (development) builds,
+# so drawing stays fast while testing. Our other code stays quick to compile.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.render]
+opt-level = 3

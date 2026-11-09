@@ -1,7 +1,8 @@
 //! Saving a Document as a valid PDF. The editable data is embedded as a standard
 //! PDF "Associated File" (relationship: Source), so the PDF carries its own source.
 
-use crate::model::{BoxShape, Color, Document, Object as DocObject, ObjectKind, Page, Point, Segment, Style};
+use crate::geometry::ellipse_segments;
+use crate::model::{Color, Document, Object as DocObject, ObjectKind, Page, Point, Segment, Style};
 use crate::units::Length;
 use lopdf::{dictionary, Document as PdfDoc, Object, Stream};
 
@@ -34,10 +35,6 @@ fn fmt_pt(l: Length) -> String {
     let digits = format!("{fraction:05}");
     format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
 }
-
-/// How far the Bézier control points sit from an ellipse's axis ends, as a share of
-/// the radius. The standard value: four curves then match a true ellipse within 0.03 %.
-const ELLIPSE_KAPPA: f64 = 0.552_284_749_8;
 
 /// Writes one page's drawing instructions. The model measures y from the top;
 /// PDF measures from the bottom. The flip happens here, in one place (`y`).
@@ -101,42 +98,23 @@ impl PageWriter<'_> {
                         fmt_pt(r.height),
                     ));
                 }),
-                ObjectKind::Ellipse(e) => self.painted(&e.style, |w| w.ellipse(e)),
-                ObjectKind::Path(p) => self.painted(&p.style, |w| {
-                    for segment in &p.segments {
-                        match *segment {
-                            Segment::Move { to } => w.point(to, "m"),
-                            Segment::Line { to } => w.point(to, "l"),
-                            Segment::Curve { c1, c2, to } => w.curve(c1, c2, to),
-                            Segment::Close => w.out.push_str("h\n"),
-                        }
-                    }
-                }),
+                ObjectKind::Ellipse(e) => {
+                    self.painted(&e.style, |w| w.segments(&ellipse_segments(e)))
+                }
+                ObjectKind::Path(p) => self.painted(&p.style, |w| w.segments(&p.segments)),
             }
         }
     }
 
-    /// Four Bézier curves, starting at the right end and going round.
-    /// All points are rounded to whole length units, like every stored value.
-    fn ellipse(&mut self, e: &BoxShape) {
-        let u = Length::from_units;
-        let (x, y, w, h) = (e.x.units(), e.y.units(), e.width.units(), e.height.units());
-        let (cx, cy) = (x + w / 2, y + h / 2);
-        let (left, right, top, bottom) = (x, x + w, y, y + h);
-        let kx = ((w as f64 / 2.0) * ELLIPSE_KAPPA).round() as i64;
-        let ky = ((h as f64 / 2.0) * ELLIPSE_KAPPA).round() as i64;
-        let p = |px: i64, py: i64| Point { x: u(px), y: u(py) };
-        self.point(p(right, cy), "m");
-        let curves = [
-            (p(right, cy + ky), p(cx + kx, bottom), p(cx, bottom)),
-            (p(cx - kx, bottom), p(left, cy + ky), p(left, cy)),
-            (p(left, cy - ky), p(cx - kx, top), p(cx, top)),
-            (p(cx + kx, top), p(right, cy - ky), p(right, cy)),
-        ];
-        for (c1, c2, to) in curves {
-            self.curve(c1, c2, to);
+    fn segments(&mut self, segments: &[Segment]) {
+        for segment in segments {
+            match *segment {
+                Segment::Move { to } => self.point(to, "m"),
+                Segment::Line { to } => self.point(to, "l"),
+                Segment::Curve { c1, c2, to } => self.curve(c1, c2, to),
+                Segment::Close => self.out.push_str("h\n"),
+            }
         }
-        self.out.push_str("h\n");
     }
 
     fn curve(&mut self, c1: Point, c2: Point, to: Point) {

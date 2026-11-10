@@ -1,6 +1,7 @@
 //! Opening and saving documents on disk.
 //! Saving is safe: write a temporary file next to the target, flush it to disk,
-//! then rename it over the target. The old file is never half-overwritten.
+//! rename it over the target, then flush the folder. The old file is never
+//! half-overwritten.
 
 use crate::load::{from_pdf_bytes, from_pdf_bytes_checked, LoadError, Loaded};
 use crate::model::Document;
@@ -84,7 +85,15 @@ pub fn save_to_path(doc: &Document, path: &Path) -> Result<(), SaveError> {
         let _ = fs::remove_file(&tmp);
         return Err(SaveError::Io(e));
     }
-    Ok(())
+    // The rename is recorded in the folder; force the folder to disk too, so a
+    // power cut right after saving cannot bring back the old file.
+    let folder = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    File::open(folder)
+        .and_then(|dir| dir.sync_all())
+        .map_err(SaveError::Io)
 }
 
 /// Open a PDF made by this app.

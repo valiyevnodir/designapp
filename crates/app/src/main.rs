@@ -86,36 +86,22 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        [cmd] if cmd.as_str() == "window" => run_window(Document::sample(), None),
-        [cmd, path] if cmd.as_str() == "window" => {
-            match open_checked_from_path(Path::new(path)) {
-                Ok(loaded) => {
-                    if loaded.status == ContentStatus::ChangedOutside {
-                        eprintln!(
-                            "Warning: this file was changed by another program after DesignApp saved it; showing the version DesignApp saved."
-                        );
-                    }
-                    run_window(loaded.document, Some(PathBuf::from(path)))
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        [cmd] if cmd.as_str() == "window" => run_window(None),
+        [cmd, path] if cmd.as_str() == "window" => run_window(Some(PathBuf::from(path))),
         _ => {
             println!("DesignApp (early development)");
             println!("Usage:");
             println!("  designapp sample <file.pdf> [pages]   write a sample document");
             println!("  designapp info <file.pdf>      open a file and show a summary");
             println!("  designapp extract <file.pdf>   print the embedded editable data (JSON)");
-            println!("  designapp window [file.pdf]    open a window (sample document if no file)");
+            println!("  designapp window [file.pdf]    open a window (a new document if no file;");
+            println!("                                 a file from outside the library is copied into it)");
             ExitCode::SUCCESS
         }
     }
 }
 
-fn run_window(doc: Document, path: Option<PathBuf>) -> ExitCode {
-    gtk_gui::run(doc, path);
+fn run_window(path: Option<PathBuf>) -> ExitCode {
+    gtk_gui::run(path);
     ExitCode::SUCCESS
 }

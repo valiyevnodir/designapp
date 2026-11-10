@@ -142,3 +142,14 @@ Note: the Scribus row was measured with the earlier attachment layout (before St
 - **Owner's choices:** objects off the page are drawn in full on the gray; Vello uses several cores (feature `multithreading`, Vello's default thread count); no page shadow.
 - **Libraries:** vello_cpu 0.3.0 with features std, u8_pipeline, multithreading (text and PNG off). It brought 20 crates, all MIT, Apache-2.0 or Zlib.
 - **Speed:** A4 sample plus 300 rectangles: about 1 ms per redraw at 2400 x 1600 pixels (12-core machine). Unoptimized builds took about 100 ms, so normal builds now optimize libraries and `render`.
+
+## Step 5d: library folder and auto-save (replaces the planned title marker and save warnings)
+
+- **Owner's idea:** like Figma, but local. Documents live in a library folder the user chooses on first start; every change is saved automatically. No save warnings unless saving fails.
+- **Crate `crates/editor`** (no GTK): `Session` holds the document, undo history, name, library file and `SaveState` (Untouched, Pending, Saved, Failed with a reason). `library.rs` names files (`DesignApp-N`, `name 2`), checks names. `settings.rs` keeps the library folder in `$XDG_CONFIG_HOME/designapp/settings.json` (usually `~/.config/designapp/`).
+- **Trust rule:** `Saved` is set only after the safe save (temp file, flush, rename, folder flush, which is new in this step) and after reading the file back and finding the same document with unchanged pages. Otherwise `Failed`, retried every 5 seconds.
+- **Timing:** saves 1 second after the last change; Ctrl+S saves now; closing saves first and warns only if that fails.
+- **Renaming:** the new file is written and confirmed first, then the old one is removed. A name already used by another file is refused; a different file is never overwritten.
+- **Opening:** files in the library are edited in place; files from elsewhere are copied in (original untouched; an identical existing copy is reused). "Changed in another program" still asks first.
+- **Save a copy (Ctrl+Shift+S):** a one-time snapshot anywhere.
+- **Window:** left panel with the name (click to rename), the save icon (click when there is a problem), and a page list. The `window` command without a file starts a new document (the built-in sample is still available with `designapp sample`).

@@ -1,0 +1,22 @@
+//! The application state, without any window code: the open document, its undo
+//! history, the library folder, and auto-saving. The window (GTK) only shows
+//! this state and passes the user's actions to it.
+
+pub mod library;
+pub mod session;
+pub mod settings;
+
+#[cfg(test)]
+pub(crate) mod test_dir {
+    use std::path::PathBuf;
+
+    /// A fresh, empty folder for one test.
+    pub fn fresh(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("designapp-editor-test-{}", std::process::id()))
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}

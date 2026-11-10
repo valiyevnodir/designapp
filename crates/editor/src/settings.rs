@@ -1,0 +1,86 @@
+//! The user's settings, kept in the standard Linux place:
+//! `$XDG_CONFIG_HOME/designapp/settings.json`, usually `~/.config/designapp/settings.json`.
+
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    /// The folder where documents live and auto-save. None until the user chooses.
+    #[serde(default)]
+    pub library: Option<PathBuf>,
+}
+
+/// The settings folder, or None if neither XDG_CONFIG_HOME nor HOME is set.
+pub fn config_dir() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+    };
+    Some(base.join("designapp"))
+}
+
+/// The suggested library folder: `~/Documents/DesignApp`.
+pub fn default_library() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Documents").join("DesignApp"))
+}
+
+impl Settings {
+    /// Read the settings from `dir`. Missing or unreadable settings give the defaults.
+    pub fn load_from(dir: &Path) -> Settings {
+        fs::read(dir.join("settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Write the settings into `dir` (created if needed), safely: temporary
+    /// file, flush, rename.
+    pub fn save_to(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        let tmp = dir.join(".settings.json.tmp");
+        let mut file = File::create(&tmp)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        fs::rename(&tmp, dir.join("settings.json"))
+    }
+
+    pub fn load() -> Settings {
+        config_dir()
+            .map(|dir| Settings::load_from(&dir))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let dir = config_dir()
+            .ok_or_else(|| io::Error::other("no home folder (HOME is not set)"))?;
+        self.save_to(&dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dir;
+
+    #[test]
+    fn settings_round_trip() {
+        let dir = test_dir::fresh("settings");
+        assert_eq!(Settings::load_from(&dir), Settings::default());
+        let settings = Settings {
+            library: Some(PathBuf::from("/home/someone/Documents/DesignApp")),
+        };
+        settings.save_to(&dir).unwrap();
+        assert_eq!(Settings::load_from(&dir), settings);
+    }
+
+    #[test]
+    fn damaged_settings_give_defaults() {
+        let dir = test_dir::fresh("settings-damaged");
+        fs::write(dir.join("settings.json"), b"{ not json").unwrap();
+        assert_eq!(Settings::load_from(&dir), Settings::default());
+    }
+}

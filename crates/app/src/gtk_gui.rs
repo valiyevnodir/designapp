@@ -1,18 +1,20 @@
-//! GTK4 window: a thin frame around the pure-Rust renderer (crate `render`).
-//! GTK provides the window, menus, dialogs and input; the page is drawn by the
-//! renderer into pixels, which GTK only shows. Zoom, pan, status line, menu bar.
+//! GTK4 window: a thin frame around the pure-Rust parts. The renderer (crate
+//! `render`) draws the page into pixels, which GTK only shows; the open document,
+//! its library file and auto-saving live in crate `editor`. GTK provides the
+//! window, the left panel, menus, dialogs, timers and input.
 
-use document::file::{open_checked_from_path, save_to_path};
-use document::load::{ContentStatus, Loaded};
+use document::file::save_to_path;
 use document::model::Document;
 use document::units::Length;
-use gtk::gdk;
-use gtk::gio;
+use editor::session::{self, Opened, SaveProblem, SaveState, Session};
+use editor::settings::{self, Settings};
 use gtk::prelude::*;
+use gtk::{gdk, gio, glib};
 use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 /// Zoom limits, in window pixels per PDF point.
 const MIN_SCALE: f64 = 0.05;
@@ -27,28 +29,39 @@ const WHEEL_PAN_STEP: f64 = 60.0;
 const TOUCHPAD_ZOOM_SPEED: f64 = 0.009;
 /// Ctrl + mouse wheel zoom per notch (0.1 is about 10 %).
 const WHEEL_ZOOM_STEP: f64 = 0.1;
+/// Auto-save waits this long after the last change, so a quick series of
+/// changes becomes one save.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// After a failed save, try again this often.
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Width of the left panel, in window pixels.
+const PANEL_WIDTH: i32 = 200;
 
 mod canvas {
     use super::{MAX_SCALE, MIN_SCALE};
-    use document::model::Document;
-    use render::View;
+    use editor::session::Session;
     use gtk::glib;
     use gtk::prelude::*;
     use gtk::subclass::prelude::*;
     use gtk4 as gtk;
+    use render::View;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     mod imp {
-        use document::model::Document;
+        use editor::session::Session;
         use gtk::prelude::*;
         use gtk::subclass::prelude::*;
         use gtk::{gdk, glib, graphene};
         use gtk4 as gtk;
         use render::{Renderer, View};
         use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
 
         #[derive(Default)]
         pub struct Canvas {
-            pub doc: RefCell<Option<Document>>,
+            /// The open document (shared with the rest of the window).
+            pub session: RefCell<Option<Rc<RefCell<Session>>>>,
             /// The user's zoom and pan. None means: fit the page to the window.
             pub user_view: Cell<Option<View>>,
             pub page_index: Cell<usize>,
@@ -72,8 +85,11 @@ mod canvas {
                 let Some(view) = obj.view() else {
                     return;
                 };
-                let doc = self.doc.borrow();
-                let Some(page) = doc.as_ref().and_then(|d| d.pages.get(self.page_index.get())) else {
+                let shared = self.session.borrow();
+                let Some(session) = shared.as_ref().map(|s| s.borrow()) else {
+                    return;
+                };
+                let Some(page) = session.doc.pages.get(self.page_index.get()) else {
                     return;
                 };
 
@@ -111,14 +127,33 @@ mod canvas {
         }
     }
 
+    glib::wrapper! {
+        pub struct Canvas(ObjectSubclass<imp::Canvas>)
+            @extends gtk::Widget,
+            @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+    }
+
     impl Canvas {
+        pub fn new(session: Rc<RefCell<Session>>) -> Self {
+            let canvas: Self = glib::Object::new();
+            canvas.imp().session.replace(Some(session));
+            canvas
+        }
+
+        /// A different document was put into the shared session: start at page 1, fitted.
+        pub(crate) fn document_replaced(&self) {
+            self.imp().page_index.set(0);
+            self.imp().user_view.set(None);
+            self.queue_draw();
+        }
+
         /// Number of pages in the document.
         pub(crate) fn page_count(&self) -> usize {
             self.imp()
-                .doc
+                .session
                 .borrow()
                 .as_ref()
-                .map(|d| d.pages.len())
+                .map(|s| s.borrow().doc.pages.len())
                 .unwrap_or(0)
         }
 
@@ -147,32 +182,6 @@ mod canvas {
             self.imp().user_view.set(None);
             self.queue_draw();
         }
-    }
-
-    glib::wrapper! {
-        pub struct Canvas(ObjectSubclass<imp::Canvas>)
-            @extends gtk::Widget,
-            @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
-    }
-
-    impl Canvas {
-        pub fn new(doc: Document) -> Self {
-            let canvas: Self = glib::Object::new();
-            canvas.imp().doc.replace(Some(doc));
-            canvas
-        }
-
-        /// A copy of the document being shown.
-        pub(crate) fn document(&self) -> Option<Document> {
-            self.imp().doc.borrow().clone()
-        }
-
-        /// Show a different document, fit to the window.
-        pub(crate) fn set_document(&self, doc: Document) {
-            self.imp().doc.replace(Some(doc)); self.imp().page_index.set(0);
-            self.imp().user_view.set(None);
-            self.queue_draw();
-        }
 
         /// Size of the canvas widget in window pixels.
         pub(crate) fn canvas_size(&self) -> (f64, f64) {
@@ -184,8 +193,9 @@ mod canvas {
 
         /// The current view: the user's zoom/pan, or the page fit to the window.
         pub(crate) fn view(&self) -> Option<View> {
-            let doc = self.imp().doc.borrow();
-            let page = doc.as_ref()?.pages.get(self.imp().page_index.get())?;
+            let shared = self.imp().session.borrow();
+            let session = shared.as_ref()?.borrow();
+            let page = session.doc.pages.get(self.imp().page_index.get())?;
             let (w, h) = self.canvas_size();
             Some(
                 self.imp()
@@ -240,7 +250,7 @@ mod canvas {
 use canvas::Canvas;
 
 // ---------------------------------------------------------------------------
-// File handling and menu bar
+// The application: one window, one open document, auto-saved into the library
 // ---------------------------------------------------------------------------
 
 /// A new, empty document: one A4 page.
@@ -248,14 +258,6 @@ fn blank_document() -> Document {
     let mut doc = Document::new();
     doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
     doc
-}
-
-fn window_title(path: Option<&Path>) -> String {
-    let name = path
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Untitled".to_string());
-    format!("{name} \u{2014} DesignApp")
 }
 
 fn show_error(window: &gtk::ApplicationWindow, message: &str, detail: &str) {
@@ -267,8 +269,30 @@ fn show_error(window: &gtk::ApplicationWindow, message: &str, detail: &str) {
     dialog.show(Some(window));
 }
 
-/// A file dialog that lists PDF files, starting in the current file's folder.
-fn pdf_dialog(title: &str, current: Option<&Path>) -> gtk::FileDialog {
+/// A dialog with buttons; `on_choice` gets the index of the button pressed,
+/// or None if the dialog was closed with Esc. The first button is the default.
+fn ask(
+    window: &gtk::ApplicationWindow,
+    message: &str,
+    detail: &str,
+    buttons: &[&str],
+    on_choice: impl FnOnce(Option<usize>) + 'static,
+) {
+    let dialog = gtk::AlertDialog::builder()
+        .message(message)
+        .detail(detail)
+        .modal(true)
+        .build();
+    dialog.set_buttons(buttons);
+    dialog.set_default_button(0);
+    dialog.set_cancel_button(-1);
+    dialog.choose(Some(window), gio::Cancellable::NONE, move |result| {
+        on_choice(result.ok().and_then(|i| usize::try_from(i).ok()));
+    });
+}
+
+/// A file dialog that lists PDF files, starting in `folder`.
+fn pdf_dialog(title: &str, folder: Option<&Path>) -> gtk::FileDialog {
     let filter = gtk::FileFilter::new();
     filter.set_name(Some("PDF files"));
     filter.add_suffix("pdf");
@@ -280,124 +304,499 @@ fn pdf_dialog(title: &str, current: Option<&Path>) -> gtk::FileDialog {
     dialog.set_modal(true);
     dialog.set_filters(Some(&filters));
     dialog.set_default_filter(Some(&filter));
-    if let Some(dir) = current.and_then(|p| p.parent()) {
+    if let Some(dir) = folder.filter(|d| d.is_dir()) {
         dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
     }
     dialog
 }
 
-/// Everything the menu actions need, bundled so it is easy to hand around.
-#[derive(Clone)]
-struct Shell {
+/// Everything the window shares between its parts.
+struct App {
     window: gtk::ApplicationWindow,
     canvas: Canvas,
-    /// Where the current document is saved. None = never saved ("Untitled").
-    path: Rc<RefCell<Option<PathBuf>>>,
-    /// Redraws the status line.
-    refresh: Rc<dyn Fn()>,
+    session: Rc<RefCell<Session>>,
+    settings: RefCell<Settings>,
+    /// The pending auto-save or retry, if any.
+    save_timer: RefCell<Option<glib::SourceId>>,
+    /// The "library folder is gone" question is asked once per problem.
+    asked_about_missing_library: Cell<bool>,
+    /// Set when the user chose to close without saving.
+    closing_anyway: Cell<bool>,
+    name_label: gtk::EditableLabel,
+    save_icon: gtk::Button,
+    page_list: gtk::ListBox,
+    /// Redraws the status line at the bottom.
+    status_line: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
-impl Shell {
-    fn set_path(&self, path: Option<PathBuf>) {
-        let title = window_title(path.as_deref());
-        self.window.set_title(Some(title.as_str()));
-        *self.path.borrow_mut() = path;
+impl App {
+    fn library(&self) -> Option<PathBuf> {
+        self.settings.borrow().library.clone()
     }
 
-    fn new_document(&self) {
-        self.canvas.set_document(blank_document());
-        self.set_path(None);
-        (self.refresh)();
+    // --- Showing the state -------------------------------------------------
+
+    /// Bring the name, the save icon, the page list and the status line up to date.
+    fn refresh(&self) {
+        let session = self.session.borrow();
+        if !self.name_label.is_editing() && self.name_label.text() != session.name() {
+            self.name_label.set_text(session.name());
+        }
+        self.window
+            .set_title(Some(&format!("{} \u{2014} DesignApp", session.name())));
+
+        let (icon, tooltip, class) = match session.state() {
+            SaveState::Untouched => (
+                "\u{25CB}", // ○
+                "New document. It is saved to your library as soon as you change something."
+                    .to_string(),
+                "dim-label",
+            ),
+            SaveState::Pending => (
+                "\u{25CF}", // ●
+                "Changes not saved yet. Saving in a moment.".to_string(),
+                "dim-label",
+            ),
+            SaveState::Saved => (
+                "\u{2713}", // ✓
+                match session.file() {
+                    Some(f) => format!(
+                        "Saved to {}.\nChecked by reading the file back.",
+                        f.display()
+                    ),
+                    None => "Saved.".to_string(),
+                },
+                "success",
+            ),
+            SaveState::Failed(problem) => (
+                "\u{26A0} Not saved", // ⚠
+                format!("Not saved: {problem}\nClick to fix."),
+                "error",
+            ),
+        };
+        self.save_icon.set_label(icon);
+        self.save_icon.set_tooltip_text(Some(&tooltip));
+        for c in ["dim-label", "success", "error"] {
+            self.save_icon.remove_css_class(c);
+        }
+        self.save_icon.add_css_class(class);
+        drop(session);
+
+        self.sync_page_list();
+        if let Some(update) = self.status_line.borrow().as_ref() {
+            update();
+        }
     }
 
-    fn open(&self) {
-        let dialog = pdf_dialog("Open", self.path.borrow().as_deref());
-        let shell = self.clone();
-        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |result| {
-            // An error here means the dialog was cancelled.
-            let Ok(file) = result else { return };
-            let Some(path) = file.path() else { return };
-            match open_checked_from_path(&path) {
-                Ok(loaded) => {
-                    shell.open_loaded(path, loaded);
+    /// One row per page; the shown page is selected.
+    fn sync_page_list(&self) {
+        let count = self.canvas.page_count();
+        let mut rows = 0;
+        while self.page_list.row_at_index(rows).is_some() {
+            rows += 1;
+        }
+        if rows as usize != count {
+            while let Some(row) = self.page_list.row_at_index(0) {
+                self.page_list.remove(&row);
+            }
+            for i in 0..count {
+                let label = gtk::Label::builder()
+                    .label(format!("Page {}", i + 1))
+                    .xalign(0.0)
+                    .margin_start(8)
+                    .margin_top(4)
+                    .margin_bottom(4)
+                    .build();
+                self.page_list.append(&label);
+            }
+        }
+        let current = self.page_list.row_at_index(self.canvas.current_page() as i32);
+        if self.page_list.selected_row() != current {
+            self.page_list.select_row(current.as_ref());
+        }
+    }
+
+    // --- Saving ------------------------------------------------------------
+
+    fn cancel_save_timer(&self) {
+        if let Some(id) = self.save_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn schedule_save(self: &Rc<Self>, delay: Duration) {
+        self.cancel_save_timer();
+        let app = self.clone();
+        let id = glib::timeout_add_local_once(delay, move || {
+            // This timer has fired; forget it before anything can try to cancel it.
+            app.save_timer.borrow_mut().take();
+            app.save_now();
+        });
+        *self.save_timer.borrow_mut() = Some(id);
+    }
+
+    /// The document changed: show it, and save it shortly.
+    fn changed(self: &Rc<Self>) {
+        self.session.borrow_mut().mark_changed();
+        self.canvas.queue_draw();
+        self.refresh();
+        self.schedule_save(SAVE_DELAY);
+    }
+
+    /// Save now if needed. Returns true if nothing is left unsaved.
+    fn save_now(self: &Rc<Self>) -> bool {
+        self.cancel_save_timer();
+        let library = self.library();
+        let state = self.session.borrow_mut().save_now(library.as_deref()).clone();
+        self.refresh();
+        match state {
+            SaveState::Failed(SaveProblem::LibraryMissing(_)) => {
+                if !self.asked_about_missing_library.replace(true) {
+                    self.fix_save_problem();
                 }
-                Err(e) => show_error(&shell.window, "Could not open the file", &e.to_string()),
+                false
+            }
+            SaveState::Failed(SaveProblem::NoLibrary) => false,
+            SaveState::Failed(_) => {
+                self.schedule_save(RETRY_DELAY);
+                false
+            }
+            _ => {
+                self.asked_about_missing_library.set(false);
+                true
+            }
+        }
+    }
+
+    /// Explain the current save problem and offer the fitting way out.
+    fn fix_save_problem(self: &Rc<Self>) {
+        let problem = match self.session.borrow().state() {
+            SaveState::Failed(p) => p.clone(),
+            _ => return,
+        };
+        let app = self.clone();
+        match &problem {
+            SaveProblem::NoLibrary => ask(
+                &self.window,
+                "Your changes are not saved",
+                "Choose the folder where DesignApp keeps your documents.",
+                &["Choose folder\u{2026}", "Later"],
+                move |choice| {
+                    if choice == Some(0) {
+                        app.choose_library(|_| {});
+                    }
+                },
+            ),
+            SaveProblem::LibraryMissing(dir) => {
+                let dir = dir.clone();
+                ask(
+                    &self.window,
+                    "Your library folder is gone",
+                    &format!(
+                        "{}\n\nYour changes are not saved. Create the folder again, \
+                         or choose another one.",
+                        problem
+                    ),
+                    &["Create it again", "Choose another folder\u{2026}", "Later"],
+                    move |choice| match choice {
+                        Some(0) => match std::fs::create_dir_all(&dir) {
+                            Ok(()) => {
+                                app.session.borrow_mut().moved_to_library(&dir);
+                                app.save_now();
+                            }
+                            Err(e) => show_error(
+                                &app.window,
+                                "Could not create the folder",
+                                &e.to_string(),
+                            ),
+                        },
+                        Some(1) => app.choose_library(|_| {}),
+                        _ => {}
+                    },
+                )
+            }
+            SaveProblem::Disk(_) | SaveProblem::NotConfirmed(_) => ask(
+                &self.window,
+                "Your changes are not saved",
+                &format!("{problem}\n\nDesignApp keeps trying every few seconds."),
+                &["Try again", "Choose another folder\u{2026}", "Later"],
+                move |choice| match choice {
+                    Some(0) => {
+                        app.save_now();
+                    }
+                    Some(1) => app.choose_library(|_| {}),
+                    _ => {}
+                },
+            ),
+        }
+    }
+
+    /// Let the user pick the library folder. `then` gets true if one was chosen.
+    fn choose_library(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
+        let dialog = gtk::FileDialog::new();
+        dialog.set_title("Choose your library folder");
+        dialog.set_modal(true);
+        let start = self.library().or_else(settings::default_library);
+        if let Some(dir) = start.as_deref().and_then(Path::parent).filter(|d| d.is_dir()) {
+            dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+        }
+        let app = self.clone();
+        dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            match result.ok().and_then(|f| f.path()) {
+                Some(dir) => {
+                    app.set_library(dir);
+                    then(true);
+                }
+                None => then(false),
             }
         });
     }
 
-    fn save(&self) {
-        let path = self.path.borrow().clone();
-        match path {
-            Some(p) => self.write_to(p),
-            None => self.save_as(),
+    /// Use `dir` as the library from now on, and save the open document there.
+    fn set_library(self: &Rc<Self>, dir: PathBuf) {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            show_error(&self.window, "Could not use this folder", &e.to_string());
+            return;
+        }
+        let mut settings = self.settings.borrow().clone();
+        settings.library = Some(dir.clone());
+        if let Err(e) = settings.save() {
+            show_error(
+                &self.window,
+                "Could not remember the library folder",
+                &format!("{e}\n\nIt is used until DesignApp is closed."),
+            );
+        }
+        *self.settings.borrow_mut() = settings;
+        self.session.borrow_mut().moved_to_library(&dir);
+        self.save_now();
+    }
+
+    /// The first start: ask where the library should be.
+    fn ask_for_library(self: &Rc<Self>, then: impl FnOnce() + 'static) {
+        let suggested = settings::default_library();
+        let detail = format!(
+            "Every document saves itself in this folder while you work.\n\nSuggested: {}",
+            suggested
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(no home folder found)".to_string())
+        );
+        let app = self.clone();
+        ask(
+            &self.window,
+            "Where should DesignApp keep your documents?",
+            &detail,
+            &["Use the suggested folder", "Choose another folder\u{2026}"],
+            move |choice| match (choice, suggested) {
+                (Some(0), Some(dir)) => {
+                    app.set_library(dir);
+                    then();
+                }
+                (Some(1), _) | (Some(0), None) => app.choose_library(move |_| then()),
+                _ => then(),
+            },
+        );
+    }
+
+    /// Before replacing or closing the document: save it. If that fails, warn,
+    /// and only continue if the user agrees to lose the changes.
+    fn when_saved(self: &Rc<Self>, action: &str, then: impl FnOnce() + 'static) {
+        if self.save_now() {
+            then();
+            return;
+        }
+        let problem = match self.session.borrow().state() {
+            SaveState::Failed(p) => p.to_string(),
+            _ => "The changes could not be saved.".to_string(),
+        };
+        let app = self.clone();
+        ask(
+            &self.window,
+            "Your changes are not saved",
+            &format!("{problem}\n\nIf you {action} now, these changes are lost."),
+            &["Cancel", "Choose another folder\u{2026}", "Lose the changes"],
+            move |choice| match choice {
+                Some(1) => app.choose_library(|_| {}),
+                Some(2) => then(),
+                _ => {}
+            },
+        );
+    }
+
+    // --- File actions ------------------------------------------------------
+
+    /// Put a different document into the window.
+    fn install(self: &Rc<Self>, session: Session) {
+        self.cancel_save_timer();
+        *self.session.borrow_mut() = session;
+        self.asked_about_missing_library.set(false);
+        self.canvas.document_replaced();
+        self.refresh();
+        if self.session.borrow().has_unsaved_changes() {
+            self.save_now();
         }
     }
 
-    fn save_as(&self) {
-        let dialog = pdf_dialog("Save As", self.path.borrow().as_deref());
-        let suggested = self
-            .path
-            .borrow()
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "untitled.pdf".to_string());
-        dialog.set_initial_name(Some(suggested.as_str()));
-        let shell = self.clone();
+    fn new_document(self: &Rc<Self>) {
+        let app = self.clone();
+        self.when_saved("start a new document", move || {
+            let library = app.library();
+            app.install(Session::new(blank_document(), library.as_deref()));
+        });
+    }
+
+    fn open(self: &Rc<Self>) {
+        let app = self.clone();
+        self.when_saved("open another document", move || {
+            let library = app.library();
+            let dialog = pdf_dialog("Open", library.as_deref());
+            let app2 = app.clone();
+            dialog.open(Some(&app.window), gio::Cancellable::NONE, move |result| {
+                // An error here means the dialog was cancelled.
+                if let Some(path) = result.ok().and_then(|f| f.path()) {
+                    app2.open_path(&path);
+                }
+            });
+        });
+    }
+
+    /// Open a file. Files from outside the library are copied into it; if another
+    /// program changed the pages, ask first.
+    fn open_path(self: &Rc<Self>, path: &Path) {
+        let library = self.library();
+        let opened = match session::open(path, library.as_deref()) {
+            Ok(o) => o,
+            Err(e) => {
+                show_error(&self.window, "Could not open the file", &e.to_string());
+                return;
+            }
+        };
+        if !opened.changed_outside {
+            self.install(opened.session);
+            return;
+        }
+        let Opened { session, .. } = opened;
+        let app = self.clone();
+        ask(
+            &self.window,
+            "This file was changed in another program",
+            "The pages of this PDF were changed after DesignApp saved it. \
+             DesignApp can open the version it saved, but the changes made in \
+             the other program will not be shown.",
+            &["Do not open", "Open saved version"],
+            move |choice| {
+                if choice == Some(1) {
+                    app.install(session);
+                }
+            },
+        );
+    }
+
+    /// Ctrl+S: save now instead of in a moment.
+    fn save(self: &Rc<Self>) {
+        if !self.save_now() {
+            self.fix_save_problem();
+        }
+    }
+
+    /// Write a copy anywhere. The copy is a snapshot: later changes go only to
+    /// the library document.
+    fn save_copy(self: &Rc<Self>) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let dialog = pdf_dialog("Save a copy", home.as_deref());
+        let name = format!("{}.pdf", self.session.borrow().name());
+        dialog.set_initial_name(Some(name.as_str()));
+        let app = self.clone();
         dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
-            let Ok(file) = result else { return };
-            let Some(mut path) = file.path() else { return };
+            let Some(mut path) = result.ok().and_then(|f| f.path()) else {
+                return;
+            };
             if path.extension().is_none() {
                 path.set_extension("pdf");
                 // The dialog did not ask about overwriting this name, so refuse here.
                 if path.exists() {
                     show_error(
-                        &shell.window,
-                        "Could not save the file",
-                        &format!(
-                            "{} already exists. Please choose a different name.",
-                            path.display()
-                        ),
+                        &app.window,
+                        "Could not save the copy",
+                        &format!("{} already exists. Please choose another name.", path.display()),
                     );
                     return;
                 }
             }
-            shell.write_to(path);
+            let is_own_file = app
+                .session
+                .borrow()
+                .file()
+                .is_some_and(|f| f.canonicalize().ok() == path.canonicalize().ok());
+            if is_own_file {
+                app.save();
+                return;
+            }
+            let doc = app.session.borrow().doc.clone();
+            if let Err(e) = save_to_path(&doc, &path) {
+                show_error(&app.window, "Could not save the copy", &e.to_string());
+            }
         });
     }
 
-    fn write_to(&self, path: PathBuf) {
-        let Some(doc) = self.canvas.document() else {
-            return;
-        };
-        match save_to_path(&doc, &path) {
-            Ok(()) => self.set_path(Some(path)),
-            Err(e) => show_error(&self.window, "Could not save the file", &e.to_string()),
+    /// The name was edited in the left panel.
+    fn rename(self: &Rc<Self>, new_name: &str) {
+        let library = self.library();
+        let result = self.session.borrow_mut().rename(new_name, library.as_deref());
+        match result {
+            Ok(()) if self.session.borrow().has_unsaved_changes() => self.changed(),
+            Ok(()) => self.refresh(),
+            Err(e) => {
+                self.refresh();
+                show_error(&self.window, "Could not rename the document", &e.to_string());
+            }
         }
+    }
+
+    // --- Pages -------------------------------------------------------------
+
+    fn go_to_page(&self, page: i64) {
+        self.canvas.show_page(page);
+        self.refresh();
+    }
+
+    fn step_page(&self, delta: i64) {
+        self.go_to_page(self.canvas.current_page() as i64 + delta);
+    }
+
+    fn fit_page(&self) {
+        self.canvas.fit_page();
+        self.refresh();
     }
 }
 
-/// Register a menu action with a keyboard shortcut.
+/// Register a menu action with a keyboard shortcut (none if `accel` is empty).
 fn add_action(app: &gtk::Application, name: &str, accel: &str, f: impl Fn() + 'static) {
     let action = gio::SimpleAction::new(name, None);
     action.connect_activate(move |_, _| f());
     app.add_action(&action);
-    app.set_accels_for_action(&format!("app.{name}"), &[accel]);
+    if !accel.is_empty() {
+        app.set_accels_for_action(&format!("app.{name}"), &[accel]);
+    }
 }
 
 fn build_menu_bar() -> gio::Menu {
     let main_section = gio::Menu::new();
     main_section.append(Some("_New"), Some("app.new"));
     main_section.append(Some("_Open\u{2026}"), Some("app.open"));
-    main_section.append(Some("_Save"), Some("app.save"));
-    main_section.append(Some("Save _As\u{2026}"), Some("app.save-as"));
+    main_section.append(Some("_Save now"), Some("app.save"));
+    main_section.append(Some("Save a _copy\u{2026}"), Some("app.save-copy"));
+
+    let library_section = gio::Menu::new();
+    library_section.append(Some("Choose _library folder\u{2026}"), Some("app.choose-library"));
 
     let quit_section = gio::Menu::new();
     quit_section.append(Some("_Quit"), Some("app.quit"));
 
     let file_menu = gio::Menu::new();
     file_menu.append_section(None, &main_section);
+    file_menu.append_section(None, &library_section);
     file_menu.append_section(None, &quit_section);
 
     let menubar = gio::Menu::new();
@@ -420,11 +819,12 @@ fn build_menu_bar() -> gio::Menu {
 // The window
 // ---------------------------------------------------------------------------
 
-pub fn run(doc: Document, path: Option<PathBuf>) {
+/// Open the window, with the file at `path` or a new document.
+pub fn run(path: Option<PathBuf>) {
     let app = gtk::Application::builder()
         .application_id("org.designapp.DesignApp")
         .build();
-    app.connect_activate(move |app| build_ui(app, doc.clone(), path.clone()));
+    app.connect_activate(move |app| build_ui(app, path.clone()));
     // Pass no command-line arguments on to GTK; our own commands are handled in main.rs.
     let _ = app.run_with_args(&["designapp"]);
 }
@@ -432,7 +832,7 @@ pub fn run(doc: Document, path: Option<PathBuf>) {
 /// The point that zoom should keep fixed: the mouse pointer, or the canvas center.
 fn anchor(pointer: &Cell<Option<(f64, f64)>>, canvas: &Canvas) -> (f64, f64) {
     match pointer.get() {
-        Some((x, y)) => (x, y),
+        Some(p) => p,
         None => {
             let (w, h) = canvas.canvas_size();
             (w / 2.0, h / 2.0)
@@ -440,10 +840,63 @@ fn anchor(pointer: &Cell<Option<(f64, f64)>>, canvas: &Canvas) -> (f64, f64) {
     }
 }
 
-fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
-    let canvas = Canvas::new(doc);
+/// The left panel: the document's name and save icon on top, the pages below.
+fn build_left_panel(
+    name_label: &gtk::EditableLabel,
+    save_icon: &gtk::Button,
+    page_list: &gtk::ListBox,
+) -> gtk::Box {
+    name_label.set_hexpand(true);
+    name_label.set_tooltip_text(Some("The document's name. Click to rename."));
+    save_icon.add_css_class("flat");
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    header.set_margin_start(8);
+    header.set_margin_end(4);
+    header.set_margin_top(6);
+    header.set_margin_bottom(6);
+    header.append(name_label);
+    header.append(save_icon);
+
+    let pages_title = gtk::Label::builder()
+        .label("Pages")
+        .xalign(0.0)
+        .margin_start(8)
+        .margin_top(6)
+        .margin_bottom(2)
+        .build();
+    pages_title.add_css_class("dim-label");
+
+    page_list.set_selection_mode(gtk::SelectionMode::Single);
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(page_list)
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    panel.set_size_request(PANEL_WIDTH, -1);
+    panel.append(&header);
+    panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    panel.append(&pages_title);
+    panel.append(&scroller);
+    panel
+}
+
+fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
+    let settings = Settings::load();
+    let session = Rc::new(RefCell::new(Session::new(
+        blank_document(),
+        settings.library.as_deref(),
+    )));
+    let canvas = Canvas::new(session.clone());
     canvas.set_hexpand(true);
     canvas.set_vexpand(true);
+
+    let name_label = gtk::EditableLabel::new("");
+    let save_icon = gtk::Button::with_label("");
+    let page_list = gtk::ListBox::new();
+    let panel = build_left_panel(&name_label, &save_icon, &page_list);
 
     let status = gtk::Label::builder()
         .label("x        -        y        -    zoom -")
@@ -454,10 +907,37 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
         .build();
     status.add_css_class("monospace");
 
+    let middle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    middle.append(&panel);
+    middle.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    middle.append(&canvas);
+
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
     layout.append(&gtk::PopoverMenuBar::from_model(Some(&build_menu_bar())));
-    layout.append(&canvas);
+    layout.append(&middle);
     layout.append(&status);
+
+    let window = gtk::ApplicationWindow::builder()
+        .application(gtk_app)
+        .title("DesignApp")
+        .default_width(1100)
+        .default_height(750)
+        .child(&layout)
+        .build();
+
+    let app = Rc::new(App {
+        window: window.clone(),
+        canvas: canvas.clone(),
+        session,
+        settings: RefCell::new(settings),
+        save_timer: RefCell::new(None),
+        asked_about_missing_library: Cell::new(false),
+        closing_anyway: Cell::new(false),
+        name_label: name_label.clone(),
+        save_icon: save_icon.clone(),
+        page_list: page_list.clone(),
+        status_line: RefCell::new(None),
+    });
 
     // Shared state for the controllers below.
     let pointer: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
@@ -481,6 +961,34 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
             }
         })
     };
+    *app.status_line.borrow_mut() = Some(update_status.clone());
+
+    // Renaming: when editing the name ends, use the new text.
+    {
+        let app = app.clone();
+        name_label.connect_notify_local(Some("editing"), move |label, _| {
+            if !label.is_editing() {
+                let text = label.text();
+                if text != app.session.borrow().name() {
+                    app.rename(&text);
+                }
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        save_icon.connect_clicked(move |_| app.fix_save_problem());
+    }
+    {
+        let app = app.clone();
+        page_list.connect_row_selected(move |_, row| {
+            if let Some(row) = row {
+                if row.index() as usize != app.canvas.current_page() {
+                    app.go_to_page(row.index() as i64);
+                }
+            }
+        });
+    }
 
     // Mouse position.
     let motion = gtk::EventControllerMotion::new();
@@ -526,10 +1034,9 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
             if !step.is_finite() || step <= 0.0 {
                 return;
             }
-            let (px, py) = match gesture.bounding_box_center() {
-                Some((x, y)) => (x, y),
-                None => anchor(&pointer, &canvas),
-            };
+            let (px, py) = gesture
+                .bounding_box_center()
+                .unwrap_or_else(|| anchor(&pointer, &canvas));
             canvas.zoom_at(step.powf(PINCH_SPEED), px, py);
             update();
         });
@@ -565,7 +1072,7 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
                 canvas.move_view_to(v.left - dx * speed, v.top - dy * speed);
             }
             update();
-            gtk::glib::Propagation::Stop
+            glib::Propagation::Stop
         });
     }
     canvas.add_controller(scroll);
@@ -598,81 +1105,68 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
     }
     canvas.add_controller(drag);
 
-    let window = gtk::ApplicationWindow::builder()
-        .application(app)
-        .title("DesignApp")
-        .default_width(900)
-        .default_height(700)
-        .child(&layout)
-        .build();
-
     // File menu and its keyboard shortcuts.
-    let shell = Shell {
-        window: window.clone(),
-        canvas: canvas.clone(),
-        path: Rc::new(RefCell::new(None)),
-        refresh: update_status.clone(),
-    };
-    shell.set_path(path);
     {
-        let s = shell.clone();
-        add_action(app, "new", "<Control>n", move || s.new_document());
-    }
-    {
-        let s = shell.clone();
-        add_action(app, "open", "<Control>o", move || s.open());
-    }
-    {
-        let s = shell.clone();
-        add_action(app, "save", "<Control>s", move || s.save());
-    }
-    {
-        let s = shell.clone();
-        add_action(app, "save-as", "<Control><Shift>s", move || s.save_as());
+        let a = app.clone();
+        add_action(gtk_app, "new", "<Control>n", move || a.new_document());
     }
     {
         let a = app.clone();
-        add_action(app, "quit", "<Control>q", move || a.quit());
+        add_action(gtk_app, "open", "<Control>o", move || a.open());
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "save", "<Control>s", move || a.save());
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "save-copy", "<Control><Shift>s", move || a.save_copy());
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "choose-library", "", move || a.choose_library(|_| {}));
+    }
+    {
+        let window = window.clone();
+        add_action(gtk_app, "quit", "<Control>q", move || window.close());
     }
 
     // View menu: moving between pages, and fitting the page.
     {
-        let s = shell.clone();
-        add_action(app, "prev-page", "Page_Up", move || s.step_page(-1));
+        let a = app.clone();
+        add_action(gtk_app, "prev-page", "Page_Up", move || a.step_page(-1));
     }
     {
-        let s = shell.clone();
-        add_action(app, "next-page", "Page_Down", move || s.step_page(1));
+        let a = app.clone();
+        add_action(gtk_app, "next-page", "Page_Down", move || a.step_page(1));
     }
     {
-        let s = shell.clone();
-        add_action(app, "first-page", "Home", move || s.go_to_page(0));
+        let a = app.clone();
+        add_action(gtk_app, "first-page", "Home", move || a.go_to_page(0));
     }
     {
-        let s = shell.clone();
-        add_action(app, "last-page", "End", move || s.go_to_page(i64::MAX));
+        let a = app.clone();
+        add_action(gtk_app, "last-page", "End", move || a.go_to_page(i64::MAX));
     }
     {
-        let s = shell.clone();
-        add_action(app, "fit-page", "<Control>0", move || s.fit_page());
+        let a = app.clone();
+        add_action(gtk_app, "fit-page", "<Control>0", move || a.fit_page());
     }
 
     // Keyboard: Space is remembered (for Space + drag); 0 fits the page.
     let keys = gtk::EventControllerKey::new();
     {
-        let canvas = canvas.clone();
+        let a = app.clone();
         let space = space_down.clone();
-        let update = update_status.clone();
         keys.connect_key_pressed(move |_, key, _, _| {
             if key == gdk::Key::space {
                 space.set(true);
-                gtk::glib::Propagation::Stop
+                glib::Propagation::Stop
             } else if key == gdk::Key::_0 || key == gdk::Key::KP_0 {
-                canvas.fit_page();
-                update();
-                gtk::glib::Propagation::Stop
+                a.fit_page();
+                glib::Propagation::Stop
             } else {
-                gtk::glib::Propagation::Proceed
+                glib::Propagation::Proceed
             }
         });
     }
@@ -686,64 +1180,38 @@ fn build_ui(app: &gtk::Application, doc: Document, path: Option<PathBuf>) {
     }
     window.add_controller(keys);
 
-    window.present();
-    update_status();
-}
-
-impl Shell {
-    /// Show a document that was just read from `path`. If another program changed
-    /// the pages after DesignApp saved them, ask first.
-    fn open_loaded(&self, path: PathBuf, loaded: Loaded) {
-        if loaded.status == ContentStatus::Unchanged {
-            self.show_loaded(path, loaded.document);
-            return;
-        }
-        let dialog = gtk::AlertDialog::builder()
-            .message("This file was changed in another program")
-            .detail(
-                "The pages of this PDF were changed after DesignApp saved it. \
-                 DesignApp can open the version it saved, but the changes made in \
-                 the other program will not be shown, and they will be lost if you \
-                 save over this file.",
-            )
-            .modal(true)
-            .build();
-        let labels: &[&str] = &["Do not open", "Open saved version"];
-        dialog.set_buttons(labels);
-        dialog.set_cancel_button(0);
-        dialog.set_default_button(0);
-        let shell = self.clone();
-        let document = loaded.document;
-        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |result| {
-            if let Ok(1) = result {
-                shell.show_loaded(path, document);
+    // Closing the window (X button, Ctrl+Q): save first; warn only if that fails.
+    {
+        let a = app.clone();
+        window.connect_close_request(move |window| {
+            if a.closing_anyway.get() || a.save_now() {
+                return glib::Propagation::Proceed;
             }
+            let a2 = a.clone();
+            let window = window.clone();
+            a.when_saved("close DesignApp", move || {
+                a2.closing_anyway.set(true);
+                window.close();
+            });
+            glib::Propagation::Stop
         });
     }
 
-    fn show_loaded(&self, path: PathBuf, doc: Document) {
-        self.canvas.set_document(doc);
-        self.set_path(Some(path));
-        (self.refresh)();
-    }
-}
+    window.present();
+    app.refresh();
 
-impl Shell {
-    /// Go forward or back by some pages.
-    fn step_page(&self, delta: i64) {
-        self.canvas
-            .show_page(self.canvas.current_page() as i64 + delta);
-        (self.refresh)();
-    }
-
-    /// Go to a given page (counting from 0).
-    fn go_to_page(&self, page: i64) {
-        self.canvas.show_page(page);
-        (self.refresh)();
-    }
-
-    fn fit_page(&self) {
-        self.canvas.fit_page();
-        (self.refresh)();
+    // First start: ask for the library folder, then open the file (if any).
+    let open_file = {
+        let a = app.clone();
+        move || {
+            if let Some(path) = path {
+                a.open_path(&path);
+            }
+        }
+    };
+    if app.library().is_none() {
+        app.ask_for_library(open_file);
+    } else {
+        open_file();
     }
 }

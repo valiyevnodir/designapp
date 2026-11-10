@@ -30,11 +30,12 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 
 - `crates/document`: library with the model, units, PDF save and load. NO UI code.
 - `crates/render`: pure-Rust renderer (Vello CPU). Draws a page into pixels and holds `View`, the one place that converts between page and window positions. NO GTK.
+- `crates/editor`: application state without GTK: `Session` (open document, undo history, library file, save state), the library folder rules, and settings (`~/.config/designapp/settings.json`).
 - `crates/app`: package `designapp`, with `main.rs` (command line) and `gtk_gui.rs` (window: a thin GTK frame that shows the renderer's pixels).
 - Shape outlines (rectangle, the 4-curve ellipse) are built once in `document/src/geometry.rs`, used by both the PDF and the screen.
 - Normal builds optimize libraries and `render` (`[profile.dev.package]` in `Cargo.toml`), because unoptimized Vello took about 100 ms per redraw. Timing check: `cargo run --release -p render --example timing`.
-- Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]`.
-- Last state: Step 5c done (Vello renderer), waiting for the owner's window check and commit; 5d (app state, unsaved changes) next. Tests: 54 in `document`, 1 in `tests/pdf_origin.rs`, 8 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
+- Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]` (no file = a new document; a file from outside the library is copied into it).
+- Last state: Step 5d done (auto-save library, left panel with name, save icon and pages), waiting for the owner's check and commit; 5e (selection, moving, nudge, undo keys) next. Tests: 54 in `document`, 1 in `tests/pdf_origin.rs`, 15 in `editor`, 8 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
 
 ## Decisions that stand
 
@@ -64,13 +65,21 @@ The owner's answers to the design questions:
 5. **Nudge:** arrow keys move 1 mm, Shift+arrow 10 mm (a setting later). All values stay whole `Length` units.
 6. **Snapping:** later, together with guides.
 
-Also part of Step 5: move the document out of the canvas widget into an application state (document, history, "changed since saved" flag). Show an unsaved-changes marker in the title, and warn before New, Open and Quit when there are unsaved changes.
+Also part of Step 5: move the document out of the canvas widget into an application state. (The title marker and save warnings planned here were replaced by auto-save, see below.)
 
 Step 5b answers (8 Nov 2026): one reversible command per action (applying a command returns its exact reverse; commands with no simple reverse keep a copy of only what they replace); drags change the document live and are recorded as one step on release (Esc puts everything back); unlimited history (maybe a setting later); the Edit menu says just "Undo" / "Redo", without step names.
 
 **Images are always embedded in the working file, never linked** (owner's decision: linked files get lost). Large image data goes in separate embedded files inside the same PDF, not in the JSON.
 
 Step 5c answers (9 Nov 2026): objects outside the page are shown in full on the gray area (they are always saved in the data too); Vello renders with several cores (multithreading); no page shadow.
+
+**Step 5d answers (9-10 Nov 2026): auto-save into a library folder, like Figma (owner's idea, for ease of use).**
+- On first start the user chooses a library folder (suggested `~/Documents/DesignApp`). Every document lives there as `<name>.pdf` and saves itself about 1 second after the last change (a drag saves on release; closing saves first). No "unsaved changes" warnings, except when saving FAILED.
+- A new, untouched document is not saved; any change (also a rename) saves it. New names: `DesignApp-1`, `DesignApp-2`, ...
+- The save icon must be trustworthy: "saved" (✓) only after write, flush, rename, folder flush AND reading the file back and finding it identical. States: untouched ○, waiting ● , saved ✓, problem "⚠ Not saved" (click to fix; retries every 5 s; a deleted library folder asks to create it again or choose another).
+- Name + save icon sit at the top of a left panel (like Figma); the page list is below them (click to go to a page). Click the name to rename; the library file is renamed with the next save, and never overwrites another document.
+- Opening a PDF from outside the library copies it into the library (original untouched); opening it again reuses an identical copy.
+- Ctrl+S saves immediately. Ctrl+Shift+S "Save a copy..." writes a one-time snapshot anywhere; the library document keeps auto-saving. File > Choose library folder... changes the folder.
 
 Suggested order, one commit each: 5a model tree plus IDs plus tests; 5b command and undo system in `document`, with tests; 5c Vello CPU renderer in a new crate, with GTK showing its pixels; 5d app state plus unsaved-changes handling; 5e selection, moving, nudge, undo keys.
 

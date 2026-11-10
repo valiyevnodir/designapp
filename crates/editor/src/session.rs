@@ -1,0 +1,405 @@
+//! The open document and its save state. Documents live in the library folder
+//! and save themselves; `SaveState::Saved` is only ever set after the file has
+//! been written, forced to disk, read back and found identical.
+
+use crate::library::{self, NameError};
+use document::file::{open_checked_from_path, save_to_path, OpenError};
+use document::history::History;
+use document::load::ContentStatus;
+use document::model::Document;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveState {
+    /// A new document nobody has changed: nothing to save, and nothing saved.
+    Untouched,
+    /// The library file matches the document exactly (checked by reading it back).
+    Saved,
+    /// There are changes that are not on disk yet; they are saved shortly.
+    Pending,
+    /// The last save failed: the changes are NOT on disk.
+    Failed(SaveProblem),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveProblem {
+    /// No library folder has been chosen.
+    NoLibrary,
+    /// The library folder no longer exists.
+    LibraryMissing(PathBuf),
+    /// Writing failed (no permission, disk full, ...).
+    Disk(String),
+    /// The file was written, but reading it back did not give the same document.
+    NotConfirmed(String),
+}
+
+impl fmt::Display for SaveProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SaveProblem::NoLibrary => write!(f, "No library folder has been chosen."),
+            SaveProblem::LibraryMissing(dir) => {
+                write!(f, "The library folder {} no longer exists.", dir.display())
+            }
+            SaveProblem::Disk(e) => write!(f, "{e}"),
+            SaveProblem::NotConfirmed(e) => write!(
+                f,
+                "The file was written, but reading it back did not match ({e})."
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Session {
+    pub doc: Document,
+    pub history: History,
+    name: String,
+    /// The library file the document last saved to. None until the first save.
+    file: Option<PathBuf>,
+    state: SaveState,
+}
+
+impl Session {
+    /// A new document. It is not saved until something changes.
+    pub fn new(doc: Document, library: Option<&Path>) -> Session {
+        Session {
+            doc,
+            history: History::new(),
+            name: library::new_document_name(library),
+            file: None,
+            state: SaveState::Untouched,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn state(&self) -> &SaveState {
+        &self.state
+    }
+
+    /// The library file, once the document has been saved.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// Something in the document changed: it must be saved again.
+    pub fn mark_changed(&mut self) {
+        self.state = SaveState::Pending;
+    }
+
+    /// Does the document have changes that are not safely on disk?
+    pub fn has_unsaved_changes(&self) -> bool {
+        matches!(self.state, SaveState::Pending | SaveState::Failed(_))
+    }
+
+    /// Give the document a new name. The library file is renamed with the next save.
+    pub fn rename(&mut self, new_name: &str, library: Option<&Path>) -> Result<(), NameError> {
+        let name = library::check_name(new_name)?;
+        if name == self.name {
+            return Ok(());
+        }
+        if let Some(lib) = library {
+            let target = library::file_for(lib, &name);
+            let own_file = self.file.as_deref().is_some_and(|f| same_file(f, &target));
+            if target.exists() && !own_file {
+                return Err(NameError::Taken);
+            }
+        }
+        self.name = name;
+        self.mark_changed();
+        Ok(())
+    }
+
+    /// The library folder changed: the next save goes into the new folder.
+    pub fn moved_to_library(&mut self, library: &Path) {
+        self.file = None;
+        self.name = library::unique_name(Some(library), &self.name);
+        if self.state != SaveState::Untouched {
+            self.mark_changed();
+        }
+    }
+
+    /// Save now if anything needs saving. Returns the new state.
+    pub fn save_now(&mut self, library: Option<&Path>) -> &SaveState {
+        if matches!(self.state, SaveState::Untouched | SaveState::Saved) {
+            return &self.state;
+        }
+        self.state = match self.try_save(library) {
+            Ok(()) => SaveState::Saved,
+            Err(problem) => SaveState::Failed(problem),
+        };
+        &self.state
+    }
+
+    fn try_save(&mut self, library: Option<&Path>) -> Result<(), SaveProblem> {
+        let lib = library.ok_or(SaveProblem::NoLibrary)?;
+        if !lib.is_dir() {
+            return Err(SaveProblem::LibraryMissing(lib.to_path_buf()));
+        }
+        let target = library::file_for(lib, &self.name);
+        let renaming = self.file.as_deref().filter(|old| !same_file(old, &target));
+        // Never overwrite a different document that happens to have this name.
+        if (self.file.is_none() || renaming.is_some()) && target.exists() {
+            return Err(SaveProblem::Disk(format!(
+                "{} already exists in the library.",
+                target.display()
+            )));
+        }
+
+        save_to_path(&self.doc, &target).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+        confirm(&target, &self.doc)?;
+
+        // Only after the new file is confirmed: remove the file under the old name.
+        if let Some(old) = renaming {
+            let _ = fs::remove_file(old);
+        }
+        self.file = Some(target);
+        Ok(())
+    }
+}
+
+/// Read the file back and check that it holds exactly this document.
+fn confirm(path: &Path, doc: &Document) -> Result<(), SaveProblem> {
+    let loaded =
+        open_checked_from_path(path).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
+    if loaded.status != ContentStatus::Unchanged {
+        return Err(SaveProblem::NotConfirmed("the pages differ".to_string()));
+    }
+    if &loaded.document != doc {
+        return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
+    }
+    Ok(())
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// The result of opening a file.
+#[derive(Debug)]
+pub struct Opened {
+    pub session: Session,
+    /// Another program changed the file's pages after DesignApp saved it.
+    pub changed_outside: bool,
+    /// The file was outside the library, so a copy was made there; the original
+    /// is never touched.
+    pub copied_into_library: bool,
+}
+
+/// Open a file. A file in the library is edited in place. A file from elsewhere
+/// becomes a copy in the library (named after it), unless the library already
+/// has an identical copy under that name, which is then opened instead.
+pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
+    let loaded = open_checked_from_path(path)?;
+    let changed_outside = loaded.status == ContentStatus::ChangedOutside;
+    let doc = loaded.document;
+
+    if let Some(lib) = library.filter(|lib| library::is_in_library(lib, path)) {
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| library::new_document_name(Some(lib)));
+        let session = Session {
+            doc,
+            history: History::new(),
+            name,
+            file: Some(path.to_path_buf()),
+            // If the pages were changed outside, the file does not match what
+            // we show: save again so the file and the screen agree.
+            state: if changed_outside {
+                SaveState::Pending
+            } else {
+                SaveState::Saved
+            },
+        };
+        return Ok(Opened {
+            session,
+            changed_outside,
+            copied_into_library: false,
+        });
+    }
+
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .and_then(|s| library::check_name(&s).ok())
+        .unwrap_or_else(|| library::new_document_name(library));
+
+    // Opening the same outside file again: reuse its identical library copy.
+    if let Some(lib) = library {
+        let existing = library::file_for(lib, &stem);
+        if let Ok(copy) = open_checked_from_path(&existing) {
+            if copy.document == doc && copy.status == ContentStatus::Unchanged {
+                let session = Session {
+                    doc,
+                    history: History::new(),
+                    name: stem,
+                    file: Some(existing),
+                    state: SaveState::Saved,
+                };
+                return Ok(Opened {
+                    session,
+                    changed_outside,
+                    copied_into_library: false,
+                });
+            }
+        }
+    }
+
+    let session = Session {
+        doc,
+        history: History::new(),
+        name: library::unique_name(library, &stem),
+        file: None,
+        state: SaveState::Pending,
+    };
+    Ok(Opened {
+        session,
+        changed_outside,
+        copied_into_library: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dir;
+    use document::units::Length;
+
+    fn blank() -> Document {
+        let mut doc = Document::new();
+        doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
+        doc
+    }
+
+    #[test]
+    fn untouched_documents_are_not_saved() {
+        let lib = test_dir::fresh("untouched");
+        let mut s = Session::new(blank(), Some(&lib));
+        assert_eq!(s.name(), "DesignApp-1");
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Untouched);
+        assert!(!s.has_unsaved_changes());
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_change_is_saved_and_confirmed() {
+        let lib = test_dir::fresh("changed");
+        let mut s = Session::new(blank(), Some(&lib));
+        s.mark_changed();
+        assert!(s.has_unsaved_changes());
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let file = lib.join("DesignApp-1.pdf");
+        assert_eq!(s.file(), Some(file.as_path()));
+        assert_eq!(document::file::open_from_path(&file).unwrap(), s.doc);
+        // No temporary file is left behind.
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rename_moves_the_file_after_the_new_one_is_confirmed() {
+        let lib = test_dir::fresh("rename");
+        let mut s = Session::new(blank(), Some(&lib));
+        s.mark_changed();
+        s.save_now(Some(&lib));
+        s.rename("Poster", Some(&lib)).unwrap();
+        assert_eq!(s.state(), &SaveState::Pending);
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        assert!(lib.join("Poster.pdf").exists());
+        assert!(!lib.join("DesignApp-1.pdf").exists());
+    }
+
+    #[test]
+    fn rename_refuses_a_name_another_document_has() {
+        let lib = test_dir::fresh("rename-taken");
+        fs::write(lib.join("Poster.pdf"), b"someone else's").unwrap();
+        let mut s = Session::new(blank(), Some(&lib));
+        assert_eq!(s.rename("Poster", Some(&lib)), Err(NameError::Taken));
+        assert_eq!(s.rename("  ", Some(&lib)), Err(NameError::Empty));
+        assert_eq!(s.state(), &SaveState::Untouched);
+        assert_eq!(fs::read(lib.join("Poster.pdf")).unwrap(), b"someone else's");
+    }
+
+    #[test]
+    fn missing_library_is_reported_never_saved() {
+        let lib = test_dir::fresh("missing").join("gone");
+        let mut s = Session::new(blank(), None);
+        s.mark_changed();
+        assert_eq!(
+            s.save_now(Some(&lib)),
+            &SaveState::Failed(SaveProblem::LibraryMissing(lib.clone()))
+        );
+        assert!(s.has_unsaved_changes());
+        assert_eq!(
+            s.save_now(None),
+            &SaveState::Failed(SaveProblem::NoLibrary)
+        );
+        // Once a folder exists again, saving works.
+        fs::create_dir_all(&lib).unwrap();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+    }
+
+    #[test]
+    fn a_different_document_with_the_same_name_is_never_overwritten() {
+        let lib = test_dir::fresh("no-overwrite");
+        let mut s = Session::new(blank(), Some(&lib));
+        // Someone puts a file with our name into the folder before our first save.
+        fs::write(lib.join("DesignApp-1.pdf"), b"other").unwrap();
+        s.mark_changed();
+        assert!(matches!(s.save_now(Some(&lib)), SaveState::Failed(SaveProblem::Disk(_))));
+        assert_eq!(fs::read(lib.join("DesignApp-1.pdf")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn outside_files_are_copied_into_the_library_once() {
+        let lib = test_dir::fresh("import-lib");
+        let outside = test_dir::fresh("import-outside").join("shapes.pdf");
+        save_to_path(&Document::sample(), &outside).unwrap();
+        let original = fs::read(&outside).unwrap();
+
+        let mut first = open(&outside, Some(&lib)).unwrap();
+        assert!(first.copied_into_library);
+        assert_eq!(first.session.name(), "shapes");
+        assert_eq!(first.session.state(), &SaveState::Pending);
+        assert_eq!(first.session.save_now(Some(&lib)), &SaveState::Saved);
+        assert!(lib.join("shapes.pdf").exists());
+        assert_eq!(fs::read(&outside).unwrap(), original, "original untouched");
+
+        // Opening the same file again reuses the identical copy.
+        let again = open(&outside, Some(&lib)).unwrap();
+        assert!(!again.copied_into_library);
+        assert_eq!(again.session.state(), &SaveState::Saved);
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn library_files_are_edited_in_place() {
+        let lib = test_dir::fresh("in-place");
+        let path = lib.join("Flyer.pdf");
+        save_to_path(&Document::sample(), &path).unwrap();
+        let mut opened = open(&path, Some(&lib)).unwrap();
+        assert!(!opened.copied_into_library);
+        assert_eq!(opened.session.name(), "Flyer");
+        assert_eq!(opened.session.state(), &SaveState::Saved);
+        opened.session.mark_changed();
+        assert_eq!(opened.session.save_now(Some(&lib)), &SaveState::Saved);
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn changing_library_saves_into_the_new_folder() {
+        let old = test_dir::fresh("lib-old");
+        let new = test_dir::fresh("lib-new");
+        let mut s = Session::new(blank(), Some(&old));
+        s.mark_changed();
+        s.save_now(Some(&old));
+        s.moved_to_library(&new);
+        assert_eq!(s.save_now(Some(&new)), &SaveState::Saved);
+        assert!(new.join("DesignApp-1.pdf").exists());
+        assert!(old.join("DesignApp-1.pdf").exists(), "the old copy is left alone");
+    }
+}

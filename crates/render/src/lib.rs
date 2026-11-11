@@ -15,6 +15,19 @@ const BACKGROUND: AlphaColor<Srgb> = AlphaColor::from_rgb8(89, 89, 89);
 const PAPER: AlphaColor<Srgb> = AlphaColor::from_rgb8(255, 255, 255);
 /// PDF's default for sharp corners, so outlines look the same on screen and on paper.
 const PDF_MITER_LIMIT: f64 = 10.0;
+/// Selection marks.
+const SELECTION_BLUE: AlphaColor<Srgb> = AlphaColor::from_rgb8(13, 153, 255);
+const SELECTION_AREA: AlphaColor<Srgb> = AlphaColor::from_rgba8(13, 153, 255, 30);
+
+/// Editing marks drawn over the page; not part of the document and never printed.
+/// Boxes are page positions in PDF points: [left, top, right, bottom].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Overlay {
+    /// A thin blue box around each selected object.
+    pub selected: Vec<[f64; 4]>,
+    /// The selection box being dragged on empty space.
+    pub selection_box: Option<[f64; 4]>,
+}
 
 /// Where the page sits in the window and how big it is drawn. This is the one
 /// place that converts between page positions and window positions. Window
@@ -96,6 +109,7 @@ impl Renderer {
     pub fn render(
         &mut self,
         page: &Page,
+        overlay: &Overlay,
         view: View,
         pixel_factor: f64,
         width: u16,
@@ -121,6 +135,7 @@ impl Renderer {
             .context
             .get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
         draw_page(context, page, &view);
+        draw_overlay(context, overlay, &view, pixel_factor);
         context.flush();
 
         let pixmap = self.pixmap.get_or_insert_with(|| Pixmap::new(width, height));
@@ -141,6 +156,31 @@ fn draw_page(ctx: &mut RenderContext, page: &Page, view: &View) {
 
     // Objects are not cut off at the page edge: parts outside show on the gray.
     draw_objects(ctx, &page.objects, view);
+}
+
+/// Lines about one window pixel wide whatever the zoom, placed on whole pixels
+/// so they look crisp instead of pale (a line between two pixels gets split).
+fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_factor: f64) {
+    let width = pixel_factor.round().max(1.0);
+    let offset = if width as i64 % 2 == 1 { 0.5 } else { 0.0 };
+    let snap = |v: f64| (v - offset).round() + offset;
+    let to_window = |b: &[f64; 4]| {
+        let (x0, y0) = (view.left + b[0] * view.scale, view.top + b[1] * view.scale);
+        let (x1, y1) = (view.left + b[2] * view.scale, view.top + b[3] * view.scale);
+        Rect::new(snap(x0), snap(y0), snap(x1), snap(y1))
+    };
+    ctx.set_stroke(kurbo::Stroke::new(width));
+    for b in &overlay.selected {
+        ctx.set_paint(SELECTION_BLUE);
+        ctx.stroke_rect(&to_window(b));
+    }
+    if let Some(b) = &overlay.selection_box {
+        let area = to_window(b);
+        ctx.set_paint(SELECTION_AREA);
+        ctx.fill_rect(&area);
+        ctx.set_paint(SELECTION_BLUE);
+        ctx.stroke_rect(&area);
+    }
 }
 
 fn draw_objects(ctx: &mut RenderContext, objects: &[Object], view: &View) {
@@ -217,7 +257,7 @@ mod tests {
             left: 10.0,
             top: 10.0,
         };
-        Renderer::new().render(&page, view, 1.0, 120, 220).to_vec()
+        Renderer::new().render(&page, &Overlay::default(), view, 1.0, 120, 220).to_vec()
     }
 
     fn pixel(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
@@ -340,8 +380,27 @@ mod tests {
             top: 0.0,
         };
         // Twice the pixels: the 10 pt square now covers 20 real pixels.
-        let px = Renderer::new().render(&page, view, 2.0, 120, 220).to_vec();
+        let px = Renderer::new().render(&page, &Overlay::default(), view, 2.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 19, 19), RED_PX);
         assert_eq!(pixel(&px, 21, 21), WHITE);
+    }
+
+    #[test]
+    fn selection_marks_are_drawn_on_top() {
+        let mut doc = Document::new();
+        doc.add_page(Length::from_pt(100.0), Length::from_pt(200.0));
+        let page = doc.pages[0].clone();
+        let view = View {
+            scale: 1.0,
+            left: 10.0,
+            top: 10.0,
+        };
+        let overlay = Overlay {
+            selected: vec![[20.0, 20.0, 60.0, 60.0]],
+            selection_box: None,
+        };
+        let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
+        assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");
+        assert_eq!(pixel(&px, 50, 50), WHITE, "inside stays clear");
     }
 }

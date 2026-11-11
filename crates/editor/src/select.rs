@@ -1,0 +1,520 @@
+//! Selecting and moving objects (Figma-style), without any window code.
+//! The window passes page positions in PDF points, plus a tolerance in points
+//! (a few screen pixels at the current zoom).
+//!
+//! - Click: select the top-most object. Shift+click: add or remove it.
+//! - Drag on empty space: a selection box; everything it touches is selected.
+//! - Drag on an object: move the selection; its top-left corner lands on whole
+//!   millimetres. The document changes live; release records one undo step,
+//!   Esc puts everything back.
+//! - Double-click a group: work inside it. Clicking outside it leaves it.
+
+use crate::hit::{self, Bounds};
+use document::edit::Command;
+use document::history::History;
+use document::model::{Document, Id, Object};
+use document::units::Length;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// Selected objects, all at the same level of the tree.
+    pub ids: Vec<Id>,
+    /// The group being worked inside (after a double-click), if any.
+    pub scope: Option<Id>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Gesture {
+    Idle,
+    /// The button is down but the mouse has not moved far enough to be a drag.
+    Pressed {
+        at: (f64, f64),
+        on_selected_object: bool,
+        shift: bool,
+        before: Vec<Id>,
+    },
+    Moving {
+        start: (f64, f64),
+        /// Top-left corner of the selection when the drag started.
+        corner: (Length, Length),
+        /// How far the objects have been moved so far.
+        moved: (Length, Length),
+    },
+    SelectionBox {
+        start: (f64, f64),
+        now: (f64, f64),
+        shift: bool,
+        before: Vec<Id>,
+    },
+}
+
+#[derive(Debug)]
+pub struct SelectTool {
+    pub selection: Selection,
+    gesture: Gesture,
+}
+
+impl Default for SelectTool {
+    fn default() -> Self {
+        SelectTool {
+            selection: Selection::default(),
+            gesture: Gesture::Idle,
+        }
+    }
+}
+
+/// Round to the nearest whole millimetre (halves round up).
+pub fn round_to_mm(l: Length) -> Length {
+    let mm = Length::UNITS_PER_MM;
+    Length::from_units((l.units() + mm / 2).div_euclid(mm) * mm)
+}
+
+fn pt(v: f64) -> Length {
+    Length::from_pt(v)
+}
+
+impl SelectTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget the selection (for example when another page is shown).
+    pub fn clear(&mut self) {
+        self.selection = Selection::default();
+        self.gesture = Gesture::Idle;
+    }
+
+    /// The objects that can be picked right now: inside the entered group, or
+    /// directly on the page.
+    fn level<'a>(&self, doc: &'a Document, page: usize) -> &'a [Object] {
+        if let Some(scope) = self.selection.scope {
+            if let Some(group) = doc.find_object(scope) {
+                return group.children();
+            }
+        }
+        doc.pages.get(page).map_or(&[], |p| &p.objects)
+    }
+
+    /// The object under the point at the current level. Clicking outside the
+    /// entered group leaves it.
+    fn pick(&mut self, doc: &Document, page: usize, at: (f64, f64), tol: f64) -> Option<Id> {
+        if let Some(found) = hit::top_most(self.level(doc, page), at.0, at.1, tol) {
+            return Some(found.id);
+        }
+        if self.selection.scope.take().is_some() {
+            self.selection.ids.clear();
+            return hit::top_most(self.level(doc, page), at.0, at.1, tol).map(|o| o.id);
+        }
+        None
+    }
+
+    pub fn press(&mut self, doc: &Document, page: usize, at: (f64, f64), tol: f64, shift: bool) {
+        let before = self.selection.ids.clone();
+        let picked = self.pick(doc, page, at, tol);
+        let ids = &mut self.selection.ids;
+        let on_selected_object = match picked {
+            Some(id) if shift => {
+                if let Some(i) = ids.iter().position(|x| *x == id) {
+                    ids.remove(i);
+                    false
+                } else {
+                    ids.push(id);
+                    true
+                }
+            }
+            Some(id) => {
+                if !ids.contains(&id) {
+                    *ids = vec![id];
+                }
+                true
+            }
+            None => {
+                if !shift {
+                    ids.clear();
+                }
+                false
+            }
+        };
+        self.gesture = Gesture::Pressed {
+            at,
+            on_selected_object,
+            shift,
+            before: if picked.is_some() { Vec::new() } else { before },
+        };
+    }
+
+    /// The mouse moved with the button down. `threshold` (points) is how far it
+    /// must move before a click becomes a drag. Returns true if the document changed.
+    pub fn drag(&mut self, doc: &mut Document, page: usize, at: (f64, f64), threshold: f64) -> bool {
+        if let Gesture::Pressed {
+            at: start,
+            on_selected_object,
+            shift,
+            ref before,
+        } = self.gesture
+        {
+            if (at.0 - start.0).hypot(at.1 - start.1) < threshold {
+                return false;
+            }
+            self.gesture = if on_selected_object {
+                match hit::bounds_of_all(self.selected(doc).into_iter()) {
+                    Some(b) => Gesture::Moving {
+                        start,
+                        corner: (b.left, b.top),
+                        moved: (Length::from_units(0), Length::from_units(0)),
+                    },
+                    None => Gesture::Idle,
+                }
+            } else {
+                Gesture::SelectionBox {
+                    start,
+                    now: start,
+                    shift,
+                    before: before.clone(),
+                }
+            };
+        }
+
+        match &mut self.gesture {
+            Gesture::Moving {
+                start,
+                corner,
+                moved,
+            } => {
+                // Where the corner should be: following the mouse, on whole mm.
+                let target_x = round_to_mm(corner.0 + pt(at.0) - pt(start.0));
+                let target_y = round_to_mm(corner.1 + pt(at.1) - pt(start.1));
+                let want = (target_x - corner.0, target_y - corner.1);
+                if want == *moved {
+                    return false;
+                }
+                let step = Command::Move {
+                    ids: self.selection.ids.clone(),
+                    dx: want.0 - moved.0,
+                    dy: want.1 - moved.1,
+                };
+                if step.apply(doc).is_err() {
+                    return false;
+                }
+                *moved = want;
+                true
+            }
+            Gesture::SelectionBox {
+                start,
+                now,
+                shift,
+                before,
+            } => {
+                *now = at;
+                let area = Bounds::from_corners((pt(start.0), pt(start.1)), (pt(at.0), pt(at.1)));
+                let (shift, before) = (*shift, before.clone());
+                let touched: Vec<Id> = self
+                    .level(doc, page)
+                    .iter()
+                    .filter(|o| hit::bounds(o).is_some_and(|b| b.touches(&area)))
+                    .map(|o| o.id)
+                    .collect();
+                let mut ids = if shift { before } else { Vec::new() };
+                for id in touched {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                self.selection.ids = ids;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The button was released. A move becomes one undo step. Returns true if
+    /// the document changed (and must be saved).
+    pub fn release(&mut self, history: &mut History) -> bool {
+        let gesture = std::mem::replace(&mut self.gesture, Gesture::Idle);
+        match gesture {
+            Gesture::Moving { moved, .. } if moved != (Length::from_units(0), Length::from_units(0)) => {
+                history.record_done(Command::Move {
+                    ids: self.selection.ids.clone(),
+                    dx: -moved.0,
+                    dy: -moved.1,
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Esc: stop a drag and put everything back. Without a drag: leave the
+    /// entered group (selecting it), or else clear the selection. Returns true if
+    /// the document changed.
+    pub fn escape(&mut self, doc: &mut Document) -> bool {
+        match std::mem::replace(&mut self.gesture, Gesture::Idle) {
+            Gesture::Moving { moved, .. } => {
+                let back = Command::Move {
+                    ids: self.selection.ids.clone(),
+                    dx: -moved.0,
+                    dy: -moved.1,
+                };
+                back.apply(doc).is_ok() && moved != (Length::from_units(0), Length::from_units(0))
+            }
+            Gesture::SelectionBox { before, .. } => {
+                self.selection.ids = before;
+                false
+            }
+            Gesture::Pressed { .. } | Gesture::Idle => {
+                // Inside a group: step out and select the group itself.
+                self.selection.ids = self.selection.scope.take().into_iter().collect();
+                false
+            }
+        }
+    }
+
+    /// Is a move in progress (the document differs from the last undo step)?
+    pub fn is_moving(&self) -> bool {
+        matches!(self.gesture, Gesture::Moving { .. })
+    }
+
+    /// The selection box being drawn, as two corners in points.
+    pub fn selection_box(&self) -> Option<((f64, f64), (f64, f64))> {
+        match self.gesture {
+            Gesture::SelectionBox { start, now, .. } => Some((start, now)),
+            _ => None,
+        }
+    }
+
+    /// Double-click: enter the group under the point and select what was
+    /// clicked inside it.
+    pub fn double_click(&mut self, doc: &Document, page: usize, at: (f64, f64), tol: f64) {
+        self.gesture = Gesture::Idle;
+        let Some(id) = self.pick(doc, page, at, tol) else {
+            return;
+        };
+        let Some(object) = doc.find_object(id) else {
+            return;
+        };
+        if object.children().is_empty() {
+            self.selection.ids = vec![id];
+            return;
+        }
+        self.selection.scope = Some(id);
+        self.selection.ids = hit::top_most(object.children(), at.0, at.1, tol)
+            .map(|o| vec![o.id])
+            .unwrap_or_default();
+    }
+
+    pub fn selected<'a>(&self, doc: &'a Document) -> Vec<&'a Object> {
+        self.selection
+            .ids
+            .iter()
+            .filter_map(|id| doc.find_object(*id))
+            .collect()
+    }
+
+    /// The box around the selection, and how many objects it holds.
+    pub fn selection_bounds(&self, doc: &Document) -> Option<(Bounds, usize)> {
+        let selected = self.selected(doc);
+        let count = selected.len();
+        hit::bounds_of_all(selected.into_iter()).map(|b| (b, count))
+    }
+
+    /// Arrow keys: move the selection by an exact distance, as one undo step.
+    pub fn nudge(&mut self, doc: &mut Document, history: &mut History, dx: Length, dy: Length) -> bool {
+        if self.selection.ids.is_empty() || self.is_moving() {
+            return false;
+        }
+        let command = Command::Move {
+            ids: self.selection.ids.clone(),
+            dx,
+            dy,
+        };
+        history.execute(doc, command).is_ok()
+    }
+
+    /// Delete key: remove the selected objects, as one undo step.
+    pub fn delete(&mut self, doc: &mut Document, history: &mut History) -> bool {
+        if self.selection.ids.is_empty() || self.is_moving() {
+            return false;
+        }
+        let command = Command::Batch(
+            self.selection
+                .ids
+                .iter()
+                .map(|id| Command::Delete { id: *id })
+                .collect(),
+        );
+        let done = history.execute(doc, command).is_ok();
+        if done {
+            self.selection.ids.clear();
+        }
+        done
+    }
+
+    /// After undo or redo: forget selected objects that no longer exist.
+    pub fn forget_missing(&mut self, doc: &Document) {
+        self.selection.ids.retain(|id| doc.find_object(*id).is_some());
+        if let Some(scope) = self.selection.scope {
+            if doc.find_object(scope).is_none() {
+                self.selection.scope = None;
+                self.selection.ids.clear();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mm(v: f64) -> f64 {
+        Length::from_mm(v).to_pt()
+    }
+
+    fn p(x: f64, y: f64) -> (f64, f64) {
+        (mm(x), mm(y))
+    }
+
+    const TOL: f64 = 1.0;
+    const THRESHOLD: f64 = 1.0;
+
+    /// Sample page: [rect, group(ellipse, triangle), curve].
+    fn setup() -> (Document, Vec<Id>, SelectTool, History) {
+        let doc = Document::sample();
+        let o = &doc.pages[0].objects;
+        let ids = vec![o[0].id, o[1].id, o[1].children()[0].id, o[1].children()[1].id, o[2].id];
+        (doc, ids, SelectTool::new(), History::new())
+    }
+
+    fn click(tool: &mut SelectTool, doc: &mut Document, h: &mut History, at: (f64, f64), shift: bool) {
+        tool.press(doc, 0, at, TOL, shift);
+        tool.release(h);
+    }
+
+    fn rect_x(doc: &Document, id: Id) -> Length {
+        hit::bounds(doc.find_object(id).unwrap()).unwrap().left
+    }
+
+    #[test]
+    fn click_selects_and_clicking_empty_space_clears() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        assert_eq!(tool.selection.ids, vec![ids[0]]);
+        // A click inside the group selects the whole group.
+        click(&mut tool, &mut doc, &mut h, p(70.0, 55.0), false);
+        assert_eq!(tool.selection.ids, vec![ids[1]]);
+        click(&mut tool, &mut doc, &mut h, p(5.0, 5.0), false);
+        assert!(tool.selection.ids.is_empty());
+    }
+
+    #[test]
+    fn shift_click_adds_and_removes() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        click(&mut tool, &mut doc, &mut h, p(70.0, 55.0), true);
+        assert_eq!(tool.selection.ids, vec![ids[0], ids[1]]);
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), true);
+        assert_eq!(tool.selection.ids, vec![ids[1]]);
+        // Shift+click on empty space keeps the selection.
+        click(&mut tool, &mut doc, &mut h, p(5.0, 5.0), true);
+        assert_eq!(tool.selection.ids, vec![ids[1]]);
+    }
+
+    #[test]
+    fn selection_box_selects_what_it_touches() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        // From empty space (5,100) to (25,230): touches the curve and the rect.
+        tool.press(&doc, 0, p(5.0, 100.0), TOL, false);
+        tool.drag(&mut doc, 0, p(25.0, 230.0), THRESHOLD);
+        assert_eq!(tool.selection_box().map(|b| b.0), Some(p(5.0, 100.0)));
+        let mut got = tool.selection.ids.clone();
+        got.sort();
+        let mut want = vec![ids[0], ids[4]];
+        want.sort();
+        assert_eq!(got, want);
+        tool.release(&mut h);
+        assert!(tool.selection_box().is_none());
+    }
+
+    #[test]
+    fn dragging_moves_to_whole_millimetres_as_one_undo_step() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        let start = doc.clone();
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false);
+        // Several mouse moves; the last one is 12.3 mm right, 4.6 mm down.
+        tool.drag(&mut doc, 0, p(72.0, 241.0), THRESHOLD);
+        tool.drag(&mut doc, 0, p(80.0, 243.0), THRESHOLD);
+        assert!(tool.drag(&mut doc, 0, p(82.3, 244.6), THRESHOLD));
+        assert!(tool.release(&mut h));
+        // The rect started at x 20 mm: it lands on 32 mm, not 32.3.
+        assert_eq!(rect_x(&doc, ids[0]), Length::from_mm(32.0));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc, start, "one undo puts it back");
+        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn escape_puts_a_drag_back() {
+        let (mut doc, _, mut tool, mut h) = setup();
+        let start = doc.clone();
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false);
+        tool.drag(&mut doc, 0, p(90.0, 250.0), THRESHOLD);
+        assert_ne!(doc, start);
+        assert!(tool.escape(&mut doc));
+        assert_eq!(doc, start);
+        assert!(!tool.release(&mut h));
+        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn a_tiny_wobble_is_still_a_click() {
+        let (mut doc, _, mut tool, mut h) = setup();
+        let start = doc.clone();
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false);
+        tool.drag(&mut doc, 0, (mm(70.0) + 0.3, mm(240.0)), THRESHOLD);
+        assert!(!tool.release(&mut h));
+        assert_eq!(doc, start);
+    }
+
+    #[test]
+    fn double_click_enters_a_group_and_click_outside_leaves_it() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        tool.double_click(&doc, 0, p(70.0, 55.0), TOL);
+        assert_eq!(tool.selection.scope, Some(ids[1]));
+        assert_eq!(tool.selection.ids, vec![ids[2]], "the ellipse inside");
+        click(&mut tool, &mut doc, &mut h, p(160.0, 70.0), false);
+        assert_eq!(tool.selection.ids, vec![ids[3]], "the triangle, still inside");
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        assert_eq!(tool.selection.scope, None);
+        assert_eq!(tool.selection.ids, vec![ids[0]], "the rect, outside the group");
+    }
+
+    #[test]
+    fn arrow_keys_move_exactly() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        for _ in 0..100 {
+            tool.nudge(&mut doc, &mut h, Length::from_mm(1.0), Length::from_mm(0.0));
+        }
+        assert_eq!(rect_x(&doc, ids[0]), Length::from_mm(120.0));
+    }
+
+    #[test]
+    fn delete_is_one_undo_step() {
+        let (mut doc, _, mut tool, mut h) = setup();
+        let start = doc.clone();
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        click(&mut tool, &mut doc, &mut h, p(70.0, 55.0), true);
+        assert!(tool.delete(&mut doc, &mut h));
+        assert_eq!(doc.pages[0].objects.len(), 1);
+        assert!(tool.selection.ids.is_empty());
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc, start);
+    }
+
+    #[test]
+    fn rounding_to_whole_millimetres() {
+        assert_eq!(round_to_mm(Length::from_mm(32.3)), Length::from_mm(32.0));
+        assert_eq!(round_to_mm(Length::from_mm(32.5)), Length::from_mm(33.0));
+        assert_eq!(round_to_mm(Length::from_mm(-2.4)), Length::from_mm(-2.0));
+        assert_eq!(round_to_mm(Length::from_mm(-2.6)), Length::from_mm(-3.0));
+    }
+}

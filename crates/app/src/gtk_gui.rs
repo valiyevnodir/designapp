@@ -6,6 +6,7 @@
 use document::file::save_to_path;
 use document::model::Document;
 use document::units::Length;
+use editor::select::SelectTool;
 use editor::session::{self, Opened, SaveProblem, SaveState, Session};
 use editor::settings::{self, Settings};
 use gtk::prelude::*;
@@ -38,6 +39,10 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// Width of the left panel, in window pixels.
 const PANEL_WIDTH: i32 = 200;
+/// A click this close (window pixels) to a shape's outline still hits it.
+const HIT_TOLERANCE_PX: f64 = 4.0;
+/// The mouse must move this far (window pixels) before a click becomes a drag.
+const DRAG_THRESHOLD_PX: f64 = 3.0;
 
 mod canvas {
     use super::{MAX_SCALE, MIN_SCALE};
@@ -56,7 +61,7 @@ mod canvas {
         use gtk::subclass::prelude::*;
         use gtk::{gdk, glib, graphene};
         use gtk4 as gtk;
-        use render::{Renderer, View};
+        use render::{Overlay, Renderer, View};
         use std::cell::{Cell, RefCell};
         use std::rc::Rc;
 
@@ -68,6 +73,8 @@ mod canvas {
             pub user_view: Cell<Option<View>>,
             pub page_index: Cell<usize>,
             pub renderer: RefCell<Renderer>,
+            /// Selection marks drawn over the page.
+            pub overlay: RefCell<Overlay>,
         }
 
         #[glib::object_subclass]
@@ -110,7 +117,8 @@ mod canvas {
                 }
 
                 let mut renderer = self.renderer.borrow_mut();
-                let pixels = renderer.render(page, view, factor, real_w, real_h);
+                let overlay = self.overlay.borrow();
+                let pixels = renderer.render(page, &overlay, view, factor, real_w, real_h);
                 let texture = gdk::MemoryTexture::new(
                     real_w as i32,
                     real_h as i32,
@@ -140,6 +148,25 @@ mod canvas {
             let canvas: Self = glib::Object::new();
             canvas.imp().session.replace(Some(session));
             canvas
+        }
+
+        /// Replace the selection marks and redraw.
+        pub(crate) fn set_overlay(&self, overlay: render::Overlay) {
+            if *self.imp().overlay.borrow() != overlay {
+                self.imp().overlay.replace(overlay);
+                self.queue_draw();
+            }
+        }
+
+        /// A page position in PDF points for a window position.
+        pub(crate) fn page_point(&self, wx: f64, wy: f64) -> Option<(f64, f64)> {
+            let v = self.view()?;
+            Some(((wx - v.left) / v.scale, (wy - v.top) / v.scale))
+        }
+
+        /// A distance in window pixels as PDF points at the current zoom.
+        pub(crate) fn px_to_pt(&self, px: f64) -> f64 {
+            self.view().map_or(px, |v| px / v.scale)
         }
 
         /// A different document was put into the shared session: start at page 1, fitted.
@@ -330,6 +357,10 @@ struct App {
     page_list: gtk::ListBox,
     /// Redraws the status line at the bottom.
     status_line: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Selecting and moving objects.
+    tool: RefCell<SelectTool>,
+    /// Position and size of the selection, at the right of the status line.
+    selection_label: gtk::Label,
 }
 
 impl App {
@@ -694,7 +725,9 @@ impl App {
         self.cancel_save_timer();
         *self.session.borrow_mut() = session;
         self.asked_about_problem.set(false);
+        self.tool.borrow_mut().clear();
         self.canvas.document_replaced();
+        self.update_selection();
         self.refresh();
         if self.session.borrow().has_unsaved_changes() {
             self.save_now();
@@ -820,6 +853,10 @@ impl App {
     // --- Pages -------------------------------------------------------------
 
     fn go_to_page(&self, page: i64) {
+        if self.canvas.current_page() as i64 != page {
+            self.tool.borrow_mut().clear();
+            self.update_selection();
+        }
         self.canvas.show_page(page);
         self.refresh();
     }
@@ -831,6 +868,183 @@ impl App {
     fn fit_page(&self) {
         self.canvas.fit_page();
         self.refresh();
+    }
+
+    // --- Selecting, moving, undo -------------------------------------------
+
+    /// Show the selection: blue boxes on the page, numbers in the status line.
+    fn update_selection(&self) {
+        let session = self.session.borrow();
+        let tool = self.tool.borrow();
+        let box_of = |b: editor::hit::Bounds| {
+            [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()]
+        };
+        let overlay = render::Overlay {
+            selected: tool
+                .selected(&session.doc)
+                .into_iter()
+                .filter_map(editor::hit::bounds)
+                .map(box_of)
+                .collect(),
+            selection_box: tool
+                .selection_box()
+                .map(|(a, b)| [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]),
+        };
+        let text = match tool.selection_bounds(&session.doc) {
+            Some((b, count)) => format!(
+                "{}x {} mm   y {} mm   w {} mm   h {} mm",
+                if count > 1 { format!("{count} objects   ") } else { String::new() },
+                fmt_mm(b.left),
+                fmt_mm(b.top),
+                fmt_mm(b.width()),
+                fmt_mm(b.height()),
+            ),
+            None => String::new(),
+        };
+        drop(tool);
+        drop(session);
+        self.selection_label.set_text(&text);
+        self.canvas.set_overlay(overlay);
+    }
+
+    fn tolerance(&self) -> f64 {
+        self.canvas.px_to_pt(HIT_TOLERANCE_PX)
+    }
+
+    fn press(&self, wx: f64, wy: f64, shift: bool) {
+        let Some(at) = self.canvas.page_point(wx, wy) else {
+            return;
+        };
+        let page = self.canvas.current_page();
+        let tol = self.tolerance();
+        let session = self.session.borrow();
+        self.tool.borrow_mut().press(&session.doc, page, at, tol, shift);
+        drop(session);
+        self.update_selection();
+    }
+
+    fn drag_to(self: &Rc<Self>, wx: f64, wy: f64) {
+        let Some(at) = self.canvas.page_point(wx, wy) else {
+            return;
+        };
+        let page = self.canvas.current_page();
+        let threshold = self.canvas.px_to_pt(DRAG_THRESHOLD_PX);
+        let moved = {
+            let mut session = self.session.borrow_mut();
+            self.tool.borrow_mut().drag(&mut session.doc, page, at, threshold)
+        };
+        if moved {
+            // The document now differs from the file: the icon must not say
+            // "saved". It is saved when the button is released.
+            self.session.borrow_mut().mark_changed();
+            self.canvas.queue_draw();
+            self.refresh();
+        }
+        self.update_selection();
+    }
+
+    fn release(self: &Rc<Self>) {
+        let recorded = {
+            let mut session = self.session.borrow_mut();
+            self.tool.borrow_mut().release(&mut session.history)
+        };
+        if recorded {
+            self.changed();
+        }
+        self.update_selection();
+    }
+
+    fn double_click(&self, wx: f64, wy: f64) {
+        let Some(at) = self.canvas.page_point(wx, wy) else {
+            return;
+        };
+        let page = self.canvas.current_page();
+        let tol = self.tolerance();
+        let session = self.session.borrow();
+        self.tool.borrow_mut().double_click(&session.doc, page, at, tol);
+        drop(session);
+        self.update_selection();
+    }
+
+    fn escape(self: &Rc<Self>) {
+        let moved_back = {
+            let mut session = self.session.borrow_mut();
+            self.tool.borrow_mut().escape(&mut session.doc)
+        };
+        if moved_back {
+            // Back to how it was; save so the file surely matches again.
+            self.changed();
+        }
+        self.update_selection();
+    }
+
+    /// Arrow keys. Returns false if nothing is selected.
+    fn nudge(self: &Rc<Self>, dx: Length, dy: Length) -> bool {
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            self.tool
+                .borrow_mut()
+                .nudge(&mut session.doc, &mut session.history, dx, dy)
+        };
+        if done {
+            self.changed();
+            self.update_selection();
+        }
+        done
+    }
+
+    fn delete(self: &Rc<Self>) -> bool {
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            self.tool
+                .borrow_mut()
+                .delete(&mut session.doc, &mut session.history)
+        };
+        if done {
+            self.changed();
+            self.update_selection();
+        }
+        done
+    }
+
+    fn undo(self: &Rc<Self>, redo: bool) {
+        if self.tool.borrow().is_moving() {
+            return;
+        }
+        let result = {
+            let session = &mut *self.session.borrow_mut();
+            if redo {
+                session.history.redo(&mut session.doc)
+            } else {
+                session.history.undo(&mut session.doc)
+            }
+        };
+        match result {
+            Ok(true) => {
+                self.tool
+                    .borrow_mut()
+                    .forget_missing(&self.session.borrow().doc);
+                self.changed();
+                self.update_selection();
+            }
+            Ok(false) => {}
+            Err(e) => show_error(
+                &self.window,
+                "Could not undo",
+                &format!("{e}\n\nThe undo history was cleared; the document is unchanged."),
+            ),
+        }
+    }
+}
+
+/// A length in mm with up to 4 decimals, trailing zeros dropped (12.3, 12.3472).
+fn fmt_mm(l: Length) -> String {
+    let text = format!("{:.4}", l.to_mm());
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" {
+        "0".to_string()
+    } else {
+        text.to_string()
     }
 }
 
@@ -862,8 +1076,14 @@ fn build_menu_bar() -> gio::Menu {
     file_menu.append_section(None, &library_section);
     file_menu.append_section(None, &quit_section);
 
+    let edit_menu = gio::Menu::new();
+    edit_menu.append(Some("_Undo  (Ctrl+Z)"), Some("app.undo"));
+    edit_menu.append(Some("_Redo  (Ctrl+Shift+Z)"), Some("app.redo"));
+    edit_menu.append(Some("_Delete  (Delete)"), Some("app.delete"));
+
     let menubar = gio::Menu::new();
     menubar.append_submenu(Some("_File"), &file_menu);
+    menubar.append_submenu(Some("_Edit"), &edit_menu);
     let view_pages = gio::Menu::new();
     view_pages.append(Some("_Previous page"), Some("app.prev-page"));
     view_pages.append(Some("_Next page"), Some("app.next-page"));
@@ -978,7 +1198,16 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
     layout.append(&gtk::PopoverMenuBar::from_model(Some(&build_menu_bar())));
     layout.append(&middle);
-    layout.append(&status);
+    let selection_label = gtk::Label::builder()
+        .xalign(1.0)
+        .hexpand(true)
+        .margin_end(8)
+        .build();
+    selection_label.add_css_class("monospace");
+    let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    status_row.append(&status);
+    status_row.append(&selection_label);
+    layout.append(&status_row);
 
     let window = gtk::ApplicationWindow::builder()
         .application(gtk_app)
@@ -1000,6 +1229,8 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         save_icon: save_icon.clone(),
         page_list: page_list.clone(),
         status_line: RefCell::new(None),
+        tool: RefCell::new(SelectTool::new()),
+        selection_label: selection_label.clone(),
     });
 
     // Shared state for the controllers below.
@@ -1141,32 +1372,75 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     canvas.add_controller(scroll);
 
     // Middle-button drag, or Space + left-button drag, pans.
+    // A left-button drag (without Space) selects and moves objects.
     let drag = gtk::GestureDrag::builder().button(0).build();
     let drag_origin: Rc<Cell<(f64, f64)>> = Rc::new(Cell::new((0.0, 0.0)));
+    let drag_start: Rc<Cell<(f64, f64)>> = Rc::new(Cell::new((0.0, 0.0)));
+    let selecting: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     {
-        let canvas = canvas.clone();
+        let a = app.clone();
         let origin = drag_origin.clone();
-        drag.connect_drag_begin(move |_, _, _| {
-            if let Some(v) = canvas.view() {
+        let start = drag_start.clone();
+        let space = space_down.clone();
+        let selecting = selecting.clone();
+        drag.connect_drag_begin(move |gesture, x, y| {
+            if let Some(v) = a.canvas.view() {
                 origin.set((v.left, v.top));
+            }
+            start.set((x, y));
+            let select = gesture.current_button() == 1 && !space.get();
+            selecting.set(select);
+            if select {
+                let shift = gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK);
+                a.press(x, y, shift);
             }
         });
     }
     {
-        let canvas = canvas.clone();
+        let a = app.clone();
         let origin = drag_origin.clone();
+        let start = drag_start.clone();
         let space = space_down.clone();
+        let selecting = selecting.clone();
         let update = update_status.clone();
         drag.connect_drag_update(move |gesture, dx, dy| {
+            if selecting.get() {
+                let (sx, sy) = start.get();
+                a.drag_to(sx + dx, sy + dy);
+                return;
+            }
             let button = gesture.current_button();
             if button == 2 || (button == 1 && space.get()) {
                 let (ox, oy) = origin.get();
-                canvas.move_view_to(ox + dx, oy + dy);
+                a.canvas.move_view_to(ox + dx, oy + dy);
                 update();
             }
         });
     }
+    {
+        let a = app.clone();
+        let selecting = selecting.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            if selecting.replace(false) {
+                a.release();
+            }
+        });
+    }
     canvas.add_controller(drag);
+
+    // Double-click enters a group.
+    let clicks = gtk::GestureClick::builder().button(1).build();
+    {
+        let a = app.clone();
+        clicks.connect_pressed(move |_, n_press, x, y| {
+            if n_press == 2 {
+                a.double_click(x, y);
+            }
+        });
+    }
+    canvas.add_controller(clicks);
 
     // File menu and its keyboard shortcuts.
     {
@@ -1192,6 +1466,23 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     {
         let window = window.clone();
         add_action(gtk_app, "quit", "<Control>q", move || window.close());
+    }
+
+    // Edit menu (the keys are handled with the page keys below, so they do
+    // not take Ctrl+Z or Delete away from text fields).
+    {
+        let a = app.clone();
+        add_action(gtk_app, "undo", "", move || a.undo(false));
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "redo", "", move || a.undo(true));
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "delete", "", move || {
+            a.delete();
+        });
     }
 
     // View menu: moving between pages, and fitting the page.
@@ -1228,15 +1519,43 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         keys.connect_key_pressed(move |_, key, _, state| {
             let typing = gtk::prelude::GtkWindowExt::focus(&a.window)
                 .is_some_and(|w| w.is::<gtk::Editable>());
-            let modifiers = state.intersects(
-                gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SHIFT_MASK,
-            );
-            if typing || modifiers {
+            if typing {
+                return glib::Propagation::Proceed;
+            }
+            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+            let alt = state.contains(gdk::ModifierType::ALT_MASK);
+
+            // Undo / redo: Ctrl+Z, Ctrl+Shift+Z.
+            if ctrl && !alt && matches!(key, gdk::Key::z | gdk::Key::Z) {
+                a.undo(shift);
+                return glib::Propagation::Stop;
+            }
+            // Arrow keys move the selection: 1 mm, with Shift 10 mm.
+            if !ctrl && !alt {
+                let step = Length::from_mm(if shift { 10.0 } else { 1.0 });
+                let zero = Length::from_units(0);
+                let moved = match key {
+                    gdk::Key::Left | gdk::Key::KP_Left => Some(a.nudge(-step, zero)),
+                    gdk::Key::Right | gdk::Key::KP_Right => Some(a.nudge(step, zero)),
+                    gdk::Key::Up | gdk::Key::KP_Up => Some(a.nudge(zero, -step)),
+                    gdk::Key::Down | gdk::Key::KP_Down => Some(a.nudge(zero, step)),
+                    _ => None,
+                };
+                if moved == Some(true) {
+                    return glib::Propagation::Stop;
+                }
+            }
+            if ctrl || alt || shift {
                 return glib::Propagation::Proceed;
             }
             match key {
+                gdk::Key::Escape => a.escape(),
+                gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace => {
+                    if !a.delete() {
+                        return glib::Propagation::Proceed;
+                    }
+                }
                 gdk::Key::space => space.set(true),
                 gdk::Key::_0 | gdk::Key::KP_0 => a.fit_page(),
                 gdk::Key::Page_Up | gdk::Key::KP_Page_Up => a.step_page(-1),

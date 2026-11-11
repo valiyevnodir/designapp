@@ -28,6 +28,8 @@ pub enum Command {
     },
     /// Remove an object with everything inside it.
     Delete { id: Id },
+    /// Several commands applied in order, as one step (one undo).
+    Batch(Vec<Command>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +108,27 @@ impl Command {
                     index,
                     object,
                 })
+            }
+            Command::Batch(commands) => {
+                // Apply in order; the reverse undoes them in the opposite order.
+                // If one fails, the ones already applied are undone, so the
+                // document is left as it was.
+                let mut reverses = Vec::with_capacity(commands.len());
+                for command in commands {
+                    match command.apply(doc) {
+                        Ok(reverse) => reverses.push(reverse),
+                        Err(e) => {
+                            for reverse in reverses.into_iter().rev() {
+                                reverse
+                                    .apply(doc)
+                                    .expect("undoing a change that was just made");
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                reverses.reverse();
+                Ok(Command::Batch(reverses))
             }
         }
     }
@@ -417,6 +440,37 @@ pub(crate) mod tests {
         .apply(&mut doc)
         .unwrap_err();
         assert_eq!(err, EditError::NoSuchParent(Parent::Group(rect)));
+        assert_eq!(doc, start);
+    }
+
+    #[test]
+    fn deleting_several_objects_is_one_reversible_step() {
+        let doc = Document::sample();
+        let (rect, _, ellipse, triangle, line) = ids(&doc);
+        assert_reversible(
+            &doc,
+            Command::Batch(vec![
+                Command::Delete { id: rect },
+                Command::Delete { id: triangle },
+                Command::Delete { id: ellipse },
+                Command::Delete { id: line },
+            ]),
+        );
+    }
+
+    #[test]
+    fn a_failing_batch_changes_nothing() {
+        let mut doc = Document::sample();
+        let (rect, _, _, _, _) = ids(&doc);
+        let missing = doc.new_id();
+        let start = doc.clone();
+        let err = Command::Batch(vec![
+            Command::Delete { id: rect },
+            Command::Delete { id: missing },
+        ])
+        .apply(&mut doc)
+        .unwrap_err();
+        assert_eq!(err, EditError::NoSuchObject(missing));
         assert_eq!(doc, start);
     }
 }

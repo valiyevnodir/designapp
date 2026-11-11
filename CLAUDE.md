@@ -30,12 +30,12 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 
 - `crates/document`: library with the model, units, PDF save and load. NO UI code.
 - `crates/render`: pure-Rust renderer (Vello CPU). Draws a page into pixels and holds `View`, the one place that converts between page and window positions. NO GTK.
-- `crates/editor`: application state without GTK: `Session` (open document, undo history, library file, save state), the library folder rules, and settings (`~/.config/designapp/settings.json`).
+- `crates/editor`: application state without GTK: `Session` (open document, undo history, library file, save state), the library folder rules, settings (`~/.config/designapp/settings.json`), `hit.rs` (object boxes, what is under a point) and `select.rs` (`SelectTool`: click, Shift+click, selection box, drag, Esc, groups, arrow keys, Delete).
 - `crates/app`: package `designapp`, with `main.rs` (command line) and `gtk_gui.rs` (window: a thin GTK frame that shows the renderer's pixels).
 - Shape outlines (rectangle, the 4-curve ellipse) are built once in `document/src/geometry.rs`, used by both the PDF and the screen.
 - Normal builds optimize libraries and `render` (`[profile.dev.package]` in `Cargo.toml`), because unoptimized Vello took about 100 ms per redraw. Timing check: `cargo run --release -p render --example timing`.
 - Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]` (no file = a new document; a file from outside the library is copied into it).
-- Last state: Step 5d committed; fix (disk check, page keys while typing) done, waiting for the owner's check and commit; 5e (selection, moving, nudge, undo keys) next. Tests: 54 in `document`, 1 in `tests/pdf_origin.rs`, 18 in `editor`, 8 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
+- Last state: Step 5e done (selecting, moving, nudge, Delete, undo/redo), waiting for the owner's check and commit; 5f (snapping) next. Tests: 56 in `document`, 1 in `tests/pdf_origin.rs`, 34 in `editor`, 9 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
 
 ## Decisions that stand
 

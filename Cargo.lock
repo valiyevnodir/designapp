@@ -343,6 +343,7 @@ name = "editor"
 version = "0.1.0"
 dependencies = [
  "document",
+ "kurbo",
  "serde",
  "serde_json",
 ]

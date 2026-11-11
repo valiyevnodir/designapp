@@ -153,3 +153,13 @@ Note: the Scribus row was measured with the earlier attachment layout (before St
 - **Opening:** files in the library are edited in place; files from elsewhere are copied in (original untouched; an identical existing copy is reused). "Changed in another program" still asks first.
 - **Save a copy (Ctrl+Shift+S):** a one-time snapshot anywhere.
 - **Window:** left panel with the name (click to rename), the save icon (click when there is a problem), and a page list. The `window` command without a file starts a new document (the built-in sample is still available with `designapp sample`).
+
+## Step 5e: selecting and moving
+
+- **`editor::hit`:** exact outer boxes (curves use their true extremes, not control points; outlines not included, like Figma's numbers); hit-testing only where painted: inside a fill (nonzero rule) or within 4 window pixels plus half the outline width of the outline, on both sides. Uses kurbo (already in the project through Vello).
+- **`editor::select::SelectTool`:** click picks the top-most object at the current level (inside an entered group, or the page); Shift+click toggles; dragging on empty space draws a selection box that selects everything it touches (outer boxes); dragging an object moves the selection live so its top-left corner lands on whole millimetres; release records one undo step; Esc puts a drag back, otherwise leaves the group (selecting it) or clears the selection. A click becomes a drag after 3 window pixels.
+- **Commands:** new `Command::Batch` (several commands as one undo step; if one fails, the rest is undone). Delete uses it.
+- **Keys** (not while typing): arrows 1 mm, Shift+arrows 10 mm (exact), Delete/Backspace, Esc, Ctrl+Z, Ctrl+Shift+Z. The Edit menu has Undo, Redo, Delete.
+- **Renderer:** `Overlay` draws the blue selection boxes and the selection area, snapped to whole pixels so 1-pixel lines are crisp.
+- **Status line:** the selection's x, y, width and height in mm, up to 4 decimals, trailing zeros dropped.
+- **Saving:** a drag marks the document changed at once (the icon leaves ✓) and saves on release.

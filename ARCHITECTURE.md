@@ -163,3 +163,13 @@ Note: the Scribus row was measured with the earlier attachment layout (before St
 - **Renderer:** `Overlay` draws the blue selection boxes and the selection area, snapped to whole pixels so 1-pixel lines are crisp.
 - **Status line:** the selection's x, y, width and height in mm, up to 4 decimals, trailing zeros dropped.
 - **Saving:** a drag marks the document changed at once (the icon leaves ✓) and saves on release.
+
+## Step 5f: snapping and the reference point
+
+- **`editor::snap`:** snap targets are the page's edges and center lines and every other object's edges and centers (any depth), except the moving objects, their contents, and groups that contain them (worked out once per drag). `move_along` per axis: Ctrl = exactly the mouse distance; else the closest target within the snap distance lines up exactly with the selection's low edge, middle or high edge; else the reference point lands on whole mm.
+- **Snap distance:** max(6 window pixels, 1 mm), so it works at every zoom and for "near 50 mm" cases.
+- **Reference point** (`RefPoint`, 9 positions): the status line's x/y and the mm rounding use it. Middles are exact to half a length unit.
+- **Ctrl:** Ctrl+drag free move, Ctrl+click deepest shape (scope becomes its group), Ctrl+arrows 0.1 mm. Alt is avoided because KDE uses Alt/Meta+drag to move windows (believed; not checked).
+- **Settings** gain `snapping` and `reference_point` (older settings files get the defaults). View > Snapping is a remembered check box.
+- **Renderer:** red snap lines across the view, 1 pixel, snapped to whole pixels.
+- **Delete** skips objects that lie inside another selected object (they go with it).

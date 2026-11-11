@@ -7,6 +7,7 @@ use document::file::save_to_path;
 use document::model::Document;
 use document::units::Length;
 use editor::select::SelectTool;
+use editor::snap::RefPoint;
 use editor::session::{self, Opened, SaveProblem, SaveState, Session};
 use editor::settings::{self, Settings};
 use gtk::prelude::*;
@@ -43,6 +44,9 @@ const PANEL_WIDTH: i32 = 200;
 const HIT_TOLERANCE_PX: f64 = 4.0;
 /// The mouse must move this far (window pixels) before a click becomes a drag.
 const DRAG_THRESHOLD_PX: f64 = 3.0;
+/// Snapping catches lines this close: whichever is larger, in window pixels or mm.
+const SNAP_DISTANCE_PX: f64 = 6.0;
+const SNAP_DISTANCE_MM: f64 = 1.0;
 
 mod canvas {
     use super::{MAX_SCALE, MIN_SCALE};
@@ -889,16 +893,24 @@ impl App {
             selection_box: tool
                 .selection_box()
                 .map(|(a, b)| [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]),
+            guides: tool
+                .guides()
+                .iter()
+                .map(|g| (g.vertical, g.at.to_pt()))
+                .collect(),
         };
         let text = match tool.selection_bounds(&session.doc) {
-            Some((b, count)) => format!(
-                "{}x {} mm   y {} mm   w {} mm   h {} mm",
-                if count > 1 { format!("{count} objects   ") } else { String::new() },
-                fmt_mm(b.left),
-                fmt_mm(b.top),
-                fmt_mm(b.width()),
-                fmt_mm(b.height()),
-            ),
+            Some((b, count)) => {
+                let (x, y) = tool.reference.of(&b);
+                format!(
+                    "{}x {} mm   y {} mm   w {} mm   h {} mm",
+                    if count > 1 { format!("{count} objects   ") } else { String::new() },
+                    fmt_mm(x),
+                    fmt_mm(y),
+                    fmt_mm(b.width()),
+                    fmt_mm(b.height()),
+                )
+            }
             None => String::new(),
         };
         drop(tool);
@@ -907,31 +919,52 @@ impl App {
         self.canvas.set_overlay(overlay);
     }
 
+    /// Remember the snapping and reference point choices for next time.
+    fn save_view_settings(&self) {
+        let mut settings = self.settings.borrow().clone();
+        {
+            let tool = self.tool.borrow();
+            settings.snapping = tool.snapping;
+            settings.reference_point = tool.reference;
+        }
+        if let Err(e) = settings.save() {
+            eprintln!("Could not save the settings: {e}");
+        }
+        *self.settings.borrow_mut() = settings;
+    }
+
     fn tolerance(&self) -> f64 {
         self.canvas.px_to_pt(HIT_TOLERANCE_PX)
     }
 
-    fn press(&self, wx: f64, wy: f64, shift: bool) {
+    fn press(&self, wx: f64, wy: f64, shift: bool, ctrl: bool) {
         let Some(at) = self.canvas.page_point(wx, wy) else {
             return;
         };
         let page = self.canvas.current_page();
         let tol = self.tolerance();
         let session = self.session.borrow();
-        self.tool.borrow_mut().press(&session.doc, page, at, tol, shift);
+        self.tool
+            .borrow_mut()
+            .press(&session.doc, page, at, tol, shift, ctrl);
         drop(session);
         self.update_selection();
     }
 
-    fn drag_to(self: &Rc<Self>, wx: f64, wy: f64) {
+    /// `free` (Ctrl held): no snapping, no rounding.
+    fn drag_to(self: &Rc<Self>, wx: f64, wy: f64, free: bool) {
         let Some(at) = self.canvas.page_point(wx, wy) else {
             return;
         };
         let page = self.canvas.current_page();
         let threshold = self.canvas.px_to_pt(DRAG_THRESHOLD_PX);
+        let snap_distance = Length::from_pt(self.canvas.px_to_pt(SNAP_DISTANCE_PX))
+            .max(Length::from_mm(SNAP_DISTANCE_MM));
         let moved = {
             let mut session = self.session.borrow_mut();
-            self.tool.borrow_mut().drag(&mut session.doc, page, at, threshold)
+            self.tool
+                .borrow_mut()
+                .drag(&mut session.doc, page, at, threshold, snap_distance, free)
         };
         if moved {
             // The document now differs from the file: the icon must not say
@@ -1091,9 +1124,12 @@ fn build_menu_bar() -> gio::Menu {
     view_pages.append(Some("_Last page"), Some("app.last-page"));
     let view_zoom = gio::Menu::new();
     view_zoom.append(Some("_Fit page"), Some("app.fit-page"));
+    let view_snap = gio::Menu::new();
+    view_snap.append(Some("_Snapping  (hold Ctrl to move freely)"), Some("app.snapping"));
     let view_menu = gio::Menu::new();
     view_menu.append_section(None, &view_pages);
     view_menu.append_section(None, &view_zoom);
+    view_menu.append_section(None, &view_snap);
     menubar.append_submenu(Some("_View"), &view_menu);
     menubar
 }
@@ -1232,6 +1268,62 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         tool: RefCell::new(SelectTool::new()),
         selection_label: selection_label.clone(),
     });
+
+    {
+        let mut tool = app.tool.borrow_mut();
+        let settings = app.settings.borrow();
+        tool.snapping = settings.snapping;
+        tool.reference = settings.reference_point;
+    }
+
+    // View > Snapping: a check box in the menu.
+    {
+        let initial = app.tool.borrow().snapping;
+        let action = gio::SimpleAction::new_stateful("snapping", None, &initial.to_variant());
+        let a = app.clone();
+        action.connect_activate(move |action, _| {
+            let on = !action.state().and_then(|v| v.get::<bool>()).unwrap_or(true);
+            action.set_state(&on.to_variant());
+            a.tool.borrow_mut().snapping = on;
+            a.save_view_settings();
+        });
+        gtk_app.add_action(&action);
+    }
+
+    // The reference point: a 3 x 3 grid of small buttons in the status line.
+    {
+        let grid = gtk::Grid::new();
+        grid.set_valign(gtk::Align::Center);
+        grid.set_margin_end(8);
+        grid.set_tooltip_text(Some(
+            "Reference point: which point of the selection the x and y numbers \
+             show, and which point lands on whole millimetres when you drag.",
+        ));
+        let current = app.tool.borrow().reference;
+        let mut first: Option<gtk::ToggleButton> = None;
+        for (i, point) in RefPoint::ALL.into_iter().enumerate() {
+            let button = gtk::ToggleButton::new();
+            button.set_size_request(10, 10);
+            button.add_css_class("flat");
+            button.set_tooltip_text(Some(point.name()));
+            if let Some(f) = &first {
+                button.set_group(Some(f));
+            } else {
+                first = Some(button.clone());
+            }
+            button.set_active(point == current);
+            let a = app.clone();
+            button.connect_toggled(move |b| {
+                if b.is_active() {
+                    a.tool.borrow_mut().reference = point;
+                    a.save_view_settings();
+                    a.update_selection();
+                }
+            });
+            grid.attach(&button, (i % 3) as i32, (i / 3) as i32, 1, 1);
+        }
+        status_row.append(&grid);
+    }
 
     // Shared state for the controllers below.
     let pointer: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
@@ -1391,10 +1483,13 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             let select = gesture.current_button() == 1 && !space.get();
             selecting.set(select);
             if select {
-                let shift = gesture
-                    .current_event_state()
-                    .contains(gdk::ModifierType::SHIFT_MASK);
-                a.press(x, y, shift);
+                let state = gesture.current_event_state();
+                a.press(
+                    x,
+                    y,
+                    state.contains(gdk::ModifierType::SHIFT_MASK),
+                    state.contains(gdk::ModifierType::CONTROL_MASK),
+                );
             }
         });
     }
@@ -1408,7 +1503,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         drag.connect_drag_update(move |gesture, dx, dy| {
             if selecting.get() {
                 let (sx, sy) = start.get();
-                a.drag_to(sx + dx, sy + dy);
+                let free = gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK);
+                a.drag_to(sx + dx, sy + dy, free);
                 return;
             }
             let button = gesture.current_button();
@@ -1532,8 +1630,16 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                 return glib::Propagation::Stop;
             }
             // Arrow keys move the selection: 1 mm, with Shift 10 mm.
-            if !ctrl && !alt {
-                let step = Length::from_mm(if shift { 10.0 } else { 1.0 });
+            if !alt {
+                // Ctrl: 0.1 mm, Shift: 10 mm, plain: 1 mm (settings later).
+                let mm = if ctrl {
+                    0.1
+                } else if shift {
+                    10.0
+                } else {
+                    1.0
+                };
+                let step = Length::from_mm(mm);
                 let zero = Length::from_units(0);
                 let moved = match key {
                     gdk::Key::Left | gdk::Key::KP_Left => Some(a.nudge(-step, zero)),

@@ -30,12 +30,12 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 
 - `crates/document`: library with the model, units, PDF save and load. NO UI code.
 - `crates/render`: pure-Rust renderer (Vello CPU). Draws a page into pixels and holds `View`, the one place that converts between page and window positions. NO GTK.
-- `crates/editor`: application state without GTK: `Session` (open document, undo history, library file, save state), the library folder rules, settings (`~/.config/designapp/settings.json`), `hit.rs` (object boxes, what is under a point) and `select.rs` (`SelectTool`: click, Shift+click, selection box, drag, Esc, groups, arrow keys, Delete).
+- `crates/editor`: application state without GTK: `Session` (open document, undo history, library file, save state), the library folder rules, settings (`~/.config/designapp/settings.json`), `hit.rs` (object boxes, what is under a point) `select.rs` (`SelectTool`: click, Shift+click, Ctrl+click, selection box, drag, Esc, groups, arrow keys, Delete) and `snap.rs` (snap targets, reference point, mm rounding).
 - `crates/app`: package `designapp`, with `main.rs` (command line) and `gtk_gui.rs` (window: a thin GTK frame that shows the renderer's pixels).
 - Shape outlines (rectangle, the 4-curve ellipse) are built once in `document/src/geometry.rs`, used by both the PDF and the screen.
 - Normal builds optimize libraries and `render` (`[profile.dev.package]` in `Cargo.toml`), because unoptimized Vello took about 100 ms per redraw. Timing check: `cargo run --release -p render --example timing`.
 - Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]` (no file = a new document; a file from outside the library is copied into it).
-- Last state: Step 5e done (selecting, moving, nudge, Delete, undo/redo), waiting for the owner's check and commit; 5f (snapping) next. Tests: 56 in `document`, 1 in `tests/pdf_origin.rs`, 34 in `editor`, 9 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
+- Last state: Step 5e committed; 5f done (snapping, reference point, Ctrl), waiting for the owner's check and commit. Tests: 56 in `document`, 1 in `tests/pdf_origin.rs`, 45 in `editor`, 9 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
 
 ## Decisions that stand
 
@@ -85,6 +85,14 @@ Step 5c answers (9 Nov 2026): objects outside the page are shown in full on the 
 - Known: the save icon's green/red colors do not show in the owner's theme; the UI look is reworked later.
 
 **Step 5e answers (10 Nov 2026):** the selection box selects everything it touches; clicks hit only painted areas: inside a fill, or within 4 screen pixels of an outline (inside and outside the line); selected objects get a thin blue box without handles (handles come with resizing); dragging rounds the moved selection's position to whole millimetres (arrow keys stay exact: 1 mm, Shift 10 mm); the status line shows up to 4 decimals with trailing zeros dropped; Delete key deletes with undo. **Snapping** (to page edges, other objects' edges and centers) becomes Step 5f right after 5e, with its own questions: the owner wants dragging to snap well, "starting next to an object or edge".
+
+**Step 5f answers (11 Nov 2026): snapping.**
+- While dragging, the selection's left/center/right and top/middle/bottom snap to the page's edges and center lines and to the edges and centers of other objects on the page (not to the moving objects, their contents, or the groups holding them). Equal-spacing hints: later.
+- "Close" = whichever is larger: 6 screen pixels or 1 mm (so 49-51 mm snaps to an edge at 50 mm at any zoom). A snap wins over mm rounding; the object lands exactly on the line. A thin red line shows each snap.
+- Without a snap, the **reference point** lands on whole millimetres. Reference point = a 3x3 grid (corners, edge middles, center) at the right of the status line; default top-left; remembered. The x/y numbers show that point. With the center, the center itself is rounded (edges may be at .5 mm).
+- **Ctrl** (not Alt; KDE uses Alt/Meta+drag for windows): Ctrl+drag moves freely (no snap, no rounding); Ctrl+click selects the deepest shape, even inside a group (then works inside that group); Ctrl+arrows move 0.1 mm. View > Snapping turns snapping off (remembered).
+- Arrow distances 0.1 / 1 / 10 mm become user settings later (per unit).
+- **For the later drawing tools:** where a new rectangle/ellipse starts (and ends) snaps the same way: to nearby object edges and page edges within that distance (in mm, e.g. starting at 49-51 mm snaps to an edge at 50 mm), otherwise to whole mm.
 
 Suggested order, one commit each: 5a model tree plus IDs plus tests; 5b command and undo system in `document`, with tests; 5c Vello CPU renderer in a new crate, with GTK showing its pixels; 5d app state plus unsaved-changes handling; 5e selection, moving, nudge, undo keys.
 

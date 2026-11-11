@@ -3,13 +3,16 @@
 //! (a few screen pixels at the current zoom).
 //!
 //! - Click: select the top-most object. Shift+click: add or remove it.
+//!   Ctrl+click: select the deepest shape under the mouse, even inside groups.
 //! - Drag on empty space: a selection box; everything it touches is selected.
-//! - Drag on an object: move the selection; its top-left corner lands on whole
-//!   millimetres. The document changes live; release records one undo step,
-//!   Esc puts everything back.
+//! - Drag on an object: move the selection. It snaps to the page and to other
+//!   objects (see `snap`); otherwise the reference point lands on whole
+//!   millimetres. With Ctrl held it moves freely. The document changes live;
+//!   release records one undo step, Esc puts everything back.
 //! - Double-click a group: work inside it. Clicking outside it leaves it.
 
 use crate::hit::{self, Bounds};
+use crate::snap::{self, Axis, Guide, RefPoint, Targets};
 use document::edit::Command;
 use document::history::History;
 use document::model::{Document, Id, Object};
@@ -17,7 +20,7 @@ use document::units::Length;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
-    /// Selected objects, all at the same level of the tree.
+    /// Selected objects, normally all at the same level of the tree.
     pub ids: Vec<Id>,
     /// The group being worked inside (after a double-click), if any.
     pub scope: Option<Id>,
@@ -35,10 +38,14 @@ enum Gesture {
     },
     Moving {
         start: (f64, f64),
-        /// Top-left corner of the selection when the drag started.
-        corner: (Length, Length),
+        /// The selection's box when the drag started.
+        start_bounds: Bounds,
+        /// What it can snap to (worked out once, when the drag starts).
+        targets: Targets,
         /// How far the objects have been moved so far.
         moved: (Length, Length),
+        /// The lines it is snapped to right now.
+        guides: Vec<Guide>,
     },
     SelectionBox {
         start: (f64, f64),
@@ -52,6 +59,10 @@ enum Gesture {
 pub struct SelectTool {
     pub selection: Selection,
     gesture: Gesture,
+    /// The point of the selection that the numbers and mm rounding refer to.
+    pub reference: RefPoint,
+    /// Snap to the page and other objects while dragging.
+    pub snapping: bool,
 }
 
 impl Default for SelectTool {
@@ -59,8 +70,19 @@ impl Default for SelectTool {
         SelectTool {
             selection: Selection::default(),
             gesture: Gesture::Idle,
+            reference: RefPoint::default(),
+            snapping: true,
         }
     }
+}
+
+/// The deepest shape under the point (inside groups too), and the group it is in.
+fn deepest(objects: &[Object], at: (f64, f64), tol: f64, parent: Option<Id>) -> Option<(Id, Option<Id>)> {
+    let object = hit::top_most(objects, at.0, at.1, tol)?;
+    if object.children().is_empty() {
+        return Some((object.id, parent));
+    }
+    deepest(object.children(), at, tol, Some(object.id))
 }
 
 /// Round to the nearest whole millimetre (halves round up).
@@ -108,9 +130,33 @@ impl SelectTool {
         None
     }
 
-    pub fn press(&mut self, doc: &Document, page: usize, at: (f64, f64), tol: f64, shift: bool) {
+    /// The mouse button went down. `deep` (Ctrl held) picks the deepest shape.
+    pub fn press(
+        &mut self,
+        doc: &Document,
+        page: usize,
+        at: (f64, f64),
+        tol: f64,
+        shift: bool,
+        deep: bool,
+    ) {
         let before = self.selection.ids.clone();
-        let picked = self.pick(doc, page, at, tol);
+        let picked = if deep {
+            let objects = doc.pages.get(page).map_or(&[][..], |p| &p.objects);
+            let found = deepest(objects, at, tol, None);
+            if let Some((_, group)) = found {
+                if self.selection.scope != group {
+                    // Working inside that shape's group from now on.
+                    self.selection.scope = group;
+                    if !shift {
+                        self.selection.ids.clear();
+                    }
+                }
+            }
+            found.map(|(id, _)| id)
+        } else {
+            self.pick(doc, page, at, tol)
+        };
         let ids = &mut self.selection.ids;
         let on_selected_object = match picked {
             Some(id) if shift => {
@@ -144,8 +190,18 @@ impl SelectTool {
     }
 
     /// The mouse moved with the button down. `threshold` (points) is how far it
-    /// must move before a click becomes a drag. Returns true if the document changed.
-    pub fn drag(&mut self, doc: &mut Document, page: usize, at: (f64, f64), threshold: f64) -> bool {
+    /// must move before a click becomes a drag; `snap_distance` is how close
+    /// counts for snapping; `free` (Ctrl held) moves without snapping or
+    /// rounding. Returns true if the document changed.
+    pub fn drag(
+        &mut self,
+        doc: &mut Document,
+        page: usize,
+        at: (f64, f64),
+        threshold: f64,
+        snap_distance: Length,
+        free: bool,
+    ) -> bool {
         if let Gesture::Pressed {
             at: start,
             on_selected_object,
@@ -160,8 +216,10 @@ impl SelectTool {
                 match hit::bounds_of_all(self.selected(doc).into_iter()) {
                     Some(b) => Gesture::Moving {
                         start,
-                        corner: (b.left, b.top),
+                        start_bounds: b,
+                        targets: snap::targets(doc, page, &self.selection.ids),
                         moved: (Length::from_units(0), Length::from_units(0)),
+                        guides: Vec::new(),
                     },
                     None => Gesture::Idle,
                 }
@@ -175,16 +233,39 @@ impl SelectTool {
             };
         }
 
+        let (reference, snapping) = (self.reference, self.snapping);
         match &mut self.gesture {
             Gesture::Moving {
                 start,
-                corner,
+                start_bounds: b,
+                targets,
                 moved,
+                guides,
             } => {
-                // Where the corner should be: following the mouse, on whole mm.
-                let target_x = round_to_mm(corner.0 + pt(at.0) - pt(start.0));
-                let target_y = round_to_mm(corner.1 + pt(at.1) - pt(start.1));
-                let want = (target_x - corner.0, target_y - corner.1);
+                let (ref_x, ref_y) = reference.of(b);
+                let mid = |lo: Length, hi: Length| {
+                    Length::from_units((lo.units() + hi.units()).div_euclid(2))
+                };
+                let x = Axis {
+                    lines: [b.left, mid(b.left, b.right), b.right],
+                    reference: ref_x,
+                    targets: &targets.xs,
+                };
+                let y = Axis {
+                    lines: [b.top, mid(b.top, b.bottom), b.bottom],
+                    reference: ref_y,
+                    targets: &targets.ys,
+                };
+                let (dx, gx) =
+                    snap::move_along(x, pt(at.0) - pt(start.0), free, snapping, snap_distance);
+                let (dy, gy) =
+                    snap::move_along(y, pt(at.1) - pt(start.1), free, snapping, snap_distance);
+                *guides = gx
+                    .map(|at| Guide { vertical: true, at })
+                    .into_iter()
+                    .chain(gy.map(|at| Guide { vertical: false, at }))
+                    .collect();
+                let want = (dx, dy);
                 if want == *moved {
                     return false;
                 }
@@ -274,6 +355,20 @@ impl SelectTool {
         matches!(self.gesture, Gesture::Moving { .. })
     }
 
+    /// The snap lines to show right now.
+    pub fn guides(&self) -> &[Guide] {
+        match &self.gesture {
+            Gesture::Moving { guides, .. } => guides,
+            _ => &[],
+        }
+    }
+
+    /// Where the selection's reference point is.
+    pub fn reference_position(&self, doc: &Document) -> Option<(Length, Length)> {
+        self.selection_bounds(doc)
+            .map(|(b, _)| self.reference.of(&b))
+    }
+
     /// The selection box being drawn, as two corners in points.
     pub fn selection_box(&self) -> Option<((f64, f64), (f64, f64))> {
         match self.gesture {
@@ -335,10 +430,21 @@ impl SelectTool {
         if self.selection.ids.is_empty() || self.is_moving() {
             return false;
         }
+        // An object inside another selected one goes with it.
+        let inside_other = |id: Id| {
+            self.selection.ids.iter().any(|other| {
+                let mut found = false;
+                if let Some(o) = doc.find_object(*other) {
+                    document::model::for_each_object(o.children(), &mut |c| found |= c.id == id);
+                }
+                found
+            })
+        };
         let command = Command::Batch(
             self.selection
                 .ids
                 .iter()
+                .filter(|id| !inside_other(**id))
                 .map(|id| Command::Delete { id: *id })
                 .collect(),
         );
@@ -375,6 +481,7 @@ mod tests {
 
     const TOL: f64 = 1.0;
     const THRESHOLD: f64 = 1.0;
+    const SNAP: Length = Length::from_units(360_000); // 1 mm
 
     /// Sample page: [rect, group(ellipse, triangle), curve].
     fn setup() -> (Document, Vec<Id>, SelectTool, History) {
@@ -385,7 +492,7 @@ mod tests {
     }
 
     fn click(tool: &mut SelectTool, doc: &mut Document, h: &mut History, at: (f64, f64), shift: bool) {
-        tool.press(doc, 0, at, TOL, shift);
+        tool.press(doc, 0, at, TOL, shift, false);
         tool.release(h);
     }
 
@@ -422,8 +529,8 @@ mod tests {
     fn selection_box_selects_what_it_touches() {
         let (mut doc, ids, mut tool, mut h) = setup();
         // From empty space (5,100) to (25,230): touches the curve and the rect.
-        tool.press(&doc, 0, p(5.0, 100.0), TOL, false);
-        tool.drag(&mut doc, 0, p(25.0, 230.0), THRESHOLD);
+        tool.press(&doc, 0, p(5.0, 100.0), TOL, false, false);
+        tool.drag(&mut doc, 0, p(25.0, 230.0), THRESHOLD, SNAP, false);
         assert_eq!(tool.selection_box().map(|b| b.0), Some(p(5.0, 100.0)));
         let mut got = tool.selection.ids.clone();
         got.sort();
@@ -437,12 +544,13 @@ mod tests {
     #[test]
     fn dragging_moves_to_whole_millimetres_as_one_undo_step() {
         let (mut doc, ids, mut tool, mut h) = setup();
+        tool.snapping = false;
         let start = doc.clone();
-        tool.press(&doc, 0, p(70.0, 240.0), TOL, false);
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false, false);
         // Several mouse moves; the last one is 12.3 mm right, 4.6 mm down.
-        tool.drag(&mut doc, 0, p(72.0, 241.0), THRESHOLD);
-        tool.drag(&mut doc, 0, p(80.0, 243.0), THRESHOLD);
-        assert!(tool.drag(&mut doc, 0, p(82.3, 244.6), THRESHOLD));
+        tool.drag(&mut doc, 0, p(72.0, 241.0), THRESHOLD, SNAP, false);
+        tool.drag(&mut doc, 0, p(80.0, 243.0), THRESHOLD, SNAP, false);
+        assert!(tool.drag(&mut doc, 0, p(82.3, 244.6), THRESHOLD, SNAP, false));
         assert!(tool.release(&mut h));
         // The rect started at x 20 mm: it lands on 32 mm, not 32.3.
         assert_eq!(rect_x(&doc, ids[0]), Length::from_mm(32.0));
@@ -455,8 +563,8 @@ mod tests {
     fn escape_puts_a_drag_back() {
         let (mut doc, _, mut tool, mut h) = setup();
         let start = doc.clone();
-        tool.press(&doc, 0, p(70.0, 240.0), TOL, false);
-        tool.drag(&mut doc, 0, p(90.0, 250.0), THRESHOLD);
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false, false);
+        tool.drag(&mut doc, 0, p(90.0, 250.0), THRESHOLD, SNAP, false);
         assert_ne!(doc, start);
         assert!(tool.escape(&mut doc));
         assert_eq!(doc, start);
@@ -468,8 +576,8 @@ mod tests {
     fn a_tiny_wobble_is_still_a_click() {
         let (mut doc, _, mut tool, mut h) = setup();
         let start = doc.clone();
-        tool.press(&doc, 0, p(70.0, 240.0), TOL, false);
-        tool.drag(&mut doc, 0, (mm(70.0) + 0.3, mm(240.0)), THRESHOLD);
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false, false);
+        tool.drag(&mut doc, 0, (mm(70.0) + 0.3, mm(240.0)), THRESHOLD, SNAP, false);
         assert!(!tool.release(&mut h));
         assert_eq!(doc, start);
     }
@@ -516,5 +624,58 @@ mod tests {
         assert_eq!(round_to_mm(Length::from_mm(32.5)), Length::from_mm(33.0));
         assert_eq!(round_to_mm(Length::from_mm(-2.4)), Length::from_mm(-2.0));
         assert_eq!(round_to_mm(Length::from_mm(-2.6)), Length::from_mm(-3.0));
+    }
+
+    #[test]
+    fn ctrl_click_selects_a_shape_inside_a_group() {
+        let (doc, ids, mut tool, _) = setup();
+        tool.press(&doc, 0, p(160.0, 70.0), TOL, false, true);
+        assert_eq!(tool.selection.ids, vec![ids[3]], "the triangle itself");
+        assert_eq!(tool.selection.scope, Some(ids[1]), "now inside its group");
+    }
+
+    #[test]
+    fn dragging_snaps_to_the_page_center_and_shows_a_line() {
+        let (mut doc, ids, mut tool, _) = setup();
+        // The rect is 20..120 mm wide (center 70). Move it 34.6 mm right: its
+        // center reaches 104.6, 0.4 mm from the page center (105): it snaps.
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false, false);
+        tool.drag(&mut doc, 0, p(104.6, 240.0), THRESHOLD, SNAP, false);
+        assert_eq!(rect_x(&doc, ids[0]), Length::from_mm(55.0));
+        assert!(tool
+            .guides()
+            .contains(&Guide { vertical: true, at: Length::from_mm(105.0) }));
+    }
+
+    #[test]
+    fn ctrl_drag_moves_freely() {
+        let (mut doc, ids, mut tool, _) = setup();
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false, false);
+        tool.drag(&mut doc, 0, p(73.37, 240.0), THRESHOLD, SNAP, true);
+        assert_eq!(rect_x(&doc, ids[0]), Length::from_mm(23.37));
+        assert!(tool.guides().is_empty());
+    }
+
+    #[test]
+    fn rounding_uses_the_reference_point() {
+        let (mut doc, ids, mut tool, _) = setup();
+        tool.snapping = false;
+        tool.reference = RefPoint::Center;
+        // The rect's center is at x 70. Moving 3.3 mm puts it at 73.3, rounded to 73.
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false, false);
+        tool.drag(&mut doc, 0, p(73.3, 240.0), THRESHOLD, SNAP, false);
+        assert_eq!(rect_x(&doc, ids[0]), Length::from_mm(23.0));
+        assert_eq!(
+            tool.reference_position(&doc).map(|r| r.0),
+            Some(Length::from_mm(73.0))
+        );
+    }
+
+    #[test]
+    fn deleting_a_group_and_its_own_shape_together_works() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        tool.selection.ids = vec![ids[1], ids[2]];
+        assert!(tool.delete(&mut doc, &mut h));
+        assert!(doc.find_object(ids[1]).is_none());
     }
 }

@@ -1,16 +1,37 @@
 //! The user's settings, kept in the standard Linux place:
 //! `$XDG_CONFIG_HOME/designapp/settings.json`, usually `~/.config/designapp/settings.json`.
 
+use crate::snap::RefPoint;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// The folder where documents live and auto-save. None until the user chooses.
     #[serde(default)]
     pub library: Option<PathBuf>,
+    /// Snap to the page and other objects while dragging (View > Snapping).
+    #[serde(default = "yes")]
+    pub snapping: bool,
+    /// The selection point the numbers and mm rounding refer to.
+    #[serde(default)]
+    pub reference_point: RefPoint,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            library: None,
+            snapping: true,
+            reference_point: RefPoint::default(),
+        }
+    }
 }
 
 /// The settings folder, or None if neither XDG_CONFIG_HOME nor HOME is set.
@@ -72,9 +93,21 @@ mod tests {
         assert_eq!(Settings::load_from(&dir), Settings::default());
         let settings = Settings {
             library: Some(PathBuf::from("/home/someone/Documents/DesignApp")),
+            snapping: false,
+            reference_point: RefPoint::Center,
         };
         settings.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), settings);
+    }
+
+    #[test]
+    fn older_settings_files_get_the_new_defaults() {
+        let dir = test_dir::fresh("settings-old");
+        fs::write(dir.join("settings.json"), br#"{ "library": "/x" }"#).unwrap();
+        let s = Settings::load_from(&dir);
+        assert_eq!(s.library, Some(PathBuf::from("/x")));
+        assert!(s.snapping);
+        assert_eq!(s.reference_point, RefPoint::TopLeft);
     }
 
     #[test]

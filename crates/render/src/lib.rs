@@ -18,6 +18,7 @@ const PDF_MITER_LIMIT: f64 = 10.0;
 /// Selection marks.
 const SELECTION_BLUE: AlphaColor<Srgb> = AlphaColor::from_rgb8(13, 153, 255);
 const SELECTION_AREA: AlphaColor<Srgb> = AlphaColor::from_rgba8(13, 153, 255, 30);
+const SNAP_RED: AlphaColor<Srgb> = AlphaColor::from_rgb8(242, 72, 34);
 
 /// Editing marks drawn over the page; not part of the document and never printed.
 /// Boxes are page positions in PDF points: [left, top, right, bottom].
@@ -27,6 +28,8 @@ pub struct Overlay {
     pub selected: Vec<[f64; 4]>,
     /// The selection box being dragged on empty space.
     pub selection_box: Option<[f64; 4]>,
+    /// Snap lines across the view: (vertical?, position in points).
+    pub guides: Vec<(bool, f64)>,
 }
 
 /// Where the page sits in the window and how big it is drawn. This is the one
@@ -173,6 +176,17 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
     for b in &overlay.selected {
         ctx.set_paint(SELECTION_BLUE);
         ctx.stroke_rect(&to_window(b));
+    }
+    ctx.set_paint(SNAP_RED);
+    for &(vertical, at) in &overlay.guides {
+        let line = if vertical {
+            let x = snap(view.left + at * view.scale);
+            Rect::new(x, 0.0, x, ctx.height() as f64)
+        } else {
+            let y = snap(view.top + at * view.scale);
+            Rect::new(0.0, y, ctx.width() as f64, y)
+        };
+        ctx.stroke_rect(&line);
     }
     if let Some(b) = &overlay.selection_box {
         let area = to_window(b);
@@ -398,9 +412,11 @@ mod tests {
         let overlay = Overlay {
             selected: vec![[20.0, 20.0, 60.0, 60.0]],
             selection_box: None,
+            guides: vec![(false, 100.0)],
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");
         assert_eq!(pixel(&px, 50, 50), WHITE, "inside stays clear");
+        assert_eq!(pixel(&px, 100, 110), [242, 72, 34, 255], "the snap line at y 100 pt");
     }
 }

@@ -39,13 +39,13 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// How often to check that the saved file is still there and unchanged.
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// Width of the left panel, in window pixels.
-const PANEL_WIDTH: i32 = 200;
+const PANEL_WIDTH: i32 = 180;
 /// A click this close (window pixels) to a shape's outline still hits it.
 const HIT_TOLERANCE_PX: f64 = 4.0;
 /// The mouse must move this far (window pixels) before a click becomes a drag.
 const DRAG_THRESHOLD_PX: f64 = 3.0;
 /// Snapping catches lines this close: whichever is larger, in window pixels or mm.
-const SNAP_DISTANCE_PX: f64 = 6.0;
+const SNAP_DISTANCE_PX: f64 = 7.0;
 const SNAP_DISTANCE_MM: f64 = 1.0;
 
 mod canvas {
@@ -1195,6 +1195,9 @@ fn build_left_panel(
 
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     panel.set_size_request(PANEL_WIDTH, -1);
+    // The name field stretches inside the panel; the panel itself must not
+    // stretch along with it (it would take half the window).
+    panel.set_hexpand(false);
     panel.append(&header);
     panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     panel.append(&pages_title);
@@ -1299,28 +1302,30 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             "Reference point: which point of the selection the x and y numbers \
              show, and which point lands on whole millimetres when you drag.",
         ));
+        // Drawn as characters (□ and ■), so they show in every theme.
         let current = app.tool.borrow().reference;
-        let mut first: Option<gtk::ToggleButton> = None;
+        let buttons: Rc<RefCell<Vec<(gtk::Button, RefPoint)>>> = Rc::new(RefCell::new(Vec::new()));
+        let mark = |b: &gtk::Button, chosen: bool| {
+            b.set_label(if chosen { "\u{25A0}" } else { "\u{25A1}" });
+        };
         for (i, point) in RefPoint::ALL.into_iter().enumerate() {
-            let button = gtk::ToggleButton::new();
-            button.set_size_request(10, 10);
+            let button = gtk::Button::new();
             button.add_css_class("flat");
-            button.set_tooltip_text(Some(point.name()));
-            if let Some(f) = &first {
-                button.set_group(Some(f));
-            } else {
-                first = Some(button.clone());
-            }
-            button.set_active(point == current);
+            button.set_has_frame(false);
+            button.set_tooltip_text(Some(&format!("Reference point: {}", point.name())));
+            mark(&button, point == current);
             let a = app.clone();
-            button.connect_toggled(move |b| {
-                if b.is_active() {
-                    a.tool.borrow_mut().reference = point;
-                    a.save_view_settings();
-                    a.update_selection();
+            let all = buttons.clone();
+            button.connect_clicked(move |_| {
+                a.tool.borrow_mut().reference = point;
+                for (b, p) in all.borrow().iter() {
+                    mark(b, *p == point);
                 }
+                a.save_view_settings();
+                a.update_selection();
             });
             grid.attach(&button, (i % 3) as i32, (i / 3) as i32, 1, 1);
+            buttons.borrow_mut().push((button, point));
         }
         status_row.append(&grid);
     }

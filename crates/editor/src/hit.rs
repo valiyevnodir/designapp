@@ -164,13 +164,37 @@ fn kurbo_path(segments: &[Segment]) -> BezPath {
     path
 }
 
-/// Is the page point (x, y) on the object? Only painted parts count: inside a
-/// fill, or within `tolerance` (plus half the outline width) of the outline,
-/// on either side of it. Everything in PDF points.
+/// Lines (paths that are not closed) can be clicked this many times further away
+/// than other outlines: 8 window pixels with the window's 4 (owner's choice;
+/// a whole-box rule made long diagonal lines catch clicks meant for others).
+const LINE_REACH_FACTOR: f64 = 2.0;
+
+/// Is the page point (x, y) on the object? Everything in PDF points.
+/// - Rectangles: anywhere in their box, or within `tolerance` of it.
+/// - Lines (paths that are not closed): within twice `tolerance` (plus half
+///   the outline width) of the line.
+/// - Ellipses and closed paths: only painted parts: inside a fill, or within
+///   `tolerance` (plus half the outline width) of the outline, on either side.
 pub fn hits(object: &Object, x: f64, y: f64, tolerance: f64) -> bool {
     let Some((segments, style)) = outline(object) else {
         return object.children().iter().any(|c| hits(c, x, y, tolerance));
     };
+    let is_line = matches!(&object.kind, ObjectKind::Path(p)
+        if !p.segments.iter().any(|s| matches!(s, Segment::Close)));
+    let tolerance = if is_line {
+        tolerance * LINE_REACH_FACTOR
+    } else {
+        tolerance
+    };
+    if matches!(object.kind, ObjectKind::Rect(_)) {
+        let reach = tolerance + style.stroke.map_or(0.0, |s| s.width.to_pt() / 2.0);
+        return bounds(object).is_some_and(|b| {
+            x >= b.left.to_pt() - reach
+                && x <= b.right.to_pt() + reach
+                && y >= b.top.to_pt() - reach
+                && y <= b.bottom.to_pt() + reach
+        });
+    }
     let path = kurbo_path(&segments);
     let point = kurbo::Point::new(x, y);
     if style.fill.is_some() && path.contains(point) {
@@ -229,20 +253,21 @@ mod tests {
     }
 
     #[test]
-    fn clicks_hit_fills_and_near_outlines_only() {
+    fn clicks_hit_fills_and_near_outlines() {
         let doc = sample();
         let o = &doc.pages[0].objects;
         let tol = 1.0; // pt
         assert!(hits(&o[0], mm(70.0), mm(240.0), tol), "inside the filled rect");
         assert!(!hits(&o[0], mm(70.0), mm(200.0), tol), "above it");
-        assert!(hits(&o[2], mm(20.0), mm(120.0) + 0.9, tol), "next to the curve's end");
+        assert!(hits(&o[2], mm(20.0), mm(120.0) + 1.9, tol), "near the curve's end (twice the reach)");
+        assert!(!hits(&o[2], mm(100.0), mm(115.0), tol), "inside its box but away from the line");
         assert!(!hits(&o[2], mm(20.0), mm(125.0), tol), "5 mm away from it");
         assert!(hits(&o[1], mm(70.0), mm(55.0), tol), "the group's ellipse");
         assert!(!hits(&o[1], mm(115.0), mm(75.0), tol), "between the group's shapes");
     }
 
     #[test]
-    fn unfilled_frames_are_hit_only_at_their_outline() {
+    fn unfilled_rectangles_are_hit_anywhere_in_their_box() {
         let mut doc = Document::new();
         let id = doc.new_id();
         let frame = Object::new(
@@ -262,7 +287,7 @@ mod tests {
             }),
         );
         let tol = 4.0; // pt
-        assert!(!hits(&frame, mm(35.0), mm(35.0), tol), "empty middle");
+        assert!(hits(&frame, mm(35.0), mm(35.0), tol), "empty middle");
         assert!(hits(&frame, mm(10.0), mm(35.0), tol), "on the edge");
         assert!(hits(&frame, mm(10.0) - 4.4, mm(35.0), tol), "just outside the edge");
         assert!(!hits(&frame, mm(10.0) - 5.0, mm(35.0), tol), "further outside");
@@ -293,5 +318,32 @@ mod tests {
         );
         assert!(a.touches(&b));
         assert!(!a.touches(&c));
+    }
+
+    #[test]
+    fn closed_unfilled_shapes_are_still_hit_only_at_their_outline() {
+        use document::model::{PathShape, Point};
+        let mut doc = Document::new();
+        let id = doc.new_id();
+        let triangle = Object::new(
+            id,
+            ObjectKind::Path(PathShape {
+                segments: vec![
+                    Segment::Move { to: Point::mm(0.0, 100.0) },
+                    Segment::Line { to: Point::mm(50.0, 0.0) },
+                    Segment::Line { to: Point::mm(100.0, 100.0) },
+                    Segment::Close,
+                ],
+                style: Style {
+                    fill: None,
+                    stroke: Some(document::model::Stroke {
+                        color: Color { r: 0, g: 0, b: 0 },
+                        width: Length::from_pt(1.0),
+                    }),
+                },
+            }),
+        );
+        assert!(!hits(&triangle, mm(50.0), mm(70.0), 1.0), "empty middle");
+        assert!(hits(&triangle, mm(50.0), mm(100.0), 1.0), "on the bottom edge");
     }
 }

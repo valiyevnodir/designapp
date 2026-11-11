@@ -10,6 +10,7 @@ use document::model::Document;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveState {
@@ -33,6 +34,9 @@ pub enum SaveProblem {
     Disk(String),
     /// The file was written, but reading it back did not give the same document.
     NotConfirmed(String),
+    /// Another program changed the library file after DesignApp saved it.
+    /// DesignApp does not overwrite it unless the user says so.
+    ChangedOnDisk(PathBuf),
 }
 
 impl fmt::Display for SaveProblem {
@@ -47,6 +51,11 @@ impl fmt::Display for SaveProblem {
                 f,
                 "The file was written, but reading it back did not match ({e})."
             ),
+            SaveProblem::ChangedOnDisk(file) => write!(
+                f,
+                "{} was changed by another program after DesignApp saved it.",
+                file.display()
+            ),
         }
     }
 }
@@ -59,6 +68,26 @@ pub struct Session {
     /// The library file the document last saved to. None until the first save.
     file: Option<PathBuf>,
     state: SaveState,
+    /// Size and time of the library file as DesignApp last saved or opened it,
+    /// to notice when it is deleted or changed by something else.
+    stamp: Option<Stamp>,
+}
+
+/// A quick fingerprint of a file on disk: its size and last-change time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Stamp> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Stamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
 }
 
 impl Session {
@@ -70,6 +99,7 @@ impl Session {
             name: library::new_document_name(library),
             file: None,
             state: SaveState::Untouched,
+            stamp: None,
         }
     }
 
@@ -117,6 +147,7 @@ impl Session {
     /// The library folder changed: the next save goes into the new folder.
     pub fn moved_to_library(&mut self, library: &Path) {
         self.file = None;
+        self.stamp = None;
         self.name = library::unique_name(Some(library), &self.name);
         if self.state != SaveState::Untouched {
             self.mark_changed();
@@ -125,7 +156,10 @@ impl Session {
 
     /// Save now if anything needs saving. Returns the new state.
     pub fn save_now(&mut self, library: Option<&Path>) -> &SaveState {
-        if matches!(self.state, SaveState::Untouched | SaveState::Saved) {
+        if matches!(
+            self.state,
+            SaveState::Untouched | SaveState::Saved | SaveState::Failed(SaveProblem::ChangedOnDisk(_))
+        ) {
             return &self.state;
         }
         self.state = match self.try_save(library) {
@@ -157,8 +191,43 @@ impl Session {
         if let Some(old) = renaming {
             let _ = fs::remove_file(old);
         }
+        self.stamp = Stamp::of(&target);
         self.file = Some(target);
         Ok(())
+    }
+
+    /// Check that the library file is still there and unchanged since the last
+    /// save. Returns true if the save state changed:
+    /// - file deleted, folder still there: Pending (it will simply be saved again);
+    /// - folder deleted: Failed(LibraryMissing);
+    /// - file changed by another program: Failed(ChangedOnDisk).
+    pub fn check_disk(&mut self, library: Option<&Path>) -> bool {
+        if self.state != SaveState::Saved {
+            return false;
+        }
+        let Some(file) = self.file.clone() else {
+            return false;
+        };
+        let now = Stamp::of(&file);
+        if now.is_some() && now == self.stamp {
+            return false;
+        }
+        self.state = match (now, library) {
+            (Some(_), _) => SaveState::Failed(SaveProblem::ChangedOnDisk(file)),
+            (None, Some(lib)) if !lib.is_dir() => {
+                SaveState::Failed(SaveProblem::LibraryMissing(lib.to_path_buf()))
+            }
+            (None, _) => SaveState::Pending,
+        };
+        true
+    }
+
+    /// The user chose to save DesignApp's version over a file another program changed.
+    pub fn overwrite_changed_file(&mut self, library: Option<&Path>) -> &SaveState {
+        if matches!(self.state, SaveState::Failed(SaveProblem::ChangedOnDisk(_))) {
+            self.state = SaveState::Pending;
+        }
+        self.save_now(library)
     }
 }
 
@@ -208,6 +277,7 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
             history: History::new(),
             name,
             file: Some(path.to_path_buf()),
+            stamp: Stamp::of(path),
             // If the pages were changed outside, the file does not match what
             // we show: save again so the file and the screen agree.
             state: if changed_outside {
@@ -238,6 +308,7 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
                     doc,
                     history: History::new(),
                     name: stem,
+                    stamp: Stamp::of(&existing),
                     file: Some(existing),
                     state: SaveState::Saved,
                 };
@@ -256,6 +327,7 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
         name: library::unique_name(library, &stem),
         file: None,
         state: SaveState::Pending,
+        stamp: None,
     };
     Ok(Opened {
         session,
@@ -401,5 +473,55 @@ mod tests {
         assert_eq!(s.save_now(Some(&new)), &SaveState::Saved);
         assert!(new.join("DesignApp-1.pdf").exists());
         assert!(old.join("DesignApp-1.pdf").exists(), "the old copy is left alone");
+    }
+
+    #[test]
+    fn a_deleted_file_is_noticed_and_saved_again() {
+        let lib = test_dir::fresh("deleted-file");
+        let mut s = Session::new(blank(), Some(&lib));
+        s.mark_changed();
+        s.save_now(Some(&lib));
+        assert!(!s.check_disk(Some(&lib)), "nothing happened yet");
+        fs::remove_file(lib.join("DesignApp-1.pdf")).unwrap();
+        assert!(s.check_disk(Some(&lib)));
+        assert_eq!(s.state(), &SaveState::Pending);
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        assert!(lib.join("DesignApp-1.pdf").exists());
+    }
+
+    #[test]
+    fn a_deleted_folder_is_noticed_without_any_change() {
+        let lib = test_dir::fresh("deleted-folder");
+        let mut s = Session::new(blank(), Some(&lib));
+        s.mark_changed();
+        s.save_now(Some(&lib));
+        fs::remove_dir_all(&lib).unwrap();
+        assert!(s.check_disk(Some(&lib)));
+        assert_eq!(
+            s.state(),
+            &SaveState::Failed(SaveProblem::LibraryMissing(lib.clone()))
+        );
+        assert!(s.has_unsaved_changes());
+    }
+
+    #[test]
+    fn a_file_changed_by_another_program_is_not_overwritten_without_asking() {
+        let lib = test_dir::fresh("changed-on-disk");
+        let mut s = Session::new(blank(), Some(&lib));
+        s.mark_changed();
+        s.save_now(Some(&lib));
+        let file = lib.join("DesignApp-1.pdf");
+        fs::write(&file, b"edited elsewhere").unwrap();
+        assert!(s.check_disk(Some(&lib)));
+        assert_eq!(
+            s.state(),
+            &SaveState::Failed(SaveProblem::ChangedOnDisk(file.clone()))
+        );
+        // Auto-saving leaves it alone...
+        s.save_now(Some(&lib));
+        assert_eq!(fs::read(&file).unwrap(), b"edited elsewhere");
+        // ...until the user chooses to save over it.
+        assert_eq!(s.overwrite_changed_file(Some(&lib)), &SaveState::Saved);
+        assert_eq!(document::file::open_from_path(&file).unwrap(), s.doc);
     }
 }

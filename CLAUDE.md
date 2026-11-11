@@ -35,7 +35,7 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 - Shape outlines (rectangle, the 4-curve ellipse) are built once in `document/src/geometry.rs`, used by both the PDF and the screen.
 - Normal builds optimize libraries and `render` (`[profile.dev.package]` in `Cargo.toml`), because unoptimized Vello took about 100 ms per redraw. Timing check: `cargo run --release -p render --example timing`.
 - Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]` (no file = a new document; a file from outside the library is copied into it).
-- Last state: Step 5d done (auto-save library, left panel with name, save icon and pages), waiting for the owner's check and commit; 5e (selection, moving, nudge, undo keys) next. Tests: 54 in `document`, 1 in `tests/pdf_origin.rs`, 15 in `editor`, 8 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
+- Last state: Step 5d committed; fix (disk check, page keys while typing) done, waiting for the owner's check and commit; 5e (selection, moving, nudge, undo keys) next. Tests: 54 in `document`, 1 in `tests/pdf_origin.rs`, 18 in `editor`, 8 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
 
 ## Decisions that stand
 
@@ -80,6 +80,11 @@ Step 5c answers (9 Nov 2026): objects outside the page are shown in full on the 
 - Name + save icon sit at the top of a left panel (like Figma); the page list is below them (click to go to a page). Click the name to rename; the library file is renamed with the next save, and never overwrites another document.
 - Opening a PDF from outside the library copies it into the library (original untouched); opening it again reuses an identical copy.
 - Ctrl+S saves immediately. Ctrl+Shift+S "Save a copy..." writes a one-time snapshot anywhere; the library document keeps auto-saving. File > Choose library folder... changes the folder.
+- Fix after the owner's test (10 Nov): the app checks every 2 s and before closing that the saved file is still there and unchanged (size and time). File deleted: saved again from memory. Folder deleted: ⚠ and the folder question; closing warns. File changed by another program: ⚠, never overwritten unless the user chooses "Save DesignApp's version".
+- Page keys (Page Up/Down, Home/End, 0, Space) are handled by the window only when the user is not typing in a text field.
+- Known: the save icon's green/red colors do not show in the owner's theme; the UI look is reworked later.
+
+**Step 5e answers (10 Nov 2026):** the selection box selects everything it touches; clicks hit only painted areas: inside a fill, or within 4 screen pixels of an outline (inside and outside the line); selected objects get a thin blue box without handles (handles come with resizing); dragging rounds the moved selection's position to whole millimetres (arrow keys stay exact: 1 mm, Shift 10 mm); the status line shows up to 4 decimals with trailing zeros dropped; Delete key deletes with undo. **Snapping** (to page edges, other objects' edges and centers) becomes Step 5f right after 5e, with its own questions: the owner wants dragging to snap well, "starting next to an object or edge".
 
 Suggested order, one commit each: 5a model tree plus IDs plus tests; 5b command and undo system in `document`, with tests; 5c Vello CPU renderer in a new crate, with GTK showing its pixels; 5d app state plus unsaved-changes handling; 5e selection, moving, nudge, undo keys.
 

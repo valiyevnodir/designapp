@@ -34,6 +34,8 @@ const WHEEL_ZOOM_STEP: f64 = 0.1;
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// After a failed save, try again this often.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// How often to check that the saved file is still there and unchanged.
+const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// Width of the left panel, in window pixels.
 const PANEL_WIDTH: i32 = 200;
 
@@ -318,8 +320,9 @@ struct App {
     settings: RefCell<Settings>,
     /// The pending auto-save or retry, if any.
     save_timer: RefCell<Option<glib::SourceId>>,
-    /// The "library folder is gone" question is asked once per problem.
-    asked_about_missing_library: Cell<bool>,
+    /// A problem found without the user doing anything (folder gone, file
+    /// changed elsewhere) is explained once, not every few seconds.
+    asked_about_problem: Cell<bool>,
     /// Set when the user chose to close without saving.
     closing_anyway: Cell<bool>,
     name_label: gtk::EditableLabel,
@@ -450,8 +453,9 @@ impl App {
         let state = self.session.borrow_mut().save_now(library.as_deref()).clone();
         self.refresh();
         match state {
-            SaveState::Failed(SaveProblem::LibraryMissing(_)) => {
-                if !self.asked_about_missing_library.replace(true) {
+            SaveState::Failed(SaveProblem::LibraryMissing(_))
+            | SaveState::Failed(SaveProblem::ChangedOnDisk(_)) => {
+                if !self.asked_about_problem.replace(true) {
                     self.fix_save_problem();
                 }
                 false
@@ -462,9 +466,19 @@ impl App {
                 false
             }
             _ => {
-                self.asked_about_missing_library.set(false);
+                self.asked_about_problem.set(false);
                 true
             }
+        }
+    }
+
+    /// Is the saved file still there and unchanged? If not, the icon stops
+    /// saying "saved": a deleted file is saved again, other problems are explained.
+    fn check_disk(self: &Rc<Self>) {
+        let library = self.library();
+        let changed = self.session.borrow_mut().check_disk(library.as_deref());
+        if changed {
+            self.save_now();
         }
     }
 
@@ -515,6 +529,20 @@ impl App {
                     },
                 )
             }
+            SaveProblem::ChangedOnDisk(_) => ask(
+                &self.window,
+                "The file was changed by another program",
+                &format!(
+                    "{problem}\n\nDesignApp has not overwritten it. Save DesignApp's \
+                     version over it, or leave the other program's version."
+                ),
+                &["Save DesignApp\u{2019}s version", "Later"],
+                move |choice| {
+                    if choice == Some(0) {
+                        app.overwrite_changed_file();
+                    }
+                },
+            ),
             SaveProblem::Disk(_) | SaveProblem::NotConfirmed(_) => ask(
                 &self.window,
                 "Your changes are not saved",
@@ -529,6 +557,15 @@ impl App {
                 },
             ),
         }
+    }
+
+    fn overwrite_changed_file(self: &Rc<Self>) {
+        let library = self.library();
+        self.session
+            .borrow_mut()
+            .overwrite_changed_file(library.as_deref());
+        self.asked_about_problem.set(false);
+        self.save_now();
     }
 
     /// Let the user pick the library folder. `then` gets true if one was chosen.
@@ -602,21 +639,47 @@ impl App {
     /// Before replacing or closing the document: save it. If that fails, warn,
     /// and only continue if the user agrees to lose the changes.
     fn when_saved(self: &Rc<Self>, action: &str, then: impl FnOnce() + 'static) {
+        // Make sure "saved" is still true on disk before relying on it.
+        let library = self.library();
+        self.session.borrow_mut().check_disk(library.as_deref());
+        // The question below replaces the one the check might ask.
+        self.asked_about_problem.set(true);
         if self.save_now() {
             then();
             return;
         }
         let problem = match self.session.borrow().state() {
-            SaveState::Failed(p) => p.to_string(),
-            _ => "The changes could not be saved.".to_string(),
+            SaveState::Failed(p) => p.clone(),
+            _ => SaveProblem::Disk("The changes could not be saved.".to_string()),
+        };
+        let changed_elsewhere = matches!(problem, SaveProblem::ChangedOnDisk(_));
+        let (detail, middle) = if changed_elsewhere {
+            (
+                format!(
+                    "{problem}\n\nIf you {action} now, the other program's version stays \
+                     and DesignApp's version is lost."
+                ),
+                "Save DesignApp\u{2019}s version",
+            )
+        } else {
+            (
+                format!("{problem}\n\nIf you {action} now, these changes are lost."),
+                "Choose another folder\u{2026}",
+            )
         };
         let app = self.clone();
         ask(
             &self.window,
             "Your changes are not saved",
-            &format!("{problem}\n\nIf you {action} now, these changes are lost."),
-            &["Cancel", "Choose another folder\u{2026}", "Lose the changes"],
+            &detail,
+            &["Cancel", middle, "Lose the changes"],
             move |choice| match choice {
+                Some(1) if changed_elsewhere => {
+                    app.overwrite_changed_file();
+                    if !app.session.borrow().has_unsaved_changes() {
+                        then();
+                    }
+                }
                 Some(1) => app.choose_library(|_| {}),
                 Some(2) => then(),
                 _ => {}
@@ -630,7 +693,7 @@ impl App {
     fn install(self: &Rc<Self>, session: Session) {
         self.cancel_save_timer();
         *self.session.borrow_mut() = session;
-        self.asked_about_missing_library.set(false);
+        self.asked_about_problem.set(false);
         self.canvas.document_replaced();
         self.refresh();
         if self.session.borrow().has_unsaved_changes() {
@@ -931,7 +994,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         session,
         settings: RefCell::new(settings),
         save_timer: RefCell::new(None),
-        asked_about_missing_library: Cell::new(false),
+        asked_about_problem: Cell::new(false),
         closing_anyway: Cell::new(false),
         name_label: name_label.clone(),
         save_icon: save_icon.clone(),
@@ -1134,40 +1197,55 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     // View menu: moving between pages, and fitting the page.
     {
         let a = app.clone();
-        add_action(gtk_app, "prev-page", "Page_Up", move || a.step_page(-1));
+        add_action(gtk_app, "prev-page", "", move || a.step_page(-1));
     }
     {
         let a = app.clone();
-        add_action(gtk_app, "next-page", "Page_Down", move || a.step_page(1));
+        add_action(gtk_app, "next-page", "", move || a.step_page(1));
     }
     {
         let a = app.clone();
-        add_action(gtk_app, "first-page", "Home", move || a.go_to_page(0));
+        add_action(gtk_app, "first-page", "", move || a.go_to_page(0));
     }
     {
         let a = app.clone();
-        add_action(gtk_app, "last-page", "End", move || a.go_to_page(i64::MAX));
+        add_action(gtk_app, "last-page", "", move || a.go_to_page(i64::MAX));
     }
     {
         let a = app.clone();
         add_action(gtk_app, "fit-page", "<Control>0", move || a.fit_page());
     }
 
-    // Keyboard: Space is remembered (for Space + drag); 0 fits the page.
+    // Keyboard for the page view: Space (for Space + drag), 0 fits the page,
+    // Page Up/Down and Home/End change pages. These keys are looked at before
+    // any other part of the window, except while typing (for example the name),
+    // where they keep their normal text meaning.
     let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let a = app.clone();
         let space = space_down.clone();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gdk::Key::space {
-                space.set(true);
-                glib::Propagation::Stop
-            } else if key == gdk::Key::_0 || key == gdk::Key::KP_0 {
-                a.fit_page();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let typing = gtk::prelude::GtkWindowExt::focus(&a.window)
+                .is_some_and(|w| w.is::<gtk::Editable>());
+            let modifiers = state.intersects(
+                gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SHIFT_MASK,
+            );
+            if typing || modifiers {
+                return glib::Propagation::Proceed;
             }
+            match key {
+                gdk::Key::space => space.set(true),
+                gdk::Key::_0 | gdk::Key::KP_0 => a.fit_page(),
+                gdk::Key::Page_Up | gdk::Key::KP_Page_Up => a.step_page(-1),
+                gdk::Key::Page_Down | gdk::Key::KP_Page_Down => a.step_page(1),
+                gdk::Key::Home | gdk::Key::KP_Home => a.go_to_page(0),
+                gdk::Key::End | gdk::Key::KP_End => a.go_to_page(i64::MAX),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
         });
     }
     {
@@ -1184,9 +1262,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     {
         let a = app.clone();
         window.connect_close_request(move |window| {
-            if a.closing_anyway.get() || a.save_now() {
+            if a.closing_anyway.get() {
                 return glib::Propagation::Proceed;
             }
+            // when_saved either closes right away (all saved) or asks first.
             let a2 = a.clone();
             let window = window.clone();
             a.when_saved("close DesignApp", move || {
@@ -1194,6 +1273,15 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                 window.close();
             });
             glib::Propagation::Stop
+        });
+    }
+
+    // Every few seconds: is the saved file still there and unchanged?
+    {
+        let a = app.clone();
+        glib::timeout_add_local(DISK_CHECK_INTERVAL, move || {
+            a.check_disk();
+            glib::ControlFlow::Continue
         });
     }
 

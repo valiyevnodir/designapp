@@ -30,6 +30,11 @@ pub enum Command {
     Delete { id: Id },
     /// Several commands applied in order, as one step (one undo).
     Batch(Vec<Command>),
+    /// Put a changed version of an object in its place (same ID, same place in
+    /// the tree, and the same IDs inside it). The reverse holds the old version.
+    Replace { object: Object },
+    /// Show and type lengths in another unit (display only).
+    SetUnit { unit: crate::units::Unit },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +44,8 @@ pub enum EditError {
     IndexOutOfRange { index: usize, len: usize },
     IdInUse(Id),
     IdNotAllocated(Id),
+    /// A replacement must hold the same objects (by ID) as the original.
+    ContentsDiffer(Id),
 }
 
 impl fmt::Display for EditError {
@@ -55,6 +62,11 @@ impl fmt::Display for EditError {
                 write!(f, "position {index} is outside a list of {len} objects")
             }
             EditError::IdInUse(id) => write!(f, "ID {} is already in use", id.get()),
+            EditError::ContentsDiffer(id) => write!(
+                f,
+                "the new version of object {} does not hold the same objects",
+                id.get()
+            ),
             EditError::IdNotAllocated(id) => {
                 write!(f, "ID {} was not handed out by the document", id.get())
             }
@@ -108,6 +120,26 @@ impl Command {
                     index,
                     object,
                 })
+            }
+            Command::Replace { object } => {
+                let id = object.id;
+                let old = doc.find_object(id).ok_or(EditError::NoSuchObject(id))?;
+                let ids_in = |o: &Object| {
+                    let mut ids = Vec::new();
+                    for_each_object(std::slice::from_ref(o), &mut |x| ids.push(x.id));
+                    ids.sort();
+                    ids
+                };
+                if ids_in(old) != ids_in(&object) {
+                    return Err(EditError::ContentsDiffer(id));
+                }
+                let slot = doc.find_object_mut(id).expect("just found");
+                let old = std::mem::replace(slot, object);
+                Ok(Command::Replace { object: old })
+            }
+            Command::SetUnit { unit } => {
+                let old = std::mem::replace(&mut doc.display_unit, unit);
+                Ok(Command::SetUnit { unit: old })
             }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.
@@ -271,6 +303,7 @@ pub(crate) mod tests {
                 y: Length::from_mm(2.0),
                 width: Length::from_mm(3.0),
                 height: Length::from_mm(4.0),
+                corner: crate::model::Corner::default(),
                 style: Style::fill(Color { r: 1, g: 2, b: 3 }),
             }),
         )
@@ -472,5 +505,39 @@ pub(crate) mod tests {
         .unwrap_err();
         assert_eq!(err, EditError::NoSuchObject(missing));
         assert_eq!(doc, start);
+    }
+
+    #[test]
+    fn replace_is_reversible_and_keeps_the_place() {
+        let doc = Document::sample();
+        let (_, group, _, triangle, _) = ids(&doc);
+        let mut changed = doc.find_object(triangle).unwrap().clone();
+        changed.name = Some("Roof".into());
+        assert_reversible(&doc, Command::Replace { object: changed });
+        let mut doc2 = doc.clone();
+        let mut renamed = doc.find_object(triangle).unwrap().clone();
+        renamed.name = Some("Roof".into());
+        Command::Replace { object: renamed }.apply(&mut doc2).unwrap();
+        assert_eq!(locate(&doc2, triangle), Some((Parent::Group(group), 1)));
+    }
+
+    #[test]
+    fn replace_refuses_different_contents() {
+        let mut doc = Document::sample();
+        let (_, group, _, triangle, _) = ids(&doc);
+        let mut g = doc.find_object(group).unwrap().clone();
+        if let ObjectKind::Group(inner) = &mut g.kind {
+            inner.children.retain(|c| c.id != triangle);
+        }
+        let start = doc.clone();
+        let err = Command::Replace { object: g }.apply(&mut doc).unwrap_err();
+        assert_eq!(err, EditError::ContentsDiffer(group));
+        assert_eq!(doc, start);
+    }
+
+    #[test]
+    fn changing_the_unit_is_reversible() {
+        let doc = Document::sample();
+        assert_reversible(&doc, Command::SetUnit { unit: crate::units::Unit::In });
     }
 }

@@ -172,6 +172,8 @@ pub struct Axis<'a> {
     /// The reference point's position before the drag.
     pub reference: Length,
     pub targets: &'a [Line],
+    /// Without a snap, the reference point lands on whole steps of this size.
+    pub step: Length,
 }
 
 /// The distance to move along one axis, for a mouse movement of `raw`.
@@ -203,7 +205,7 @@ pub fn move_along(
             return raw + gap;
         }
     }
-    crate::select::round_to_mm(axis.reference + raw) - axis.reference
+    crate::select::round_to_step(axis.reference + raw, axis.step) - axis.reference
 }
 
 /// Snap a single point (where drawing starts or ends): each coordinate goes to
@@ -215,6 +217,7 @@ pub fn snap_point(
     targets: &Targets,
     distance: Length,
     free: bool,
+    step: Length,
 ) -> ((Length, Length), Vec<Guide>) {
     if free {
         return (p, Vec::new());
@@ -226,8 +229,8 @@ pub fn snap_point(
             .filter(|at| (*at - v).units().abs() <= distance.units())
             .min_by_key(|at| (*at - v).units().abs())
     };
-    let x = closest(p.0, &targets.xs).unwrap_or_else(|| crate::select::round_to_mm(p.0));
-    let y = closest(p.1, &targets.ys).unwrap_or_else(|| crate::select::round_to_mm(p.1));
+    let x = closest(p.0, &targets.xs).unwrap_or_else(|| crate::select::round_to_step(p.0, step));
+    let y = closest(p.1, &targets.ys).unwrap_or_else(|| crate::select::round_to_step(p.1, step));
     let point = Bounds {
         left: x,
         top: y,
@@ -321,6 +324,7 @@ mod tests {
             lines: [mm(10.0), mm(20.0), mm(30.0)],
             reference: mm(10.0),
             targets: &targets,
+            step: mm(1.0),
         };
         // Moving 19.4 mm: the left edge reaches 29.4, the right edge 49.4 (0.6 from 50).
         assert_eq!(move_along(axis, mm(19.4), false, true, mm(1.0)), mm(20.0));
@@ -336,6 +340,7 @@ mod tests {
             lines: [mm(10.0), mm(22.5), mm(35.0)],
             reference: mm(22.5),
             targets: &[],
+            step: mm(1.0),
         };
         // The center (22.5) moves 3.2 mm to 25.7 and lands on 26: a 3.5 mm move,
         // so the edges go to 13.5 and 38.5.

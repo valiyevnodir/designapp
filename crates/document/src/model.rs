@@ -27,6 +27,10 @@ pub struct Document {
     pub format_version: u32,
     /// What one length number means; always `LENGTH_UNIT` ("1/360000 mm").
     pub length_unit: String,
+    /// The unit the user sees and types in (display only; values are always
+    /// stored in `length_unit`). Older data without it uses mm.
+    #[serde(default)]
+    pub display_unit: crate::units::Unit,
     /// The next free ID. Only ever grows, so a deleted object's ID is never handed out again.
     pub next_id: u64,
     pub pages: Vec<Page>,
@@ -73,8 +77,26 @@ pub struct BoxShape {
     pub y: Length,
     pub width: Length,
     pub height: Length,
+    /// Rounded or cut corners (rectangles only; ellipses ignore it).
+    /// Older data without it has sharp corners.
+    #[serde(default, skip_serializing_if = "Corner::is_sharp")]
+    pub corner: Corner,
     #[serde(flatten)]
     pub style: Style,
+}
+
+/// A rectangle's corners: sharp, rounded with a radius, or cut off (the cut
+/// starts `size` from the corner along both edges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Corner {
+    pub kind: Join,
+    pub size: Length,
+}
+
+impl Corner {
+    pub fn is_sharp(&self) -> bool {
+        self.kind == Join::Sharp || self.size.units() <= 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +133,20 @@ pub struct Style {
 pub struct Stroke {
     pub color: Color,
     pub width: Length,
+    /// How corners are drawn. Older files without it get sharp corners.
+    #[serde(default)]
+    pub join: Join,
+}
+
+/// The corner style of an outline (PDF line join: 0, 1, 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Join {
+    /// Pointed corners (they reach beyond half the line width).
+    #[default]
+    Sharp,
+    Round,
+    /// Cut off flat.
+    Cut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +233,7 @@ impl Document {
         Document {
             format_version: FORMAT_VERSION,
             length_unit: LENGTH_UNIT.to_string(),
+            display_unit: crate::units::Unit::default(),
             next_id: 1,
             pages: Vec::new(),
         }
@@ -277,6 +314,7 @@ impl Document {
         let outline = Stroke {
             color: dark,
             width: Length::from_mm(0.35),
+            join: Join::Sharp,
         };
 
         let mut doc = Document::new();
@@ -288,6 +326,7 @@ impl Document {
                 y: Length::from_mm(217.0),
                 width: Length::from_mm(100.0),
                 height: Length::from_mm(50.0),
+                corner: crate::model::Corner::default(),
                 style: Style::fill(blue),
             }),
         );
@@ -298,6 +337,7 @@ impl Document {
                 y: Length::from_mm(30.0),
                 width: Length::from_mm(80.0),
                 height: Length::from_mm(50.0),
+                corner: crate::model::Corner::default(),
                 style: Style::fill(orange),
             }),
         );
@@ -357,6 +397,7 @@ impl Document {
                     y: Length::from_mm(20.0 + (k as f64 * 30.0) % 220.0),
                     width: Length::from_mm(100.0),
                     height: Length::from_mm(50.0),
+                    corner: crate::model::Corner::default(),
                     style: Style::fill(Color { r: 40, g: 90, b: 200 }),
                 }),
             );

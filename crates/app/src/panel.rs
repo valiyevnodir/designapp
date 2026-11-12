@@ -1,0 +1,454 @@
+//! The properties panel on the right: shows the selection's values and reports
+//! what the user types or picks. It only shows and reports; the changes
+//! themselves are made in `editor::props`.
+
+use document::model::{Color, Join};
+use document::units::{Length, Unit};
+use editor::input::hex_of;
+use editor::props::{Props, Shared};
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+use gtk4 as gtk;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+const PANEL_WIDTH: i32 = 240;
+
+/// The text fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    X,
+    Y,
+    W,
+    H,
+    WholeX,
+    WholeY,
+    WholeW,
+    WholeH,
+    Width,
+    CornerSize,
+    FillHex,
+    OutlineHex,
+}
+
+/// Something the user typed or picked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Edit {
+    Text(Field, String),
+    Unit(Unit),
+    FillOn(bool),
+    FillColor(Color),
+    OutlineOn(bool),
+    OutlineColor(Color),
+    Corner(Join),
+}
+
+pub struct Panel {
+    pub root: gtk::Box,
+    title: gtk::Label,
+    content: gtk::Box,
+    unit: gtk::DropDown,
+    size_title: gtk::Label,
+    whole_box: gtk::Box,
+    whole_title: gtk::Label,
+    entries: Vec<(Field, gtk::Entry)>,
+    link: gtk::ToggleButton,
+    fill_on: gtk::CheckButton,
+    fill_color: gtk::ColorDialogButton,
+    outline_on: gtk::CheckButton,
+    outline_color: gtk::ColorDialogButton,
+    width_unit: gtk::Label,
+    corner: gtk::DropDown,
+    corner_size_row: gtk::Box,
+    corner_unit: gtk::Label,
+    /// True while the panel itself sets values (so that is not reported as an edit).
+    updating: Rc<Cell<bool>>,
+    /// What each text field showed last: Esc and wrong input go back to it.
+    shown: Rc<RefCell<Vec<(Field, String)>>>,
+}
+
+fn rgba(c: Color) -> gdk::RGBA {
+    gdk::RGBA::new(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0)
+}
+
+fn color(c: &gdk::RGBA) -> Color {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color {
+        r: byte(c.red()),
+        g: byte(c.green()),
+        b: byte(c.blue()),
+    }
+}
+
+fn section(title: &str) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .margin_top(10)
+        .margin_bottom(4)
+        .build();
+    label.add_css_class("dim-label");
+    label
+}
+
+fn small_label(text: &str) -> gtk::Label {
+    gtk::Label::builder().label(text).xalign(0.0).build()
+}
+
+fn shown_text(shown: &RefCell<Vec<(Field, String)>>, field: Field) -> String {
+    shown
+        .borrow()
+        .iter()
+        .find(|(f, _)| *f == field)
+        .map(|(_, t)| t.clone())
+        .unwrap_or_default()
+}
+
+impl Panel {
+    pub fn new(on_edit: Rc<dyn Fn(Edit)>) -> Panel {
+        let updating = Rc::new(Cell::new(false));
+        let shown: Rc<RefCell<Vec<(Field, String)>>> = Rc::default();
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.set_size_request(PANEL_WIDTH, -1);
+        root.set_hexpand(false);
+        root.set_margin_start(10);
+        root.set_margin_end(10);
+        root.set_margin_top(8);
+
+        let title = gtk::Label::builder().xalign(0.0).build();
+        root.append(&title);
+
+        // The document's unit (always shown).
+        let unit_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        unit_row.set_margin_top(8);
+        unit_row.append(&small_label("Units"));
+        let names: Vec<&str> = Unit::ALL.iter().map(|u| u.name()).collect();
+        let unit = gtk::DropDown::from_strings(&names);
+        unit.set_tooltip_text(Some(
+            "The unit for this document. You can also type another unit into a field, \
+             for example 12pt, 1in, 2cm or 5mm, and simple sums like 20+5.",
+        ));
+        unit_row.append(&unit);
+        root.append(&unit_row);
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&content);
+
+        // A text field: Enter or leaving the field reports it (if it changed);
+        // Esc puts back what was shown.
+        let make_entry = |field: Field| {
+            let entry = gtk::Entry::builder().width_chars(7).max_width_chars(7).build();
+            let report = {
+                let on_edit = on_edit.clone();
+                let shown = shown.clone();
+                move |e: &gtk::Entry| {
+                    let text = e.text().to_string();
+                    if text != shown_text(&shown, field) {
+                        on_edit(Edit::Text(field, text));
+                    }
+                }
+            };
+            {
+                let report = report.clone();
+                entry.connect_activate(move |e| report(e));
+            }
+            let focus = gtk::EventControllerFocus::new();
+            {
+                let entry = entry.clone();
+                focus.connect_leave(move |_| report(&entry));
+            }
+            entry.add_controller(focus);
+            let keys = gtk::EventControllerKey::new();
+            {
+                let entry = entry.clone();
+                let shown = shown.clone();
+                keys.connect_key_pressed(move |_, key, _, _| {
+                    if key == gdk::Key::Escape {
+                        entry.set_text(&shown_text(&shown, field));
+                        if let Some(window) = entry.root().and_downcast::<gtk::Window>() {
+                            gtk::prelude::GtkWindowExt::set_focus(&window, gtk::Widget::NONE);
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                });
+            }
+            entry.add_controller(keys);
+            entry
+        };
+
+        let mut entries = Vec::new();
+        let size_grid = |fields: [(&str, Field); 4], link: Option<&gtk::ToggleButton>, entries: &mut Vec<(Field, gtk::Entry)>| {
+            let grid = gtk::Grid::builder().row_spacing(4).column_spacing(6).build();
+            for (i, (name, field)) in fields.into_iter().enumerate() {
+                let entry = make_entry(field);
+                let (col, row) = ((i % 2) as i32 * 3, (i / 2) as i32);
+                grid.attach(&small_label(name), col, row, 1, 1);
+                grid.attach(&entry, col + 1, row, 1, 1);
+                entries.push((field, entry));
+            }
+            if let Some(link) = link {
+                grid.attach(link, 2, 1, 1, 1);
+            }
+            grid
+        };
+
+        // Each object's position and size.
+        let size_title = section("Position and size");
+        content.append(&size_title);
+        let link = gtk::ToggleButton::with_label("\u{1F517}");
+        link.add_css_class("flat");
+        link.set_tooltip_text(Some("Keep width and height in proportion"));
+        content.append(&size_grid(
+            [("X", Field::X), ("Y", Field::Y), ("W", Field::W), ("H", Field::H)],
+            Some(&link),
+            &mut entries,
+        ));
+
+        // The selection as one (only with several objects).
+        let whole_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let whole_title = section("Selection as a whole");
+        whole_box.append(&whole_title);
+        whole_box.append(&size_grid(
+            [("X", Field::WholeX), ("Y", Field::WholeY), ("W", Field::WholeW), ("H", Field::WholeH)],
+            None,
+            &mut entries,
+        ));
+        content.append(&whole_box);
+
+        // Fill.
+        content.append(&section("Fill"));
+        let fill_on = gtk::CheckButton::with_label("Fill");
+        let fill_color = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
+        let fill_hex = make_entry(Field::FillHex);
+        let fill_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        fill_row.append(&fill_on);
+        fill_row.append(&fill_color);
+        fill_row.append(&fill_hex);
+        content.append(&fill_row);
+        entries.push((Field::FillHex, fill_hex));
+
+        // Outline.
+        content.append(&section("Outline"));
+        let outline_on = gtk::CheckButton::with_label("Line");
+        let outline_color = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
+        let outline_hex = make_entry(Field::OutlineHex);
+        let outline_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        outline_row.append(&outline_on);
+        outline_row.append(&outline_color);
+        outline_row.append(&outline_hex);
+        content.append(&outline_row);
+        entries.push((Field::OutlineHex, outline_hex));
+        let width_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        width_row.set_margin_top(4);
+        width_row.append(&small_label("Width"));
+        let width = make_entry(Field::Width);
+        width_row.append(&width);
+        let width_unit = small_label("mm");
+        width_row.append(&width_unit);
+        content.append(&width_row);
+        entries.push((Field::Width, width));
+
+        // Corners.
+        content.append(&section("Corners"));
+        let corner_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let corner = gtk::DropDown::from_strings(&["Sharp", "Round", "Cut"]);
+        corner_row.append(&corner);
+        let corner_size_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        corner_size_row.append(&small_label("Size"));
+        let corner_size = make_entry(Field::CornerSize);
+        corner_size_row.append(&corner_size);
+        let corner_unit = small_label("mm");
+        corner_size_row.append(&corner_unit);
+        corner_row.append(&corner_size_row);
+        content.append(&corner_row);
+        entries.push((Field::CornerSize, corner_size));
+
+        // Lists, check boxes and color buttons report at once.
+        let guarded = |f: Box<dyn Fn()>| {
+            let updating = updating.clone();
+            move || {
+                if !updating.get() {
+                    f()
+                }
+            }
+        };
+        {
+            let (on_edit, d) = (on_edit.clone(), unit.clone());
+            let f = guarded(Box::new(move || {
+                on_edit(Edit::Unit(Unit::ALL[d.selected() as usize % Unit::ALL.len()]))
+            }));
+            unit.connect_selected_notify(move |_| f());
+        }
+        {
+            let (on_edit, b) = (on_edit.clone(), fill_on.clone());
+            let f = guarded(Box::new(move || on_edit(Edit::FillOn(b.is_active()))));
+            fill_on.connect_toggled(move |_| f());
+        }
+        {
+            let (on_edit, b) = (on_edit.clone(), fill_color.clone());
+            let f = guarded(Box::new(move || on_edit(Edit::FillColor(color(&b.rgba())))));
+            fill_color.connect_rgba_notify(move |_| f());
+        }
+        {
+            let (on_edit, b) = (on_edit.clone(), outline_on.clone());
+            let f = guarded(Box::new(move || on_edit(Edit::OutlineOn(b.is_active()))));
+            outline_on.connect_toggled(move |_| f());
+        }
+        {
+            let (on_edit, b) = (on_edit.clone(), outline_color.clone());
+            let f = guarded(Box::new(move || on_edit(Edit::OutlineColor(color(&b.rgba())))));
+            outline_color.connect_rgba_notify(move |_| f());
+        }
+        {
+            let (on_edit, d) = (on_edit.clone(), corner.clone());
+            let f = guarded(Box::new(move || {
+                let j = match d.selected() {
+                    1 => Join::Round,
+                    2 => Join::Cut,
+                    _ => Join::Sharp,
+                };
+                on_edit(Edit::Corner(j))
+            }));
+            corner.connect_selected_notify(move |_| f());
+        }
+
+        Panel {
+            root,
+            title,
+            content,
+            unit,
+            size_title,
+            whole_box,
+            whole_title,
+            entries,
+            link,
+            fill_on,
+            fill_color,
+            outline_on,
+            outline_color,
+            width_unit,
+            corner,
+            corner_size_row,
+            corner_unit,
+            updating,
+            shown,
+        }
+    }
+
+    /// Keep width and height in proportion?
+    pub fn linked(&self) -> bool {
+        self.link.is_active()
+    }
+
+    /// Does this widget belong to the panel (for example a field being typed in)?
+    pub fn contains(&self, widget: &gtk::Widget) -> bool {
+        widget.is_ancestor(&self.root)
+    }
+
+    /// Put back what a field showed (after wrong input, Esc or Ctrl+Z).
+    pub fn revert(&self, field: Field) {
+        if let Some((_, entry)) = self.entries.iter().find(|(f, _)| *f == field) {
+            entry.set_text(&shown_text(&self.shown, field));
+        }
+    }
+
+    /// Put back every field (before leaving a field without applying it).
+    pub fn revert_all(&self) {
+        for (field, _) in &self.entries {
+            self.revert(*field);
+        }
+    }
+
+    /// Show the selection's values (None = nothing selected). A field the user
+    /// is typing in is left alone.
+    pub fn show(&self, title: &str, unit: Unit, props: Option<&Props>) {
+        self.updating.set(true);
+        self.title.set_text(title);
+        let position = Unit::ALL.iter().position(|u| *u == unit).unwrap_or(0) as u32;
+        if self.unit.selected() != position {
+            self.unit.set_selected(position);
+        }
+        let Some(p) = props else {
+            self.content.set_visible(false);
+            self.updating.set(false);
+            return;
+        };
+        self.content.set_visible(true);
+        let name = unit.name();
+        self.size_title.set_text(&format!("Position and size  ({name}){}", if p.whole.is_some() { ", each object" } else { "" }));
+        self.whole_title.set_text(&format!("Selection as a whole  ({name})"));
+        self.width_unit.set_text(name);
+        self.corner_unit.set_text(name);
+
+        let fmt = |l: Length| unit.format(l);
+        let length = |s: Shared<Length>| match s {
+            Shared::Same(l) => (fmt(l), ""),
+            Shared::Mixed => (String::new(), "Mixed"),
+        };
+        let optional = |s: Shared<Option<String>>| match s {
+            Shared::Same(Some(t)) => (t, ""),
+            Shared::Same(None) => (String::new(), ""),
+            Shared::Mixed => (String::new(), "Mixed"),
+        };
+        let hex = |s: Shared<Option<Color>>| match s {
+            Shared::Same(c) => Shared::Same(c.map(hex_of)),
+            Shared::Mixed => Shared::Mixed,
+        };
+        let width = match p.width {
+            Shared::Same(w) => Shared::Same(w.map(fmt)),
+            Shared::Mixed => Shared::Mixed,
+        };
+        let whole = |pick: fn(&editor::props::Whole) -> Length| {
+            p.whole.as_ref().map_or((String::new(), ""), |w| (fmt(pick(w)), ""))
+        };
+        let values = [
+            (Field::X, length(p.x)),
+            (Field::Y, length(p.y)),
+            (Field::W, length(p.w)),
+            (Field::H, length(p.h)),
+            (Field::WholeX, whole(|w| w.x)),
+            (Field::WholeY, whole(|w| w.y)),
+            (Field::WholeW, whole(|w| w.w)),
+            (Field::WholeH, whole(|w| w.h)),
+            (Field::FillHex, optional(hex(p.fill))),
+            (Field::OutlineHex, optional(hex(p.outline))),
+            (Field::Width, optional(width)),
+            (Field::CornerSize, p.corner_size.map_or((String::new(), ""), length)),
+        ];
+        {
+            let mut shown = self.shown.borrow_mut();
+            shown.clear();
+            for (field, (text, placeholder)) in values {
+                shown.push((field, text.clone()));
+                if let Some((_, entry)) = self.entries.iter().find(|(f, _)| *f == field) {
+                    let typing = entry.has_focus() || entry.focus_child().is_some();
+                    if !typing {
+                        entry.set_text(&text);
+                    }
+                    entry.set_placeholder_text(Some(placeholder));
+                }
+            }
+        }
+        self.whole_box.set_visible(p.whole.is_some());
+        self.corner_size_row.set_visible(p.corner_size.is_some());
+
+        self.fill_on.set_active(matches!(p.fill, Shared::Same(Some(_))));
+        self.fill_on.set_inconsistent(p.fill == Shared::Mixed);
+        if let Shared::Same(Some(c)) = p.fill {
+            self.fill_color.set_rgba(&rgba(c));
+        }
+        self.outline_on.set_active(matches!(p.outline, Shared::Same(Some(_))));
+        self.outline_on.set_inconsistent(p.outline == Shared::Mixed);
+        if let Shared::Same(Some(c)) = p.outline {
+            self.outline_color.set_rgba(&rgba(c));
+        }
+        self.corner.set_selected(match p.corner {
+            Shared::Same(Join::Round) => 1,
+            Shared::Same(Join::Cut) => 2,
+            _ => 0,
+        });
+        self.updating.set(false);
+    }
+}

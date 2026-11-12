@@ -234,9 +234,14 @@ fn draw_shape(ctx: &mut RenderContext, segments: &[Segment], style: &Style, view
     }
     if let Some(stroke) = style.stroke {
         let width = stroke.width.to_pt() * view.scale;
+        let join = match stroke.join {
+            document::model::Join::Sharp => Join::Miter,
+            document::model::Join::Round => Join::Round,
+            document::model::Join::Cut => Join::Bevel,
+        };
         ctx.set_stroke(
             kurbo::Stroke::new(width)
-                .with_join(Join::Miter)
+                .with_join(join)
                 .with_miter_limit(PDF_MITER_LIMIT)
                 .with_caps(Cap::Butt),
         );
@@ -297,6 +302,7 @@ mod tests {
 
     fn rect(x: f64, y: f64, w: f64, h: f64, style: Style) -> ObjectKind {
         ObjectKind::Rect(BoxShape {
+            corner: document::model::Corner::default(),
             x: Length::from_pt(x),
             y: Length::from_pt(y),
             width: Length::from_pt(w),
@@ -354,6 +360,7 @@ mod tests {
             y: Length::from_pt(0.0),
             width: Length::from_pt(80.0),
             height: Length::from_pt(40.0),
+            corner: document::model::Corner::default(),
             style: Style::fill(RED),
         })]);
         assert_eq!(pixel(&px, 50, 30), RED_PX, "middle");
@@ -376,6 +383,7 @@ mod tests {
                 stroke: Some(Stroke {
                     color: BLUE,
                     width: Length::from_pt(4.0),
+                    join: document::model::Join::Sharp,
                 }),
             },
         })]);

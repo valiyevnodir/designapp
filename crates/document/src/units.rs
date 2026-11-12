@@ -9,7 +9,7 @@
 pub const LENGTH_UNIT: &str = "1/360000 mm";
 
 /// A length stored as a whole number of 1/360,000 mm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub struct Length(i64);
 
 impl Length {
@@ -123,5 +123,81 @@ mod tests {
         let b = Length::from_pt(0.5);
         assert_eq!((a + b) - b, a);
         assert_eq!(-(-a), a);
+    }
+}
+
+/// A unit the user can choose to see and type lengths in. Display only:
+/// stored values never change when the unit changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Unit {
+    #[default]
+    Mm,
+    Cm,
+    Pt,
+    In,
+}
+
+impl Unit {
+    pub const ALL: [Unit; 4] = [Unit::Mm, Unit::Cm, Unit::Pt, Unit::In];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Unit::Mm => "mm",
+            Unit::Cm => "cm",
+            Unit::Pt => "pt",
+            Unit::In => "in",
+        }
+    }
+
+    /// How many length units one of this unit is (all whole numbers).
+    pub fn units(self) -> i64 {
+        match self {
+            Unit::Mm => Length::UNITS_PER_MM,
+            Unit::Cm => 10 * Length::UNITS_PER_MM,
+            Unit::Pt => Length::UNITS_PER_POINT,
+            Unit::In => Length::UNITS_PER_INCH,
+        }
+    }
+
+    /// What dragging and drawing round to: 1 mm (also for cm), 1 pt, 1/16 in.
+    pub fn step(self) -> Length {
+        Length::from_units(match self {
+            Unit::Mm | Unit::Cm => Length::UNITS_PER_MM,
+            Unit::Pt => Length::UNITS_PER_POINT,
+            Unit::In => Length::UNITS_PER_INCH / 16,
+        })
+    }
+
+    /// A length in this unit as a number.
+    pub fn of(self, l: Length) -> f64 {
+        l.units() as f64 / self.units() as f64
+    }
+
+    /// A number in this unit as a length (nearest length unit).
+    pub fn length(self, v: f64) -> Length {
+        Length::from_units((v * self.units() as f64).round() as i64)
+    }
+
+    /// For showing: up to 4 decimals (5 for cm, so 0.0001 mm still shows),
+    /// trailing zeros dropped.
+    pub fn format(self, l: Length) -> String {
+        let decimals = if self == Unit::Cm { 5 } else { 4 };
+        let text = format!("{:.*}", decimals, self.of(l));
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        if text == "-0" { "0".to_string() } else { text.to_string() }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn units_convert_and_show() {
+        assert_eq!(Unit::In.length(1.0), Length::from_mm(25.4));
+        assert_eq!(Unit::Pt.format(Length::from_mm(25.4)), "72");
+        assert_eq!(Unit::Cm.format(Length::from_mm(12.5)), "1.25");
+        assert_eq!(Unit::Mm.format(Length::from_mm(-0.00001)), "0");
+        assert_eq!(Unit::In.step(), Length::from_units(571_500));
     }
 }

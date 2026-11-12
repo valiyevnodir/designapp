@@ -6,7 +6,10 @@
 use document::file::save_to_path;
 use document::model::Document;
 use document::units::Length;
+use crate::panel::{Edit, Field, Panel};
 use editor::draw::{DrawTool, Keys, Shape};
+use editor::input::{parse_hex_color, parse_length};
+use editor::props::{self, Change};
 use editor::select::SelectTool;
 use editor::snap::RefPoint;
 use editor::session::{self, Opened, SaveProblem, SaveState, Session};
@@ -269,10 +272,22 @@ mod canvas {
             self.queue_draw();
         }
 
-        /// For a point in window pixels: its position on the page in mm.
-        pub(crate) fn readout(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        /// For a point in window pixels: its position on the page, as text in
+        /// the document's unit, and the unit's name.
+        pub(crate) fn readout(&self, x: f64, y: f64) -> Option<(String, String, &'static str)> {
             let (px, py) = self.view()?.to_page(x, y);
-            Some((px.to_mm(), py.to_mm()))
+            let unit = self.unit();
+            Some((format!("{:.2}", unit.of(px)), format!("{:.2}", unit.of(py)), unit.name()))
+        }
+
+        /// The unit the document is shown in.
+        pub(crate) fn unit(&self) -> document::units::Unit {
+            self.imp()
+                .session
+                .borrow()
+                .as_ref()
+                .map(|s| s.borrow().doc.display_unit)
+                .unwrap_or_default()
         }
 
         pub(crate) fn zoom_percent(&self) -> Option<f64> {
@@ -372,6 +387,8 @@ struct App {
     draw: RefCell<Option<DrawTool>>,
     /// The toolbar buttons: Select, Rectangle, Ellipse, Line.
     tool_buttons: RefCell<Vec<(gtk::ToggleButton, Option<Shape>)>>,
+    /// The properties panel on the right.
+    panel: std::cell::OnceCell<Panel>,
 }
 
 impl App {
@@ -891,11 +908,10 @@ impl App {
             [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()]
         };
         let overlay = render::Overlay {
-            selected: tool
-                .selected(&session.doc)
-                .into_iter()
-                .filter_map(editor::hit::bounds)
+            // Several objects: one box around all of them, as if they were a group.
+            selected: editor::hit::bounds_of_all(tool.selected(&session.doc).into_iter())
                 .map(box_of)
+                .into_iter()
                 .collect(),
             selection_box: tool
                 .selection_box()
@@ -925,8 +941,10 @@ impl App {
             overlay.preview = draw.preview();
             if let Some(kind) = &overlay.preview {
                 if let Some(b) = editor::hit::kind_bounds(kind) {
+                    let unit = session.doc.display_unit;
+                    let fmt_mm = |l: Length| format!("{} {}", unit.format(l), unit.name());
                     drawing_text = Some(format!(
-                        "new   x {} mm   y {} mm   w {} mm   h {} mm",
+                        "new   x {}   y {}   w {}   h {}",
                         fmt_mm(b.left),
                         fmt_mm(b.top),
                         fmt_mm(b.width()),
@@ -935,6 +953,8 @@ impl App {
                 }
             }
         }
+        let unit = session.doc.display_unit;
+        let fmt_mm = |l: Length| format!("{} {}", unit.format(l), unit.name());
         let text = if let Some(t) = drawing_text {
             t
         } else {
@@ -942,7 +962,7 @@ impl App {
             Some((b, count)) => {
                 let (x, y) = tool.reference.of(&b);
                 format!(
-                    "{}x {} mm   y {} mm   w {} mm   h {} mm",
+                    "{}x {}   y {}   w {}   h {}",
                     if count > 1 { format!("{count} objects   ") } else { String::new() },
                     fmt_mm(x),
                     fmt_mm(y),
@@ -956,7 +976,118 @@ impl App {
         drop(tool);
         drop(session);
         self.selection_label.set_text(&text);
+        self.refresh_panel();
         self.canvas.set_overlay(overlay);
+    }
+
+    /// Show the selection's values in the properties panel.
+    fn refresh_panel(&self) {
+        let Some(panel) = self.panel.get() else { return };
+        let session = self.session.borrow();
+        let tool = self.tool.borrow();
+        let ids = tool.selection.ids.clone();
+        let props = props::read(&session.doc, &ids, tool.reference);
+        let title = match ids.as_slice() {
+            [] => "Nothing selected".to_string(),
+            [id] => match session.doc.find_object(*id).map(|o| &o.kind) {
+                Some(document::model::ObjectKind::Rect(_)) => "Rectangle".to_string(),
+                Some(document::model::ObjectKind::Ellipse(_)) => "Ellipse".to_string(),
+                Some(document::model::ObjectKind::Group(_)) => "Group".to_string(),
+                Some(document::model::ObjectKind::Path(p)) => {
+                    if p.segments.iter().any(|s| matches!(s, document::model::Segment::Close)) {
+                        "Shape".to_string()
+                    } else {
+                        "Line".to_string()
+                    }
+                }
+                None => "Nothing selected".to_string(),
+            },
+            many => format!("{} objects", many.len()),
+        };
+        drop(tool);
+        drop(session);
+        let unit = self.session.borrow().doc.display_unit;
+        panel.show(&title, unit, props.as_ref());
+    }
+
+    /// Something was typed or picked in the properties panel.
+    fn edit_props(self: &Rc<Self>, edit: Edit) {
+        let Some(panel) = self.panel.get() else { return };
+        let unit = self.session.borrow().doc.display_unit;
+        let linked = panel.linked();
+        let change = match edit {
+            Edit::Unit(new_unit) => {
+                if new_unit != unit {
+                    let done = {
+                        let session = &mut *self.session.borrow_mut();
+                        session
+                            .history
+                            .execute(&mut session.doc, document::edit::Command::SetUnit { unit: new_unit })
+                            .is_ok()
+                    };
+                    if done {
+                        self.changed();
+                    }
+                }
+                self.update_selection();
+                return;
+            }
+            Edit::Text(field, text) => {
+                let length = || parse_length(&text, unit).ok();
+                let color = || parse_hex_color(&text);
+                let change = match field {
+                    Field::X => length().map(Change::X),
+                    Field::Y => length().map(Change::Y),
+                    Field::W => length().map(|l| Change::W(l, linked)),
+                    Field::H => length().map(|l| Change::H(l, linked)),
+                    Field::WholeX => length().map(Change::WholeX),
+                    Field::WholeY => length().map(Change::WholeY),
+                    Field::WholeW => length().map(|l| Change::WholeW(l, linked)),
+                    Field::WholeH => length().map(|l| Change::WholeH(l, linked)),
+                    Field::Width => length().map(|l| {
+                        if l.units() <= 0 {
+                            Change::Outline(None)
+                        } else {
+                            Change::Width(l)
+                        }
+                    }),
+                    Field::CornerSize => length().map(Change::CornerSize),
+                    Field::FillHex => color().map(|c| Change::Fill(Some(c))),
+                    Field::OutlineHex => color().map(|c| Change::Outline(Some(c))),
+                };
+                // Anything not understood simply cancels: the field shows its
+                // value again.
+                match change {
+                    Some(c) => c,
+                    None => {
+                        panel.revert(field);
+                        return;
+                    }
+                }
+            }
+            Edit::FillOn(on) => Change::Fill(on.then_some(document::model::Color { r: 217, g: 217, b: 217 })),
+            Edit::FillColor(c) => Change::Fill(Some(c)),
+            Edit::OutlineOn(on) => Change::Outline(on.then_some(document::model::Color { r: 0, g: 0, b: 0 })),
+            Edit::OutlineColor(c) => Change::Outline(Some(c)),
+            Edit::Corner(j) => Change::Corner(j),
+        };
+        let result = {
+            let session = &mut *self.session.borrow_mut();
+            let tool = self.tool.borrow();
+            let ids = tool.selection.ids.clone();
+            props::apply(&mut session.doc, &mut session.history, &ids, tool.reference, change)
+        };
+        match result {
+            Ok(true) => {
+                self.changed();
+                self.update_selection();
+            }
+            Ok(false) => self.update_selection(),
+            Err(e) => {
+                self.update_selection();
+                show_error(&self.window, "Could not change that", &e.to_string());
+            }
+        }
     }
 
     /// Remember the snapping and reference point choices for next time.
@@ -1000,6 +1131,7 @@ impl App {
         let Some(tool) = draw.as_mut() else {
             return false;
         };
+        tool.step = self.canvas.unit().step();
         if let Some(at) = self.canvas.page_point(wx, wy) {
             let session = self.session.borrow();
             tool.press(&session.doc, self.canvas.current_page(), at, self.snap_distance(), keys);
@@ -1067,6 +1199,7 @@ impl App {
     }
 
     fn press(&self, wx: f64, wy: f64, shift: bool, ctrl: bool) {
+        self.tool.borrow_mut().step = self.canvas.unit().step();
         self.hovered.set(None);
         let Some(at) = self.canvas.page_point(wx, wy) else {
             return;
@@ -1225,16 +1358,6 @@ fn keys_of(state: gdk::ModifierType) -> Keys {
     }
 }
 
-/// A length in mm with up to 4 decimals, trailing zeros dropped (12.3, 12.3472).
-fn fmt_mm(l: Length) -> String {
-    let text = format!("{:.4}", l.to_mm());
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text == "-0" {
-        "0".to_string()
-    } else {
-        text.to_string()
-    }
-}
 
 /// Register a menu action with a keyboard shortcut (none if `accel` is empty).
 fn add_action(app: &gtk::Application, name: &str, accel: &str, f: impl Fn() + 'static) {
@@ -1434,7 +1557,18 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         hovered: Cell::new(None),
         draw: RefCell::new(None),
         tool_buttons: RefCell::new(Vec::new()),
+        panel: std::cell::OnceCell::new(),
     });
+
+    // The properties panel on the right.
+    {
+        let a = app.clone();
+        let on_edit: Rc<dyn Fn(Edit)> = Rc::new(move |e| a.edit_props(e));
+        let p = Panel::new(on_edit);
+        middle.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        middle.append(&p.root);
+        let _ = app.panel.set(p);
+    }
 
     {
         let mut tool = app.tool.borrow_mut();
@@ -1536,8 +1670,8 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             let zoom = canvas.zoom_percent().unwrap_or(0.0);
             let page = canvas.page_label();
             match pointer.get().and_then(|(x, y)| canvas.readout(x, y)) {
-                Some((mx, my)) => status.set_text(&format!(
-                    "x {mx:8.2} mm   y {my:8.2} mm   zoom {zoom:.0}%   {page}"
+                Some((mx, my, unit)) => status.set_text(&format!(
+                    "x {mx:>8} {unit}   y {my:>8} {unit}   zoom {zoom:.0}%   {page}"
                 )),
                 None => status.set_text(&format!(
                     "x        -        y        -    zoom {zoom:.0}%   {page}"
@@ -1692,6 +1826,8 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let space = space_down.clone();
         let selecting = selecting.clone();
         drag.connect_drag_begin(move |gesture, x, y| {
+            // Clicking the page finishes typing in a panel field (it then applies).
+            gtk::prelude::GtkWindowExt::set_focus(&a.window, gtk::Widget::NONE);
             if let Some(v) = a.canvas.view() {
                 origin.set((v.left, v.top));
             }
@@ -1842,14 +1978,28 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let a = app.clone();
         let space = space_down.clone();
         keys.connect_key_pressed(move |_, key, _, state| {
-            let typing = gtk::prelude::GtkWindowExt::focus(&a.window)
-                .is_some_and(|w| w.is::<gtk::Editable>());
-            if typing {
-                return glib::Propagation::Proceed;
-            }
+            let focus = gtk::prelude::GtkWindowExt::focus(&a.window);
+            let typing = focus.as_ref().is_some_and(|w| w.is::<gtk::Editable>());
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let alt = state.contains(gdk::ModifierType::ALT_MASK);
+            // Ctrl+Z in a panel field: forget what was typed, leave the field,
+            // and undo the last change to the document.
+            let in_panel = focus
+                .as_ref()
+                .zip(a.panel.get())
+                .is_some_and(|(w, p)| p.contains(w));
+            if typing && in_panel && ctrl && !alt && matches!(key, gdk::Key::z | gdk::Key::Z) {
+                if let Some(p) = a.panel.get() {
+                    p.revert_all();
+                }
+                gtk::prelude::GtkWindowExt::set_focus(&a.window, gtk::Widget::NONE);
+                a.undo(shift);
+                return glib::Propagation::Stop;
+            }
+            if typing {
+                return glib::Propagation::Proceed;
+            }
 
             // Undo / redo: Ctrl+Z, Ctrl+Shift+Z.
             if ctrl && !alt && matches!(key, gdk::Key::z | gdk::Key::Z) {

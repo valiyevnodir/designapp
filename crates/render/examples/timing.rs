@@ -16,6 +16,7 @@ fn main() {
                 y: Length::from_mm(150.0 + (i / 20) as f64 * 8.0),
                 width: Length::from_mm(8.0),
                 height: Length::from_mm(6.0),
+                corner: document::model::Corner::default(),
                 style: Style::fill(Color { r: (i * 7 % 255) as u8, g: 120, b: 80 }),
             }),
         ));

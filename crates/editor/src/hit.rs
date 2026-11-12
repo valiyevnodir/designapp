@@ -82,7 +82,7 @@ pub fn kind_bounds(kind: &ObjectKind) -> Option<Bounds> {
         (Some((segments, style)), _) => {
             let shape = segment_bounds(&segments)?;
             Some(match style.stroke.filter(|s| s.width.units() > 0) {
-                Some(stroke) => stroke_bounds(&segments, stroke.width)
+                Some(stroke) => stroke_bounds(&segments, stroke.width, stroke.join)
                     .map_or(shape, |outline| shape.union(outline)),
                 None => shape,
             })
@@ -112,7 +112,7 @@ const PDF_MITER_LIMIT: f64 = 10.0;
 /// The box around the painted outline, worked out in length units: the outline
 /// shape is built with the same corners and ends as the PDF (sharp corners,
 /// flat ends) and measured, then rounded to the nearest unit.
-fn stroke_bounds(segments: &[Segment], width: Length) -> Option<Bounds> {
+fn stroke_bounds(segments: &[Segment], width: Length, join: document::model::Join) -> Option<Bounds> {
     let u = |p: document::model::Point| kurbo::Point::new(p.x.units() as f64, p.y.units() as f64);
     let mut path = BezPath::new();
     for segment in segments {
@@ -124,7 +124,11 @@ fn stroke_bounds(segments: &[Segment], width: Length) -> Option<Bounds> {
         }
     }
     let style = kurbo::Stroke::new(width.units() as f64)
-        .with_join(kurbo::Join::Miter)
+        .with_join(match join {
+            document::model::Join::Sharp => kurbo::Join::Miter,
+            document::model::Join::Round => kurbo::Join::Round,
+            document::model::Join::Cut => kurbo::Join::Bevel,
+        })
         .with_miter_limit(PDF_MITER_LIMIT)
         .with_caps(kurbo::Cap::Butt);
     let outline = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.25);
@@ -350,11 +354,13 @@ mod tests {
                 y: Length::from_mm(10.0),
                 width: Length::from_mm(50.0),
                 height: Length::from_mm(50.0),
+                corner: document::model::Corner::default(),
                 style: Style {
                     fill: None,
                     stroke: Some(document::model::Stroke {
                         color: Color { r: 0, g: 0, b: 0 },
                         width: Length::from_pt(1.0),
+                        join: document::model::Join::Sharp,
                     }),
                 },
             }),
@@ -412,6 +418,7 @@ mod tests {
                     stroke: Some(document::model::Stroke {
                         color: Color { r: 0, g: 0, b: 0 },
                         width: Length::from_pt(1.0),
+                        join: document::model::Join::Sharp,
                     }),
                 },
             }),
@@ -431,11 +438,13 @@ mod tests {
                 y: Length::from_mm(10.0),
                 width: Length::from_mm(100.0),
                 height: Length::from_mm(50.0),
+                corner: document::model::Corner::default(),
                 style: Style {
                     fill: None,
                     stroke: Some(document::model::Stroke {
                         color: Color { r: 0, g: 0, b: 0 },
                         width: Length::from_mm(1.0),
+                        join: document::model::Join::Sharp,
                     }),
                 },
             }),

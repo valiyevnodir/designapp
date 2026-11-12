@@ -1,0 +1,683 @@
+//! The properties panel's logic: the selection's values, and changing them.
+//! Every change is one undo step.
+//!
+//! - x / y / w / h: apply to EACH selected object separately (with three objects
+//!   selected, x = 20 lines all three up at 20). Each keeps its own reference
+//!   point; the outline counts as part of the size; sizes come out exact.
+//! - The "whole" versions treat the selection as one group: it moves or is
+//!   resized as one, keeping the reference point of the whole.
+//! - Linked w/h: the other side changes in the same proportion.
+//! - Fill, outline color and width: set on every shape (inside groups too).
+//! - Corners: rectangles get rounded or cut corners of a given size; shapes
+//!   with an outline get the matching outline corner style.
+
+use crate::hit::{self, Bounds};
+use crate::snap::RefPoint;
+use document::edit::{Command, EditError};
+use document::history::History;
+use document::model::{
+    BoxShape, Color, Document, Id, Join, Object, ObjectKind, Point, Segment, Stroke, Style,
+};
+use document::units::Length;
+use std::fmt;
+
+/// The outline width a shape gets when it is given an outline.
+pub const DEFAULT_OUTLINE_MM: f64 = 0.35;
+/// The corner size a rectangle gets when it is first made round or cut.
+pub const DEFAULT_CORNER_MM: f64 = 5.0;
+const BLACK: Color = Color { r: 0, g: 0, b: 0 };
+
+/// A value that all selected shapes share, or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shared<T> {
+    Same(T),
+    Mixed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Props {
+    /// Each object's reference point and size (outlines included); Mixed when
+    /// the selected objects differ.
+    pub x: Shared<Length>,
+    pub y: Shared<Length>,
+    pub w: Shared<Length>,
+    pub h: Shared<Length>,
+    /// The selection as one: reference point and size of its box. Only when
+    /// more than one object is selected.
+    pub whole: Option<Whole>,
+    /// None = no fill.
+    pub fill: Shared<Option<Color>>,
+    /// None = no outline.
+    pub outline: Shared<Option<Color>>,
+    /// None = no outline.
+    pub width: Shared<Option<Length>>,
+    /// Rectangles' corners and outline corners together.
+    pub corner: Shared<Join>,
+    /// The rectangles' corner size (None = no rectangle selected).
+    pub corner_size: Option<Shared<Length>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Whole {
+    pub x: Length,
+    pub y: Length,
+    pub w: Length,
+    pub h: Length,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Change {
+    /// Each object separately.
+    X(Length),
+    Y(Length),
+    /// The bool: linked (the other side changes in proportion).
+    W(Length, bool),
+    H(Length, bool),
+    /// The selection as one.
+    WholeX(Length),
+    WholeY(Length),
+    WholeW(Length, bool),
+    WholeH(Length, bool),
+    Fill(Option<Color>),
+    /// A color gives every shape an outline (0.35 mm if it had none); None removes it.
+    Outline(Option<Color>),
+    /// Gives every shape an outline of this width (black if it had none).
+    Width(Length),
+    /// Rectangles' corners (5 mm if they had no size) and outline corners.
+    Corner(Join),
+    /// Rectangles' corner size (Sharp rectangles become round).
+    CornerSize(Length),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PropError {
+    /// For example the width of a vertical line.
+    NoSize,
+    TooSmall,
+    Edit(EditError),
+}
+
+impl fmt::Display for PropError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PropError::NoSize => write!(f, "This has no size in that direction, so it cannot be stretched."),
+            PropError::TooSmall => write!(f, "The size must be larger than the outline."),
+            PropError::Edit(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PropError {}
+
+/// Every shape (not group) in the selection, inside groups too.
+fn shapes<'a>(objects: impl Iterator<Item = &'a Object>) -> Vec<&'a Object> {
+    fn collect<'a>(o: &'a Object, out: &mut Vec<&'a Object>) {
+        match &o.kind {
+            ObjectKind::Group(g) => g.children.iter().for_each(|c| collect(c, out)),
+            _ => out.push(o),
+        }
+    }
+    let mut out = Vec::new();
+    for object in objects {
+        collect(object, &mut out);
+    }
+    out
+}
+
+fn style_of(o: &Object) -> Option<&Style> {
+    match &o.kind {
+        ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => Some(&b.style),
+        ObjectKind::Path(p) => Some(&p.style),
+        ObjectKind::Group(_) => None,
+    }
+}
+
+fn style_of_mut(o: &mut Object) -> Option<&mut Style> {
+    match &mut o.kind {
+        ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => Some(&mut b.style),
+        ObjectKind::Path(p) => Some(&mut p.style),
+        ObjectKind::Group(_) => None,
+    }
+}
+
+fn shared<T: PartialEq + Copy>(values: impl Iterator<Item = T>, empty: T) -> Shared<T> {
+    let mut first = None;
+    for v in values {
+        match first {
+            None => first = Some(v),
+            Some(f) if f != v => return Shared::Mixed,
+            _ => {}
+        }
+    }
+    Shared::Same(first.unwrap_or(empty))
+}
+
+/// The selection's values, or None if nothing (that has a size) is selected.
+pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
+    let objects: Vec<&Object> = ids.iter().filter_map(|id| doc.find_object(*id)).collect();
+    let all = hit::bounds_of_all(objects.iter().copied())?;
+    let each: Vec<Bounds> = objects.iter().filter_map(|o| hit::bounds(o)).collect();
+    let (wx, wy) = reference.of(&all);
+    let shapes = shapes(objects.iter().copied());
+    let styles: Vec<&Style> = shapes.iter().filter_map(|o| style_of(o)).collect();
+    let rects: Vec<&BoxShape> = shapes
+        .iter()
+        .filter_map(|o| match &o.kind {
+            ObjectKind::Rect(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    let corners = shapes.iter().filter_map(|o| match &o.kind {
+        ObjectKind::Rect(b) if !b.corner.is_sharp() => Some(b.corner.kind),
+        ObjectKind::Rect(b) => Some(b.style.stroke.map_or(Join::Sharp, |k| k.join)),
+        ObjectKind::Path(p) => p.style.stroke.map(|k| k.join),
+        _ => None,
+    });
+    Some(Props {
+        x: shared(each.iter().map(|b| reference.of(b).0), wx),
+        y: shared(each.iter().map(|b| reference.of(b).1), wy),
+        w: shared(each.iter().map(Bounds::width), all.width()),
+        h: shared(each.iter().map(Bounds::height), all.height()),
+        whole: (objects.len() > 1).then_some(Whole {
+            x: wx,
+            y: wy,
+            w: all.width(),
+            h: all.height(),
+        }),
+        fill: shared(styles.iter().map(|s| s.fill), None),
+        outline: shared(styles.iter().map(|s| s.stroke.map(|k| k.color)), None),
+        width: shared(styles.iter().map(|s| s.stroke.map(|k| k.width)), None),
+        corner: shared(corners, Join::Sharp),
+        corner_size: (!rects.is_empty())
+            .then(|| shared(rects.iter().map(|b| b.corner.size), Length::default())),
+    })
+}
+
+/// Make the change, as one undo step. Returns false if nothing changed.
+pub fn apply(
+    doc: &mut Document,
+    history: &mut History,
+    ids: &[Id],
+    reference: RefPoint,
+    change: Change,
+) -> Result<bool, PropError> {
+    if read(doc, ids, reference).is_none() {
+        return Ok(false);
+    }
+    let command = match change {
+        Change::X(v) => on_copy(doc, ids, true, |d, set| place(d, set, reference, true, v))?,
+        Change::Y(v) => on_copy(doc, ids, true, |d, set| place(d, set, reference, false, v))?,
+        Change::W(v, linked) => on_copy(doc, ids, true, |d, set| size_to(d, set, reference, true, v, linked))?,
+        Change::H(v, linked) => on_copy(doc, ids, true, |d, set| size_to(d, set, reference, false, v, linked))?,
+        Change::WholeX(v) => on_copy(doc, ids, false, |d, set| place(d, set, reference, true, v))?,
+        Change::WholeY(v) => on_copy(doc, ids, false, |d, set| place(d, set, reference, false, v))?,
+        Change::WholeW(v, linked) => on_copy(doc, ids, false, |d, set| size_to(d, set, reference, true, v, linked))?,
+        Change::WholeH(v, linked) => on_copy(doc, ids, false, |d, set| size_to(d, set, reference, false, v, linked))?,
+        Change::Fill(fill) => restyle(doc, ids, |o| {
+            if let Some(s) = style_of_mut(o) {
+                s.fill = fill;
+            }
+        }),
+        Change::Outline(color) => restyle(doc, ids, |o| {
+            if let Some(s) = style_of_mut(o) {
+                s.stroke = color.map(|color| Stroke {
+                    color,
+                    width: s.stroke.map_or(Length::from_mm(DEFAULT_OUTLINE_MM), |k| k.width),
+                    join: s.stroke.map_or(Join::Sharp, |k| k.join),
+                });
+            }
+        }),
+        Change::Width(width) => restyle(doc, ids, |o| {
+            if let Some(s) = style_of_mut(o) {
+                s.stroke = Some(Stroke {
+                    color: s.stroke.map_or(BLACK, |k| k.color),
+                    width,
+                    join: s.stroke.map_or(Join::Sharp, |k| k.join),
+                });
+            }
+        }),
+        Change::Corner(kind) => restyle(doc, ids, |o| {
+            if let ObjectKind::Rect(b) = &mut o.kind {
+                b.corner.kind = kind;
+                if kind != Join::Sharp && b.corner.size.units() <= 0 {
+                    b.corner.size = Length::from_mm(DEFAULT_CORNER_MM);
+                }
+            }
+            if let Some(Some(k)) = style_of_mut(o).map(|s| s.stroke.as_mut()) {
+                k.join = kind;
+            }
+        }),
+        Change::CornerSize(size) => restyle(doc, ids, |o| {
+            if let ObjectKind::Rect(b) = &mut o.kind {
+                b.corner.size = Length::from_units(size.units().max(0));
+                if b.corner.kind == Join::Sharp && size.units() > 0 {
+                    b.corner.kind = Join::Round;
+                }
+            }
+        }),
+    };
+    if let Command::Batch(list) = &command {
+        if list.is_empty() {
+            return Ok(false);
+        }
+    }
+    history.execute(doc, command).map_err(PropError::Edit)?;
+    Ok(true)
+}
+
+/// Make a change on a copy of the document, then replace the selected objects
+/// with their changed versions (one undo step). `each`: the change is made for
+/// every object on its own; otherwise once for all of them together.
+fn on_copy(
+    doc: &Document,
+    ids: &[Id],
+    each: bool,
+    change: impl Fn(&mut Document, &[Id]) -> Result<(), PropError>,
+) -> Result<Command, PropError> {
+    let mut copy = doc.clone();
+    if each {
+        for id in ids {
+            change(&mut copy, std::slice::from_ref(id))?;
+        }
+    } else {
+        change(&mut copy, ids)?;
+    }
+    let commands = ids
+        .iter()
+        .filter_map(|id| {
+            let new = copy.find_object(*id)?;
+            (Some(new) != doc.find_object(*id)).then(|| Command::Replace { object: new.clone() })
+        })
+        .collect();
+    Ok(Command::Batch(commands))
+}
+
+/// Move the objects (as one) so their reference point is at `value`.
+fn place(doc: &mut Document, ids: &[Id], reference: RefPoint, horizontal: bool, value: Length) -> Result<(), PropError> {
+    let Some(b) = hit::bounds_of_all(ids.iter().filter_map(|id| doc.find_object(*id))) else {
+        return Ok(());
+    };
+    let now = pick_axis(reference.of(&b), horizontal);
+    let d = value - now;
+    let zero = Length::default();
+    let (dx, dy) = if horizontal { (d, zero) } else { (zero, d) };
+    if d != zero {
+        Command::Move { ids: ids.to_vec(), dx, dy }.apply(doc).map_err(PropError::Edit)?;
+    }
+    Ok(())
+}
+
+/// Resize the objects (as one) to `value` along one axis; linked: the other
+/// axis in the same proportion.
+fn size_to(
+    doc: &mut Document,
+    ids: &[Id],
+    reference: RefPoint,
+    horizontal: bool,
+    value: Length,
+    linked: bool,
+) -> Result<(), PropError> {
+    let Some(before) = hit::bounds_of_all(ids.iter().filter_map(|id| doc.find_object(*id))) else {
+        return Ok(());
+    };
+    let (old, other) = if horizontal { (before.width(), before.height()) } else { (before.height(), before.width()) };
+    if value != old {
+        resize(doc, ids, reference, horizontal, value)?.apply(doc).map_err(PropError::Edit)?;
+    }
+    if linked && old.units() > 0 && other.units() > 0 {
+        let scaled_other = Length::from_units(
+            (other.units() as f64 * value.units() as f64 / old.units() as f64).round() as i64,
+        );
+        if scaled_other != other {
+            resize(doc, ids, reference, !horizontal, scaled_other)?
+                .apply(doc)
+                .map_err(PropError::Edit)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies of the selected objects with every shape changed by `f`; only the
+/// objects that actually change are replaced.
+fn restyle(doc: &Document, ids: &[Id], f: impl Fn(&mut Object)) -> Command {
+    let mut commands = Vec::new();
+    for id in ids {
+        let Some(original) = doc.find_object(*id) else { continue };
+        let mut copy = original.clone();
+        each_shape_mut(&mut copy, &f);
+        if &copy != original {
+            commands.push(Command::Replace { object: copy });
+        }
+    }
+    Command::Batch(commands)
+}
+
+fn each_shape_mut(o: &mut Object, f: &impl Fn(&mut Object)) {
+    if let ObjectKind::Group(g) = &mut o.kind {
+        for child in &mut g.children {
+            each_shape_mut(child, f);
+        }
+    } else {
+        f(o);
+    }
+}
+
+/// Resize the whole selection along one axis so its outer size (outlines
+/// included) becomes `size`, keeping the reference point where it is.
+fn resize(doc: &Document, ids: &[Id], reference: RefPoint, horizontal: bool, size: Length) -> Result<Command, PropError> {
+    let originals: Vec<Object> = ids.iter().filter_map(|id| doc.find_object(*id).cloned()).collect();
+    let outer = hit::bounds_of_all(originals.iter()).ok_or(PropError::NoSize)?;
+    let geometry = originals
+        .iter()
+        .filter_map(|o| hit::geometry_bounds(&o.kind))
+        .reduce(Bounds::union)
+        .ok_or(PropError::NoSize)?;
+    let along = |b: &Bounds| if horizontal { (b.left, b.right) } else { (b.top, b.bottom) };
+    let (g_lo, g_hi) = along(&geometry);
+    let (o_lo, o_hi) = along(&outer);
+    let g_size = (g_hi - g_lo).units();
+    let extra = (o_hi - o_lo).units() - g_size; // what the outlines add
+    if g_size == 0 {
+        return Err(PropError::NoSize);
+    }
+    let target = size.units() - extra;
+    if target <= 0 {
+        return Err(PropError::TooSmall);
+    }
+    let old_ref = pick_axis(reference.of(&outer), horizontal);
+
+    // Scale around the geometry's low edge, and correct until the outer size is
+    // exact (sharp outline corners grow a little when a shape gets thinner, so
+    // one guess is not always exact); then move everything so the reference
+    // point is back where it was.
+    let mut factor = target as f64 / g_size as f64;
+    let mut scaled = scale_all(&originals, horizontal, g_lo, factor);
+    for _ in 0..8 {
+        let Some(b) = hit::bounds_of_all(scaled.iter()) else { break };
+        let (lo, hi) = along(&b);
+        let error = size.units() - (hi - lo).units();
+        if error == 0 {
+            break;
+        }
+        factor += error as f64 / g_size as f64;
+        scaled = scale_all(&originals, horizontal, g_lo, factor);
+    }
+    let new_outer = hit::bounds_of_all(scaled.iter()).ok_or(PropError::NoSize)?;
+    let shift = old_ref - pick_axis(reference.of(&new_outer), horizontal);
+    for o in &mut scaled {
+        translate(o, horizontal, shift);
+    }
+    Ok(Command::Batch(
+        scaled.into_iter().map(|object| Command::Replace { object }).collect(),
+    ))
+}
+
+fn pick_axis(p: (Length, Length), horizontal: bool) -> Length {
+    if horizontal { p.0 } else { p.1 }
+}
+
+fn scale_all(objects: &[Object], horizontal: bool, origin: Length, factor: f64) -> Vec<Object> {
+    objects
+        .iter()
+        .map(|o| {
+            let mut copy = o.clone();
+            scale(&mut copy, horizontal, origin, factor);
+            copy
+        })
+        .collect()
+}
+
+/// v -> origin + (v - origin) * factor, rounded to the nearest unit.
+fn scaled(v: Length, origin: Length, factor: f64) -> Length {
+    origin + Length::from_units(((v - origin).units() as f64 * factor).round() as i64)
+}
+
+fn scale(o: &mut Object, horizontal: bool, origin: Length, factor: f64) {
+    let point = |p: &mut Point| {
+        if horizontal {
+            p.x = scaled(p.x, origin, factor);
+        } else {
+            p.y = scaled(p.y, origin, factor);
+        }
+    };
+    match &mut o.kind {
+        ObjectKind::Group(g) => {
+            for child in &mut g.children {
+                scale(child, horizontal, origin, factor);
+            }
+        }
+        ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => scale_box(b, horizontal, origin, factor),
+        ObjectKind::Path(p) => each_point(&mut p.segments, point),
+    }
+}
+
+fn scale_box(b: &mut BoxShape, horizontal: bool, origin: Length, factor: f64) {
+    let (pos, len) = if horizontal { (&mut b.x, &mut b.width) } else { (&mut b.y, &mut b.height) };
+    let start = scaled(*pos, origin, factor);
+    let end = scaled(*pos + *len, origin, factor);
+    *pos = start;
+    *len = end - start;
+}
+
+fn translate(o: &mut Object, horizontal: bool, by: Length) {
+    let shift = |v: &mut Length| *v = *v + by;
+    match &mut o.kind {
+        ObjectKind::Group(g) => {
+            for child in &mut g.children {
+                translate(child, horizontal, by);
+            }
+        }
+        ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => {
+            if horizontal { shift(&mut b.x) } else { shift(&mut b.y) }
+        }
+        ObjectKind::Path(p) => each_point(&mut p.segments, |pt| {
+            if horizontal { shift(&mut pt.x) } else { shift(&mut pt.y) }
+        }),
+    }
+}
+
+fn each_point(segments: &mut [Segment], mut f: impl FnMut(&mut Point)) {
+    for s in segments {
+        match s {
+            Segment::Move { to } | Segment::Line { to } => f(to),
+            Segment::Curve { c1, c2, to } => {
+                f(c1);
+                f(c2);
+                f(to);
+            }
+            Segment::Close => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mm(v: f64) -> Length {
+        Length::from_mm(v)
+    }
+
+    /// Sample page: [rect, group(ellipse, triangle), curve].
+    fn setup() -> (Document, Vec<Id>, History) {
+        let doc = Document::sample();
+        let o = &doc.pages[0].objects;
+        let ids = vec![o[0].id, o[1].id, o[1].children()[0].id, o[1].children()[1].id, o[2].id];
+        (doc, ids, History::new())
+    }
+
+    fn outer(doc: &Document, id: Id) -> Bounds {
+        hit::bounds(doc.find_object(id).unwrap()).unwrap()
+    }
+
+    fn change(doc: &mut Document, h: &mut History, ids: &[Id], r: RefPoint, c: Change) -> bool {
+        apply(doc, h, ids, r, c).unwrap()
+    }
+
+    #[test]
+    fn reading_one_shape() {
+        let (doc, ids, _) = setup();
+        let p = read(&doc, &[ids[0]], RefPoint::TopLeft).unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h), (Shared::Same(mm(20.0)), Shared::Same(mm(217.0)), Shared::Same(mm(100.0)), Shared::Same(mm(50.0))));
+        assert_eq!(p.whole, None, "only for several objects");
+        assert_eq!(p.fill, Shared::Same(Some(Color { r: 40, g: 90, b: 200 })));
+        assert_eq!(p.outline, Shared::Same(None));
+        assert_eq!(p.corner_size, Some(Shared::Same(mm(0.0))));
+        let p = read(&doc, &[ids[0]], RefPoint::Center).unwrap();
+        assert_eq!((p.x, p.y), (Shared::Same(mm(70.0)), Shared::Same(mm(242.0))));
+    }
+
+    #[test]
+    fn several_objects_show_mixed_and_a_whole() {
+        let (doc, ids, _) = setup();
+        let p = read(&doc, &[ids[0], ids[1]], RefPoint::TopLeft).unwrap();
+        assert_eq!(p.x, Shared::Mixed);
+        let whole = p.whole.unwrap();
+        assert_eq!((whole.x, whole.y), (mm(20.0), outer(&doc, ids[1]).top));
+        let p = read(&doc, &[ids[1]], RefPoint::TopLeft).unwrap();
+        assert_eq!(p.fill, Shared::Mixed, "orange ellipse, green triangle");
+        assert!(read(&doc, &[], RefPoint::TopLeft).is_none());
+    }
+
+    #[test]
+    fn x_applies_to_each_object_and_lines_them_up() {
+        let (mut doc, ids, mut h) = setup();
+        let both = [ids[0], ids[4]];
+        change(&mut doc, &mut h, &both, RefPoint::TopLeft, Change::X(mm(50.0)));
+        assert_eq!(outer(&doc, ids[0]).left, mm(50.0));
+        assert_eq!(outer(&doc, ids[4]).left, mm(50.0));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(outer(&doc, ids[0]).left, mm(20.0), "one undo step");
+    }
+
+    #[test]
+    fn whole_x_moves_the_selection_as_one() {
+        let (mut doc, ids, mut h) = setup();
+        let both = [ids[0], ids[4]];
+        let gap = outer(&doc, ids[4]).left - outer(&doc, ids[0]).left;
+        change(&mut doc, &mut h, &both, RefPoint::TopLeft, Change::WholeX(mm(30.0)));
+        let whole = read(&doc, &both, RefPoint::TopLeft).unwrap().whole.unwrap();
+        assert_eq!(whole.x, mm(30.0));
+        assert_eq!(outer(&doc, ids[4]).left - outer(&doc, ids[0]).left, gap, "kept apart");
+    }
+
+    #[test]
+    fn w_gives_each_object_exactly_that_size() {
+        let (mut doc, ids, mut h) = setup();
+        change(&mut doc, &mut h, &[ids[0]], RefPoint::TopLeft, Change::W(mm(33.3333), false));
+        let b = outer(&doc, ids[0]);
+        assert_eq!((b.left, b.width()), (mm(20.0), mm(33.3333)));
+        change(&mut doc, &mut h, &[ids[0]], RefPoint::Right, Change::W(mm(50.0), false));
+        let b = outer(&doc, ids[0]);
+        assert_eq!((b.right, b.width()), (mm(53.3333), mm(50.0)));
+        // Two objects: both get the size, each keeping its own left edge.
+        let (left0, left4) = (outer(&doc, ids[0]).left, outer(&doc, ids[4]).left);
+        change(&mut doc, &mut h, &[ids[0], ids[4]], RefPoint::TopLeft, Change::W(mm(40.0), false));
+        assert_eq!((outer(&doc, ids[0]).width(), outer(&doc, ids[0]).left), (mm(40.0), left0));
+        assert_eq!((outer(&doc, ids[4]).width(), outer(&doc, ids[4]).left), (mm(40.0), left4));
+    }
+
+    #[test]
+    fn linked_size_keeps_the_proportion() {
+        let (mut doc, ids, mut h) = setup();
+        change(&mut doc, &mut h, &[ids[0]], RefPoint::TopLeft, Change::W(mm(50.0), true));
+        let b = outer(&doc, ids[0]);
+        assert_eq!((b.width(), b.height()), (mm(50.0), mm(25.0)));
+    }
+
+    #[test]
+    fn the_outline_counts_in_the_typed_size() {
+        let (mut doc, ids, mut h) = setup();
+        change(&mut doc, &mut h, &[ids[0]], RefPoint::TopLeft, Change::Width(mm(1.0)));
+        assert_eq!(outer(&doc, ids[0]).width(), mm(101.0));
+        change(&mut doc, &mut h, &[ids[0]], RefPoint::TopLeft, Change::W(mm(60.0), false));
+        let b = outer(&doc, ids[0]);
+        assert_eq!((b.left, b.width()), (mm(19.5), mm(60.0)), "outline included, left edge kept");
+    }
+
+    #[test]
+    fn whole_w_resizes_a_selection_as_one_group() {
+        let (mut doc, ids, mut h) = setup();
+        let sel = [ids[0], ids[4]];
+        let before = read(&doc, &sel, RefPoint::TopLeft).unwrap().whole.unwrap();
+        change(&mut doc, &mut h, &sel, RefPoint::TopLeft, Change::WholeW(mm(80.0), false));
+        let after = read(&doc, &sel, RefPoint::TopLeft).unwrap().whole.unwrap();
+        assert_eq!((after.x, after.w), (before.x, mm(80.0)));
+    }
+
+    #[test]
+    fn a_group_counts_as_one_object() {
+        let (mut doc, ids, mut h) = setup();
+        let before = outer(&doc, ids[1]);
+        change(&mut doc, &mut h, &[ids[1]], RefPoint::TopLeft, Change::W(mm(80.0), false));
+        let after = outer(&doc, ids[1]);
+        assert_eq!((after.left, after.width()), (before.left, mm(80.0)));
+        assert!(outer(&doc, ids[2]).width() < mm(41.0), "its ellipse shrank with it");
+    }
+
+    #[test]
+    fn a_change_is_one_undo_step() {
+        let (mut doc, ids, mut h) = setup();
+        let start = doc.clone();
+        let red = Color { r: 255, g: 0, b: 0 };
+        change(&mut doc, &mut h, &[ids[0], ids[1]], RefPoint::TopLeft, Change::Fill(Some(red)));
+        assert_eq!(read(&doc, &[ids[0], ids[1]], RefPoint::TopLeft).unwrap().fill, Shared::Same(Some(red)));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc, start);
+    }
+
+    #[test]
+    fn outlines_can_be_added_and_removed() {
+        let (mut doc, ids, mut h) = setup();
+        let r = [ids[0]];
+        change(&mut doc, &mut h, &r, RefPoint::TopLeft, Change::Outline(Some(BLACK)));
+        assert_eq!(read(&doc, &r, RefPoint::TopLeft).unwrap().width, Shared::Same(Some(mm(0.35))));
+        change(&mut doc, &mut h, &r, RefPoint::TopLeft, Change::Outline(None));
+        assert_eq!(read(&doc, &r, RefPoint::TopLeft).unwrap().outline, Shared::Same(None));
+    }
+
+    #[test]
+    fn corners_round_rectangles_and_outline_corners() {
+        let (mut doc, ids, mut h) = setup();
+        // The rectangle (no outline) and the triangle (with an outline).
+        let sel = [ids[0], ids[3]];
+        change(&mut doc, &mut h, &sel, RefPoint::TopLeft, Change::Corner(Join::Round));
+        let p = read(&doc, &sel, RefPoint::TopLeft).unwrap();
+        assert_eq!(p.corner, Shared::Same(Join::Round));
+        assert_eq!(p.corner_size, Some(Shared::Same(mm(5.0))), "default size");
+        change(&mut doc, &mut h, &sel, RefPoint::TopLeft, Change::CornerSize(mm(8.0)));
+        let ObjectKind::Rect(b) = &doc.find_object(ids[0]).unwrap().kind else { panic!() };
+        assert_eq!((b.corner.kind, b.corner.size), (Join::Round, mm(8.0)));
+        let ObjectKind::Path(t) = &doc.find_object(ids[3]).unwrap().kind else { panic!() };
+        assert_eq!(t.style.stroke.unwrap().join, Join::Round);
+    }
+
+    #[test]
+    fn a_flat_line_has_no_height_to_stretch() {
+        let mut doc = Document::new();
+        let id = doc.new_id();
+        let page = doc.add_page(mm(210.0), mm(297.0));
+        page.objects.push(Object::new(
+            id,
+            ObjectKind::Path(document::model::PathShape {
+                segments: vec![
+                    Segment::Move { to: Point::mm(10.0, 10.0) },
+                    Segment::Line { to: Point::mm(60.0, 10.0) },
+                ],
+                style: Style { fill: None, stroke: None },
+            }),
+        ));
+        let mut h = History::new();
+        assert_eq!(
+            apply(&mut doc, &mut h, &[id], RefPoint::TopLeft, Change::H(mm(5.0), false)),
+            Err(PropError::NoSize)
+        );
+    }
+
+    #[test]
+    fn unchanged_values_make_no_undo_step() {
+        let (mut doc, ids, mut h) = setup();
+        assert_eq!(apply(&mut doc, &mut h, &[ids[0]], RefPoint::TopLeft, Change::X(mm(20.0))), Ok(false));
+        assert!(!h.can_undo());
+    }
+}

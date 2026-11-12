@@ -182,3 +182,12 @@ Note: the Scribus row was measured with the earlier attachment layout (before St
 - **New shapes:** light gray fill (217, 217, 217), no outline; lines black, 1 pt. A click without dragging makes a 100 x 100 mm shape with its top-left at the point (a 100 mm line to the right).
 - **Status line** shows the new shape's x, y, w, h while drawing.
 - **Open check:** Alt+drag may be taken by KDE to move the window (to be tested by the owner).
+
+## Step 7: properties panel
+
+- **Panel** (`app/src/panel.rs`, right side, 230 px): title (Rectangle, Ellipse, Line, Shape, Group, N objects, Nothing selected); X, Y, W, H; Fill (check box, color button, hex); Outline (check box, color button, hex), Width (mm), Corners (Sharp, Round, Cut). Enter or leaving a field applies it; Esc puts the shown value back; clicking the page finishes typing. A wrong entry turns red with the reason on hover.
+- **`editor::input`:** lengths with units (mm, cm, pt, in; plain = mm), `+ - * /`, brackets, comma as decimal mark; one rounding at the end. Hex colors `#RRGGBB`, `RRGGBB`, `#RGB`.
+- **`editor::props`:** `read` gives the selection's values (`Shared::Mixed` when shapes differ); `apply` makes one undo step: x/y = `Move`; w/h = `Replace` of every selected object with a scaled copy around the reference point. The outer size (outlines included) is corrected until exact (sharp corners change with the shape), then everything is shifted so the reference point stays. A single rectangle or ellipse gets exactly the typed size.
+- **New command `Replace`:** an edited copy takes the original's place; it must hold the same IDs inside; the reverse holds the old copy.
+- **Model:** `Stroke.join` (`Sharp` default, `Round`, `Cut`); older data without it reads as Sharp. PDF: `1 j` / `2 j` only when not sharp (PDF's default), so earlier pages stay byte-identical. Screen and measurements use the same corner style. Interchange: it is ordinary visible PDF; an importer reads the `j` operator.
+- **Defaults:** a newly added outline is 0.35 mm black.

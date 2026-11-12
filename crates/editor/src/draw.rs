@@ -62,6 +62,9 @@ struct Drawing {
 pub struct DrawTool {
     pub shape: Shape,
     drawing: Option<Drawing>,
+    /// Without a snap, points land on whole steps of this size (from the
+    /// document's unit: 1 mm, 1 pt or 1/16 in).
+    pub step: Length,
 }
 
 fn pt(v: f64) -> Length {
@@ -73,6 +76,7 @@ impl DrawTool {
         DrawTool {
             shape,
             drawing: None,
+            step: Length::from_units(Length::UNITS_PER_MM),
         }
     }
 
@@ -90,7 +94,7 @@ impl DrawTool {
         keys: Keys,
     ) {
         let targets = snap::targets(doc, page, &[]);
-        let (start, guides) = snap::snap_point((pt(at.0), pt(at.1)), &targets, snap_distance, keys.ctrl);
+        let (start, guides) = snap::snap_point((pt(at.0), pt(at.1)), &targets, snap_distance, keys.ctrl, self.step);
         self.drawing = Some(Drawing {
             page,
             targets,
@@ -114,7 +118,7 @@ impl DrawTool {
         }
         d.dragged = true;
         d.keys = keys;
-        let (end, _) = snap::snap_point((pt(at.0), pt(at.1)), &d.targets, snap_distance, keys.ctrl);
+        let (end, _) = snap::snap_point((pt(at.0), pt(at.1)), &d.targets, snap_distance, keys.ctrl, self.step);
         d.end = end;
     }
 
@@ -198,6 +202,7 @@ impl DrawTool {
             y: top.min(bottom),
             width: Length::from_units((right - left).units().abs()),
             height: Length::from_units((bottom - top).units().abs()),
+            corner: document::model::Corner::default(),
             style: Style::fill(NEW_FILL),
         };
         if shape.width.units() == 0 || shape.height.units() == 0 {
@@ -225,6 +230,7 @@ impl DrawTool {
             y: at.1,
             width: size,
             height: size,
+            corner: document::model::Corner::default(),
             style: Style::fill(NEW_FILL),
         })
     }
@@ -241,6 +247,7 @@ fn line(from: (Length, Length), to: (Length, Length)) -> ObjectKind {
             stroke: Some(Stroke {
                 color: NEW_LINE,
                 width: Length::from_mm(NEW_LINE_WIDTH_MM),
+                join: document::model::Join::Sharp,
             }),
         },
     })

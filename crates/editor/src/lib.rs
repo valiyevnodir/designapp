@@ -4,7 +4,9 @@
 
 pub mod draw;
 pub mod hit;
+pub mod input;
 pub mod library;
+pub mod props;
 pub mod select;
 pub mod session;
 pub mod settings;

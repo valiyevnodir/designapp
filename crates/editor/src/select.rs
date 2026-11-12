@@ -63,6 +63,9 @@ pub struct SelectTool {
     pub reference: RefPoint,
     /// Snap to the page and other objects while dragging.
     pub snapping: bool,
+    /// Without a snap, the reference point lands on whole steps of this size
+    /// (from the document's unit: 1 mm, 1 pt or 1/16 in).
+    pub step: Length,
 }
 
 impl Default for SelectTool {
@@ -72,6 +75,7 @@ impl Default for SelectTool {
             gesture: Gesture::Idle,
             reference: RefPoint::default(),
             snapping: true,
+            step: Length::from_units(Length::UNITS_PER_MM),
         }
     }
 }
@@ -87,8 +91,13 @@ fn deepest(objects: &[Object], at: (f64, f64), tol: f64, parent: Option<Id>) -> 
 
 /// Round to the nearest whole millimetre (halves round up).
 pub fn round_to_mm(l: Length) -> Length {
-    let mm = Length::UNITS_PER_MM;
-    Length::from_units((l.units() + mm / 2).div_euclid(mm) * mm)
+    round_to_step(l, Length::from_units(Length::UNITS_PER_MM))
+}
+
+/// Round to the nearest whole step (1 mm, 1 pt, 1/16 in; halves round up).
+pub fn round_to_step(l: Length, step: Length) -> Length {
+    let s = step.units().max(1);
+    Length::from_units((l.units() + s / 2).div_euclid(s) * s)
 }
 
 fn pt(v: f64) -> Length {
@@ -238,7 +247,7 @@ impl SelectTool {
             };
         }
 
-        let (reference, snapping) = (self.reference, self.snapping);
+        let (reference, snapping, step) = (self.reference, self.snapping, self.step);
         match &mut self.gesture {
             Gesture::Moving {
                 start,
@@ -255,11 +264,13 @@ impl SelectTool {
                     lines: [b.left, mid(b.left, b.right), b.right],
                     reference: ref_x,
                     targets: &targets.xs,
+                    step,
                 };
                 let y = Axis {
                     lines: [b.top, mid(b.top, b.bottom), b.bottom],
                     reference: ref_y,
                     targets: &targets.ys,
+                    step,
                 };
                 let dx = snap::move_along(x, pt(at.0) - pt(start.0), free, snapping, snap_distance);
                 let dy = snap::move_along(y, pt(at.1) - pt(start.1), free, snapping, snap_distance);

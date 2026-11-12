@@ -1,8 +1,8 @@
 //! Saving a Document as a valid PDF. The editable data is embedded as a standard
 //! PDF "Associated File" (relationship: Source), so the PDF carries its own source.
 
-use crate::geometry::ellipse_segments;
-use crate::model::{Color, Document, Object as DocObject, ObjectKind, Page, Point, Segment, Style};
+use crate::geometry::{ellipse_segments, rect_segments};
+use crate::model::{Color, Document, Join, Object as DocObject, ObjectKind, Page, Point, Segment, Style};
 use crate::units::Length;
 use lopdf::{dictionary, Document as PdfDoc, Object, Stream};
 
@@ -78,6 +78,12 @@ impl PageWriter<'_> {
         if let Some(stroke) = style.stroke {
             self.color(stroke.color, "RG");
             self.out.push_str(&format!("{} w\n", fmt_pt(stroke.width)));
+            // Sharp corners are PDF's default, so they need no instruction.
+            match stroke.join {
+                Join::Sharp => {}
+                Join::Round => self.out.push_str("1 j\n"),
+                Join::Cut => self.out.push_str("2 j\n"),
+            }
         }
         shape(self);
         self.out.push_str(op);
@@ -88,6 +94,9 @@ impl PageWriter<'_> {
         for object in objects {
             match &object.kind {
                 ObjectKind::Group(g) => self.objects(&g.children),
+                ObjectKind::Rect(r) if !r.corner.is_sharp() => {
+                    self.painted(&r.style, |w| w.segments(&rect_segments(r)))
+                }
                 ObjectKind::Rect(r) => self.painted(&r.style, |w| {
                     let bottom = w.y(Length::from_units(r.y.units() + r.height.units()));
                     w.out.push_str(&format!(
@@ -305,7 +314,7 @@ mod tests {
         assert_ne!(a, c);
     }
 
-    use crate::model::{BoxShape, Group, ObjectKind, PathShape, Stroke};
+    use crate::model::{BoxShape, Group, Join, ObjectKind, PathShape, Stroke};
 
     fn page_with(doc: &mut Document, kinds: Vec<ObjectKind>) -> Page {
         let mut page = Page {
@@ -326,6 +335,7 @@ mod tests {
             y: Length::from_pt(0.0),
             width: Length::from_pt(10.0),
             height: Length::from_pt(10.0),
+            corner: crate::model::Corner::default(),
             style: Style::fill(color),
         })
     }
@@ -364,6 +374,7 @@ mod tests {
                 y: Length::from_pt(20.0),
                 width: Length::from_pt(40.0),
                 height: Length::from_pt(20.0),
+                corner: crate::model::Corner::default(),
                 style: Style::fill(RED),
             })],
         );
@@ -392,7 +403,7 @@ mod tests {
                 ],
                 style: Style {
                     fill: Some(RED),
-                    stroke: Some(Stroke { color: BLUE, width: Length::from_pt(0.5) }),
+                    stroke: Some(Stroke { color: BLUE, width: Length::from_pt(0.5), join: Join::Sharp }),
                 },
             })],
         );
@@ -413,6 +424,7 @@ mod tests {
                 y: Length::from_pt(0.0),
                 width: Length::from_pt(10.0),
                 height: Length::from_pt(10.0),
+                corner: crate::model::Corner::default(),
                 style: Style { fill: None, stroke: None },
             })],
         );
@@ -429,5 +441,26 @@ mod tests {
         assert_eq!(fmt_pt(Length::from_units(1)), "0.00001");
         assert_eq!(fmt_pt(Length::from_units(-1)), "-0.00001");
         assert_eq!(fmt_pt(Length::from_units(0)), "0");
+    }
+
+    #[test]
+    fn corner_styles_are_written_only_when_not_sharp() {
+        let mut doc = Document::new();
+        let stroke = |join| Style {
+            fill: None,
+            stroke: Some(Stroke { color: BLUE, width: Length::from_pt(1.0), join }),
+        };
+        let rect = |style| ObjectKind::Rect(BoxShape {
+            corner: crate::model::Corner::default(),
+            x: Length::from_pt(0.0),
+            y: Length::from_pt(0.0),
+            width: Length::from_pt(10.0),
+            height: Length::from_pt(10.0),
+            style,
+        });
+        let page = page_with(&mut doc, vec![rect(stroke(Join::Sharp)), rect(stroke(Join::Round)), rect(stroke(Join::Cut))]);
+        let text = page_content(&page);
+        assert_eq!(text.matches(" j\n").count(), 2, "page content was: {text}");
+        assert!(text.contains("1 j\n") && text.contains("2 j\n"));
     }
 }

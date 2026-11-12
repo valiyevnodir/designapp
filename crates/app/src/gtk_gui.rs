@@ -6,6 +6,7 @@
 use document::file::save_to_path;
 use document::model::Document;
 use document::units::Length;
+use editor::draw::{DrawTool, Keys, Shape};
 use editor::select::SelectTool;
 use editor::snap::RefPoint;
 use editor::session::{self, Opened, SaveProblem, SaveState, Session};
@@ -45,7 +46,7 @@ const HIT_TOLERANCE_PX: f64 = 4.0;
 /// The mouse must move this far (window pixels) before a click becomes a drag.
 const DRAG_THRESHOLD_PX: f64 = 3.0;
 /// Snapping catches lines this close: whichever is larger, in window pixels or mm.
-const SNAP_DISTANCE_PX: f64 = 7.0;
+const SNAP_DISTANCE_PX: f64 = 6.0;
 const SNAP_DISTANCE_MM: f64 = 1.0;
 
 mod canvas {
@@ -367,6 +368,10 @@ struct App {
     selection_label: gtk::Label,
     /// The object a click would select now (shown with a blue box).
     hovered: Cell<Option<document::model::Id>>,
+    /// The drawing tool, when one is chosen (None = the Select tool).
+    draw: RefCell<Option<DrawTool>>,
+    /// The toolbar buttons: Select, Rectangle, Ellipse, Line.
+    tool_buttons: RefCell<Vec<(gtk::ToggleButton, Option<Shape>)>>,
 }
 
 impl App {
@@ -906,8 +911,34 @@ impl App {
                 .and_then(|id| session.doc.find_object(id))
                 .and_then(editor::hit::bounds)
                 .map(box_of),
+            preview: None,
         };
-        let text = match tool.selection_bounds(&session.doc) {
+        let mut overlay = overlay;
+        let mut drawing_text = None;
+        if let Some(draw) = self.draw.borrow().as_ref() {
+            overlay.hover = None;
+            overlay.guides = draw
+                .guides()
+                .iter()
+                .map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt()))
+                .collect();
+            overlay.preview = draw.preview();
+            if let Some(kind) = &overlay.preview {
+                if let Some(b) = editor::hit::kind_bounds(kind) {
+                    drawing_text = Some(format!(
+                        "new   x {} mm   y {} mm   w {} mm   h {} mm",
+                        fmt_mm(b.left),
+                        fmt_mm(b.top),
+                        fmt_mm(b.width()),
+                        fmt_mm(b.height()),
+                    ));
+                }
+            }
+        }
+        let text = if let Some(t) = drawing_text {
+            t
+        } else {
+            match tool.selection_bounds(&session.doc) {
             Some((b, count)) => {
                 let (x, y) = tool.reference.of(&b);
                 format!(
@@ -920,6 +951,7 @@ impl App {
                 )
             }
             None => String::new(),
+        }
         };
         drop(tool);
         drop(session);
@@ -941,8 +973,77 @@ impl App {
         *self.settings.borrow_mut() = settings;
     }
 
+    /// Choose a tool: None = Select, or a shape to draw.
+    fn set_tool(&self, shape: Option<Shape>) {
+        if self.draw.borrow().as_ref().is_some_and(|d| d.is_drawing()) {
+            return; // not in the middle of drawing
+        }
+        *self.draw.borrow_mut() = shape.map(DrawTool::new);
+        self.canvas
+            .set_cursor_from_name(Some(if shape.is_some() { "crosshair" } else { "default" }));
+        for (button, s) in self.tool_buttons.borrow().iter() {
+            if (*s == shape) != button.is_active() {
+                button.set_active(*s == shape);
+            }
+        }
+        self.hovered.set(None);
+        self.update_selection();
+    }
+
+    fn snap_distance(&self) -> Length {
+        Length::from_pt(self.canvas.px_to_pt(SNAP_DISTANCE_PX)).max(Length::from_mm(SNAP_DISTANCE_MM))
+    }
+
+    /// Returns false if no drawing tool is chosen.
+    fn draw_press(&self, wx: f64, wy: f64, keys: Keys) -> bool {
+        let mut draw = self.draw.borrow_mut();
+        let Some(tool) = draw.as_mut() else {
+            return false;
+        };
+        if let Some(at) = self.canvas.page_point(wx, wy) {
+            let session = self.session.borrow();
+            tool.press(&session.doc, self.canvas.current_page(), at, self.snap_distance(), keys);
+        }
+        drop(draw);
+        self.update_selection();
+        true
+    }
+
+    fn draw_drag(&self, wx: f64, wy: f64, keys: Keys) {
+        if let (Some(tool), Some(at)) = (self.draw.borrow_mut().as_mut(), self.canvas.page_point(wx, wy)) {
+            let threshold = self.canvas.px_to_pt(DRAG_THRESHOLD_PX);
+            tool.drag(at, threshold, self.snap_distance(), keys);
+        }
+        self.update_selection();
+    }
+
+    /// The new shape is made. Back to Select with it selected, unless Shift is
+    /// held (then the tool stays for the next shape).
+    fn draw_release(self: &Rc<Self>, keep_tool: bool) {
+        let made = {
+            let session = &mut *self.session.borrow_mut();
+            self.draw
+                .borrow_mut()
+                .as_mut()
+                .and_then(|t| t.release(&mut session.doc, &mut session.history))
+        };
+        if let Some(id) = made {
+            self.changed();
+            if !keep_tool {
+                self.set_tool(None);
+                let mut tool = self.tool.borrow_mut();
+                tool.clear();
+                tool.selection.ids = vec![id];
+            }
+        }
+        self.update_selection();
+    }
+
     /// The mouse moved (no button down): highlight what a click would select.
     fn hover(&self, wx: f64, wy: f64) {
+        if self.draw.borrow().is_some() {
+            return;
+        }
         let found = self.canvas.page_point(wx, wy).and_then(|at| {
             let session = self.session.borrow();
             let page = self.canvas.current_page();
@@ -1029,6 +1130,22 @@ impl App {
     }
 
     fn escape(self: &Rc<Self>) {
+        // Drawing: stop drawing; a drawing tool without drawing: back to Select.
+        let drawing = self.draw.borrow().as_ref().map(|d| d.is_drawing());
+        match drawing {
+            Some(true) => {
+                if let Some(d) = self.draw.borrow_mut().as_mut() {
+                    d.cancel();
+                }
+                self.update_selection();
+                return;
+            }
+            Some(false) => {
+                self.set_tool(None);
+                return;
+            }
+            None => {}
+        }
         let moved_back = {
             let mut session = self.session.borrow_mut();
             self.tool.borrow_mut().escape(&mut session.doc)
@@ -1096,6 +1213,15 @@ impl App {
                 &format!("{e}\n\nThe undo history was cleared; the document is unchanged."),
             ),
         }
+    }
+}
+
+/// The keys that change how a shape is drawn.
+fn keys_of(state: gdk::ModifierType) -> Keys {
+    Keys {
+        shift: state.contains(gdk::ModifierType::SHIFT_MASK),
+        alt: state.contains(gdk::ModifierType::ALT_MASK),
+        ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
     }
 }
 
@@ -1265,6 +1391,12 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
 
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
     layout.append(&gtk::PopoverMenuBar::from_model(Some(&build_menu_bar())));
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    toolbar.set_margin_start(6);
+    toolbar.set_margin_top(2);
+    toolbar.set_margin_bottom(2);
+    layout.append(&toolbar);
+    layout.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     layout.append(&middle);
     let selection_label = gtk::Label::builder()
         .xalign(1.0)
@@ -1300,6 +1432,8 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         tool: RefCell::new(SelectTool::new()),
         selection_label: selection_label.clone(),
         hovered: Cell::new(None),
+        draw: RefCell::new(None),
+        tool_buttons: RefCell::new(Vec::new()),
     });
 
     {
@@ -1358,6 +1492,35 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             buttons.borrow_mut().push((button, point));
         }
         status_row.append(&grid);
+    }
+
+    // The toolbar: Select, Rectangle, Ellipse, Line (keys V, R, O, L).
+    {
+        let mut first: Option<gtk::ToggleButton> = None;
+        for (label, tip, shape) in [
+            ("\u{2196} Select", "Select and move (V)", None),
+            ("\u{25AD} Rectangle", "Draw a rectangle (R)", Some(Shape::Rectangle)),
+            ("\u{25EF} Ellipse", "Draw an ellipse (O)", Some(Shape::Ellipse)),
+            ("\u{2571} Line", "Draw a line (L)", Some(Shape::Line)),
+        ] {
+            let button = gtk::ToggleButton::with_label(label);
+            button.set_tooltip_text(Some(tip));
+            button.add_css_class("flat");
+            if let Some(f) = &first {
+                button.set_group(Some(f));
+            } else {
+                first = Some(button.clone());
+            }
+            button.set_active(shape.is_none());
+            let a = app.clone();
+            button.connect_toggled(move |b| {
+                if b.is_active() {
+                    a.set_tool(shape);
+                }
+            });
+            toolbar.append(&button);
+            app.tool_buttons.borrow_mut().push((button, shape));
+        }
     }
 
     // Shared state for the controllers below.
@@ -1435,6 +1598,12 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     }
     canvas.add_controller(motion);
 
+    // True while the left button holds or drags something (selecting, moving,
+    // drawing). Scrolling and pinching are ignored then: on a touchpad a second
+    // finger or the palm can count as a two-finger scroll and move the page
+    // under the held object.
+    let holding: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+
     // Pinch: zoom around the center of the fingers. GTK reports the scale
     // relative to the start of the gesture, so apply only the change since the
     // previous report.
@@ -1453,7 +1622,11 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let pointer = pointer.clone();
         let update = update_status.clone();
         let last = last_scale.clone();
+        let holding = holding.clone();
         pinch.connect_scale_changed(move |gesture, scale| {
+            if holding.get() {
+                return;
+            }
             let step = scale / last.get();
             last.set(scale);
             if !step.is_finite() || step <= 0.0 {
@@ -1474,7 +1647,11 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let canvas = canvas.clone();
         let pointer = pointer.clone();
         let update = update_status.clone();
+        let holding = holding.clone();
         scroll.connect_scroll(move |ctrl, dx, dy| {
+            if holding.get() {
+                return glib::Propagation::Stop;
+            }
             let wheel = ctrl.unit() == gdk::ScrollUnit::Wheel;
             let ctrl_held = ctrl
                 .current_event_state()
@@ -1507,7 +1684,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     let drag = gtk::GestureDrag::builder().button(0).build();
     let drag_origin: Rc<Cell<(f64, f64)>> = Rc::new(Cell::new((0.0, 0.0)));
     let drag_start: Rc<Cell<(f64, f64)>> = Rc::new(Cell::new((0.0, 0.0)));
-    let selecting: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let selecting = holding.clone();
     {
         let a = app.clone();
         let origin = drag_origin.clone();
@@ -1523,12 +1700,14 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             selecting.set(select);
             if select {
                 let state = gesture.current_event_state();
-                a.press(
-                    x,
-                    y,
-                    state.contains(gdk::ModifierType::SHIFT_MASK),
-                    state.contains(gdk::ModifierType::CONTROL_MASK),
-                );
+                if !a.draw_press(x, y, keys_of(state)) {
+                    a.press(
+                        x,
+                        y,
+                        state.contains(gdk::ModifierType::SHIFT_MASK),
+                        state.contains(gdk::ModifierType::CONTROL_MASK),
+                    );
+                }
             }
         });
     }
@@ -1542,10 +1721,12 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         drag.connect_drag_update(move |gesture, dx, dy| {
             if selecting.get() {
                 let (sx, sy) = start.get();
-                let free = gesture
-                    .current_event_state()
-                    .contains(gdk::ModifierType::CONTROL_MASK);
-                a.drag_to(sx + dx, sy + dy, free);
+                let state = gesture.current_event_state();
+                if a.draw.borrow().is_some() {
+                    a.draw_drag(sx + dx, sy + dy, keys_of(state));
+                } else {
+                    a.drag_to(sx + dx, sy + dy, state.contains(gdk::ModifierType::CONTROL_MASK));
+                }
                 return;
             }
             let button = gesture.current_button();
@@ -1559,9 +1740,16 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     {
         let a = app.clone();
         let selecting = selecting.clone();
-        drag.connect_drag_end(move |_, _, _| {
+        drag.connect_drag_end(move |gesture, _, _| {
             if selecting.replace(false) {
-                a.release();
+                if a.draw.borrow().is_some() {
+                    let shift = gesture
+                        .current_event_state()
+                        .contains(gdk::ModifierType::SHIFT_MASK);
+                    a.draw_release(shift);
+                } else {
+                    a.release();
+                }
             }
         });
     }
@@ -1695,6 +1883,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                 return glib::Propagation::Proceed;
             }
             match key {
+                gdk::Key::v | gdk::Key::V => a.set_tool(None),
+                gdk::Key::r | gdk::Key::R => a.set_tool(Some(Shape::Rectangle)),
+                gdk::Key::o | gdk::Key::O => a.set_tool(Some(Shape::Ellipse)),
+                gdk::Key::l | gdk::Key::L => a.set_tool(Some(Shape::Line)),
                 gdk::Key::Escape => a.escape(),
                 gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace => {
                     if !a.delete() {

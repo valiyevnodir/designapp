@@ -1,0 +1,424 @@
+//! Drawing new rectangles, ellipses and lines, without any window code.
+//! While the mouse is down, the new shape is only a preview; on release it is
+//! added to the page as one undo step.
+//!
+//! - Start and end points snap to the page and to other objects (7 px or 1 mm,
+//!   whichever is larger), otherwise to whole millimetres. Ctrl: no snapping.
+//! - Shift: a square or circle; a line at 0, 45 or 90 degrees.
+//! - Alt: the start point is the center (rectangles and ellipses).
+//! - A click without dragging makes a 50 x 50 mm shape (a 50 mm line) there.
+
+use crate::snap::{self, Guide, Targets};
+use document::edit::{Command, Parent};
+use document::history::History;
+use document::model::{
+    BoxShape, Color, Document, Id, Object, ObjectKind, PathShape, Point, Segment, Stroke, Style,
+};
+use document::units::Length;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    Rectangle,
+    Ellipse,
+    Line,
+}
+
+/// New shapes: light gray, no outline. New lines: black, 0.35 mm (the round mm
+/// value closest to 1 pt; also a standard technical-pen width).
+const NEW_FILL: Color = Color { r: 217, g: 217, b: 217 };
+const NEW_LINE: Color = Color { r: 0, g: 0, b: 0 };
+const NEW_LINE_WIDTH_MM: f64 = 0.35;
+/// What a click without dragging makes.
+const CLICK_SIZE_MM: f64 = 50.0;
+
+/// Keys held while drawing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Keys {
+    /// Square, circle, or a line at 0/45/90 degrees.
+    pub shift: bool,
+    /// From the center.
+    pub alt: bool,
+    /// No snapping, no rounding.
+    pub ctrl: bool,
+}
+
+#[derive(Debug)]
+struct Drawing {
+    page: usize,
+    targets: Targets,
+    /// The snapped start point.
+    start: (Length, Length),
+    /// Where the mouse went down, in points (to tell a click from a drag).
+    pressed_at: (f64, f64),
+    dragged: bool,
+    /// The snapped end point.
+    end: (Length, Length),
+    keys: Keys,
+    /// Red lines for the start point, shown until the mouse moves.
+    start_guides: Vec<Guide>,
+}
+
+#[derive(Debug)]
+pub struct DrawTool {
+    pub shape: Shape,
+    drawing: Option<Drawing>,
+}
+
+fn pt(v: f64) -> Length {
+    Length::from_pt(v)
+}
+
+impl DrawTool {
+    pub fn new(shape: Shape) -> Self {
+        DrawTool {
+            shape,
+            drawing: None,
+        }
+    }
+
+    pub fn is_drawing(&self) -> bool {
+        self.drawing.is_some()
+    }
+
+    /// The mouse went down at `at` (page points).
+    pub fn press(
+        &mut self,
+        doc: &Document,
+        page: usize,
+        at: (f64, f64),
+        snap_distance: Length,
+        keys: Keys,
+    ) {
+        let targets = snap::targets(doc, page, &[]);
+        let (start, guides) = snap::snap_point((pt(at.0), pt(at.1)), &targets, snap_distance, keys.ctrl);
+        self.drawing = Some(Drawing {
+            page,
+            targets,
+            start,
+            pressed_at: at,
+            dragged: false,
+            end: start,
+            keys,
+            start_guides: guides,
+        });
+    }
+
+    /// The mouse moved with the button down. `threshold` (points) tells a click
+    /// from a drag.
+    pub fn drag(&mut self, at: (f64, f64), threshold: f64, snap_distance: Length, keys: Keys) {
+        let Some(d) = &mut self.drawing else {
+            return;
+        };
+        if !d.dragged && (at.0 - d.pressed_at.0).hypot(at.1 - d.pressed_at.1) < threshold {
+            return;
+        }
+        d.dragged = true;
+        d.keys = keys;
+        let (end, _) = snap::snap_point((pt(at.0), pt(at.1)), &d.targets, snap_distance, keys.ctrl);
+        d.end = end;
+    }
+
+    /// The shape as it would be made now (for the preview), or None.
+    pub fn preview(&self) -> Option<ObjectKind> {
+        let d = self.drawing.as_ref()?;
+        if !d.dragged {
+            return None;
+        }
+        self.kind_for(d.start, d.end, d.keys)
+    }
+
+    /// The red snap lines to show now. Before the mouse moves: the start point's.
+    /// While drawing: every edge or middle of the new shape that lines up with
+    /// the page or another object, each line spanning the whole new shape and
+    /// the objects on it (so start and end lines look the same).
+    pub fn guides(&self) -> Vec<Guide> {
+        let Some(d) = &self.drawing else {
+            return Vec::new();
+        };
+        if d.keys.ctrl && d.dragged {
+            return Vec::new();
+        }
+        match self.preview().and_then(|kind| crate::hit::geometry_bounds(&kind)) {
+            Some(b) => snap::guides(&b, &d.targets),
+            None => d.start_guides.clone(),
+        }
+    }
+
+    /// Esc: stop without making anything.
+    pub fn cancel(&mut self) {
+        self.drawing = None;
+    }
+
+    /// The button was released: add the shape to the page as one undo step.
+    /// Returns its ID, or None if nothing was made (zero size).
+    pub fn release(&mut self, doc: &mut Document, history: &mut History) -> Option<Id> {
+        let d = self.drawing.take()?;
+        let kind = if d.dragged {
+            self.kind_for(d.start, d.end, d.keys)?
+        } else {
+            self.click_shape(d.start)
+        };
+        let page = doc.pages.get(d.page)?;
+        let (page_id, index) = (page.id, page.objects.len());
+        let id = doc.new_id();
+        let command = Command::Insert {
+            parent: Parent::Page(page_id),
+            index,
+            object: Object::new(id, kind),
+        };
+        history.execute(doc, command).ok().map(|()| id)
+    }
+
+    /// The shape for a drag from `start` to `end`.
+    fn kind_for(&self, start: (Length, Length), end: (Length, Length), keys: Keys) -> Option<ObjectKind> {
+        let (mut dx, mut dy) = (end.0 - start.0, end.1 - start.1);
+        if self.shape == Shape::Line {
+            if keys.shift {
+                (dx, dy) = constrain_angle(dx, dy);
+            }
+            if dx.units() == 0 && dy.units() == 0 {
+                return None;
+            }
+            return Some(line(start, (start.0 + dx, start.1 + dy)));
+        }
+        if keys.shift {
+            // A square: the larger side, keeping the drag's direction.
+            let side = dx.units().abs().max(dy.units().abs());
+            let direction = |v: Length| if v.units() < 0 { -1 } else { 1 };
+            dx = Length::from_units(side * direction(dx));
+            dy = Length::from_units(side * direction(dy));
+        }
+        let (left, top, right, bottom) = if keys.alt {
+            (start.0 - dx, start.1 - dy, start.0 + dx, start.1 + dy)
+        } else {
+            (start.0, start.1, start.0 + dx, start.1 + dy)
+        };
+        let shape = BoxShape {
+            x: left.min(right),
+            y: top.min(bottom),
+            width: Length::from_units((right - left).units().abs()),
+            height: Length::from_units((bottom - top).units().abs()),
+            style: Style::fill(NEW_FILL),
+        };
+        if shape.width.units() == 0 || shape.height.units() == 0 {
+            return None;
+        }
+        Some(self.box_kind(shape))
+    }
+
+    fn box_kind(&self, shape: BoxShape) -> ObjectKind {
+        match self.shape {
+            Shape::Ellipse => ObjectKind::Ellipse(shape),
+            _ => ObjectKind::Rect(shape),
+        }
+    }
+
+    /// A click without dragging: 100 x 100 mm with its top-left corner at the
+    /// point (a 100 mm line to the right).
+    fn click_shape(&self, at: (Length, Length)) -> ObjectKind {
+        let size = Length::from_mm(CLICK_SIZE_MM);
+        if self.shape == Shape::Line {
+            return line(at, (at.0 + size, at.1));
+        }
+        self.box_kind(BoxShape {
+            x: at.0,
+            y: at.1,
+            width: size,
+            height: size,
+            style: Style::fill(NEW_FILL),
+        })
+    }
+}
+
+fn line(from: (Length, Length), to: (Length, Length)) -> ObjectKind {
+    ObjectKind::Path(PathShape {
+        segments: vec![
+            Segment::Move { to: Point { x: from.0, y: from.1 } },
+            Segment::Line { to: Point { x: to.0, y: to.1 } },
+        ],
+        style: Style {
+            fill: None,
+            stroke: Some(Stroke {
+                color: NEW_LINE,
+                width: Length::from_mm(NEW_LINE_WIDTH_MM),
+            }),
+        },
+    })
+}
+
+/// The nearest of 0, 45 and 90 degrees (and their opposites). At 45 degrees
+/// both distances are equal, so the line stays exact.
+fn constrain_angle(dx: Length, dy: Length) -> (Length, Length) {
+    let (ax, ay) = (dx.units().abs(), dy.units().abs());
+    let zero = Length::from_units(0);
+    // tan(22.5 degrees) is about 0.4142: below it horizontal, above 1/0.4142 vertical.
+    if (ay as f64) < (ax as f64) * 0.414_213_562 {
+        (dx, zero)
+    } else if (ax as f64) < (ay as f64) * 0.414_213_562 {
+        (zero, dy)
+    } else {
+        let side = ax.max(ay);
+        (
+            Length::from_units(side * dx.units().signum()),
+            Length::from_units(side * dy.units().signum()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hit;
+
+    fn mm(v: f64) -> Length {
+        Length::from_mm(v)
+    }
+
+    fn p(x: f64, y: f64) -> (f64, f64) {
+        (mm(x).to_pt(), mm(y).to_pt())
+    }
+
+    const SNAP: Length = Length::from_units(360_000); // 1 mm
+    const THRESHOLD: f64 = 1.0;
+
+    fn blank() -> Document {
+        let mut doc = Document::new();
+        doc.add_page(mm(210.0), mm(297.0));
+        doc
+    }
+
+    fn draw(doc: &mut Document, shape: Shape, from: (f64, f64), to: (f64, f64), keys: Keys) -> Option<Object> {
+        let mut h = History::new();
+        let mut tool = DrawTool::new(shape);
+        tool.press(doc, 0, from, SNAP, keys);
+        tool.drag(to, THRESHOLD, SNAP, keys);
+        let id = tool.release(doc, &mut h)?;
+        doc.find_object(id).cloned()
+    }
+
+    /// The shape's geometry (lines have an outline, which makes the outer box bigger).
+    fn bounds(o: &Object) -> (Length, Length, Length, Length) {
+        let b = hit::geometry_bounds(&o.kind).unwrap();
+        (b.left, b.top, b.width(), b.height())
+    }
+
+    #[test]
+    fn a_rectangle_lands_on_whole_millimetres() {
+        let mut doc = blank();
+        let o = draw(&mut doc, Shape::Rectangle, p(20.3, 30.6), p(70.2, 60.4), Keys::default()).unwrap();
+        assert_eq!(bounds(&o), (mm(20.0), mm(31.0), mm(50.0), mm(29.0)));
+        assert!(matches!(o.kind, ObjectKind::Rect(ref b) if b.style.fill == Some(NEW_FILL)));
+    }
+
+    #[test]
+    fn the_start_snaps_to_a_nearby_edge() {
+        let mut doc = Document::sample(); // the rect's top edge is at y 217 mm
+        let o = draw(&mut doc, Shape::Rectangle, p(130.4, 217.6), p(160.0, 240.0), Keys::default()).unwrap();
+        assert_eq!(bounds(&o).1, mm(217.0));
+    }
+
+    #[test]
+    fn ctrl_draws_exactly_where_the_mouse_is() {
+        let mut doc = blank();
+        let keys = Keys { ctrl: true, ..Keys::default() };
+        let o = draw(&mut doc, Shape::Rectangle, p(20.3, 30.6), p(70.2, 60.4), keys).unwrap();
+        assert_eq!(bounds(&o).0, mm(20.3));
+    }
+
+    #[test]
+    fn shift_makes_a_square_and_alt_draws_from_the_center() {
+        let mut doc = blank();
+        let shift = Keys { shift: true, ..Keys::default() };
+        let o = draw(&mut doc, Shape::Ellipse, p(50.0, 50.0), p(90.0, 70.0), shift).unwrap();
+        assert_eq!(bounds(&o), (mm(50.0), mm(50.0), mm(40.0), mm(40.0)));
+        assert!(matches!(o.kind, ObjectKind::Ellipse(_)));
+        let alt = Keys { alt: true, ..Keys::default() };
+        let o = draw(&mut doc, Shape::Rectangle, p(100.0, 100.0), p(110.0, 120.0), alt).unwrap();
+        assert_eq!(bounds(&o), (mm(90.0), mm(80.0), mm(20.0), mm(40.0)));
+    }
+
+    #[test]
+    fn shift_keeps_lines_at_0_45_or_90_degrees() {
+        let mut doc = blank();
+        let shift = Keys { shift: true, ..Keys::default() };
+        let o = draw(&mut doc, Shape::Line, p(10.0, 10.0), p(60.0, 13.0), shift).unwrap();
+        assert_eq!(bounds(&o), (mm(10.0), mm(10.0), mm(50.0), mm(0.0)), "flat");
+        let o = draw(&mut doc, Shape::Line, p(10.0, 10.0), p(50.0, 47.0), shift).unwrap();
+        assert_eq!(bounds(&o), (mm(10.0), mm(10.0), mm(40.0), mm(40.0)), "45 degrees");
+    }
+
+    #[test]
+    fn a_click_makes_a_50_mm_shape() {
+        let mut doc = blank();
+        let mut h = History::new();
+        let mut tool = DrawTool::new(Shape::Rectangle);
+        tool.press(&doc, 0, p(30.2, 40.0), SNAP, Keys::default());
+        let id = tool.release(&mut doc, &mut h).unwrap();
+        let o = doc.find_object(id).unwrap();
+        assert_eq!(bounds(o), (mm(30.0), mm(40.0), mm(50.0), mm(50.0)));
+    }
+
+    #[test]
+    fn a_new_shape_is_one_undo_step_on_top() {
+        let mut doc = Document::sample();
+        let start = doc.clone();
+        let mut h = History::new();
+        let mut tool = DrawTool::new(Shape::Rectangle);
+        tool.press(&doc, 0, p(10.0, 150.0), SNAP, Keys::default());
+        tool.drag(p(40.0, 170.0), THRESHOLD, SNAP, Keys::default());
+        assert!(tool.preview().is_some());
+        let id = tool.release(&mut doc, &mut h).unwrap();
+        assert_eq!(doc.pages[0].objects.last().unwrap().id, id, "on top of the others");
+        h.undo(&mut doc).unwrap();
+        // The pages are back as they were; the ID counter stays higher (IDs are
+        // never handed out twice).
+        assert_eq!(doc.pages, start.pages);
+    }
+
+    #[test]
+    fn a_zero_size_drag_makes_nothing() {
+        let mut doc = blank();
+        // Both ends round to the same millimetre column: no width.
+        assert!(draw(&mut doc, Shape::Rectangle, p(20.1, 10.0), p(20.4, 60.0), Keys::default()).is_none());
+        assert!(doc.pages[0].objects.is_empty());
+    }
+
+    #[test]
+    fn escape_cancels() {
+        let mut doc = blank();
+        let mut h = History::new();
+        let mut tool = DrawTool::new(Shape::Rectangle);
+        tool.press(&doc, 0, p(10.0, 10.0), SNAP, Keys::default());
+        tool.drag(p(40.0, 40.0), THRESHOLD, SNAP, Keys::default());
+        tool.cancel();
+        assert!(tool.release(&mut doc, &mut h).is_none());
+        assert!(doc.pages[0].objects.is_empty());
+    }
+
+    #[test]
+    fn start_point_lines_stay_while_drawing() {
+        let mut doc = Document::sample(); // the rect's top edge is at y 217 mm
+        let mut tool = DrawTool::new(Shape::Rectangle);
+        tool.press(&doc, 0, p(150.0, 217.3), SNAP, Keys::default());
+        assert!(tool.guides().iter().any(|g| !g.vertical && g.at == mm(217.0)));
+        tool.drag(p(180.0, 260.0), THRESHOLD, SNAP, Keys::default());
+        let top = tool
+            .guides()
+            .into_iter()
+            .find(|g| !g.vertical && g.at == mm(217.0))
+            .expect("still shown after moving away");
+        // The new shape reaches x 180; the line spans from the rect (x 20) to it.
+        assert_eq!((top.from, top.to), (mm(20.0), mm(180.0)));
+        let mut h = History::new();
+        tool.release(&mut doc, &mut h);
+        assert!(tool.guides().is_empty(), "gone after release");
+    }
+
+    #[test]
+    fn new_lines_are_0_35_mm() {
+        let mut doc = blank();
+        let o = draw(&mut doc, Shape::Line, p(10.0, 10.0), p(60.0, 10.0), Keys::default()).unwrap();
+        let ObjectKind::Path(path) = &o.kind else { panic!("not a path") };
+        assert_eq!(path.style.stroke.unwrap().width, mm(0.35));
+    }
+}

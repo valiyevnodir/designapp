@@ -55,7 +55,11 @@ impl Bounds {
 
 /// The outline of a shape, or None for a group.
 fn outline(object: &Object) -> Option<(Vec<Segment>, &Style)> {
-    match &object.kind {
+    outline_of(&object.kind)
+}
+
+fn outline_of(kind: &ObjectKind) -> Option<(Vec<Segment>, &Style)> {
+    match kind {
         ObjectKind::Group(_) => None,
         ObjectKind::Rect(r) => Some((rect_segments(r).to_vec(), &r.style)),
         ObjectKind::Ellipse(e) => Some((ellipse_segments(e).to_vec(), &e.style)),
@@ -66,10 +70,75 @@ fn outline(object: &Object) -> Option<(Vec<Segment>, &Style)> {
 /// The outer box of an object's shape (outlines not included, like Figma's
 /// measurements). None for an empty group or path.
 pub fn bounds(object: &Object) -> Option<Bounds> {
-    match outline(object) {
-        Some((segments, _)) => segment_bounds(&segments),
-        None => bounds_of_all(object.children().iter()),
+    kind_bounds(&object.kind)
+}
+
+/// The outer box of a shape that is not (yet) an object, such as a preview.
+/// The outline (stroke) is part of the shape (owner's choice), so the box
+/// reaches its outer edge: for a rectangle with a 1 mm outline, half a
+/// millimetre beyond the rectangle on every side.
+pub fn kind_bounds(kind: &ObjectKind) -> Option<Bounds> {
+    match (outline_of(kind), kind) {
+        (Some((segments, style)), _) => {
+            let shape = segment_bounds(&segments)?;
+            Some(match style.stroke.filter(|s| s.width.units() > 0) {
+                Some(stroke) => stroke_bounds(&segments, stroke.width)
+                    .map_or(shape, |outline| shape.union(outline)),
+                None => shape,
+            })
+        }
+        (None, ObjectKind::Group(g)) => bounds_of_all(g.children.iter()),
+        (None, _) => None,
     }
+}
+
+/// The box of the shape's geometry only, without its outline (for example the
+/// exact end points of a line).
+pub fn geometry_bounds(kind: &ObjectKind) -> Option<Bounds> {
+    match (outline_of(kind), kind) {
+        (Some((segments, _)), _) => segment_bounds(&segments),
+        (None, ObjectKind::Group(g)) => g
+            .children
+            .iter()
+            .filter_map(|c| geometry_bounds(&c.kind))
+            .reduce(Bounds::union),
+        (None, _) => None,
+    }
+}
+
+/// PDF's default for sharp corners (as drawn on screen and in the PDF).
+const PDF_MITER_LIMIT: f64 = 10.0;
+
+/// The box around the painted outline, worked out in length units: the outline
+/// shape is built with the same corners and ends as the PDF (sharp corners,
+/// flat ends) and measured, then rounded to the nearest unit.
+fn stroke_bounds(segments: &[Segment], width: Length) -> Option<Bounds> {
+    let u = |p: document::model::Point| kurbo::Point::new(p.x.units() as f64, p.y.units() as f64);
+    let mut path = BezPath::new();
+    for segment in segments {
+        match *segment {
+            Segment::Move { to } => path.move_to(u(to)),
+            Segment::Line { to } => path.line_to(u(to)),
+            Segment::Curve { c1, c2, to } => path.curve_to(u(c1), u(c2), u(to)),
+            Segment::Close => path.close_path(),
+        }
+    }
+    let style = kurbo::Stroke::new(width.units() as f64)
+        .with_join(kurbo::Join::Miter)
+        .with_miter_limit(PDF_MITER_LIMIT)
+        .with_caps(kurbo::Cap::Butt);
+    let outline = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.25);
+    if outline.elements().is_empty() {
+        return None;
+    }
+    let r = outline.bounding_box();
+    let unit = |v: f64| Length::from_units(v.round() as i64);
+    Some(Bounds {
+        left: unit(r.x0),
+        top: unit(r.y0),
+        right: unit(r.x1),
+        bottom: unit(r.y1),
+    })
 }
 
 /// The box around several objects.
@@ -187,7 +256,8 @@ pub fn hits(object: &Object, x: f64, y: f64, tolerance: f64) -> bool {
         tolerance
     };
     if matches!(object.kind, ObjectKind::Rect(_)) {
-        let reach = tolerance + style.stroke.map_or(0.0, |s| s.width.to_pt() / 2.0);
+        // The box already includes the outline.
+        let reach = tolerance;
         return bounds(object).is_some_and(|b| {
             x >= b.left.to_pt() - reach
                 && x <= b.right.to_pt() + reach
@@ -234,17 +304,20 @@ mod tests {
         let rect = bounds(&objects[0]).unwrap();
         assert_eq!(rect.left, Length::from_mm(20.0));
         assert_eq!(rect.width(), Length::from_mm(100.0));
-        let group = bounds(&objects[1]).unwrap();
+        let group = geometry_bounds(&objects[1].kind).unwrap();
         assert_eq!(group.left, Length::from_mm(30.0));
         assert_eq!(group.right, Length::from_mm(190.0));
         assert_eq!(group.top, Length::from_mm(30.0));
         assert_eq!(group.bottom, Length::from_mm(80.0));
+        // The triangle's 1 pt outline (sharp corners) reaches a little further.
+        let outer = bounds(&objects[1]).unwrap();
+        assert!(outer.right > group.right && outer.right < Length::from_mm(192.0));
     }
 
     #[test]
     fn curve_box_uses_the_true_extremes_not_the_control_points() {
         let doc = sample();
-        let curve = bounds(&doc.pages[0].objects[2]).unwrap();
+        let curve = geometry_bounds(&doc.pages[0].objects[2].kind).unwrap();
         // Control points reach y 90 and 150 mm; the curve itself stays closer to 120.
         assert!(curve.top > Length::from_mm(90.0) && curve.top < Length::from_mm(120.0));
         assert!(curve.bottom < Length::from_mm(150.0) && curve.bottom > Length::from_mm(120.0));
@@ -345,5 +418,32 @@ mod tests {
         );
         assert!(!hits(&triangle, mm(50.0), mm(70.0), 1.0), "empty middle");
         assert!(hits(&triangle, mm(50.0), mm(100.0), 1.0), "on the bottom edge");
+    }
+
+    #[test]
+    fn the_outline_is_part_of_the_box() {
+        let mut doc = Document::new();
+        let id = doc.new_id();
+        let framed = Object::new(
+            id,
+            ObjectKind::Rect(BoxShape {
+                x: Length::from_mm(10.0),
+                y: Length::from_mm(10.0),
+                width: Length::from_mm(100.0),
+                height: Length::from_mm(50.0),
+                style: Style {
+                    fill: None,
+                    stroke: Some(document::model::Stroke {
+                        color: Color { r: 0, g: 0, b: 0 },
+                        width: Length::from_mm(1.0),
+                    }),
+                },
+            }),
+        );
+        let b = bounds(&framed).unwrap();
+        assert_eq!(b.left, Length::from_mm(9.5));
+        assert_eq!(b.top, Length::from_mm(9.5));
+        assert_eq!(b.width(), Length::from_mm(101.0));
+        assert_eq!(b.height(), Length::from_mm(51.0));
     }
 }

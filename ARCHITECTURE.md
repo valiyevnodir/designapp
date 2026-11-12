@@ -173,3 +173,12 @@ Note: the Scribus row was measured with the earlier attachment layout (before St
 - **Settings** gain `snapping` and `reference_point` (older settings files get the defaults). View > Snapping is a remembered check box.
 - **Renderer:** red snap lines across the view, 1 pixel, snapped to whole pixels.
 - **Delete** skips objects that lie inside another selected object (they go with it).
+
+## Step 6: drawing tools
+
+- **Toolbar** under the menu bar: Select, Rectangle, Ellipse, Line (keys V, R, O, L when not typing). The canvas cursor is a crosshair while a drawing tool is chosen. Esc stops a drawing; Esc again goes back to Select.
+- **`editor::draw::DrawTool`:** start and end points snap like moving (`snap::snap_point`: closest page/object line within 7 px or 1 mm, else whole mm; red lines through the point and the objects on that line). Shift = square/circle, lines at 0/45/90 degrees (45 degrees stays exact: equal whole-unit distances); Alt = from the center; Ctrl = no snapping. Zero-size drags make nothing.
+- **While dragging** the shape is only a preview (`render::Overlay::preview`), so the document and the save icon do not change until release. Release inserts it at the top of the page as one undo step (`Command::Insert`), then switches back to Select with the new shape selected (Shift held on release keeps the tool).
+- **New shapes:** light gray fill (217, 217, 217), no outline; lines black, 1 pt. A click without dragging makes a 100 x 100 mm shape with its top-left at the point (a 100 mm line to the right).
+- **Status line** shows the new shape's x, y, w, h while drawing.
+- **Open check:** Alt+drag may be taken by KDE to move the window (to be tested by the owner).

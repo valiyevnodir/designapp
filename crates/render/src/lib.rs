@@ -33,6 +33,8 @@ pub struct Overlay {
     pub guides: Vec<(bool, f64, f64, f64)>,
     /// A box around what a click would select (the mouse is over it).
     pub hover: Option<[f64; 4]>,
+    /// The shape being drawn, before it becomes part of the document.
+    pub preview: Option<ObjectKind>,
 }
 
 /// Where the page sits in the window and how big it is drawn. This is the one
@@ -141,6 +143,9 @@ impl Renderer {
             .context
             .get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
         draw_page(context, page, &view);
+        if let Some(kind) = &overlay.preview {
+            draw_kind(context, kind, &view);
+        }
         draw_overlay(context, overlay, &view, pixel_factor);
         context.flush();
 
@@ -206,12 +211,16 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
 
 fn draw_objects(ctx: &mut RenderContext, objects: &[Object], view: &View) {
     for object in objects {
-        match &object.kind {
-            ObjectKind::Group(g) => draw_objects(ctx, &g.children, view),
-            ObjectKind::Rect(r) => draw_shape(ctx, &rect_segments(r), &r.style, view),
-            ObjectKind::Ellipse(e) => draw_shape(ctx, &ellipse_segments(e), &e.style, view),
-            ObjectKind::Path(p) => draw_shape(ctx, &p.segments, &p.style, view),
-        }
+        draw_kind(ctx, &object.kind, view);
+    }
+}
+
+fn draw_kind(ctx: &mut RenderContext, kind: &ObjectKind, view: &View) {
+    match kind {
+        ObjectKind::Group(g) => draw_objects(ctx, &g.children, view),
+        ObjectKind::Rect(r) => draw_shape(ctx, &rect_segments(r), &r.style, view),
+        ObjectKind::Ellipse(e) => draw_shape(ctx, &ellipse_segments(e), &e.style, view),
+        ObjectKind::Path(p) => draw_shape(ctx, &p.segments, &p.style, view),
     }
 }
 
@@ -421,6 +430,7 @@ mod tests {
             selection_box: None,
             guides: vec![(false, 100.0, 0.0, 50.0)],
             hover: None,
+            preview: None,
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");

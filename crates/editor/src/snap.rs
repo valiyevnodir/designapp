@@ -206,6 +206,46 @@ pub fn move_along(
     crate::select::round_to_mm(axis.reference + raw) - axis.reference
 }
 
+/// Snap a single point (where drawing starts or ends): each coordinate goes to
+/// the closest target line within `distance`, otherwise to a whole millimetre.
+/// `free` (Ctrl): unchanged. Also returns the red lines for the snapped
+/// coordinates, spanning the point and the objects on those lines.
+pub fn snap_point(
+    p: (Length, Length),
+    targets: &Targets,
+    distance: Length,
+    free: bool,
+) -> ((Length, Length), Vec<Guide>) {
+    if free {
+        return (p, Vec::new());
+    }
+    let closest = |v: Length, lines: &[Line]| {
+        lines
+            .iter()
+            .map(|l| l.at)
+            .filter(|at| (*at - v).units().abs() <= distance.units())
+            .min_by_key(|at| (*at - v).units().abs())
+    };
+    let x = closest(p.0, &targets.xs).unwrap_or_else(|| crate::select::round_to_mm(p.0));
+    let y = closest(p.1, &targets.ys).unwrap_or_else(|| crate::select::round_to_mm(p.1));
+    let point = Bounds {
+        left: x,
+        top: y,
+        right: x,
+        bottom: y,
+    };
+    let guides = guides(&point, targets)
+        .into_iter()
+        // A point's "three lines" are all the same; keep each line once.
+        .fold(Vec::new(), |mut acc: Vec<Guide>, g| {
+            if !acc.contains(&g) {
+                acc.push(g);
+            }
+            acc
+        });
+    ((x, y), guides)
+}
+
 /// The red lines for a selection at `b`: every one of its edges and middles
 /// that lines up exactly with a target, drawn across the selection and all
 /// the objects on that line.
@@ -256,8 +296,8 @@ mod tests {
         let has = |lines: &[Line], v: f64| lines.iter().any(|l| l.at == mm(v));
         assert!(has(&t.xs, 105.0), "page center");
         assert!(has(&t.xs, 210.0), "page right edge");
-        assert!(has(&t.xs, 190.0), "the group's right edge");
-        assert!(has(&t.ys, 80.0), "the triangle's bottom");
+        assert!(has(&t.xs, 110.0), "the ellipse's right edge");
+        assert!(has(&t.ys, 80.0), "the ellipse's bottom");
         assert!(!has(&t.ys, 217.0), "the moving rect itself");
     }
 
@@ -269,7 +309,8 @@ mod tests {
         let t = targets(&doc, 0, &[ellipse]);
         let has = |v: f64| t.xs.iter().any(|l| l.at == mm(v));
         assert!(!has(30.0), "the group's left edge is the ellipse's own");
-        assert!(has(130.0), "the triangle next to it");
+        let triangle_left = hit::bounds(&group.children()[1]).unwrap().left;
+        assert!(t.xs.iter().any(|l| l.at == triangle_left), "the triangle next to it");
     }
 
     #[test]

@@ -276,7 +276,7 @@ impl Document {
         let dark = Color { r: 30, g: 30, b: 30 };
         let outline = Stroke {
             color: dark,
-            width: Length::from_pt(1.0),
+            width: Length::from_mm(0.35),
         };
 
         let mut doc = Document::new();

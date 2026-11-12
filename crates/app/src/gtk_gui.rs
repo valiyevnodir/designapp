@@ -365,6 +365,8 @@ struct App {
     tool: RefCell<SelectTool>,
     /// Position and size of the selection, at the right of the status line.
     selection_label: gtk::Label,
+    /// The object a click would select now (shown with a blue box).
+    hovered: Cell<Option<document::model::Id>>,
 }
 
 impl App {
@@ -896,8 +898,14 @@ impl App {
             guides: tool
                 .guides()
                 .iter()
-                .map(|g| (g.vertical, g.at.to_pt()))
+                .map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt()))
                 .collect(),
+            hover: self
+                .hovered
+                .get()
+                .and_then(|id| session.doc.find_object(id))
+                .and_then(editor::hit::bounds)
+                .map(box_of),
         };
         let text = match tool.selection_bounds(&session.doc) {
             Some((b, count)) => {
@@ -933,11 +941,32 @@ impl App {
         *self.settings.borrow_mut() = settings;
     }
 
+    /// The mouse moved (no button down): highlight what a click would select.
+    fn hover(&self, wx: f64, wy: f64) {
+        let found = self.canvas.page_point(wx, wy).and_then(|at| {
+            let session = self.session.borrow();
+            let page = self.canvas.current_page();
+            self.tool
+                .borrow()
+                .hover(&session.doc, page, at, self.tolerance())
+        });
+        if self.hovered.replace(found) != found {
+            self.update_selection();
+        }
+    }
+
+    fn unhover(&self) {
+        if self.hovered.replace(None).is_some() {
+            self.update_selection();
+        }
+    }
+
     fn tolerance(&self) -> f64 {
         self.canvas.px_to_pt(HIT_TOLERANCE_PX)
     }
 
     fn press(&self, wx: f64, wy: f64, shift: bool, ctrl: bool) {
+        self.hovered.set(None);
         let Some(at) = self.canvas.page_point(wx, wy) else {
             return;
         };
@@ -1270,6 +1299,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         status_line: RefCell::new(None),
         tool: RefCell::new(SelectTool::new()),
         selection_label: selection_label.clone(),
+        hovered: Cell::new(None),
     });
 
     {
@@ -1386,17 +1416,21 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     {
         let pointer = pointer.clone();
         let update = update_status.clone();
+        let a = app.clone();
         motion.connect_motion(move |_, x, y| {
             pointer.set(Some((x, y)));
             update();
+            a.hover(x, y);
         });
     }
     {
         let pointer = pointer.clone();
         let update = update_status.clone();
+        let a = app.clone();
         motion.connect_leave(move |_| {
             pointer.set(None);
             update();
+            a.unhover();
         });
     }
     canvas.add_controller(motion);

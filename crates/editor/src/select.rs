@@ -155,7 +155,12 @@ impl SelectTool {
             }
             found.map(|(id, _)| id)
         } else {
-            self.pick(doc, page, at, tol)
+            // Something under the mouse at this level wins; otherwise a selected
+            // line can be grabbed anywhere in its box, so a drag does not miss it.
+            let at_level = hit::top_most(self.level(doc, page), at.0, at.1, tol).map(|o| o.id);
+            at_level
+                .or_else(|| self.selected_line_at(doc, at, tol))
+                .or_else(|| self.pick(doc, page, at, tol))
         };
         let ids = &mut self.selection.ids;
         let on_selected_object = match picked {
@@ -256,15 +261,19 @@ impl SelectTool {
                     reference: ref_y,
                     targets: &targets.ys,
                 };
-                let (dx, gx) =
-                    snap::move_along(x, pt(at.0) - pt(start.0), free, snapping, snap_distance);
-                let (dy, gy) =
-                    snap::move_along(y, pt(at.1) - pt(start.1), free, snapping, snap_distance);
-                *guides = gx
-                    .map(|at| Guide { vertical: true, at })
-                    .into_iter()
-                    .chain(gy.map(|at| Guide { vertical: false, at }))
-                    .collect();
+                let dx = snap::move_along(x, pt(at.0) - pt(start.0), free, snapping, snap_distance);
+                let dy = snap::move_along(y, pt(at.1) - pt(start.1), free, snapping, snap_distance);
+                let now = Bounds {
+                    left: b.left + dx,
+                    top: b.top + dy,
+                    right: b.right + dx,
+                    bottom: b.bottom + dy,
+                };
+                *guides = if free || !snapping {
+                    Vec::new()
+                } else {
+                    snap::guides(&now, targets)
+                };
                 let want = (dx, dy);
                 if want == *moved {
                     return false;
@@ -353,6 +362,42 @@ impl SelectTool {
     /// Is a move in progress (the document differs from the last undo step)?
     pub fn is_moving(&self) -> bool {
         matches!(self.gesture, Gesture::Moving { .. })
+    }
+
+    /// A selected line (open path) whose box, widened by `tol`, holds the point.
+    fn selected_line_at(&self, doc: &Document, at: (f64, f64), tol: f64) -> Option<Id> {
+        self.selection.ids.iter().copied().find(|id| {
+            let Some(object) = doc.find_object(*id) else {
+                return false;
+            };
+            let is_line = matches!(&object.kind, document::model::ObjectKind::Path(p)
+                if !p.segments.iter().any(|s| matches!(s, document::model::Segment::Close)));
+            is_line
+                && hit::bounds(object).is_some_and(|b| {
+                    at.0 >= b.left.to_pt() - tol
+                        && at.0 <= b.right.to_pt() + tol
+                        && at.1 >= b.top.to_pt() - tol
+                        && at.1 <= b.bottom.to_pt() + tol
+                })
+        })
+    }
+
+    /// What a click at the point would select (for the hover highlight), unless
+    /// a drag is going on or it is already selected.
+    pub fn hover(&self, doc: &Document, page: usize, at: (f64, f64), tol: f64) -> Option<Id> {
+        if !matches!(self.gesture, Gesture::Idle) {
+            return None;
+        }
+        let id = hit::top_most(self.level(doc, page), at.0, at.1, tol)
+            .or_else(|| {
+                // Outside the entered group, a click would leave it.
+                self.selection.scope.and_then(|_| {
+                    let page_objects = doc.pages.get(page).map_or(&[][..], |p| &p.objects);
+                    hit::top_most(page_objects, at.0, at.1, tol)
+                })
+            })?
+            .id;
+        (!self.selection.ids.contains(&id)).then_some(id)
     }
 
     /// The snap lines to show right now.
@@ -644,7 +689,8 @@ mod tests {
         assert_eq!(rect_x(&doc, ids[0]), Length::from_mm(55.0));
         assert!(tool
             .guides()
-            .contains(&Guide { vertical: true, at: Length::from_mm(105.0) }));
+            .iter()
+            .any(|g| g.vertical && g.at == Length::from_mm(105.0)));
     }
 
     #[test]
@@ -677,5 +723,28 @@ mod tests {
         tool.selection.ids = vec![ids[1], ids[2]];
         assert!(tool.delete(&mut doc, &mut h));
         assert!(doc.find_object(ids[1]).is_none());
+    }
+
+    #[test]
+    fn a_selected_line_can_be_grabbed_anywhere_in_its_box() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        // (100, 115) is inside the curve's box but not near the line itself.
+        click(&mut tool, &mut doc, &mut h, p(100.0, 115.0), false);
+        assert!(tool.selection.ids.is_empty(), "not selected by its box");
+        click(&mut tool, &mut doc, &mut h, p(20.0, 120.0), false);
+        assert_eq!(tool.selection.ids, vec![ids[4]], "selected at the line");
+        tool.press(&doc, 0, p(100.0, 115.0), TOL, false, false);
+        tool.drag(&mut doc, 0, p(110.0, 115.0), THRESHOLD, SNAP, true);
+        assert!(tool.release(&mut h), "dragged by its box");
+    }
+
+    #[test]
+    fn hover_shows_what_a_click_would_select() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        assert_eq!(tool.hover(&doc, 0, p(70.0, 240.0), TOL), Some(ids[0]));
+        assert_eq!(tool.hover(&doc, 0, p(70.0, 55.0), TOL), Some(ids[1]), "the whole group");
+        assert_eq!(tool.hover(&doc, 0, p(5.0, 5.0), TOL), None);
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        assert_eq!(tool.hover(&doc, 0, p(70.0, 240.0), TOL), None, "already selected");
     }
 }

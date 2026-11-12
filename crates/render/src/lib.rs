@@ -28,8 +28,11 @@ pub struct Overlay {
     pub selected: Vec<[f64; 4]>,
     /// The selection box being dragged on empty space.
     pub selection_box: Option<[f64; 4]>,
-    /// Snap lines across the view: (vertical?, position in points).
-    pub guides: Vec<(bool, f64)>,
+    /// Snap lines: (vertical?, position, from, to), all in points. A vertical
+    /// line at x = position runs from y = from to y = to (and the other way round).
+    pub guides: Vec<(bool, f64, f64, f64)>,
+    /// A box around what a click would select (the mouse is over it).
+    pub hover: Option<[f64; 4]>,
 }
 
 /// Where the page sits in the window and how big it is drawn. This is the one
@@ -178,15 +181,19 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         ctx.stroke_rect(&to_window(b));
     }
     ctx.set_paint(SNAP_RED);
-    for &(vertical, at) in &overlay.guides {
+    for &(vertical, at, from, to) in &overlay.guides {
         let line = if vertical {
             let x = snap(view.left + at * view.scale);
-            Rect::new(x, 0.0, x, ctx.height() as f64)
+            Rect::new(x, snap(view.top + from * view.scale), x, snap(view.top + to * view.scale))
         } else {
             let y = snap(view.top + at * view.scale);
-            Rect::new(0.0, y, ctx.width() as f64, y)
+            Rect::new(snap(view.left + from * view.scale), y, snap(view.left + to * view.scale), y)
         };
         ctx.stroke_rect(&line);
+    }
+    if let Some(b) = &overlay.hover {
+        ctx.set_paint(SELECTION_BLUE);
+        ctx.stroke_rect(&to_window(b));
     }
     if let Some(b) = &overlay.selection_box {
         let area = to_window(b);
@@ -412,11 +419,13 @@ mod tests {
         let overlay = Overlay {
             selected: vec![[20.0, 20.0, 60.0, 60.0]],
             selection_box: None,
-            guides: vec![(false, 100.0)],
+            guides: vec![(false, 100.0, 0.0, 50.0)],
+            hover: None,
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");
         assert_eq!(pixel(&px, 50, 50), WHITE, "inside stays clear");
-        assert_eq!(pixel(&px, 100, 110), [242, 72, 34, 255], "the snap line at y 100 pt");
+        assert_eq!(pixel(&px, 40, 110), [242, 72, 34, 255], "the snap line at y 100 pt");
+        assert_ne!(pixel(&px, 100, 110), [242, 72, 34, 255], "it stops at x 50 pt");
     }
 }

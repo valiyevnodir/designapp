@@ -84,18 +84,45 @@ fn middle(a: Length, b: Length) -> Length {
     Length::from_units((a.units() + b.units()).div_euclid(2))
 }
 
-/// A snap line to show while dragging: a vertical line at x, or a horizontal line at y.
+/// A snap line to show while dragging: vertical at x = `at` from y = `from` to
+/// `to`, or horizontal at y = `at` from x = `from` to `to`. It spans the moving
+/// selection and the objects it lines up with, and the gap between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Guide {
     pub vertical: bool,
     pub at: Length,
+    pub from: Length,
+    pub to: Length,
 }
 
-/// The lines a moving selection can snap to.
+/// A line something can snap to, and how far the thing it belongs to reaches
+/// along the line (for drawing a guide just across the objects involved).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Line {
+    pub at: Length,
+    pub from: Length,
+    pub to: Length,
+}
+
+/// The lines a moving selection can snap to: vertical lines (`xs`) and
+/// horizontal lines (`ys`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Targets {
-    pub xs: Vec<Length>,
-    pub ys: Vec<Length>,
+    pub xs: Vec<Line>,
+    pub ys: Vec<Line>,
+}
+
+impl Targets {
+    /// The three vertical lines (left, center, right) and the three horizontal
+    /// lines (top, middle, bottom) of a box.
+    fn add_box(&mut self, b: &Bounds) {
+        for at in [b.left, middle(b.left, b.right), b.right] {
+            self.xs.push(Line { at, from: b.top, to: b.bottom });
+        }
+        for at in [b.top, middle(b.top, b.bottom), b.bottom] {
+            self.ys.push(Line { at, from: b.left, to: b.right });
+        }
+    }
 }
 
 /// The page's edges and center lines, and the edges and centers of every object
@@ -107,8 +134,12 @@ pub fn targets(doc: &Document, page: usize, moving: &[Id]) -> Targets {
         return t;
     };
     let zero = Length::from_units(0);
-    t.xs.extend([zero, middle(zero, page.width), page.width]);
-    t.ys.extend([zero, middle(zero, page.height), page.height]);
+    t.add_box(&Bounds {
+        left: zero,
+        top: zero,
+        right: page.width,
+        bottom: page.height,
+    });
     let moving: HashSet<Id> = moving.iter().copied().collect();
     collect(&page.objects, &moving, &mut t);
     t
@@ -126,8 +157,7 @@ fn collect(objects: &[Object], moving: &HashSet<Id>, t: &mut Targets) -> bool {
         holds_moving |= inside;
         if !inside {
             if let Some(b) = hit::bounds(object) {
-                t.xs.extend([b.left, middle(b.left, b.right), b.right]);
-                t.ys.extend([b.top, middle(b.top, b.bottom), b.bottom]);
+                t.add_box(&b);
             }
         }
     }
@@ -141,11 +171,10 @@ pub struct Axis<'a> {
     pub lines: [Length; 3],
     /// The reference point's position before the drag.
     pub reference: Length,
-    pub targets: &'a [Length],
+    pub targets: &'a [Line],
 }
 
-/// The distance to move along one axis, for a mouse movement of `raw`, and the
-/// line snapped to (if any).
+/// The distance to move along one axis, for a mouse movement of `raw`.
 /// - `free` (Ctrl held): exactly `raw`.
 /// - a target line within `distance` of an edge or the middle: line up exactly
 ///   (the closest one wins).
@@ -156,9 +185,9 @@ pub fn move_along(
     free: bool,
     snapping: bool,
     distance: Length,
-) -> (Length, Option<Length>) {
+) -> Length {
     if free {
-        return (raw, None);
+        return raw;
     }
     if snapping {
         let best = axis
@@ -166,18 +195,40 @@ pub fn move_along(
             .iter()
             .flat_map(|line| {
                 let moved = *line + raw;
-                axis.targets.iter().map(move |t| (*t - moved, *t))
+                axis.targets.iter().map(move |t| t.at - moved)
             })
-            .filter(|(gap, _)| gap.units().abs() <= distance.units())
-            .min_by_key(|(gap, _)| gap.units().abs());
-        if let Some((gap, at)) = best {
-            return (raw + gap, Some(at));
+            .filter(|gap| gap.units().abs() <= distance.units())
+            .min_by_key(|gap| gap.units().abs());
+        if let Some(gap) = best {
+            return raw + gap;
         }
     }
-    (
-        crate::select::round_to_mm(axis.reference + raw) - axis.reference,
-        None,
-    )
+    crate::select::round_to_mm(axis.reference + raw) - axis.reference
+}
+
+/// The red lines for a selection at `b`: every one of its edges and middles
+/// that lines up exactly with a target, drawn across the selection and all
+/// the objects on that line.
+pub fn guides(b: &Bounds, targets: &Targets) -> Vec<Guide> {
+    let mut out = Vec::new();
+    let mut add = |vertical: bool, at: Length, own: (Length, Length), lines: &[Line]| {
+        let matching = lines.iter().filter(|l| l.at == at);
+        let mut span: Option<(Length, Length)> = None;
+        for l in matching {
+            let (from, to) = span.unwrap_or(own);
+            span = Some((from.min(l.from), to.max(l.to)));
+        }
+        if let Some((from, to)) = span {
+            out.push(Guide { vertical, at, from, to });
+        }
+    };
+    for at in [b.left, middle(b.left, b.right), b.right] {
+        add(true, at, (b.top, b.bottom), &targets.xs);
+    }
+    for at in [b.top, middle(b.top, b.bottom), b.bottom] {
+        add(false, at, (b.left, b.right), &targets.ys);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -202,11 +253,12 @@ mod tests {
         let doc = Document::sample();
         let o = &doc.pages[0].objects;
         let t = targets(&doc, 0, &[o[0].id]);
-        assert!(t.xs.contains(&mm(105.0)), "page center");
-        assert!(t.xs.contains(&mm(210.0)), "page right edge");
-        assert!(t.xs.contains(&mm(190.0)), "the group's right edge");
-        assert!(t.ys.contains(&mm(80.0)), "the triangle's bottom");
-        assert!(!t.ys.contains(&mm(217.0)), "the moving rect itself");
+        let has = |lines: &[Line], v: f64| lines.iter().any(|l| l.at == mm(v));
+        assert!(has(&t.xs, 105.0), "page center");
+        assert!(has(&t.xs, 210.0), "page right edge");
+        assert!(has(&t.xs, 190.0), "the group's right edge");
+        assert!(has(&t.ys, 80.0), "the triangle's bottom");
+        assert!(!has(&t.ys, 217.0), "the moving rect itself");
     }
 
     #[test]
@@ -215,29 +267,26 @@ mod tests {
         let group = &doc.pages[0].objects[1];
         let ellipse = group.children()[0].id;
         let t = targets(&doc, 0, &[ellipse]);
-        assert!(!t.xs.contains(&mm(30.0)), "the group's left edge is the ellipse's own");
-        assert!(t.xs.contains(&mm(130.0)), "the triangle next to it");
+        let has = |v: f64| t.xs.iter().any(|l| l.at == mm(v));
+        assert!(!has(30.0), "the group's left edge is the ellipse's own");
+        assert!(has(130.0), "the triangle next to it");
     }
 
     #[test]
     fn closest_line_wins_within_the_distance() {
-        let targets = [mm(50.0), mm(100.0)];
+        let line = |at: f64| Line { at: mm(at), from: mm(0.0), to: mm(10.0) };
+        let targets = [line(50.0), line(100.0)];
         let axis = Axis {
             lines: [mm(10.0), mm(20.0), mm(30.0)],
             reference: mm(10.0),
             targets: &targets,
         };
         // Moving 19.4 mm: the left edge reaches 29.4, the right edge 49.4 (0.6 from 50).
-        let (d, at) = move_along(axis, mm(19.4), false, true, mm(1.0));
-        assert_eq!(d, mm(20.0));
-        assert_eq!(at, Some(mm(50.0)));
+        assert_eq!(move_along(axis, mm(19.4), false, true, mm(1.0)), mm(20.0));
         // Too far from any line: the reference point lands on a whole mm.
-        let (d, at) = move_along(axis, mm(5.3), false, true, mm(1.0));
-        assert_eq!(d, mm(5.0));
-        assert_eq!(at, None);
+        assert_eq!(move_along(axis, mm(5.3), false, true, mm(1.0)), mm(5.0));
         // Ctrl: exactly as far as the mouse moved.
-        let (d, _) = move_along(axis, mm(19.4), true, true, mm(1.0));
-        assert_eq!(d, mm(19.4));
+        assert_eq!(move_along(axis, mm(19.4), true, true, mm(1.0)), mm(19.4));
     }
 
     #[test]
@@ -249,7 +298,21 @@ mod tests {
         };
         // The center (22.5) moves 3.2 mm to 25.7 and lands on 26: a 3.5 mm move,
         // so the edges go to 13.5 and 38.5.
-        let (d, _) = move_along(axis, mm(3.2), false, true, mm(1.0));
-        assert_eq!(d, mm(3.5));
+        assert_eq!(move_along(axis, mm(3.2), false, true, mm(1.0)), mm(3.5));
+    }
+
+    #[test]
+    fn equal_heights_side_by_side_show_three_short_lines() {
+        let other = Bounds::from_corners((mm(0.0), mm(10.0)), (mm(20.0), mm(30.0)));
+        let mut t = Targets::default();
+        t.add_box(&other);
+        // The selection: same height, 10 mm to the right of it.
+        let moved = Bounds::from_corners((mm(30.0), mm(10.0)), (mm(50.0), mm(30.0)));
+        let g = guides(&moved, &t);
+        let horizontal: Vec<_> = g.iter().filter(|g| !g.vertical).collect();
+        assert_eq!(horizontal.len(), 3, "top, middle and bottom: {g:?}");
+        for line in horizontal {
+            assert_eq!((line.from, line.to), (mm(0.0), mm(50.0)), "spans both, not the page");
+        }
     }
 }

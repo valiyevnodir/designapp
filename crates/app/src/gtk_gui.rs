@@ -396,6 +396,15 @@ struct App {
     /// original position, and how far they were moved since; the next paste
     /// repeats that move.
     paste_memory: RefCell<Option<PasteMemory>>,
+    /// Alt is held: show distances from the selection to what is under the mouse.
+    alt_down: Cell<bool>,
+    /// Alt tapped twice quickly: distances stay shown without holding Alt,
+    /// until Alt is tapped twice again or nothing is selected.
+    measure_locked: Cell<bool>,
+    /// When Alt last went down (for the double tap), if no other key since.
+    last_alt_tap: Cell<Option<std::time::Instant>>,
+    /// Where the mouse is over the page (window pixels), if it is.
+    pointer_at: Cell<Option<(f64, f64)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -946,11 +955,72 @@ impl App {
                 .and_then(editor::hit::bounds)
                 .map(box_of),
             preview: None,
+            handles: tool
+                .handles(&session.doc)
+                .into_iter()
+                .map(|(_, (x, y))| [x.to_pt(), y.to_pt()])
+                .collect(),
+            labels: Vec::new(),
         };
         let mut overlay = overlay;
+        // Alt + hover: distances from the selection to the object under the
+        // mouse, or to the page edges (lines in red, numbers in the unit).
+        if tool.selection.ids.is_empty() {
+            self.measure_locked.set(false);
+        }
+        let measuring = self.alt_down.get() || self.measure_locked.get();
+        if measuring && self.draw.borrow().is_none() && !tool.is_moving() {
+            let unit = session.doc.display_unit;
+            let at = self.pointer_at.get().and_then(|(x, y)| self.canvas.page_point(x, y));
+            if let (Some((sel, _)), Some(at)) = (tool.selection_bounds(&session.doc), at) {
+                let inside = at.0 >= sel.left.to_pt()
+                    && at.0 <= sel.right.to_pt()
+                    && at.1 >= sel.top.to_pt()
+                    && at.1 <= sel.bottom.to_pt();
+                // The object under the mouse, or the page (which always counts as
+                // around the selection, even when the selection sticks out).
+                let other = if inside {
+                    None
+                } else {
+                    let page = &session.doc.pages[self.canvas.current_page().min(session.doc.pages.len() - 1)];
+                    let page_box = editor::hit::Bounds {
+                        left: Length::default(),
+                        top: Length::default(),
+                        right: page.width,
+                        bottom: page.height,
+                    };
+                    match self
+                        .hovered
+                        .get()
+                        .and_then(|id| session.doc.find_object(id))
+                        .and_then(editor::hit::bounds)
+                    {
+                        Some(b) => {
+                            let around = b.left <= sel.left
+                                && b.top <= sel.top
+                                && b.right >= sel.right
+                                && b.bottom >= sel.bottom;
+                            Some((b, around))
+                        }
+                        None => Some((page_box, true)),
+                    }
+                };
+                if let Some((other, container)) = other {
+                    overlay.hover = Some(box_of(other));
+                    for d in editor::measure::distances(&sel, &other, container) {
+                        let (at, from, to) = (d.at.to_pt(), d.from.to_pt(), d.to.to_pt());
+                        overlay.guides.push((d.vertical, at, from, to));
+                        let middle = (from + to) / 2.0;
+                        let (x, y) = if d.vertical { (at, middle) } else { (middle, at) };
+                        overlay.labels.push((x, y, unit.format(d.length())));
+                    }
+                }
+            }
+        }
         let mut drawing_text = None;
         if let Some(draw) = self.draw.borrow().as_ref() {
             overlay.hover = None;
+            overlay.handles.clear();
             overlay.guides = draw
                 .guides()
                 .iter()
@@ -1200,9 +1270,19 @@ impl App {
 
     /// The mouse moved (no button down): highlight what a click would select.
     fn hover(&self, wx: f64, wy: f64) {
+        self.pointer_at.set(Some((wx, wy)));
         if self.draw.borrow().is_some() {
             return;
         }
+        // Over a handle: the resize pointer.
+        let handle = self.canvas.page_point(wx, wy).and_then(|at| {
+            let session = self.session.borrow();
+            self.tool
+                .borrow()
+                .handle_at(&session.doc, at, self.tolerance() * 1.5)
+        });
+        self.canvas
+            .set_cursor_from_name(Some(handle.map_or("default", |h| h.cursor())));
         let found = self.canvas.page_point(wx, wy).and_then(|at| {
             let session = self.session.borrow();
             let page = self.canvas.current_page();
@@ -1210,13 +1290,64 @@ impl App {
                 .borrow()
                 .hover(&session.doc, page, at, self.tolerance())
         });
-        if self.hovered.replace(found) != found {
+        if self.hovered.replace(found) != found || self.alt_down.get() || self.measure_locked.get() {
             self.update_selection();
         }
     }
 
     fn unhover(&self) {
-        if self.hovered.replace(None).is_some() {
+        self.pointer_at.set(None);
+        if self.hovered.replace(None).is_some() || self.alt_down.get() || self.measure_locked.get() {
+            self.update_selection();
+        }
+    }
+
+    /// Alt pressed or released: show or hide the distances. Two quick taps
+    /// (within 0.4 s, no other key between) lock or unlock them.
+    fn set_alt(&self, down: bool) {
+        let was = self.alt_down.replace(down);
+        if down && !was {
+            let now = std::time::Instant::now();
+            let quick = self
+                .last_alt_tap
+                .get()
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(400));
+            if quick {
+                self.measure_locked.set(!self.measure_locked.get());
+                self.last_alt_tap.set(None);
+            } else {
+                self.last_alt_tap.set(Some(now));
+            }
+        }
+        if was != down {
+            self.update_selection();
+        }
+    }
+
+    /// The mouse moved: its event says whether Alt is really held. This catches
+    /// a release that was reported as another key (Shift+Alt gives "Meta").
+    fn alt_from_mouse(&self, held: bool) {
+        if self.alt_down.get() != held {
+            self.alt_down.set(held);
+            self.update_selection();
+        }
+    }
+
+    /// Any key other than Alt: the next Alt press starts a new double tap.
+    fn other_key(&self) {
+        self.last_alt_tap.set(None);
+    }
+
+    /// Distribute: equal gaps between three or more objects, once.
+    fn distribute(self: &Rc<Self>, horizontal: bool) {
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            let ids = self.tool.borrow().selection.ids.clone();
+            editor::align::distribute(&session.doc, &ids, horizontal)
+                .is_some_and(|command| session.history.execute(&mut session.doc, command).is_ok())
+        };
+        if done {
+            self.changed();
             self.update_selection();
         }
     }
@@ -1241,8 +1372,9 @@ impl App {
         self.update_selection();
     }
 
-    /// `free` (Ctrl held): no snapping, no rounding.
-    fn drag_to(self: &Rc<Self>, wx: f64, wy: f64, free: bool) {
+    /// Ctrl: no snapping, no rounding; Shift / Alt while resizing: keep the
+    /// proportion / from the center.
+    fn drag_to(self: &Rc<Self>, wx: f64, wy: f64, keys: Keys) {
         let Some(at) = self.canvas.page_point(wx, wy) else {
             return;
         };
@@ -1254,7 +1386,7 @@ impl App {
             let mut session = self.session.borrow_mut();
             self.tool
                 .borrow_mut()
-                .drag(&mut session.doc, page, at, threshold, snap_distance, free)
+                .drag_with(&mut session.doc, page, at, threshold, snap_distance, keys)
         };
         if moved {
             // The document now differs from the file: the icon must not say
@@ -1386,6 +1518,30 @@ impl App {
         let view = self.canvas.view()?;
         let (w, h) = self.canvas.canvas_size();
         Some(editor::hit::Bounds::from_corners(view.to_page(0.0, 0.0), view.to_page(w, h)))
+    }
+
+    /// Ctrl+G: put the selection into a group; Ctrl+Shift+G: take groups apart.
+    fn group(self: &Rc<Self>, apart: bool) {
+        let ids = self.tool.borrow().selection.ids.clone();
+        let result = {
+            let session = &mut *self.session.borrow_mut();
+            let made = if apart {
+                editor::group::ungroup(&session.doc, &ids)
+            } else {
+                editor::group::group(&mut session.doc, &ids).map(|(c, g)| (c, vec![g]))
+            };
+            made.and_then(|(command, select)| {
+                session.history.execute(&mut session.doc, command).ok().map(|()| select)
+            })
+        };
+        if let Some(select) = result {
+            {
+                let mut tool = self.tool.borrow_mut();
+                tool.selection.ids = select;
+            }
+            self.changed();
+            self.update_selection();
+        }
     }
 
     /// Alt+A/D/W/S/H/V: align the selection (to the page if it is one object).
@@ -1591,8 +1747,16 @@ fn build_menu_bar() -> gio::Menu {
     align_menu.append(Some("Align top  (Alt+W)"), Some("app.align-top"));
     align_menu.append(Some("Align vertical centers  (Alt+V)"), Some("app.align-vcenter"));
     align_menu.append(Some("Align bottom  (Alt+S)"), Some("app.align-bottom"));
+    let group_menu = gio::Menu::new();
+    group_menu.append(Some("_Group  (Ctrl+G)"), Some("app.group"));
+    group_menu.append(Some("_Ungroup  (Ctrl+Shift+G)"), Some("app.ungroup"));
+    let distribute_menu = gio::Menu::new();
+    distribute_menu.append(Some("Distribute horizontally  (Alt+Shift+H)"), Some("app.distribute-h"));
+    distribute_menu.append(Some("Distribute vertically  (Alt+Shift+V)"), Some("app.distribute-v"));
     let object_menu = gio::Menu::new();
+    object_menu.append_section(None, &group_menu);
     object_menu.append_section(Some("One object: to the page. Several: to each other."), &align_menu);
+    object_menu.append_section(Some("Equal gaps (3 or more objects)"), &distribute_menu);
     menubar.append_submenu(Some("_Object"), &object_menu);
     let view_pages = gio::Menu::new();
     view_pages.append(Some("_Previous page"), Some("app.prev-page"));
@@ -1759,6 +1923,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         panel: std::cell::OnceCell::new(),
         duplicate_memory: RefCell::new(None),
         paste_memory: RefCell::new(None),
+        alt_down: Cell::new(false),
+        measure_locked: Cell::new(false),
+        last_alt_tap: Cell::new(None),
+        pointer_at: Cell::new(None),
     });
 
     // The properties panel on the right.
@@ -1915,9 +2083,14 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let pointer = pointer.clone();
         let update = update_status.clone();
         let a = app.clone();
-        motion.connect_motion(move |_, x, y| {
+        motion.connect_motion(move |controller, x, y| {
             pointer.set(Some((x, y)));
             update();
+            a.alt_from_mouse(
+                controller
+                    .current_event_state()
+                    .contains(gdk::ModifierType::ALT_MASK),
+            );
             a.hover(x, y);
         });
     }
@@ -2062,7 +2235,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                 if a.draw.borrow().is_some() {
                     a.draw_drag(sx + dx, sy + dy, keys_of(state));
                 } else {
-                    a.drag_to(sx + dx, sy + dy, state.contains(gdk::ModifierType::CONTROL_MASK));
+                    a.drag_to(sx + dx, sy + dy, keys_of(state));
                 }
                 return;
             }
@@ -2164,6 +2337,22 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let a = app.clone();
         add_action(gtk_app, "duplicate", "", move || a.duplicate());
     }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "group", "", move || a.group(false));
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "distribute-h", "", move || a.distribute(true));
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "distribute-v", "", move || a.distribute(false));
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "ungroup", "", move || a.group(true));
+    }
     for (name, how) in [
         ("align-left", editor::align::Align::Left),
         ("align-hcenter", editor::align::Align::HCenter),
@@ -2234,6 +2423,17 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                 return glib::Propagation::Proceed;
             }
 
+            if matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R) {
+                a.set_alt(true);
+                return glib::Propagation::Proceed;
+            }
+            a.other_key();
+            // Distribute (equal gaps, once): Alt+Shift+H / Alt+Shift+V, and
+            // also Ctrl+Alt+H / Ctrl+Alt+V (sources disagree on Figma's keys).
+            if alt && (shift != ctrl) && matches!(key, gdk::Key::h | gdk::Key::H | gdk::Key::v | gdk::Key::V) {
+                a.distribute(matches!(key, gdk::Key::h | gdk::Key::H));
+                return glib::Propagation::Stop;
+            }
             // Alignment (Figma's keys): Alt+A left, Alt+D right, Alt+W top,
             // Alt+S bottom, Alt+H horizontal centers, Alt+V vertical centers.
             if alt && !ctrl && !shift {
@@ -2251,6 +2451,11 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                     a.align(how);
                     return glib::Propagation::Stop;
                 }
+            }
+            // Group / ungroup.
+            if ctrl && !alt && matches!(key, gdk::Key::g | gdk::Key::G) {
+                a.group(shift);
+                return glib::Propagation::Stop;
             }
             // Clipboard and duplicate (text fields keep their own copy and paste).
             if ctrl && !alt && !shift {
@@ -2330,9 +2535,13 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     }
     {
         let space = space_down.clone();
+        let a = app.clone();
         keys.connect_key_released(move |_, key, _, _| {
             if key == gdk::Key::space {
                 space.set(false);
+            }
+            if matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R | gdk::Key::Meta_L | gdk::Key::Meta_R) {
+                a.set_alt(false);
             }
         });
     }

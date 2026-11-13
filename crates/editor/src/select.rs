@@ -12,6 +12,7 @@
 //! - Double-click a group: work inside it. Clicking outside it leaves it.
 
 use crate::hit::{self, Bounds};
+use crate::draw::Keys;
 use crate::snap::{self, Axis, Guide, RefPoint, Targets};
 use document::edit::Command;
 use document::history::History;
@@ -53,6 +54,125 @@ enum Gesture {
         shift: bool,
         before: Vec<Id>,
     },
+    /// Dragging one of the eight handles on the selection's box.
+    Resizing {
+        handle: Handle,
+        start: (f64, f64),
+        /// The selection's box and its objects when the drag started.
+        start_bounds: Bounds,
+        originals: Vec<Object>,
+        targets: Targets,
+        changed: bool,
+        guides: Vec<Guide>,
+    },
+}
+
+/// The eight handles on the selection's box: corners and edge middles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+/// Nothing gets smaller than this by dragging a handle (it does not flip).
+const MIN_SIZE_MM: f64 = 0.1;
+
+impl Handle {
+    pub const ALL: [Handle; 8] = [
+        Handle::TopLeft,
+        Handle::Top,
+        Handle::TopRight,
+        Handle::Right,
+        Handle::BottomRight,
+        Handle::Bottom,
+        Handle::BottomLeft,
+        Handle::Left,
+    ];
+
+    /// Which edges it moves: x (-1 left, 0 none, 1 right), y (-1 top, 1 bottom).
+    fn moves(self) -> (i8, i8) {
+        match self {
+            Handle::TopLeft => (-1, -1),
+            Handle::Top => (0, -1),
+            Handle::TopRight => (1, -1),
+            Handle::Right => (1, 0),
+            Handle::BottomRight => (1, 1),
+            Handle::Bottom => (0, 1),
+            Handle::BottomLeft => (-1, 1),
+            Handle::Left => (-1, 0),
+        }
+    }
+
+    /// Where it sits on a box.
+    pub fn position(self, b: &Bounds) -> (Length, Length) {
+        let mid = |a: Length, z: Length| Length::from_units((a.units() + z.units()).div_euclid(2));
+        let (mx, my) = self.moves();
+        let x = match mx {
+            -1 => b.left,
+            1 => b.right,
+            _ => mid(b.left, b.right),
+        };
+        let y = match my {
+            -1 => b.top,
+            1 => b.bottom,
+            _ => mid(b.top, b.bottom),
+        };
+        (x, y)
+    }
+
+    /// The mouse pointer shape over this handle (standard cursor names).
+    pub fn cursor(self) -> &'static str {
+        match self {
+            Handle::TopLeft | Handle::BottomRight => "nwse-resize",
+            Handle::TopRight | Handle::BottomLeft => "nesw-resize",
+            Handle::Top | Handle::Bottom => "ns-resize",
+            Handle::Left | Handle::Right => "ew-resize",
+        }
+    }
+}
+
+/// How a dragged edge snaps.
+struct EdgeSnap<'a> {
+    lines: &'a [snap::Line],
+    distance: Length,
+    keys: Keys,
+    snapping: bool,
+    step: Length,
+}
+
+/// One axis of a handle drag: the new low and high edges.
+fn resize_axis(lo: Length, hi: Length, side: i8, raw: Length, how: &EdgeSnap) -> (Length, Length) {
+    let EdgeSnap { lines, distance, keys, snapping, step } = *how;
+    if side == 0 {
+        return (lo, hi);
+    }
+    let min = Length::from_mm(MIN_SIZE_MM);
+    let dragged = if side < 0 { lo } else { hi };
+    let mut edge = dragged + raw;
+    if !keys.ctrl {
+        edge = snap::snap_value(edge, lines, distance, snapping, step);
+    }
+    if keys.alt {
+        // From the center: the other edge moves the opposite way.
+        let twice_center = lo.units() + hi.units();
+        let half = ((edge.units() * 2 - twice_center).abs() / 2).max(min.units() / 2);
+        let (l, h) = (
+            Length::from_units((twice_center - 2 * half).div_euclid(2)),
+            Length::from_units((twice_center + 2 * half).div_euclid(2)),
+        );
+        return (l, h);
+    }
+    if side < 0 {
+        (edge.min(hi - min), hi)
+    } else {
+        (lo, edge.max(lo + min))
+    }
 }
 
 #[derive(Debug)]
@@ -143,7 +263,28 @@ impl SelectTool {
         None
     }
 
+    /// The handles of the selection's box, if anything is selected.
+    pub fn handles(&self, doc: &Document) -> Vec<(Handle, (Length, Length))> {
+        match self.selection_bounds(doc) {
+            Some((b, _)) => Handle::ALL.iter().map(|h| (*h, h.position(&b))).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The handle under the point (within `radius` points), if any.
+    pub fn handle_at(&self, doc: &Document, at: (f64, f64), radius: f64) -> Option<Handle> {
+        self.handles(doc)
+            .into_iter()
+            .filter(|(_, (x, y))| (x.to_pt() - at.0).abs() <= radius && (y.to_pt() - at.1).abs() <= radius)
+            .min_by(|a, b| {
+                let d = |p: &(Length, Length)| (p.0.to_pt() - at.0).hypot(p.1.to_pt() - at.1);
+                d(&a.1).total_cmp(&d(&b.1))
+            })
+            .map(|(h, _)| h)
+    }
+
     /// The mouse button went down. `deep` (Ctrl held) picks the deepest shape.
+    /// On a handle of the selection, a resize starts instead.
     pub fn press(
         &mut self,
         doc: &Document,
@@ -153,6 +294,20 @@ impl SelectTool {
         shift: bool,
         deep: bool,
     ) {
+        if let Some(handle) = self.handle_at(doc, at, tol * 1.5) {
+            if let Some((b, _)) = self.selection_bounds(doc) {
+                self.gesture = Gesture::Resizing {
+                    handle,
+                    start: at,
+                    start_bounds: b,
+                    originals: self.selected(doc).into_iter().cloned().collect(),
+                    targets: snap::targets(doc, page, &self.selection.ids),
+                    changed: false,
+                    guides: Vec::new(),
+                };
+                return;
+            }
+        }
         let before = self.selection.ids.clone();
         let picked = if deep {
             let objects = doc.pages.get(page).map_or(&[][..], |p| &p.objects);
@@ -221,6 +376,25 @@ impl SelectTool {
         snap_distance: Length,
         free: bool,
     ) -> bool {
+        let keys = Keys { ctrl: free, ..Keys::default() };
+        self.drag_with(doc, page, at, threshold, snap_distance, keys)
+    }
+
+    /// Like `drag`, with all the keys: resizing uses Shift (keep proportion),
+    /// Alt (from the center) and Ctrl (no snapping, no rounding).
+    pub fn drag_with(
+        &mut self,
+        doc: &mut Document,
+        page: usize,
+        at: (f64, f64),
+        threshold: f64,
+        snap_distance: Length,
+        keys: Keys,
+    ) -> bool {
+        if matches!(self.gesture, Gesture::Resizing { .. }) {
+            return self.resize_to(doc, at, snap_distance, keys);
+        }
+        let free = keys.ctrl;
         if let Gesture::Pressed {
             at: start,
             on_selected_object,
@@ -265,20 +439,33 @@ impl SelectTool {
                 let mid = |lo: Length, hi: Length| {
                     Length::from_units((lo.units() + hi.units()).div_euclid(2))
                 };
+                let (raw_x, raw_y) = (pt(at.0) - pt(start.0), pt(at.1) - pt(start.1));
+                // Equal spacing: worked out for the box where the mouse has it.
+                let shifted = |dx: Length, dy: Length| Bounds {
+                    left: b.left + dx,
+                    top: b.top + dy,
+                    right: b.right + dx,
+                    bottom: b.bottom + dy,
+                };
+                let zero = Length::default();
+                let spaced_x = snap::spacing_positions(&shifted(zero, raw_y), &targets.siblings, true);
+                let spaced_y = snap::spacing_positions(&shifted(raw_x, zero), &targets.siblings, false);
                 let x = Axis {
                     lines: [b.left, mid(b.left, b.right), b.right],
                     reference: ref_x,
                     targets: &targets.xs,
                     step,
+                    low_edges: &spaced_x,
                 };
                 let y = Axis {
                     lines: [b.top, mid(b.top, b.bottom), b.bottom],
                     reference: ref_y,
                     targets: &targets.ys,
                     step,
+                    low_edges: &spaced_y,
                 };
-                let dx = snap::move_along(x, pt(at.0) - pt(start.0), free, snapping, snap_distance);
-                let dy = snap::move_along(y, pt(at.1) - pt(start.1), free, snapping, snap_distance);
+                let dx = snap::move_along(x, raw_x, free, snapping, snap_distance);
+                let dy = snap::move_along(y, raw_y, free, snapping, snap_distance);
                 let now = Bounds {
                     left: b.left + dx,
                     top: b.top + dy,
@@ -288,7 +475,9 @@ impl SelectTool {
                 *guides = if free || !snapping {
                     Vec::new()
                 } else {
-                    snap::guides(&now, targets)
+                    let mut g = snap::guides(&now, targets);
+                    g.extend(snap::spacing_guides(&now, &targets.siblings));
+                    g
                 };
                 let want = (dx, dy);
                 if want == *moved {
@@ -333,8 +522,94 @@ impl SelectTool {
         }
     }
 
-    /// The button was released. A move becomes one undo step. Returns true if
-    /// the document changed (and must be saved).
+    /// A handle is being dragged to `at`: resize the selection as one.
+    fn resize_to(&mut self, doc: &mut Document, at: (f64, f64), distance: Length, keys: Keys) -> bool {
+        let (snapping, step) = (self.snapping, self.step);
+        let Gesture::Resizing { handle, start, start_bounds: b, originals, targets, changed, guides } =
+            &mut self.gesture
+        else {
+            return false;
+        };
+        let (mx, my) = handle.moves();
+        let raw = (pt(at.0) - pt(start.0), pt(at.1) - pt(start.1));
+        let x = EdgeSnap { lines: &targets.xs, distance, keys, snapping, step };
+        let y = EdgeSnap { lines: &targets.ys, distance, keys, snapping, step };
+        let (mut left, mut right) = resize_axis(b.left, b.right, mx, raw.0, &x);
+        let (mut top, mut bottom) = resize_axis(b.top, b.bottom, my, raw.1, &y);
+
+        // Shift: keep the proportion. A corner follows whichever side the mouse
+        // is further out on (the larger of the two sizes, like Figma), so the
+        // box never jumps; an edge handle stretches the other side around its
+        // middle.
+        if keys.shift && b.width().units() > 0 && b.height().units() > 0 {
+            let fx = (right - left).units() as f64 / b.width().units() as f64;
+            let fy = (bottom - top).units() as f64 / b.height().units() as f64;
+            let f = match (mx, my) {
+                (0, _) => fy,
+                (_, 0) => fx,
+                _ => fx.max(fy),
+            };
+            let fit = |lo: Length, hi: Length, side: i8, size: f64| -> (Length, Length) {
+                let size = Length::from_units(size.round() as i64);
+                match side {
+                    _ if keys.alt || side == 0 => {
+                        let twice = lo.units() + hi.units();
+                        (
+                            Length::from_units((twice - size.units()).div_euclid(2)),
+                            Length::from_units((twice + size.units()).div_euclid(2)),
+                        )
+                    }
+                    -1 => (hi - size, hi),
+                    _ => (lo, lo + size),
+                }
+            };
+            (left, right) = fit(b.left, b.right, mx, b.width().units() as f64 * f);
+            (top, bottom) = fit(b.top, b.bottom, my, b.height().units() as f64 * f);
+        }
+
+        // Resize the original objects to the new box, exactly.
+        let reference = |lo_moved: bool, hi_moved: bool, h: bool| match (lo_moved, hi_moved) {
+            (true, true) => RefPoint::Center,
+            (true, false) => if h { RefPoint::Right } else { RefPoint::Bottom },
+            _ => if h { RefPoint::Left } else { RefPoint::Top },
+        };
+        let mut objects = originals.clone();
+        let (w, h) = (right - left, bottom - top);
+        if w != b.width() {
+            let r = reference(left != b.left, right != b.right, true);
+            if let Ok(o) = crate::props::resized(&objects, r, true, w) {
+                objects = o;
+            }
+        }
+        if h != b.height() {
+            let r = reference(top != b.top, bottom != b.bottom, false);
+            if let Ok(o) = crate::props::resized(&objects, r, false, h) {
+                objects = o;
+            }
+        }
+        // Centered resizes keep the middle exactly; put the box where asked.
+        if let Some(now) = hit::bounds_of_all(objects.iter()) {
+            let (dx, dy) = (left - now.left, top - now.top);
+            if dx.units() != 0 || dy.units() != 0 {
+                for o in &mut objects {
+                    crate::props::translate_object(o, dx, dy);
+                }
+            }
+        }
+        for object in &objects {
+            let _ = Command::Replace { object: object.clone() }.apply(doc);
+        }
+        *changed = objects != *originals;
+        *guides = if keys.ctrl || !snapping {
+            Vec::new()
+        } else {
+            hit::bounds_of_all(objects.iter()).map_or(Vec::new(), |nb| snap::guides(&nb, targets))
+        };
+        true
+    }
+
+    /// The button was released. A move or resize becomes one undo step.
+    /// Returns true if the document changed (and must be saved).
     pub fn release(&mut self, history: &mut History) -> bool {
         let gesture = std::mem::replace(&mut self.gesture, Gesture::Idle);
         match gesture {
@@ -347,6 +622,13 @@ impl SelectTool {
                 });
                 true
             }
+            Gesture::Resizing { originals, changed: true, .. } => {
+                self.last_move = None;
+                history.record_done(Command::Batch(
+                    originals.into_iter().map(|object| Command::Replace { object }).collect(),
+                ));
+                true
+            }
             _ => false,
         }
     }
@@ -356,6 +638,12 @@ impl SelectTool {
     /// the document changed.
     pub fn escape(&mut self, doc: &mut Document) -> bool {
         match std::mem::replace(&mut self.gesture, Gesture::Idle) {
+            Gesture::Resizing { originals, changed, .. } => {
+                for object in originals {
+                    let _ = Command::Replace { object }.apply(doc);
+                }
+                changed
+            }
             Gesture::Moving { moved, .. } => {
                 let back = Command::Move {
                     ids: self.selection.ids.clone(),
@@ -378,7 +666,7 @@ impl SelectTool {
 
     /// Is a move in progress (the document differs from the last undo step)?
     pub fn is_moving(&self) -> bool {
-        matches!(self.gesture, Gesture::Moving { .. })
+        matches!(self.gesture, Gesture::Moving { .. } | Gesture::Resizing { .. })
     }
 
     /// If the point is inside the blue box around the selection (widened by
@@ -413,7 +701,7 @@ impl SelectTool {
     /// The snap lines to show right now.
     pub fn guides(&self) -> &[Guide] {
         match &self.gesture {
-            Gesture::Moving { guides, .. } => guides,
+            Gesture::Moving { guides, .. } | Gesture::Resizing { guides, .. } => guides,
             _ => &[],
         }
     }
@@ -772,5 +1060,114 @@ mod tests {
         assert_eq!(tool.selection.ids, vec![ids[1]], "still the group");
         tool.drag(&mut doc, 0, p(130.0, 75.0), THRESHOLD, SNAP, true);
         assert!(tool.release(&mut h), "it moved");
+    }
+
+    // --- Resizing with handles --------------------------------------------
+
+    fn outer(doc: &Document, id: Id) -> Bounds {
+        hit::bounds(doc.find_object(id).unwrap()).unwrap()
+    }
+
+    fn resize(tool: &mut SelectTool, doc: &mut Document, from: (f64, f64), to: (f64, f64), keys: Keys) {
+        tool.press(doc, 0, from, TOL, false, false);
+        tool.drag_with(doc, 0, to, THRESHOLD, SNAP, keys);
+    }
+
+    #[test]
+    fn handles_sit_on_the_selection_box() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        assert!(tool.handles(&doc).is_empty(), "nothing selected");
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        assert_eq!(tool.handles(&doc).len(), 8);
+        // The rect is 20..120 x 217..267: its right handle is at (120, 242).
+        assert_eq!(tool.handle_at(&doc, p(120.0, 242.0), TOL), Some(Handle::Right));
+        assert_eq!(tool.handle_at(&doc, p(20.0, 217.0), TOL), Some(Handle::TopLeft));
+        assert_eq!(tool.handle_at(&doc, p(70.0, 240.0), TOL), None);
+        let _ = ids;
+    }
+
+    #[test]
+    fn dragging_a_handle_resizes_to_whole_steps_as_one_undo_step() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        tool.snapping = false;
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        let start = doc.clone();
+        resize(&mut tool, &mut doc, p(120.0, 242.0), p(150.3, 250.0), Keys::default());
+        let b = outer(&doc, ids[0]);
+        assert_eq!((b.left, b.width(), b.height()), (Length::from_mm(20.0), Length::from_mm(130.0), Length::from_mm(50.0)));
+        assert!(tool.release(&mut h));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc, start, "one undo step");
+    }
+
+    #[test]
+    fn shift_keeps_the_proportion_and_alt_resizes_from_the_center() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        tool.snapping = false;
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        let shift = Keys { shift: true, ..Keys::default() };
+        resize(&mut tool, &mut doc, p(120.0, 267.0), p(220.0, 270.0), shift);
+        let b = outer(&doc, ids[0]);
+        assert_eq!((b.width(), b.height()), (Length::from_mm(200.0), Length::from_mm(100.0)));
+        tool.escape(&mut doc);
+        let alt = Keys { alt: true, ..Keys::default() };
+        resize(&mut tool, &mut doc, p(120.0, 242.0), p(130.0, 242.0), alt);
+        let b = outer(&doc, ids[0]);
+        assert_eq!((b.left, b.right), (Length::from_mm(10.0), Length::from_mm(130.0)), "both sides moved");
+    }
+
+    #[test]
+    fn a_handle_does_not_flip_the_shape_and_escape_puts_it_back() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        let start = doc.clone();
+        resize(&mut tool, &mut doc, p(120.0, 242.0), p(0.0, 242.0), Keys { ctrl: true, ..Keys::default() });
+        let b = outer(&doc, ids[0]);
+        assert_eq!(b.left, Length::from_mm(20.0));
+        assert!(b.width() >= Length::from_mm(0.1) && b.width() < Length::from_mm(0.2));
+        assert!(tool.escape(&mut doc));
+        assert_eq!(doc, start);
+    }
+
+    #[test]
+    fn a_dragged_edge_snaps_to_the_page_center() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        resize(&mut tool, &mut doc, p(120.0, 242.0), p(104.6, 242.0), Keys::default());
+        assert_eq!(outer(&doc, ids[0]).right, Length::from_mm(105.0));
+        assert!(tool.guides().iter().any(|g| g.vertical && g.at == Length::from_mm(105.0)));
+    }
+
+    #[test]
+    fn a_group_resizes_as_one_with_a_handle() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        tool.snapping = false;
+        click(&mut tool, &mut doc, &mut h, p(70.0, 55.0), false);
+        let before = outer(&doc, ids[1]);
+        let (rx, ry) = Handle::Right.position(&before);
+        resize(&mut tool, &mut doc, (rx.to_pt(), ry.to_pt()), (rx.to_pt() + Length::from_mm(20.0).to_pt(), ry.to_pt()), Keys { ctrl: true, ..Keys::default() });
+        let after = outer(&doc, ids[1]);
+        assert_eq!(after.left, before.left);
+        assert_eq!(after.width(), before.width() + Length::from_mm(20.0));
+    }
+
+    #[test]
+    fn shift_corner_resizing_has_no_jumps() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        tool.snapping = false;
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        let shift = Keys { shift: true, ctrl: true, ..Keys::default() };
+        // Move the bottom-right corner along a path that crosses the diagonal:
+        // the width must change smoothly (no sudden jumps between steps).
+        tool.press(&doc, 0, p(120.0, 267.0), TOL, false, false);
+        tool.drag_with(&mut doc, 0, p(120.0, 287.0), THRESHOLD, SNAP, shift);
+        let mut last = outer(&doc, ids[0]).width();
+        for i in 1..40 {
+            let t = i as f64;
+            tool.drag_with(&mut doc, 0, p(120.0 + t, 267.0 + 20.0 - t), THRESHOLD, SNAP, shift);
+            let w = outer(&doc, ids[0]).width();
+            assert!((w - last).units().abs() <= Length::from_mm(2.1).units(), "jump at step {i}");
+            last = w;
+        }
     }
 }

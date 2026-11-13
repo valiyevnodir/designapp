@@ -110,6 +110,9 @@ pub struct Line {
 pub struct Targets {
     pub xs: Vec<Line>,
     pub ys: Vec<Line>,
+    /// The boxes of the other objects at the same level as the moving ones
+    /// (their siblings), for equal spacing.
+    pub siblings: Vec<Bounds>,
 }
 
 impl Targets {
@@ -140,9 +143,112 @@ pub fn targets(doc: &Document, page: usize, moving: &[Id]) -> Targets {
         right: page.width,
         bottom: page.height,
     });
-    let moving: HashSet<Id> = moving.iter().copied().collect();
-    collect(&page.objects, &moving, &mut t);
+    let moving_set: HashSet<Id> = moving.iter().copied().collect();
+    collect(&page.objects, &moving_set, &mut t);
+    // Siblings: the other objects in the same page or group as the first moving one.
+    let level = match moving.first().and_then(|id| document::edit::locate(doc, *id)) {
+        Some((document::edit::Parent::Group(g), _)) => doc.find_object(g).map(|o| o.children()),
+        _ => Some(&page.objects[..]),
+    };
+    if let Some(objects) = level {
+        t.siblings = objects
+            .iter()
+            .filter(|o| !moving_set.contains(&o.id))
+            .filter_map(hit::bounds)
+            .collect();
+    }
     t
+}
+
+/// Positions for the moving box's low edge (left, or top when `horizontal` is
+/// false) that make a gap equal to another gap in the same row (or column),
+/// or put it exactly in the middle between two neighbours.
+pub fn spacing_positions(m: &Bounds, siblings: &[Bounds], horizontal: bool) -> Vec<Length> {
+    let (lo, hi, a_lo, a_hi) = axes(horizontal);
+    let row: Vec<&Bounds> = siblings
+        .iter()
+        .filter(|b| a_lo(b) < a_hi(m) && a_lo(m) < a_hi(b))
+        .collect();
+    let size = hi(m) - lo(m);
+    let mut sorted = row.clone();
+    sorted.sort_by_key(|b| lo(b));
+    let gaps: Vec<Length> = sorted
+        .windows(2)
+        .map(|w| lo(w[1]) - hi(w[0]))
+        .filter(|g| g.units() > 0)
+        .collect();
+    let mut out = Vec::new();
+    for b in &row {
+        for g in &gaps {
+            out.push(hi(b) + *g); // to the right of (below) b, the same gap
+            out.push(lo(b) - *g - size); // to the left of (above) b
+        }
+    }
+    for w in sorted.windows(2) {
+        let room = lo(w[1]) - hi(w[0]);
+        if room > size {
+            out.push(hi(w[0]) + Length::from_units((room - size).units() / 2));
+        }
+    }
+    out
+}
+
+type Edge = fn(&Bounds) -> Length;
+
+/// (low edge, high edge) along the axis, then along the other axis.
+fn axes(horizontal: bool) -> (Edge, Edge, Edge, Edge) {
+    if horizontal {
+        (|b| b.left, |b| b.right, |b| b.top, |b| b.bottom)
+    } else {
+        (|b| b.top, |b| b.bottom, |b| b.left, |b| b.right)
+    }
+}
+
+/// Red marks for equal gaps around the box `m`: if its gap to a neighbour is
+/// the same as the gap on its other side, or as the gap between that neighbour
+/// and the next one, each of those equal gaps gets a short line across it.
+pub fn spacing_guides(m: &Bounds, siblings: &[Bounds]) -> Vec<Guide> {
+    let mut out = Vec::new();
+    for horizontal in [true, false] {
+        let (lo, hi, a_lo, a_hi) = axes(horizontal);
+        let mut row: Vec<Bounds> = siblings
+            .iter()
+            .filter(|b| a_lo(b) < a_hi(m) && a_lo(m) < a_hi(b))
+            .copied()
+            .collect();
+        row.push(*m);
+        row.sort_by_key(lo);
+        let Some(i) = row.iter().position(|b| b == m) else { continue };
+        let gap = |a: &Bounds, b: &Bounds| lo(b) - hi(a);
+        // The gaps next to m, and the ones beyond its neighbours.
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        if i >= 1 { pairs.push((i - 1, i)); }
+        if i + 1 < row.len() { pairs.push((i, i + 1)); }
+        if i >= 2 { pairs.push((i - 2, i - 1)); }
+        if i + 2 < row.len() { pairs.push((i + 1, i + 2)); }
+        let near = |g: Length, h: Length| (g - h).units().abs() <= 1;
+        // Each gap: its two boxes, its size, and whether it is one of m's own.
+        let items: Vec<(usize, usize, Length, bool)> = pairs
+            .iter()
+            .map(|&(a, b)| (a, b, gap(&row[a], &row[b]), a == i || b == i))
+            .filter(|(_, _, g, _)| g.units() > 0)
+            .collect();
+        // A gap is marked when another gap has the same size and at least
+        // one of the two is next to m.
+        for (k, &(a, b, g, mine)) in items.iter().enumerate() {
+            let matched = items
+                .iter()
+                .enumerate()
+                .any(|(j, &(_, _, h, other_mine))| j != k && near(g, h) && (mine || other_mine));
+            if matched {
+                let across_lo = a_lo(&row[a]).max(a_lo(&row[b]));
+                let across_hi = a_hi(&row[a]).min(a_hi(&row[b]));
+                let at = Length::from_units((across_lo.units() + across_hi.units()).div_euclid(2));
+                out.push(Guide { vertical: !horizontal, at, from: hi(&row[a]), to: lo(&row[b]) });
+            }
+        }
+    }
+    out
 }
 
 /// Adds the lines of `objects`; returns true if one of them is (or holds) a moving object.
@@ -174,6 +280,8 @@ pub struct Axis<'a> {
     pub targets: &'a [Line],
     /// Without a snap, the reference point lands on whole steps of this size.
     pub step: Length,
+    /// Extra places for the low edge (equal spacing); may be empty.
+    pub low_edges: &'a [Length],
 }
 
 /// The distance to move along one axis, for a mouse movement of `raw`.
@@ -199,6 +307,7 @@ pub fn move_along(
                 let moved = *line + raw;
                 axis.targets.iter().map(move |t| t.at - moved)
             })
+            .chain(axis.low_edges.iter().map(|e| *e - (axis.lines[0] + raw)))
             .filter(|gap| gap.units().abs() <= distance.units())
             .min_by_key(|gap| gap.units().abs());
         if let Some(gap) = best {
@@ -206,6 +315,17 @@ pub fn move_along(
         }
     }
     crate::select::round_to_step(axis.reference + raw, axis.step) - axis.reference
+}
+
+/// Snap one coordinate (an edge being dragged): to the closest target line
+/// within `distance`, otherwise to a whole step. `snapping` off: only the step.
+pub fn snap_value(v: Length, lines: &[Line], distance: Length, snapping: bool, step: Length) -> Length {
+    let closest = lines
+        .iter()
+        .map(|l| l.at)
+        .filter(|at| snapping && (*at - v).units().abs() <= distance.units())
+        .min_by_key(|at| (*at - v).units().abs());
+    closest.unwrap_or_else(|| crate::select::round_to_step(v, step))
 }
 
 /// Snap a single point (where drawing starts or ends): each coordinate goes to
@@ -325,6 +445,7 @@ mod tests {
             reference: mm(10.0),
             targets: &targets,
             step: mm(1.0),
+            low_edges: &[],
         };
         // Moving 19.4 mm: the left edge reaches 29.4, the right edge 49.4 (0.6 from 50).
         assert_eq!(move_along(axis, mm(19.4), false, true, mm(1.0)), mm(20.0));
@@ -341,6 +462,7 @@ mod tests {
             reference: mm(22.5),
             targets: &[],
             step: mm(1.0),
+            low_edges: &[],
         };
         // The center (22.5) moves 3.2 mm to 25.7 and lands on 26: a 3.5 mm move,
         // so the edges go to 13.5 and 38.5.
@@ -360,5 +482,30 @@ mod tests {
         for line in horizontal {
             assert_eq!((line.from, line.to), (mm(0.0), mm(50.0)), "spans both, not the page");
         }
+    }
+
+    #[test]
+    fn equal_spacing_positions_and_marks() {
+        let b = |l: f64, r: f64| Bounds::from_corners((mm(l), mm(0.0)), (mm(r), mm(10.0)));
+        // Two boxes in a row with a 10 mm gap: 0..20 and 30..50.
+        let siblings = [b(0.0, 20.0), b(30.0, 50.0)];
+        let moving = b(100.0, 120.0);
+        let places = spacing_positions(&moving, &siblings, true);
+        assert!(places.contains(&mm(60.0)), "10 mm to the right of the second box: {places:?}");
+        // Placed there, both 10 mm gaps get a mark.
+        let marks = spacing_guides(&b(60.0, 80.0), &siblings);
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert!(marks.iter().all(|g| !g.vertical && g.to - g.from == mm(10.0)));
+        // Somewhere else: no marks.
+        assert!(spacing_guides(&b(65.0, 85.0), &siblings).is_empty());
+    }
+
+    #[test]
+    fn exactly_in_the_middle_between_two() {
+        let b = |l: f64, r: f64| Bounds::from_corners((mm(l), mm(0.0)), (mm(r), mm(10.0)));
+        let siblings = [b(0.0, 20.0), b(80.0, 100.0)];
+        let places = spacing_positions(&b(0.0, 20.0), &siblings, true);
+        assert!(places.contains(&mm(40.0)), "{places:?}");
+        assert_eq!(spacing_guides(&b(40.0, 60.0), &siblings).len(), 2);
     }
 }

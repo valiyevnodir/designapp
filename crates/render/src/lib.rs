@@ -35,6 +35,67 @@ pub struct Overlay {
     pub hover: Option<[f64; 4]>,
     /// The shape being drawn, before it becomes part of the document.
     pub preview: Option<ObjectKind>,
+    /// The selection's resize handles (centers, in points).
+    pub handles: Vec<[f64; 2]>,
+    /// Number labels (distances): center in points, and the text. Only the
+    /// characters 0-9 . - are drawn (a small built-in number font).
+    pub labels: Vec<(f64, f64, String)>,
+}
+
+/// Resize handles: squares of this many window pixels.
+const HANDLE_PX: f64 = 7.0;
+/// Number labels: digit height in window pixels.
+const DIGIT_PX: f64 = 9.0;
+
+/// A tiny number font drawn as lines on a 3 x 5 grid (y down). Each character
+/// is a list of strokes; each stroke a list of points. Ours, so no font file
+/// or font license is needed; real text rendering replaces it later.
+fn glyph(c: char) -> &'static [&'static [(f64, f64)]] {
+    match c {
+        '0' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 5.0), (0.0, 5.0), (0.0, 0.0)]],
+        '1' => &[&[(0.5, 1.0), (1.5, 0.0), (1.5, 5.0)]],
+        '2' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 2.5), (0.0, 2.5), (0.0, 5.0), (3.0, 5.0)]],
+        '3' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 5.0), (0.0, 5.0)], &[(0.0, 2.5), (3.0, 2.5)]],
+        '4' => &[&[(0.0, 0.0), (0.0, 2.5), (3.0, 2.5)], &[(3.0, 0.0), (3.0, 5.0)]],
+        '5' => &[&[(3.0, 0.0), (0.0, 0.0), (0.0, 2.5), (3.0, 2.5), (3.0, 5.0), (0.0, 5.0)]],
+        '6' => &[&[(3.0, 0.0), (0.0, 0.0), (0.0, 5.0), (3.0, 5.0), (3.0, 2.5), (0.0, 2.5)]],
+        '7' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 5.0)]],
+        '8' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 5.0), (0.0, 5.0), (0.0, 0.0)], &[(0.0, 2.5), (3.0, 2.5)]],
+        '9' => &[&[(3.0, 2.5), (0.0, 2.5), (0.0, 0.0), (3.0, 0.0), (3.0, 5.0), (0.0, 5.0)]],
+        '.' => &[&[(0.5, 4.4), (0.5, 5.0)]],
+        '-' => &[&[(0.0, 2.5), (3.0, 2.5)]],
+        _ => &[],
+    }
+}
+
+/// How wide a character is on the grid, with the space after it.
+fn advance(c: char) -> f64 {
+    if c == '.' { 2.0 } else { 4.0 }
+}
+
+/// A red box with the text in white, centered on (cx, cy) in real pixels.
+fn draw_label(ctx: &mut RenderContext, cx: f64, cy: f64, text: &str, pixel_factor: f64) {
+    let unit = DIGIT_PX * pixel_factor / 5.0;
+    let width: f64 = text.chars().map(advance).sum::<f64>() - 1.0;
+    let (w, h) = (width * unit, 5.0 * unit);
+    let pad = 3.0 * pixel_factor;
+    let (left, top) = ((cx - w / 2.0).round(), (cy - h / 2.0).round());
+    ctx.set_paint(SNAP_RED);
+    ctx.fill_rect(&Rect::new(left - pad, top - pad, left + w + pad, top + h + pad));
+    ctx.set_paint(PAPER);
+    ctx.set_stroke(kurbo::Stroke::new(1.2 * pixel_factor).with_caps(Cap::Round).with_join(Join::Round));
+    let mut x = left;
+    for c in text.chars() {
+        for stroke in glyph(c) {
+            let mut path = BezPath::new();
+            for (i, (gx, gy)) in stroke.iter().enumerate() {
+                let p = kurbo::Point::new(x + gx * unit, top + gy * unit);
+                if i == 0 { path.move_to(p) } else { path.line_to(p) }
+            }
+            ctx.stroke_path(&path);
+        }
+        x += advance(c) * unit;
+    }
 }
 
 /// Where the page sits in the window and how big it is drawn. This is the one
@@ -196,9 +257,23 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         };
         ctx.stroke_rect(&line);
     }
+    // Handles: white squares with a blue border, the same size at every zoom.
+    let half = (HANDLE_PX * pixel_factor / 2.0).round();
+    for [x, y] in &overlay.handles {
+        let (cx, cy) = (snap(view.left + x * view.scale), snap(view.top + y * view.scale));
+        let square = Rect::new(cx - half, cy - half, cx + half, cy + half);
+        ctx.set_paint(PAPER);
+        ctx.fill_rect(&square);
+        ctx.set_paint(SELECTION_BLUE);
+        ctx.stroke_rect(&square);
+    }
     if let Some(b) = &overlay.hover {
         ctx.set_paint(SELECTION_BLUE);
         ctx.stroke_rect(&to_window(b));
+    }
+    for (x, y, text) in &overlay.labels {
+        draw_label(ctx, view.left + x * view.scale, view.top + y * view.scale, text, pixel_factor);
+        ctx.set_stroke(kurbo::Stroke::new(width));
     }
     if let Some(b) = &overlay.selection_box {
         let area = to_window(b);
@@ -439,11 +514,15 @@ mod tests {
             guides: vec![(false, 100.0, 0.0, 50.0)],
             hover: None,
             preview: None,
+            handles: Vec::new(),
+            labels: vec![(40.0, 160.0, "12.5".to_string())],
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");
         assert_eq!(pixel(&px, 50, 50), WHITE, "inside stays clear");
         assert_eq!(pixel(&px, 40, 110), [242, 72, 34, 255], "the snap line at y 100 pt");
         assert_ne!(pixel(&px, 100, 110), [242, 72, 34, 255], "it stops at x 50 pt");
+        // The label: a red box around (50, 170) in pixels.
+        assert_eq!(pixel(&px, 50 - 9, 170 - 6), [242, 72, 34, 255], "label box");
     }
 }

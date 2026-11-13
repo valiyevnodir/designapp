@@ -366,6 +366,16 @@ fn each_shape_mut(o: &mut Object, f: &impl Fn(&mut Object)) {
 /// included) becomes `size`, keeping the reference point where it is.
 fn resize(doc: &Document, ids: &[Id], reference: RefPoint, horizontal: bool, size: Length) -> Result<Command, PropError> {
     let originals: Vec<Object> = ids.iter().filter_map(|id| doc.find_object(*id).cloned()).collect();
+    let scaled = resized(&originals, reference, horizontal, size)?;
+    Ok(Command::Batch(
+        scaled.into_iter().map(|object| Command::Replace { object }).collect(),
+    ))
+}
+
+/// Copies of `originals`, resized as one along one axis so their outer size
+/// (outlines included) is exactly `size`, with the reference point kept where
+/// it was. Used by the panel and by the resize handles.
+pub fn resized(originals: &[Object], reference: RefPoint, horizontal: bool, size: Length) -> Result<Vec<Object>, PropError> {
     let outer = hit::bounds_of_all(originals.iter()).ok_or(PropError::NoSize)?;
     let geometry = originals
         .iter()
@@ -391,7 +401,7 @@ fn resize(doc: &Document, ids: &[Id], reference: RefPoint, horizontal: bool, siz
     // one guess is not always exact); then move everything so the reference
     // point is back where it was.
     let mut factor = target as f64 / g_size as f64;
-    let mut scaled = scale_all(&originals, horizontal, g_lo, factor);
+    let mut scaled = scale_all(originals, horizontal, g_lo, factor);
     for _ in 0..8 {
         let Some(b) = hit::bounds_of_all(scaled.iter()) else { break };
         let (lo, hi) = along(&b);
@@ -400,16 +410,14 @@ fn resize(doc: &Document, ids: &[Id], reference: RefPoint, horizontal: bool, siz
             break;
         }
         factor += error as f64 / g_size as f64;
-        scaled = scale_all(&originals, horizontal, g_lo, factor);
+        scaled = scale_all(originals, horizontal, g_lo, factor);
     }
     let new_outer = hit::bounds_of_all(scaled.iter()).ok_or(PropError::NoSize)?;
     let shift = old_ref - pick_axis(reference.of(&new_outer), horizontal);
     for o in &mut scaled {
         translate(o, horizontal, shift);
     }
-    Ok(Command::Batch(
-        scaled.into_iter().map(|object| Command::Replace { object }).collect(),
-    ))
+    Ok(scaled)
 }
 
 fn pick_axis(p: (Length, Length), horizontal: bool) -> Length {
@@ -457,6 +465,12 @@ fn scale_box(b: &mut BoxShape, horizontal: bool, origin: Length, factor: f64) {
     let end = scaled(*pos + *len, origin, factor);
     *pos = start;
     *len = end - start;
+}
+
+/// Move an object (and everything inside it) by a distance.
+pub fn translate_object(o: &mut Object, dx: Length, dy: Length) {
+    translate(o, true, dx);
+    translate(o, false, dy);
 }
 
 fn translate(o: &mut Object, horizontal: bool, by: Length) {

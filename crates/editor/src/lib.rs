@@ -5,9 +5,11 @@
 pub mod align;
 pub mod clipboard;
 pub mod draw;
+pub mod group;
 pub mod hit;
 pub mod input;
 pub mod library;
+pub mod measure;
 pub mod props;
 pub mod select;
 pub mod session;

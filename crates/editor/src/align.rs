@@ -71,6 +71,77 @@ pub fn align(doc: &Document, page: usize, ids: &[Id], how: Align) -> Option<Comm
     (!commands.is_empty()).then_some(Command::Batch(commands))
 }
 
+/// Distribute as a grid (once). Horizontally: the objects are sorted into
+/// columns (objects roughly above each other); the columns get equal gaps,
+/// with the first and last column staying where they are, and the objects of
+/// each column line up on its left edge. Vertically the same with rows and top
+/// edges. So distributing both ways turns a rough 3 x 3 into a clean grid; a
+/// single row is simply spaced evenly. If the space does not divide evenly
+/// into length units, the first gaps get one unit (1/360,000 mm) more.
+/// One undo step; None if nothing would move.
+pub fn distribute(doc: &Document, ids: &[Id], horizontal: bool) -> Option<Command> {
+    let boxes: Vec<(Id, Bounds)> = ids
+        .iter()
+        .filter_map(|id| doc.find_object(*id).and_then(hit::bounds).map(|b| (*id, b)))
+        .collect();
+    if boxes.len() < 2 {
+        return None;
+    }
+    let lo = |b: &Bounds| if horizontal { b.left } else { b.top };
+    let hi = |b: &Bounds| if horizontal { b.right } else { b.bottom };
+    let size = |b: &Bounds| (hi(b) - lo(b)).units();
+
+    // Columns: sort by middle; a new column starts where the middles jump by
+    // more than half the typical (median) object size.
+    let mut sorted = boxes.clone();
+    sorted.sort_by_key(|(_, b)| lo(b).units() + hi(b).units());
+    let mut sizes: Vec<i64> = sorted.iter().map(|(_, b)| size(b)).collect();
+    sizes.sort_unstable();
+    let split = sizes[sizes.len() / 2].max(1); // twice-middles: compare to the size itself
+    let mut columns: Vec<Vec<(Id, Bounds)>> = Vec::new();
+    let mut last_twice_mid: Option<i64> = None;
+    for (id, b) in sorted {
+        let twice_mid = lo(&b).units() + hi(&b).units();
+        match (last_twice_mid, columns.last_mut()) {
+            (Some(prev), Some(column)) if twice_mid - prev <= split => column.push((id, b)),
+            _ => columns.push(vec![(id, b)]),
+        }
+        last_twice_mid = Some(twice_mid);
+    }
+
+    // Each column: where it starts (its left-most object) and how wide it is
+    // (its widest object).
+    let starts: Vec<i64> = columns.iter().map(|c| c.iter().map(|(_, b)| lo(b).units()).min().unwrap_or(0)).collect();
+    let widths: Vec<i64> = columns.iter().map(|c| c.iter().map(|(_, b)| size(b)).max().unwrap_or(0)).collect();
+    let n = columns.len();
+    let first = starts[0];
+    let last_end = starts[n - 1] + widths[n - 1];
+    let mut new_starts = vec![first; n];
+    if n > 1 {
+        let gaps = n as i64 - 1;
+        let free = (last_end - first) - widths.iter().sum::<i64>();
+        let (gap, extra) = (free.div_euclid(gaps), free.rem_euclid(gaps));
+        let mut position = first;
+        for k in 0..n {
+            new_starts[k] = position;
+            position += widths[k] + gap + i64::from((k as i64) < extra);
+        }
+    }
+
+    let zero = Length::default();
+    let mut commands = Vec::new();
+    for (column, start) in columns.iter().zip(new_starts) {
+        for (id, b) in column {
+            let d = Length::from_units(start) - lo(b);
+            if d != zero {
+                let (dx, dy) = if horizontal { (d, zero) } else { (zero, d) };
+                commands.push(Command::Move { ids: vec![*id], dx, dy });
+            }
+        }
+    }
+    (!commands.is_empty()).then_some(Command::Batch(commands))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +198,66 @@ mod tests {
         let mut moved = doc.clone();
         align(&doc, 0, &[ids[0]], Align::Left).unwrap().apply(&mut moved).unwrap();
         assert!(align(&moved, 0, &[ids[0]], Align::Left).is_none());
+    }
+
+    #[test]
+    fn distribute_makes_equal_gaps() {
+        let mut doc = Document::new();
+        let ids: Vec<Id> = (0..3).map(|_| doc.new_id()).collect();
+        let page = doc.add_page(mm(210.0), mm(297.0));
+        for (id, (x, w)) in ids.iter().zip([(10.0, 20.0), (35.0, 10.0), (90.0, 20.0)]) {
+            page.objects.push(document::model::Object::new(
+                *id,
+                document::model::ObjectKind::Rect(document::model::BoxShape {
+                    x: mm(x),
+                    y: mm(10.0),
+                    width: mm(w),
+                    height: mm(10.0),
+                    corner: document::model::Corner::default(),
+                    style: document::model::Style::fill(document::model::Color { r: 0, g: 0, b: 0 }),
+                }),
+            ));
+        }
+        // 10..30, 35..45, 90..110: 50 mm of room for two gaps -> 25 mm each.
+        distribute(&doc, &ids, true).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(outer(&doc, ids[1]).left, mm(55.0));
+        assert_eq!(outer(&doc, ids[0]).left, mm(10.0), "the first stays");
+        assert_eq!(outer(&doc, ids[2]).left, mm(90.0), "the last stays");
+        assert!(distribute(&doc, &ids, true).is_none(), "already even");
+        assert!(distribute(&doc, &ids[..1], true).is_none(), "needs two");
+    }
+
+    #[test]
+    fn a_rough_three_by_three_becomes_a_clean_grid() {
+        // Nine 10 x 10 mm squares, roughly in a grid, each a little off.
+        let mut doc = Document::new();
+        let ids: Vec<Id> = (0..9).map(|_| doc.new_id()).collect();
+        let page = doc.add_page(mm(210.0), mm(297.0));
+        let jitter = [0.0, 2.0, -1.5, 1.0, -2.0, 0.5, 1.5, -0.5, 2.5];
+        for (k, id) in ids.iter().enumerate() {
+            let (col, row) = ((k % 3) as f64, (k / 3) as f64);
+            page.objects.push(document::model::Object::new(
+                *id,
+                document::model::ObjectKind::Rect(document::model::BoxShape {
+                    x: mm(10.0 + col * 30.0 + jitter[k]),
+                    y: mm(10.0 + row * 30.0 - jitter[8 - k]),
+                    width: mm(10.0),
+                    height: mm(10.0),
+                    corner: document::model::Corner::default(),
+                    style: document::model::Style::fill(document::model::Color { r: 0, g: 0, b: 0 }),
+                }),
+            ));
+        }
+        distribute(&doc, &ids, true).unwrap().apply(&mut doc).unwrap();
+        distribute(&doc, &ids, false).unwrap().apply(&mut doc).unwrap();
+        // Columns share left edges, rows share top edges, gaps are equal.
+        let lefts: Vec<Length> = (0..3).map(|c| outer(&doc, ids[c]).left).collect();
+        let tops: Vec<Length> = (0..3).map(|r| outer(&doc, ids[r * 3]).top).collect();
+        for k in 0..9 {
+            assert_eq!(outer(&doc, ids[k]).left, lefts[k % 3], "column of {k}");
+            assert_eq!(outer(&doc, ids[k]).top, tops[k / 3], "row of {k}");
+        }
+        assert_eq!(lefts[1] - lefts[0], lefts[2] - lefts[1]);
+        assert_eq!(tops[1] - tops[0], tops[2] - tops[1]);
     }
 }

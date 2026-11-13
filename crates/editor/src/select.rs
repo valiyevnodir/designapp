@@ -66,6 +66,9 @@ pub struct SelectTool {
     /// Without a snap, the reference point lands on whole steps of this size
     /// (from the document's unit: 1 mm, 1 pt or 1/16 in).
     pub step: Length,
+    /// How far the last drag or arrow key moved the selection (for Ctrl+D,
+    /// which repeats the move of a duplicate).
+    pub last_move: Option<(Length, Length)>,
 }
 
 impl Default for SelectTool {
@@ -76,6 +79,7 @@ impl Default for SelectTool {
             reference: RefPoint::default(),
             snapping: true,
             step: Length::from_units(Length::UNITS_PER_MM),
+            last_move: None,
         }
     }
 }
@@ -164,11 +168,12 @@ impl SelectTool {
             }
             found.map(|(id, _)| id)
         } else {
-            // Something under the mouse at this level wins; otherwise a selected
-            // line can be grabbed anywhere in its box, so a drag does not miss it.
+            // Something under the mouse at this level wins; otherwise the
+            // selection can be grabbed anywhere inside its blue box, so a drag
+            // does not miss it (a group, a thin line, several objects).
             let at_level = hit::top_most(self.level(doc, page), at.0, at.1, tol).map(|o| o.id);
             at_level
-                .or_else(|| self.selected_line_at(doc, at, tol))
+                .or_else(|| self.selection_box_at(doc, at, tol))
                 .or_else(|| self.pick(doc, page, at, tol))
         };
         let ids = &mut self.selection.ids;
@@ -334,6 +339,7 @@ impl SelectTool {
         let gesture = std::mem::replace(&mut self.gesture, Gesture::Idle);
         match gesture {
             Gesture::Moving { moved, .. } if moved != (Length::from_units(0), Length::from_units(0)) => {
+                self.last_move = Some(moved);
                 history.record_done(Command::Move {
                     ids: self.selection.ids.clone(),
                     dx: -moved.0,
@@ -375,22 +381,15 @@ impl SelectTool {
         matches!(self.gesture, Gesture::Moving { .. })
     }
 
-    /// A selected line (open path) whose box, widened by `tol`, holds the point.
-    fn selected_line_at(&self, doc: &Document, at: (f64, f64), tol: f64) -> Option<Id> {
-        self.selection.ids.iter().copied().find(|id| {
-            let Some(object) = doc.find_object(*id) else {
-                return false;
-            };
-            let is_line = matches!(&object.kind, document::model::ObjectKind::Path(p)
-                if !p.segments.iter().any(|s| matches!(s, document::model::Segment::Close)));
-            is_line
-                && hit::bounds(object).is_some_and(|b| {
-                    at.0 >= b.left.to_pt() - tol
-                        && at.0 <= b.right.to_pt() + tol
-                        && at.1 >= b.top.to_pt() - tol
-                        && at.1 <= b.bottom.to_pt() + tol
-                })
-        })
+    /// If the point is inside the blue box around the selection (widened by
+    /// `tol`): one of the selected objects, standing for the whole selection.
+    fn selection_box_at(&self, doc: &Document, at: (f64, f64), tol: f64) -> Option<Id> {
+        let (b, _) = self.selection_bounds(doc)?;
+        let inside = at.0 >= b.left.to_pt() - tol
+            && at.0 <= b.right.to_pt() + tol
+            && at.1 >= b.top.to_pt() - tol
+            && at.1 <= b.bottom.to_pt() + tol;
+        inside.then(|| self.selection.ids.first().copied()).flatten()
     }
 
     /// What a click at the point would select (for the hover highlight), unless
@@ -478,7 +477,11 @@ impl SelectTool {
             dx,
             dy,
         };
-        history.execute(doc, command).is_ok()
+        let done = history.execute(doc, command).is_ok();
+        if done {
+            self.last_move = Some((dx, dy));
+        }
+        done
     }
 
     /// Delete key: remove the selected objects, as one undo step.
@@ -757,5 +760,17 @@ mod tests {
         assert_eq!(tool.hover(&doc, 0, p(5.0, 5.0), TOL), None);
         click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
         assert_eq!(tool.hover(&doc, 0, p(70.0, 240.0), TOL), None, "already selected");
+    }
+
+    #[test]
+    fn a_selected_group_can_be_dragged_from_anywhere_in_its_box() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        click(&mut tool, &mut doc, &mut h, p(70.0, 55.0), false);
+        assert_eq!(tool.selection.ids, vec![ids[1]]);
+        // (120, 75) is inside the group's box, between the ellipse and the triangle.
+        tool.press(&doc, 0, p(120.0, 75.0), TOL, false, false);
+        assert_eq!(tool.selection.ids, vec![ids[1]], "still the group");
+        tool.drag(&mut doc, 0, p(130.0, 75.0), THRESHOLD, SNAP, true);
+        assert!(tool.release(&mut h), "it moved");
     }
 }

@@ -168,6 +168,22 @@ impl Unit {
         })
     }
 
+    /// What the arrow keys move: (with Ctrl, plain, with Shift). Always 1/10,
+    /// 1 and 10 of a step: 0.1 / 1 / 10 mm (also for cm), 0.1 / 1 / 10 pt,
+    /// 0.01 / 0.1 / 1 in.
+    pub fn nudges(self) -> (Length, Length, Length) {
+        let base = match self {
+            Unit::Mm | Unit::Cm => Length::UNITS_PER_MM,
+            Unit::Pt => Length::UNITS_PER_POINT,
+            Unit::In => Length::UNITS_PER_INCH / 10,
+        };
+        (
+            Length::from_units(base / 10),
+            Length::from_units(base),
+            Length::from_units(base * 10),
+        )
+    }
+
     /// A length in this unit as a number.
     pub fn of(self, l: Length) -> f64 {
         l.units() as f64 / self.units() as f64
@@ -199,5 +215,8 @@ mod unit_tests {
         assert_eq!(Unit::Cm.format(Length::from_mm(12.5)), "1.25");
         assert_eq!(Unit::Mm.format(Length::from_mm(-0.00001)), "0");
         assert_eq!(Unit::In.step(), Length::from_units(571_500));
+        assert_eq!(Unit::In.nudges().0, Length::from_inch(0.01));
+        assert_eq!(Unit::Pt.nudges().2, Length::from_pt(10.0));
+        assert_eq!(Unit::Mm.nudges().0, Length::from_mm(0.1));
     }
 }

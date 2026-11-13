@@ -354,6 +354,19 @@ impl Panel {
         }
     }
 
+    /// Ctrl+Z in a field: drop what was typed. Returns false if nothing was
+    /// typed (then Ctrl+Z goes on to undo the last change).
+    pub fn revert_focused(&self) -> bool {
+        for (field, entry) in &self.entries {
+            let focused = entry.has_focus() || entry.focus_child().is_some();
+            if focused && entry.text() != shown_text(&self.shown, *field) {
+                self.revert(*field);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Put back every field (before leaving a field without applying it).
     pub fn revert_all(&self) {
         for (field, _) in &self.entries {

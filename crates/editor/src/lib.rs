@@ -2,6 +2,8 @@
 //! history, the library folder, and auto-saving. The window (GTK) only shows
 //! this state and passes the user's actions to it.
 
+pub mod align;
+pub mod clipboard;
 pub mod draw;
 pub mod hit;
 pub mod input;

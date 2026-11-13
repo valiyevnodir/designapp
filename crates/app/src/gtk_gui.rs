@@ -389,6 +389,21 @@ struct App {
     tool_buttons: RefCell<Vec<(gtk::ToggleButton, Option<Shape>)>>,
     /// The properties panel on the right.
     panel: std::cell::OnceCell<Panel>,
+    /// The copies made by the last Ctrl+D and how far they were moved since,
+    /// so the next Ctrl+D repeats that move (like Figma).
+    duplicate_memory: RefCell<Option<(Vec<document::model::Id>, Length, Length)>>,
+    /// The objects of the last paste: how far that paste was moved from the
+    /// original position, and how far they were moved since; the next paste
+    /// repeats that move.
+    paste_memory: RefCell<Option<PasteMemory>>,
+}
+
+#[derive(Debug, Clone)]
+struct PasteMemory {
+    ids: Vec<document::model::Id>,
+    applied: (Length, Length),
+    last_step: (Length, Length),
+    moved: (Length, Length),
 }
 
 impl App {
@@ -499,6 +514,9 @@ impl App {
 
     /// The document changed: show it, and save it shortly.
     fn changed(self: &Rc<Self>) {
+        // Any change ends a Ctrl+D series, except moving the copies themselves
+        // (see `remember_move`).
+        self.duplicate_memory.borrow_mut().take();
         self.session.borrow_mut().mark_changed();
         self.canvas.queue_draw();
         self.refresh();
@@ -1015,6 +1033,10 @@ impl App {
         let Some(panel) = self.panel.get() else { return };
         let unit = self.session.borrow().doc.display_unit;
         let linked = panel.linked();
+        let edited = match &edit {
+            Edit::Text(field, _) => Some(*field),
+            _ => None,
+        };
         let change = match edit {
             Edit::Unit(new_unit) => {
                 if new_unit != unit {
@@ -1087,6 +1109,11 @@ impl App {
                 self.update_selection();
                 show_error(&self.window, "Could not change that", &e.to_string());
             }
+        }
+        // Show the field's value in full right away (`8` becomes `#888888`,
+        // `20+5` becomes `25`), even while the field still has the cursor.
+        if let Some(field) = edited {
+            panel.revert(field);
         }
     }
 
@@ -1245,9 +1272,165 @@ impl App {
             self.tool.borrow_mut().release(&mut session.history)
         };
         if recorded {
+            let memory = self.duplicate_memory.borrow_mut().take();
             self.changed();
+            self.remember_move(memory);
         }
         self.update_selection();
+    }
+
+    /// The copies of the last Ctrl+D or Ctrl+V were just moved: remember by how much.
+    fn remember_move(&self, memory: Option<(Vec<document::model::Id>, Length, Length)>) {
+        let tool = self.tool.borrow();
+        let Some((dx, dy)) = tool.last_move else { return };
+        if let Some((ids, x, y)) = memory {
+            if ids == tool.selection.ids {
+                *self.duplicate_memory.borrow_mut() = Some((ids, x + dx, y + dy));
+            }
+        }
+        if let Some(p) = self.paste_memory.borrow_mut().as_mut() {
+            if p.ids == tool.selection.ids {
+                p.moved = (p.moved.0 + dx, p.moved.1 + dy);
+            }
+        }
+    }
+
+    /// Ctrl+C: the selection onto the system clipboard (our JSON, and SVG for
+    /// other programs). Returns false if nothing is selected.
+    fn copy(&self) -> bool {
+        let data = {
+            let session = self.session.borrow();
+            editor::clipboard::copy(&session.doc, &self.tool.borrow().selection.ids)
+        };
+        let Some((json, svg)) = data else { return false };
+        // Something new on the clipboard: pasting starts at the original place again.
+        self.paste_memory.borrow_mut().take();
+        let provider = gdk::ContentProvider::new_union(&[
+            gdk::ContentProvider::for_bytes(editor::clipboard::MIME, &glib::Bytes::from_owned(json.into_bytes())),
+            gdk::ContentProvider::for_bytes(editor::clipboard::SVG_MIME, &glib::Bytes::from_owned(svg.into_bytes())),
+        ]);
+        if let Err(e) = self.window.clipboard().set_content(Some(&provider)) {
+            show_error(&self.window, "Could not copy", &e.to_string());
+            return false;
+        }
+        true
+    }
+
+    /// Ctrl+X: copy, then delete (one undo step).
+    fn cut(self: &Rc<Self>) {
+        if self.copy() {
+            self.delete();
+        }
+    }
+
+    /// Ctrl+V: read DesignApp objects from the clipboard and paste them.
+    fn paste(self: &Rc<Self>) {
+        let clipboard = self.window.clipboard();
+        let app = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let Ok((stream, _)) = clipboard
+                .read_future(&[editor::clipboard::MIME], glib::Priority::DEFAULT)
+                .await
+            else {
+                return; // nothing of ours on the clipboard
+            };
+            let memory = gio::MemoryOutputStream::new_resizable();
+            let flags = gio::OutputStreamSpliceFlags::CLOSE_SOURCE | gio::OutputStreamSpliceFlags::CLOSE_TARGET;
+            if memory.splice_future(&stream, flags, glib::Priority::DEFAULT).await.is_err() {
+                return;
+            }
+            let bytes = memory.steal_as_bytes();
+            let Ok(json) = std::str::from_utf8(&bytes) else { return };
+            app.paste_json(json);
+        });
+    }
+
+    fn paste_json(self: &Rc<Self>, json: &str) {
+        let page = self.canvas.current_page();
+        let visible = self.visible_area();
+        // If the last pasted objects were moved, this paste repeats the move
+        // (like Ctrl+D); a paste right after a paste keeps the last step.
+        let zero = (Length::default(), Length::default());
+        let (offset, step) = match self.paste_memory.borrow().as_ref() {
+            Some(p) => {
+                let step = if p.moved != zero { p.moved } else { p.last_step };
+                ((p.applied.0 + step.0, p.applied.1 + step.1), step)
+            }
+            None => (zero, zero),
+        };
+        let pasted = {
+            let session = &mut *self.session.borrow_mut();
+            editor::clipboard::paste(&mut session.doc, page, json, visible, offset).and_then(|(command, ids)| {
+                session.history.execute(&mut session.doc, command).ok().map(|()| ids)
+            })
+        };
+        if let Some(ids) = pasted {
+            *self.paste_memory.borrow_mut() = Some(PasteMemory {
+                ids: ids.clone(),
+                applied: offset,
+                last_step: step,
+                moved: zero,
+            });
+            {
+                let mut tool = self.tool.borrow_mut();
+                tool.clear();
+                tool.selection.ids = ids;
+            }
+            self.changed();
+            self.update_selection();
+        }
+    }
+
+    /// The part of the page that is in view.
+    fn visible_area(&self) -> Option<editor::hit::Bounds> {
+        let view = self.canvas.view()?;
+        let (w, h) = self.canvas.canvas_size();
+        Some(editor::hit::Bounds::from_corners(view.to_page(0.0, 0.0), view.to_page(w, h)))
+    }
+
+    /// Alt+A/D/W/S/H/V: align the selection (to the page if it is one object).
+    fn align(self: &Rc<Self>, how: editor::align::Align) {
+        let page = self.canvas.current_page();
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            let ids = self.tool.borrow().selection.ids.clone();
+            editor::align::align(&session.doc, page, &ids, how)
+                .is_some_and(|command| session.history.execute(&mut session.doc, command).is_ok())
+        };
+        if done {
+            self.changed();
+            self.update_selection();
+        }
+    }
+
+    /// Ctrl+D: a copy of the selection right above it. If the last copies were
+    /// moved, the new ones are moved the same way (like Figma).
+    fn duplicate(self: &Rc<Self>) {
+        let ids = self.tool.borrow().selection.ids.clone();
+        if ids.is_empty() {
+            return;
+        }
+        let zero = Length::default();
+        let offset = match self.duplicate_memory.borrow().as_ref() {
+            Some((copies, x, y)) if *copies == ids => (*x, *y),
+            _ => (zero, zero),
+        };
+        let made = {
+            let session = &mut *self.session.borrow_mut();
+            editor::clipboard::duplicate(&mut session.doc, &ids, offset).and_then(|(command, new)| {
+                session.history.execute(&mut session.doc, command).ok().map(|()| new)
+            })
+        };
+        if let Some(new_ids) = made {
+            {
+                let mut tool = self.tool.borrow_mut();
+                tool.selection.ids = new_ids.clone();
+                tool.last_move = None;
+            }
+            self.changed();
+            *self.duplicate_memory.borrow_mut() = Some((new_ids, offset.0, offset.1));
+            self.update_selection();
+        }
     }
 
     fn double_click(&self, wx: f64, wy: f64) {
@@ -1299,7 +1482,9 @@ impl App {
                 .nudge(&mut session.doc, &mut session.history, dx, dy)
         };
         if done {
+            let memory = self.duplicate_memory.borrow_mut().take();
             self.changed();
+            self.remember_move(memory);
             self.update_selection();
         }
         done
@@ -1390,11 +1575,25 @@ fn build_menu_bar() -> gio::Menu {
     let edit_menu = gio::Menu::new();
     edit_menu.append(Some("_Undo  (Ctrl+Z)"), Some("app.undo"));
     edit_menu.append(Some("_Redo  (Ctrl+Shift+Z)"), Some("app.redo"));
+    edit_menu.append(Some("Cu_t  (Ctrl+X)"), Some("app.cut"));
+    edit_menu.append(Some("_Copy  (Ctrl+C)"), Some("app.copy"));
+    edit_menu.append(Some("_Paste  (Ctrl+V)"), Some("app.paste"));
+    edit_menu.append(Some("D_uplicate  (Ctrl+D)"), Some("app.duplicate"));
     edit_menu.append(Some("_Delete  (Delete)"), Some("app.delete"));
 
     let menubar = gio::Menu::new();
     menubar.append_submenu(Some("_File"), &file_menu);
     menubar.append_submenu(Some("_Edit"), &edit_menu);
+    let align_menu = gio::Menu::new();
+    align_menu.append(Some("Align left  (Alt+A)"), Some("app.align-left"));
+    align_menu.append(Some("Align horizontal centers  (Alt+H)"), Some("app.align-hcenter"));
+    align_menu.append(Some("Align right  (Alt+D)"), Some("app.align-right"));
+    align_menu.append(Some("Align top  (Alt+W)"), Some("app.align-top"));
+    align_menu.append(Some("Align vertical centers  (Alt+V)"), Some("app.align-vcenter"));
+    align_menu.append(Some("Align bottom  (Alt+S)"), Some("app.align-bottom"));
+    let object_menu = gio::Menu::new();
+    object_menu.append_section(Some("One object: to the page. Several: to each other."), &align_menu);
+    menubar.append_submenu(Some("_Object"), &object_menu);
     let view_pages = gio::Menu::new();
     view_pages.append(Some("_Previous page"), Some("app.prev-page"));
     view_pages.append(Some("_Next page"), Some("app.next-page"));
@@ -1558,6 +1757,8 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         draw: RefCell::new(None),
         tool_buttons: RefCell::new(Vec::new()),
         panel: std::cell::OnceCell::new(),
+        duplicate_memory: RefCell::new(None),
+        paste_memory: RefCell::new(None),
     });
 
     // The properties panel on the right.
@@ -1945,6 +2146,35 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             a.delete();
         });
     }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "cut", "", move || a.cut());
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "copy", "", move || {
+            a.copy();
+        });
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "paste", "", move || a.paste());
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "duplicate", "", move || a.duplicate());
+    }
+    for (name, how) in [
+        ("align-left", editor::align::Align::Left),
+        ("align-hcenter", editor::align::Align::HCenter),
+        ("align-right", editor::align::Align::Right),
+        ("align-top", editor::align::Align::Top),
+        ("align-vcenter", editor::align::Align::VCenter),
+        ("align-bottom", editor::align::Align::Bottom),
+    ] {
+        let a = app.clone();
+        add_action(gtk_app, name, "", move || a.align(how));
+    }
 
     // View menu: moving between pages, and fitting the page.
     {
@@ -1983,14 +2213,17 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let alt = state.contains(gdk::ModifierType::ALT_MASK);
-            // Ctrl+Z in a panel field: forget what was typed, leave the field,
-            // and undo the last change to the document.
+            // Ctrl+Z in a panel field: the first press only drops what was
+            // typed; the next one leaves the field and undoes the last change.
             let in_panel = focus
                 .as_ref()
                 .zip(a.panel.get())
                 .is_some_and(|(w, p)| p.contains(w));
             if typing && in_panel && ctrl && !alt && matches!(key, gdk::Key::z | gdk::Key::Z) {
                 if let Some(p) = a.panel.get() {
+                    if !shift && p.revert_focused() {
+                        return glib::Propagation::Stop;
+                    }
                     p.revert_all();
                 }
                 gtk::prelude::GtkWindowExt::set_focus(&a.window, gtk::Widget::NONE);
@@ -2001,6 +2234,46 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                 return glib::Propagation::Proceed;
             }
 
+            // Alignment (Figma's keys): Alt+A left, Alt+D right, Alt+W top,
+            // Alt+S bottom, Alt+H horizontal centers, Alt+V vertical centers.
+            if alt && !ctrl && !shift {
+                use editor::align::Align;
+                let how = match key {
+                    gdk::Key::a | gdk::Key::A => Some(Align::Left),
+                    gdk::Key::d | gdk::Key::D => Some(Align::Right),
+                    gdk::Key::w | gdk::Key::W => Some(Align::Top),
+                    gdk::Key::s | gdk::Key::S => Some(Align::Bottom),
+                    gdk::Key::h | gdk::Key::H => Some(Align::HCenter),
+                    gdk::Key::v | gdk::Key::V => Some(Align::VCenter),
+                    _ => None,
+                };
+                if let Some(how) = how {
+                    a.align(how);
+                    return glib::Propagation::Stop;
+                }
+            }
+            // Clipboard and duplicate (text fields keep their own copy and paste).
+            if ctrl && !alt && !shift {
+                match key {
+                    gdk::Key::c | gdk::Key::C => {
+                        a.copy();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::x | gdk::Key::X => {
+                        a.cut();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::v | gdk::Key::V => {
+                        a.paste();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::d | gdk::Key::D => {
+                        a.duplicate();
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
             // Undo / redo: Ctrl+Z, Ctrl+Shift+Z.
             if ctrl && !alt && matches!(key, gdk::Key::z | gdk::Key::Z) {
                 a.undo(shift);
@@ -2008,15 +2281,16 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             }
             // Arrow keys move the selection: 1 mm, with Shift 10 mm.
             if !alt {
-                // Ctrl: 0.1 mm, Shift: 10 mm, plain: 1 mm (settings later).
-                let mm = if ctrl {
-                    0.1
+                // Ctrl: 1/10, Shift: 10 times, plain: 1 step of the document's
+                // unit (0.1 / 1 / 10 mm, pt; 0.01 / 0.1 / 1 in).
+                let (fine, normal, big) = a.canvas.unit().nudges();
+                let step = if ctrl {
+                    fine
                 } else if shift {
-                    10.0
+                    big
                 } else {
-                    1.0
+                    normal
                 };
-                let step = Length::from_mm(mm);
                 let zero = Length::from_units(0);
                 let moved = match key {
                     gdk::Key::Left | gdk::Key::KP_Left => Some(a.nudge(-step, zero)),

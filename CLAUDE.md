@@ -21,6 +21,7 @@ Hard rules:
 - **Facts that can change must be checked:** library versions and APIs, licenses, what other programs do. Search the web or read the crate's documentation. Mark anything unverified as "I believe" or "unverified". If you were wrong, say so briefly and fix it.
 - **Keep replies short and focused.** The owner reads on a laptop.
 - Run the app as `cargo run -p designapp -- window`. The package is named `designapp`, not `app`.
+- **Reply habits the owner relies on:** put "Run once:" above every command block and "Answer in chat:" above every question; every report ends with the window command (`cargo run -p designapp -- window ~/shapes.pdf`), what to try, and the commit command (`git add -A && git commit -m "..."`). The owner runs commands with the Run button; old blocks may be re-run by accident, so check `git status` / `git log` when outputs look odd.
 
 ## Owner's setup
 
@@ -35,7 +36,7 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 - Shape outlines (rectangle, the 4-curve ellipse) are built once in `document/src/geometry.rs`, used by both the PDF and the screen.
 - Normal builds optimize libraries and `render` (`[profile.dev.package]` in `Cargo.toml`), because unoptimized Vello took about 100 ms per redraw. Timing check: `cargo run --release -p render --example timing`.
 - Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]` (no file = a new document; a file from outside the library is copied into it).
-- Last state: Step 9a committed (2d2b794); 9b (working inside frames, reorder by dragging) done, waiting for the owner's check and commit. Next: pages panel. Tests: 72 in `document`, 1 in `tests/pdf_origin.rs`, 118 in `editor`, 9 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
+- Last state: Step 9b committed (9a8efa8). Next: pages panel (Step 10, questions asked). Tests: 72 in `document`, 1 in `tests/pdf_origin.rs`, 121 in `editor`, 9 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
 
 ## Decisions that stand
 
@@ -128,6 +129,13 @@ Step 5c answers (9 Nov 2026): objects outside the page are shown in full on the 
 - After the owner's test (15 Nov): a frame's blue box is its OWN box, even when contents stick out. **Auto gap**: when a frame is bigger than its contents along its row (fixed/fill), the first item sits at the start, the last at the end (inside the padding) and the gaps are equal; resizing a frame along its row (any side for a grid) turns it Fixed and switches Auto on (a checkbox next to the gap turns it off again; typing a gap also turns it off). Auto is ON by default for new frames (it only acts once a side along the row is Fixed or Fill); switching such a side to Fixed or Fill turns it on; the gap field shows "Auto" only where it applies. **Alignment is a 3x3 grid** (like the reference point): it places the whole content inside a bigger frame (left/center/right x top/middle/bottom) and each item within its line or cell; pulling a row taller only changes the frame, the items follow the chosen side.
 - **Step 9b (15 Nov): working inside frames.** A click on an item inside a frame selects the ITEM directly (working inside the frame); the frame's empty area selects the frame; groups are unchanged. Dragging an item of an auto layout frame: it floats under the mouse while an invisible placeholder of its size holds its slot, so the others make room; a blue box shows where it will land; over another auto layout frame the slot moves there (nearest place in reading order; nearest cell in a grid); outside any frame it lands where dropped (whole steps), next to the frame it came from. Esc puts it back; one undo step (`editor::reorder`). After the owner's test: the slot follows Figma's rule (it moves once the mouse passes the middle of the next item; no flipping), items making room SLIDE there in 0.15 s (eased), ANY single object dragged over an auto layout frame floats into it (back over empty space it is an ordinary move with snapping again; Ctrl keeps it an ordinary move), and new shapes drawn inside a frame go into that frame. Padding in the panel: four separate fields (↑ → ↓ ←).
 - Frames are clicked anywhere in their box (like rectangles); a click on an item inside reaches the item. Resizing an auto layout frame makes that side Fixed; the contents are placed again (not scaled). A plain frame scales its contents like a group.
+
+**Step 10 (pages): questions ASKED on 15 Nov 2026, NOT yet answered.** Ask them again in a new chat:
+1. Showing pages: A one at a time (as now) / B all pages one below the other, scroll through them, drag objects between pages (recommended B).
+2. Page size: A per page, with "apply to all pages" (recommended) / B one size for the whole document.
+3. When nothing is selected, the right panel shows the PAGE: size presets (A3, A4, A5, A6, B5, Letter, Legal, Tabloid, Business card 85x55, Custom), W and H in the unit, orientation switch. Owner to confirm or change the presets.
+4. Page list on the left: A small thumbnails with numbers (recommended) / B text only.
+5. Page actions: add after the current, duplicate, delete, drag in the list to reorder; right-click on a page and a new Page menu; one undo step each.
 
 Suggested order, one commit each: 5a model tree plus IDs plus tests; 5b command and undo system in `document`, with tests; 5c Vello CPU renderer in a new crate, with GTK showing its pixels; 5d app state plus unsaved-changes handling; 5e selection, moving, nudge, undo keys.
 

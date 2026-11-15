@@ -47,13 +47,18 @@ pub fn ungroup(doc: &Document, ids: &[Id]) -> Option<(Command, Vec<Id>)> {
     let mut scratch = doc.clone();
     for id in ids {
         let Some(object) = scratch.find_object(*id).cloned() else { continue };
-        let ObjectKind::Group(g) = object.kind else {
-            result.push(*id);
-            continue;
+        // Groups and frames are taken apart (a frame's box goes away).
+        let children = match object.kind {
+            ObjectKind::Group(g) => g.children,
+            ObjectKind::Frame(f) => f.children,
+            _ => {
+                result.push(*id);
+                continue;
+            }
         };
         let Some((parent, index)) = locate(&scratch, *id) else { continue };
         let mut steps = vec![Command::Delete { id: *id }];
-        for (k, child) in g.children.into_iter().enumerate() {
+        for (k, child) in children.into_iter().enumerate() {
             result.push(child.id);
             steps.push(Command::Insert { parent, index: index + k, object: child });
         }

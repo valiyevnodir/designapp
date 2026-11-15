@@ -77,8 +77,16 @@ impl fmt::Display for EditError {
 impl std::error::Error for EditError {}
 
 impl Command {
-    /// Apply the command and return the command that undoes it.
+    /// Apply the command and return the command that undoes it. Afterwards
+    /// every auto layout frame is laid out again (positions inside them follow
+    /// from their settings, so undo gives back exactly the same document).
     pub fn apply(self, doc: &mut Document) -> Result<Command, EditError> {
+        let reverse = self.apply_inner(doc)?;
+        crate::layout::relayout(doc);
+        Ok(reverse)
+    }
+
+    fn apply_inner(self, doc: &mut Document) -> Result<Command, EditError> {
         match self {
             Command::Move { ids, dx, dy } => {
                 if let Some(&missing) = ids.iter().find(|&&id| doc.find_object(id).is_none()) {
@@ -147,12 +155,12 @@ impl Command {
                 // document is left as it was.
                 let mut reverses = Vec::with_capacity(commands.len());
                 for command in commands {
-                    match command.apply(doc) {
+                    match command.apply_inner(doc) {
                         Ok(reverse) => reverses.push(reverse),
                         Err(e) => {
                             for reverse in reverses.into_iter().rev() {
                                 reverse
-                                    .apply(doc)
+                                    .apply_inner(doc)
                                     .expect("undoing a change that was just made");
                             }
                             return Err(e);
@@ -193,10 +201,8 @@ fn children_mut(doc: &mut Document, parent: Parent) -> Option<&mut Vec<Object>> 
             .iter_mut()
             .find(|p| p.id == id)
             .map(|p| &mut p.objects),
-        Parent::Group(id) => match &mut doc.find_object_mut(id)?.kind {
-            ObjectKind::Group(g) => Some(&mut g.children),
-            _ => None,
-        },
+        // A group or a frame.
+        Parent::Group(id) => doc.find_object_mut(id)?.children_mut(),
     }
 }
 
@@ -227,13 +233,14 @@ fn move_listed(objects: &mut [Object], set: &HashSet<Id>, dx: Length, dy: Length
     for object in objects {
         if set.contains(&object.id) {
             translate(object, dx, dy);
-        } else if let ObjectKind::Group(g) = &mut object.kind {
-            move_listed(&mut g.children, set, dx, dy);
+        } else if let Some(children) = object.children_mut() {
+            move_listed(children, set, dx, dy);
         }
     }
 }
 
-fn translate(object: &mut Object, dx: Length, dy: Length) {
+/// Move an object (and everything inside it) by a distance.
+pub(crate) fn translate(object: &mut Object, dx: Length, dy: Length) {
     let shift = |p: &mut Point| {
         p.x = p.x + dx;
         p.y = p.y + dy;
@@ -241,6 +248,13 @@ fn translate(object: &mut Object, dx: Length, dy: Length) {
     match &mut object.kind {
         ObjectKind::Group(g) => {
             for child in &mut g.children {
+                translate(child, dx, dy);
+            }
+        }
+        ObjectKind::Frame(f) => {
+            f.x = f.x + dx;
+            f.y = f.y + dy;
+            for child in &mut f.children {
                 translate(child, dx, dy);
             }
         }

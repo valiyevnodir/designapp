@@ -16,7 +16,8 @@ use crate::snap::RefPoint;
 use document::edit::{Command, EditError};
 use document::history::History;
 use document::model::{
-    BoxShape, Color, Document, Id, Join, Object, ObjectKind, Point, Segment, Stroke, Style,
+    BoxShape, Color, Direction, Document, Id, ItemAlign, Join, Layout, Object, ObjectKind, Point,
+    Segment, Sizing, Stroke, Style,
 };
 use document::units::Length;
 use std::fmt;
@@ -55,6 +56,8 @@ pub struct Props {
     pub corner: Shared<Join>,
     /// The rectangles' corner size (None = no rectangle selected).
     pub corner_size: Option<Shared<Length>>,
+    /// The auto layout settings, when exactly one auto layout frame is selected.
+    pub layout: Option<Layout>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +90,26 @@ pub enum Change {
     Corner(Join),
     /// Rectangles' corner size (Sharp rectangles become round).
     CornerSize(Length),
+    /// An auto layout setting of the selected frames.
+    Layout(LayoutChange),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LayoutChange {
+    Direction(Direction),
+    Columns(u32),
+    Wrap(bool),
+    /// Between items along a row (between columns in a grid).
+    Gap(Length),
+    /// Between lines (between rows in a grid).
+    GapCross(Length),
+    /// The same padding on all four sides.
+    Padding(Length),
+    /// Where the contents sit: (left/center/right, top/middle/bottom).
+    Align(ItemAlign, ItemAlign),
+    AutoGap(bool),
+    Width(Sizing),
+    Height(Sizing),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,10 +147,12 @@ fn shapes<'a>(objects: impl Iterator<Item = &'a Object>) -> Vec<&'a Object> {
     out
 }
 
+/// A frame counts as a shape here: its own fill, outline and corners.
 fn style_of(o: &Object) -> Option<&Style> {
     match &o.kind {
         ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => Some(&b.style),
         ObjectKind::Path(p) => Some(&p.style),
+        ObjectKind::Frame(f) => Some(&f.style),
         ObjectKind::Group(_) => None,
     }
 }
@@ -136,6 +161,7 @@ fn style_of_mut(o: &mut Object) -> Option<&mut Style> {
     match &mut o.kind {
         ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => Some(&mut b.style),
         ObjectKind::Path(p) => Some(&mut p.style),
+        ObjectKind::Frame(f) => Some(&mut f.style),
         ObjectKind::Group(_) => None,
     }
 }
@@ -160,15 +186,18 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
     let (wx, wy) = reference.of(&all);
     let shapes = shapes(objects.iter().copied());
     let styles: Vec<&Style> = shapes.iter().filter_map(|o| style_of(o)).collect();
-    let rects: Vec<&BoxShape> = shapes
+    // Rectangles and frames have a corner size.
+    let corner_sizes: Vec<Length> = shapes
         .iter()
         .filter_map(|o| match &o.kind {
-            ObjectKind::Rect(b) => Some(b),
+            ObjectKind::Rect(b) => Some(b.corner.size),
+            ObjectKind::Frame(f) => Some(f.corner.size),
             _ => None,
         })
         .collect();
     let corners = shapes.iter().filter_map(|o| match &o.kind {
         ObjectKind::Rect(b) if !b.corner.is_sharp() => Some(b.corner.kind),
+        ObjectKind::Frame(f) if !f.corner.is_sharp() => Some(f.corner.kind),
         ObjectKind::Rect(b) => Some(b.style.stroke.map_or(Join::Sharp, |k| k.join)),
         ObjectKind::Path(p) => p.style.stroke.map(|k| k.join),
         _ => None,
@@ -188,8 +217,15 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
         outline: shared(styles.iter().map(|s| s.stroke.map(|k| k.color)), None),
         width: shared(styles.iter().map(|s| s.stroke.map(|k| k.width)), None),
         corner: shared(corners, Join::Sharp),
-        corner_size: (!rects.is_empty())
-            .then(|| shared(rects.iter().map(|b| b.corner.size), Length::default())),
+        corner_size: (!corner_sizes.is_empty())
+            .then(|| shared(corner_sizes.iter().copied(), Length::default())),
+        layout: match objects.as_slice() {
+            [o] => match &o.kind {
+                ObjectKind::Frame(f) => f.layout,
+                _ => None,
+            },
+            _ => None,
+        },
     })
 }
 
@@ -237,10 +273,15 @@ pub fn apply(
             }
         }),
         Change::Corner(kind) => restyle(doc, ids, |o| {
-            if let ObjectKind::Rect(b) = &mut o.kind {
-                b.corner.kind = kind;
-                if kind != Join::Sharp && b.corner.size.units() <= 0 {
-                    b.corner.size = Length::from_mm(DEFAULT_CORNER_MM);
+            let corner = match &mut o.kind {
+                ObjectKind::Rect(b) => Some(&mut b.corner),
+                ObjectKind::Frame(f) => Some(&mut f.corner),
+                _ => None,
+            };
+            if let Some(c) = corner {
+                c.kind = kind;
+                if kind != Join::Sharp && c.size.units() <= 0 {
+                    c.size = Length::from_mm(DEFAULT_CORNER_MM);
                 }
             }
             if let Some(Some(k)) = style_of_mut(o).map(|s| s.stroke.as_mut()) {
@@ -248,10 +289,67 @@ pub fn apply(
             }
         }),
         Change::CornerSize(size) => restyle(doc, ids, |o| {
-            if let ObjectKind::Rect(b) = &mut o.kind {
-                b.corner.size = Length::from_units(size.units().max(0));
-                if b.corner.kind == Join::Sharp && size.units() > 0 {
-                    b.corner.kind = Join::Round;
+            let corner = match &mut o.kind {
+                ObjectKind::Rect(b) => Some(&mut b.corner),
+                ObjectKind::Frame(f) => Some(&mut f.corner),
+                _ => None,
+            };
+            if let Some(c) = corner {
+                c.size = Length::from_units(size.units().max(0));
+                if c.kind == Join::Sharp && size.units() > 0 {
+                    c.kind = Join::Round;
+                }
+            }
+        }),
+        Change::Layout(c) => restyle(doc, ids, |o| {
+            if let ObjectKind::Frame(f) = &mut o.kind {
+                let count = f.children.len();
+                if let Some(l) = &mut f.layout {
+                    match c {
+                        LayoutChange::Direction(d) => {
+                            l.direction = match d {
+                                // A new grid: about as many columns as rows.
+                                Direction::Grid { .. } if !matches!(l.direction, Direction::Grid { .. }) => {
+                                    Direction::Grid { columns: ((count as f64).sqrt().ceil() as u32).max(1) }
+                                }
+                                other => other,
+                            }
+                        }
+                        LayoutChange::Columns(n) => {
+                            if let Direction::Grid { columns } = &mut l.direction {
+                                *columns = n.max(1);
+                            }
+                        }
+                        LayoutChange::Wrap(w) => l.wrap = w,
+                        // Typing a gap means: use this gap, not Auto.
+                        LayoutChange::Gap(g) => {
+                            l.gap = g.max(Length::default());
+                            l.auto_gap = false;
+                        }
+                        LayoutChange::GapCross(g) => {
+                            l.gap_cross = g.max(Length::default());
+                            l.auto_gap = false;
+                        }
+                        LayoutChange::Padding(p) => {
+                            let p = p.max(Length::default());
+                            l.padding = document::model::Padding { top: p, right: p, bottom: p, left: p };
+                        }
+                        LayoutChange::Align(x, y) => (l.align_x, l.align_y) = (x, y),
+                        LayoutChange::AutoGap(a) => l.auto_gap = a,
+                        // A side along the row becoming fixed or fill: Auto gaps.
+                        LayoutChange::Width(w) => {
+                            l.width = w;
+                            if w != Sizing::Hug && !matches!(l.direction, Direction::Column) {
+                                l.auto_gap = true;
+                            }
+                        }
+                        LayoutChange::Height(h) => {
+                            l.height = h;
+                            if h != Sizing::Hug && !matches!(l.direction, Direction::Row) {
+                                l.auto_gap = true;
+                            }
+                        }
+                    }
                 }
             }
         }),
@@ -454,6 +552,38 @@ fn scale(o: &mut Object, horizontal: bool, origin: Length, factor: f64) {
                 scale(child, horizontal, origin, factor);
             }
         }
+        // A frame's box gets the new size. With auto layout its contents are
+        // placed again by the layout (and that side becomes a fixed size);
+        // without, they are scaled like a group's.
+        ObjectKind::Frame(f) => {
+            let mut b = f.as_box();
+            scale_box(&mut b, horizontal, origin, factor);
+            (f.x, f.y, f.width, f.height) = (b.x, b.y, b.width, b.height);
+            match &mut f.layout {
+                Some(layout) => {
+                    if horizontal {
+                        layout.width = document::model::Sizing::Fixed;
+                    } else {
+                        layout.height = document::model::Sizing::Fixed;
+                    }
+                    // Stretched along its row (or column, or a grid): the
+                    // items spread edge to edge with equal gaps.
+                    let along = match layout.direction {
+                        Direction::Row => horizontal,
+                        Direction::Column => !horizontal,
+                        Direction::Grid { .. } => true,
+                    };
+                    if along {
+                        layout.auto_gap = true;
+                    }
+                }
+                None => {
+                    for child in &mut f.children {
+                        scale(child, horizontal, origin, factor);
+                    }
+                }
+            }
+        }
         ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => scale_box(b, horizontal, origin, factor),
         ObjectKind::Path(p) => each_point(&mut p.segments, point),
     }
@@ -478,6 +608,12 @@ fn translate(o: &mut Object, horizontal: bool, by: Length) {
     match &mut o.kind {
         ObjectKind::Group(g) => {
             for child in &mut g.children {
+                translate(child, horizontal, by);
+            }
+        }
+        ObjectKind::Frame(f) => {
+            if horizontal { shift(&mut f.x) } else { shift(&mut f.y) }
+            for child in &mut f.children {
                 translate(child, horizontal, by);
             }
         }

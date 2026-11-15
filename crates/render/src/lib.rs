@@ -293,6 +293,12 @@ fn draw_objects(ctx: &mut RenderContext, objects: &[Object], view: &View) {
 fn draw_kind(ctx: &mut RenderContext, kind: &ObjectKind, view: &View) {
     match kind {
         ObjectKind::Group(g) => draw_objects(ctx, &g.children, view),
+        // A frame: its box, then its contents on top.
+        ObjectKind::Frame(f) => {
+            let b = f.as_box();
+            draw_shape(ctx, &rect_segments(&b), &b.style, view);
+            draw_objects(ctx, &f.children, view);
+        }
         ObjectKind::Rect(r) => draw_shape(ctx, &rect_segments(r), &r.style, view),
         ObjectKind::Ellipse(e) => draw_shape(ctx, &ellipse_segments(e), &e.style, view),
         ObjectKind::Path(p) => draw_shape(ctx, &p.segments, &p.style, view),

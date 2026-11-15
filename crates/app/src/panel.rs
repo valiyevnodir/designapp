@@ -29,6 +29,11 @@ pub enum Field {
     CornerSize,
     FillHex,
     OutlineHex,
+    /// Auto layout: grid columns, the horizontal and vertical gaps, padding.
+    Columns,
+    GapH,
+    GapV,
+    Padding,
 }
 
 /// Something the user typed or picked.
@@ -41,6 +46,15 @@ pub enum Edit {
     OutlineOn(bool),
     OutlineColor(Color),
     Corner(Join),
+    /// Auto layout: 0 row, 1 column, 2 grid.
+    Direction(u32),
+    Wrap(bool),
+    /// Where the contents sit: 0..8, row by row (top-left = 0, center = 4).
+    Align(u32),
+    AutoGap(bool),
+    /// 0 hug, 1 fixed, 2 fill.
+    WidthSizing(u32),
+    HeightSizing(u32),
 }
 
 pub struct Panel {
@@ -61,6 +75,16 @@ pub struct Panel {
     corner: gtk::DropDown,
     corner_size_row: gtk::Box,
     corner_unit: gtk::Label,
+    layout_box: gtk::Box,
+    direction: gtk::DropDown,
+    columns_row: gtk::Box,
+    wrap: gtk::CheckButton,
+    /// The 3 x 3 alignment buttons (drawn as □ / ■).
+    align_cells: Vec<gtk::Button>,
+    auto_gap: gtk::CheckButton,
+    width_sizing: gtk::DropDown,
+    height_sizing: gtk::DropDown,
+    gap_unit: gtk::Label,
     /// True while the panel itself sets values (so that is not reported as an edit).
     updating: Rc<Cell<bool>>,
     /// What each text field showed last: Esc and wrong input go back to it.
@@ -265,6 +289,70 @@ impl Panel {
         content.append(&corner_row);
         entries.push((Field::CornerSize, corner_size));
 
+        // Auto layout (only for a selected auto layout frame).
+        let layout_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        layout_box.append(&section("Auto layout"));
+        let direction = gtk::DropDown::from_strings(&["Row", "Column", "Grid"]);
+        let wrap = gtk::CheckButton::with_label("Wrap");
+        wrap.set_tooltip_text(Some("Continue on the next line when the frame is full (needs a fixed or fill size)"));
+        let dir_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        dir_row.append(&direction);
+        dir_row.append(&wrap);
+        layout_box.append(&dir_row);
+        let columns_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        columns_row.append(&small_label("Columns"));
+        let columns = make_entry(Field::Columns);
+        columns_row.append(&columns);
+        layout_box.append(&columns_row);
+        entries.push((Field::Columns, columns));
+        let gap_grid = gtk::Grid::builder().row_spacing(4).column_spacing(6).build();
+        let gap_unit = small_label("mm");
+        for (i, (name, field)) in [("Gap \u{2194}", Field::GapH), ("Gap \u{2195}", Field::GapV), ("Padding", Field::Padding)]
+            .into_iter()
+            .enumerate()
+        {
+            let entry = make_entry(field);
+            gap_grid.attach(&small_label(name), 0, i as i32, 1, 1);
+            gap_grid.attach(&entry, 1, i as i32, 1, 1);
+            entries.push((field, entry));
+        }
+        gap_grid.attach(&gap_unit, 2, 0, 1, 1);
+        let auto_gap = gtk::CheckButton::with_label("Auto");
+        auto_gap.set_tooltip_text(Some(
+            "Spread the items edge to edge with equal gaps (when the frame is bigger than its contents)",
+        ));
+        gap_grid.attach(&auto_gap, 2, 1, 1, 1);
+        layout_box.append(&gap_grid);
+        // Alignment: a 3 x 3 grid of buttons, like the reference point.
+        let align_grid = gtk::Grid::new();
+        align_grid.set_tooltip_text(Some("Where the contents sit inside the frame"));
+        let mut align_cells = Vec::new();
+        for k in 0..9u32 {
+            let cell = gtk::Button::with_label("\u{25A1}");
+            cell.add_css_class("flat");
+            cell.set_has_frame(false);
+            let on_edit = on_edit.clone();
+            cell.connect_clicked(move |_| on_edit(Edit::Align(k)));
+            align_grid.attach(&cell, (k % 3) as i32, (k / 3) as i32, 1, 1);
+            align_cells.push(cell);
+        }
+        let align_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        align_row.append(&small_label("Align"));
+        align_row.append(&align_grid);
+        layout_box.append(&align_row);
+        let sizing = || gtk::DropDown::from_strings(&["Hug", "Fixed", "Fill"]);
+        let (width_sizing, height_sizing) = (sizing(), sizing());
+        let size_grid = gtk::Grid::builder().row_spacing(4).column_spacing(6).build();
+        size_grid.attach(&small_label("Width"), 0, 0, 1, 1);
+        size_grid.attach(&width_sizing, 1, 0, 1, 1);
+        size_grid.attach(&small_label("Height"), 0, 1, 1, 1);
+        size_grid.attach(&height_sizing, 1, 1, 1, 1);
+        size_grid.set_tooltip_text(Some(
+            "Hug: just around the contents. Fixed: stays as it is. Fill: as big as what the frame is in.",
+        ));
+        layout_box.append(&size_grid);
+        content.append(&layout_box);
+
         // Lists, check boxes and color buttons report at once.
         let guarded = |f: Box<dyn Fn()>| {
             let updating = updating.clone();
@@ -313,6 +401,25 @@ impl Panel {
             }));
             corner.connect_selected_notify(move |_| f());
         }
+        for (drop, make) in [
+            (direction.clone(), Edit::Direction as fn(u32) -> Edit),
+            (width_sizing.clone(), Edit::WidthSizing as fn(u32) -> Edit),
+            (height_sizing.clone(), Edit::HeightSizing as fn(u32) -> Edit),
+        ] {
+            let (on_edit, d) = (on_edit.clone(), drop.clone());
+            let f = guarded(Box::new(move || on_edit(make(d.selected()))));
+            drop.connect_selected_notify(move |_| f());
+        }
+        {
+            let (on_edit, b) = (on_edit.clone(), wrap.clone());
+            let f = guarded(Box::new(move || on_edit(Edit::Wrap(b.is_active()))));
+            wrap.connect_toggled(move |_| f());
+        }
+        {
+            let (on_edit, b) = (on_edit.clone(), auto_gap.clone());
+            let f = guarded(Box::new(move || on_edit(Edit::AutoGap(b.is_active()))));
+            auto_gap.connect_toggled(move |_| f());
+        }
 
         Panel {
             root,
@@ -332,6 +439,15 @@ impl Panel {
             corner,
             corner_size_row,
             corner_unit,
+            layout_box,
+            direction,
+            columns_row,
+            wrap,
+            align_cells,
+            auto_gap,
+            width_sizing,
+            height_sizing,
+            gap_unit,
             updating,
             shown,
         }
@@ -416,6 +532,34 @@ impl Panel {
         let whole = |pick: fn(&editor::props::Whole) -> Length| {
             p.whole.as_ref().map_or((String::new(), ""), |w| (fmt(pick(w)), ""))
         };
+        // Auto layout: which gap is horizontal depends on the direction.
+        use document::model::{Direction, ItemAlign, Sizing};
+        let (gap_h, gap_v, padding, columns) = match p.layout {
+            Some(l) => {
+                let (h, v) = match l.direction {
+                    Direction::Column => (l.gap_cross, l.gap),
+                    _ => (l.gap, l.gap_cross),
+                };
+                let cols = match l.direction {
+                    Direction::Grid { columns } => columns.to_string(),
+                    _ => String::new(),
+                };
+                // With auto gaps, the spread gap says "Auto" instead of a number.
+                let auto = |main: bool, value: Length| {
+                    if l.auto_gap && main { (String::new(), "Auto") } else { (fmt(value), "") }
+                };
+                // Auto only shows where it applies: along the row, on a side
+                // that is not hugging.
+                let (h_auto, v_auto) = match l.direction {
+                    Direction::Row => (true, false),
+                    Direction::Column => (false, true),
+                    Direction::Grid { .. } => (true, true),
+                };
+                let (h_auto, v_auto) = (h_auto && l.width != Sizing::Hug, v_auto && l.height != Sizing::Hug);
+                (auto(h_auto, h), auto(v_auto, v), (fmt(l.padding.top), ""), (cols, ""))
+            }
+            None => Default::default(),
+        };
         let values = [
             (Field::X, length(p.x)),
             (Field::Y, length(p.y)),
@@ -429,6 +573,10 @@ impl Panel {
             (Field::OutlineHex, optional(hex(p.outline))),
             (Field::Width, optional(width)),
             (Field::CornerSize, p.corner_size.map_or((String::new(), ""), length)),
+            (Field::GapH, gap_h),
+            (Field::GapV, gap_v),
+            (Field::Padding, padding),
+            (Field::Columns, columns),
         ];
         {
             let mut shown = self.shown.borrow_mut();
@@ -456,6 +604,40 @@ impl Panel {
         self.outline_on.set_inconsistent(p.outline == Shared::Mixed);
         if let Shared::Same(Some(c)) = p.outline {
             self.outline_color.set_rgba(&rgba(c));
+        }
+        self.layout_box.set_visible(p.layout.is_some());
+        self.gap_unit.set_text(name);
+        if let Some(l) = p.layout {
+            let pick = |d: &gtk::DropDown, k: u32| {
+                if d.selected() != k {
+                    d.set_selected(k);
+                }
+            };
+            pick(&self.direction, match l.direction {
+                Direction::Row => 0,
+                Direction::Column => 1,
+                Direction::Grid { .. } => 2,
+            });
+            self.columns_row.set_visible(matches!(l.direction, Direction::Grid { .. }));
+            self.wrap.set_visible(!matches!(l.direction, Direction::Grid { .. }));
+            self.wrap.set_active(l.wrap);
+            let index = |a: ItemAlign| match a {
+                ItemAlign::Start => 0,
+                ItemAlign::Center => 1,
+                ItemAlign::End => 2,
+            };
+            let chosen = index(l.align_y) * 3 + index(l.align_x);
+            for (k, cell) in self.align_cells.iter().enumerate() {
+                cell.set_label(if k == chosen { "\u{25A0}" } else { "\u{25A1}" });
+            }
+            self.auto_gap.set_active(l.auto_gap);
+            let sizing = |s: Sizing| match s {
+                Sizing::Hug => 0,
+                Sizing::Fixed => 1,
+                Sizing::Fill => 2,
+            };
+            pick(&self.width_sizing, sizing(l.width));
+            pick(&self.height_sizing, sizing(l.height));
         }
         self.corner.set_selected(match p.corner {
             Shared::Same(Join::Round) => 1,

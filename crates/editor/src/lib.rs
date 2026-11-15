@@ -3,6 +3,7 @@
 //! this state and passes the user's actions to it.
 
 pub mod align;
+pub mod autolayout;
 pub mod clipboard;
 pub mod draw;
 pub mod group;

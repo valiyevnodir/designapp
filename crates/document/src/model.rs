@@ -59,9 +59,109 @@ pub struct Object {
 #[serde(tag = "type")]
 pub enum ObjectKind {
     Group(Group),
+    /// A box that holds objects, with its own fill and outline; with a layout
+    /// it places its contents by itself (auto layout).
+    Frame(Frame),
     Rect(BoxShape),
     Ellipse(BoxShape),
     Path(PathShape),
+}
+
+/// A frame: a box (like a rectangle, with corners, fill and outline) that
+/// holds objects. Its contents are drawn on top of its box.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Frame {
+    pub x: Length,
+    pub y: Length,
+    pub width: Length,
+    pub height: Length,
+    #[serde(default, skip_serializing_if = "Corner::is_sharp")]
+    pub corner: Corner,
+    #[serde(flatten)]
+    pub style: Style,
+    /// Auto layout: places the contents by itself. None = they stay where they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Layout>,
+    /// Back to front.
+    pub children: Vec<Object>,
+}
+
+impl Frame {
+    /// The frame's own box as a rectangle shape (for drawing and measuring).
+    pub fn as_box(&self) -> BoxShape {
+        BoxShape {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            corner: self.corner,
+            style: self.style.clone(),
+        }
+    }
+}
+
+/// How an auto layout frame places its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layout {
+    pub direction: Direction,
+    /// Rows (or columns) continue on the next line when the frame is full.
+    #[serde(default)]
+    pub wrap: bool,
+    /// The space between items along a row (between columns in a grid).
+    pub gap: Length,
+    /// The space between lines (between rows in a grid).
+    pub gap_cross: Length,
+    pub padding: Padding,
+    /// Auto gaps: when the frame is bigger than its contents (fixed or fill
+    /// along the row), the first item sits at the start, the last at the end,
+    /// and the gaps between them are equal (`gap` is then not used). In a
+    /// grid: columns across the width and rows down the height.
+    #[serde(default)]
+    pub auto_gap: bool,
+    /// Where the contents sit inside the frame, and each item within its line
+    /// or cell: left / center / right ...
+    #[serde(default)]
+    pub align_x: ItemAlign,
+    /// ... and top / middle / bottom.
+    #[serde(default)]
+    pub align_y: ItemAlign,
+    pub width: Sizing,
+    pub height: Sizing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direction {
+    Row,
+    Column,
+    Grid { columns: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Padding {
+    pub top: Length,
+    pub right: Length,
+    pub bottom: Length,
+    pub left: Length,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ItemAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// How big a frame is along one side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Sizing {
+    /// Just big enough for its contents and padding.
+    #[default]
+    Hug,
+    /// Stays as it is.
+    Fixed,
+    /// As big as what it is in: the frame or group around it, or the page.
+    Fill,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,11 +283,21 @@ impl Object {
         }
     }
 
-    /// The objects inside this one (empty unless it is a group).
+    /// The objects inside this one (empty unless it is a group or a frame).
     pub fn children(&self) -> &[Object] {
         match &self.kind {
             ObjectKind::Group(g) => &g.children,
+            ObjectKind::Frame(f) => &f.children,
             _ => &[],
+        }
+    }
+
+    /// The objects inside this one, to change them.
+    pub fn children_mut(&mut self) -> Option<&mut Vec<Object>> {
+        match &mut self.kind {
+            ObjectKind::Group(g) => Some(&mut g.children),
+            ObjectKind::Frame(f) => Some(&mut f.children),
+            _ => None,
         }
     }
 }
@@ -210,8 +320,8 @@ fn find_in_mut(objects: &mut [Object], id: Id) -> Option<&mut Object> {
         if object.id == id {
             return Some(object);
         }
-        if let ObjectKind::Group(g) = &mut object.kind {
-            if let Some(found) = find_in_mut(&mut g.children, id) {
+        if let Some(children) = object.children_mut() {
+            if let Some(found) = find_in_mut(children, id) {
                 return Some(found);
             }
         }

@@ -1,10 +1,12 @@
 //! Document model and PDF save/load for the DTP app.
 //! No window or UI code belongs in this crate.
 
+pub mod bounds;
 pub mod edit;
 pub mod file;
 pub mod geometry;
 pub mod history;
+pub mod layout;
 pub mod load;
 pub mod model;
 pub mod pdf;

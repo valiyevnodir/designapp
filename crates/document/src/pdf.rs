@@ -94,6 +94,12 @@ impl PageWriter<'_> {
         for object in objects {
             match &object.kind {
                 ObjectKind::Group(g) => self.objects(&g.children),
+                // A frame: its box first, then its contents on top.
+                ObjectKind::Frame(f) => {
+                    let b = f.as_box();
+                    self.painted(&b.style, |w| w.segments(&rect_segments(&b)));
+                    self.objects(&f.children);
+                }
                 ObjectKind::Rect(r) if !r.corner.is_sharp() => {
                     self.painted(&r.style, |w| w.segments(&rect_segments(r)))
                 }

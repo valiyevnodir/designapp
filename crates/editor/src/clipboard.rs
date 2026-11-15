@@ -47,8 +47,8 @@ pub fn copy(doc: &Document, ids: &[Id]) -> Option<(String, String)> {
 /// Give an object (and everything inside it) new IDs.
 fn renumber(object: &mut Object, doc: &mut Document) {
     object.id = doc.new_id();
-    if let ObjectKind::Group(g) = &mut object.kind {
-        for child in &mut g.children {
+    if let Some(children) = object.children_mut() {
+        for child in children {
             renumber(child, doc);
         }
     }
@@ -218,6 +218,19 @@ fn svg_object(o: &Object, origin: &Bounds, out: &mut String) {
         ObjectKind::Group(g) => {
             out.push_str("<g>\n");
             for child in &g.children {
+                svg_object(child, origin, out);
+            }
+            out.push_str("</g>\n");
+        }
+        ObjectKind::Frame(f) => {
+            let b = f.as_box();
+            out.push_str("<g>\n");
+            out.push_str(&format!(
+                "<path d=\"{}\"{}/>\n",
+                svg_path(&document::geometry::rect_segments(&b), origin),
+                svg_style(&b.style)
+            ));
+            for child in &f.children {
                 svg_object(child, origin, out);
             }
             out.push_str("</g>\n");

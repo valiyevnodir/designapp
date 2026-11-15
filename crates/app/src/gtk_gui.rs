@@ -9,7 +9,13 @@ use document::units::Length;
 use crate::panel::{Edit, Field, Panel};
 use editor::draw::{DrawTool, Keys, Shape};
 use editor::input::{parse_hex_color, parse_length};
-use editor::props::{self, Change};
+use editor::props::{self, Change, LayoutChange};
+
+/// Which sizing list was changed in the panel.
+enum EditKind {
+    Width,
+    Other,
+}
 use editor::select::SelectTool;
 use editor::snap::RefPoint;
 use editor::session::{self, Opened, SaveProblem, SaveState, Session};
@@ -1081,6 +1087,9 @@ impl App {
                 Some(document::model::ObjectKind::Rect(_)) => "Rectangle".to_string(),
                 Some(document::model::ObjectKind::Ellipse(_)) => "Ellipse".to_string(),
                 Some(document::model::ObjectKind::Group(_)) => "Group".to_string(),
+                Some(document::model::ObjectKind::Frame(f)) => {
+                    if f.layout.is_some() { "Auto layout frame" } else { "Frame" }.to_string()
+                }
                 Some(document::model::ObjectKind::Path(p)) => {
                     if p.segments.iter().any(|s| matches!(s, document::model::Segment::Close)) {
                         "Shape".to_string()
@@ -1107,6 +1116,7 @@ impl App {
             Edit::Text(field, _) => Some(*field),
             _ => None,
         };
+        let edit_kind = if matches!(edit, Edit::WidthSizing(_)) { EditKind::Width } else { EditKind::Other };
         let change = match edit {
             Edit::Unit(new_unit) => {
                 if new_unit != unit {
@@ -1146,6 +1156,15 @@ impl App {
                     Field::CornerSize => length().map(Change::CornerSize),
                     Field::FillHex => color().map(|c| Change::Fill(Some(c))),
                     Field::OutlineHex => color().map(|c| Change::Outline(Some(c))),
+                    Field::Columns => text.trim().parse::<u32>().ok().filter(|n| *n > 0)
+                        .map(|n| Change::Layout(LayoutChange::Columns(n))),
+                    Field::Padding => length().map(|l| Change::Layout(LayoutChange::Padding(l))),
+                    Field::GapH | Field::GapV => {
+                        // A column's main gap is the vertical one.
+                        let column = self.selected_layout().is_some_and(|l| l.direction == document::model::Direction::Column);
+                        let main = (field == Field::GapH) != column;
+                        length().map(|l| Change::Layout(if main { LayoutChange::Gap(l) } else { LayoutChange::GapCross(l) }))
+                    }
                 };
                 // Anything not understood simply cancels: the field shows its
                 // value again.
@@ -1162,6 +1181,33 @@ impl App {
             Edit::OutlineOn(on) => Change::Outline(on.then_some(document::model::Color { r: 0, g: 0, b: 0 })),
             Edit::OutlineColor(c) => Change::Outline(Some(c)),
             Edit::Corner(j) => Change::Corner(j),
+            Edit::Direction(k) => Change::Layout(LayoutChange::Direction(match k {
+                1 => document::model::Direction::Column,
+                2 => document::model::Direction::Grid { columns: 2 },
+                _ => document::model::Direction::Row,
+            })),
+            Edit::Wrap(w) => Change::Layout(LayoutChange::Wrap(w)),
+            Edit::Align(k) => {
+                let a = |v: u32| match v {
+                    1 => document::model::ItemAlign::Center,
+                    2 => document::model::ItemAlign::End,
+                    _ => document::model::ItemAlign::Start,
+                };
+                Change::Layout(LayoutChange::Align(a(k % 3), a(k / 3)))
+            }
+            Edit::AutoGap(on) => Change::Layout(LayoutChange::AutoGap(on)),
+            Edit::WidthSizing(k) | Edit::HeightSizing(k) => {
+                let s = match k {
+                    1 => document::model::Sizing::Fixed,
+                    2 => document::model::Sizing::Fill,
+                    _ => document::model::Sizing::Hug,
+                };
+                Change::Layout(if matches!(edit_kind, EditKind::Width) {
+                    LayoutChange::Width(s)
+                } else {
+                    LayoutChange::Height(s)
+                })
+            }
         };
         let result = {
             let session = &mut *self.session.borrow_mut();
@@ -1185,6 +1231,13 @@ impl App {
         if let Some(field) = edited {
             panel.revert(field);
         }
+    }
+
+    /// The auto layout settings of the selected frame, if one is selected.
+    fn selected_layout(&self) -> Option<document::model::Layout> {
+        let session = self.session.borrow();
+        let tool = self.tool.borrow();
+        props::read(&session.doc, &tool.selection.ids, tool.reference).and_then(|p| p.layout)
     }
 
     /// Remember the snapping and reference point choices for next time.
@@ -1544,6 +1597,26 @@ impl App {
         }
     }
 
+    /// Shift+A: put the selection into a new auto layout frame.
+    fn auto_layout(self: &Rc<Self>) {
+        let ids = self.tool.borrow().selection.ids.clone();
+        let step = self.canvas.unit().step();
+        let made = {
+            let session = &mut *self.session.borrow_mut();
+            editor::autolayout::wrap(&mut session.doc, &ids, step).and_then(|(command, frame)| {
+                session.history.execute(&mut session.doc, command).ok().map(|()| frame)
+            })
+        };
+        if let Some(frame) = made {
+            {
+                let mut tool = self.tool.borrow_mut();
+                tool.selection.ids = vec![frame];
+            }
+            self.changed();
+            self.update_selection();
+        }
+    }
+
     /// Alt+A/D/W/S/H/V: align the selection (to the page if it is one object).
     fn align(self: &Rc<Self>, how: editor::align::Align) {
         let page = self.canvas.current_page();
@@ -1750,6 +1823,7 @@ fn build_menu_bar() -> gio::Menu {
     let group_menu = gio::Menu::new();
     group_menu.append(Some("_Group  (Ctrl+G)"), Some("app.group"));
     group_menu.append(Some("_Ungroup  (Ctrl+Shift+G)"), Some("app.ungroup"));
+    group_menu.append(Some("Add _auto layout  (Shift+A)"), Some("app.auto-layout"));
     let distribute_menu = gio::Menu::new();
     distribute_menu.append(Some("Distribute horizontally  (Alt+Shift+H)"), Some("app.distribute-h"));
     distribute_menu.append(Some("Distribute vertically  (Alt+Shift+V)"), Some("app.distribute-v"));
@@ -2353,6 +2427,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let a = app.clone();
         add_action(gtk_app, "ungroup", "", move || a.group(true));
     }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "auto-layout", "", move || a.auto_layout());
+    }
     for (name, how) in [
         ("align-left", editor::align::Align::Left),
         ("align-hcenter", editor::align::Align::HCenter),
@@ -2451,6 +2529,11 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                     a.align(how);
                     return glib::Propagation::Stop;
                 }
+            }
+            // Shift+A: auto layout.
+            if shift && !ctrl && !alt && matches!(key, gdk::Key::a | gdk::Key::A) {
+                a.auto_layout();
+                return glib::Propagation::Stop;
             }
             // Group / ungroup.
             if ctrl && !alt && matches!(key, gdk::Key::g | gdk::Key::G) {

@@ -8,3 +8,5 @@ license.workspace = true
 lopdf = "0.45.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# 2D geometry (exact curve and outline extents). Also used by the renderer.
+kurbo = "0.13.1"

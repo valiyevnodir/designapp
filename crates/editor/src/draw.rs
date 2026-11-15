@@ -163,10 +163,15 @@ impl DrawTool {
             self.click_shape(d.start)
         };
         let page = doc.pages.get(d.page)?;
-        let (page_id, index) = (page.id, page.objects.len());
+        // Drawn inside a frame: it goes into that frame (on top of its contents;
+        // an auto layout frame then places it). Otherwise onto the page.
+        let (parent, index) = match crate::reorder::frame_under(&page.objects, d.pressed_at, false) {
+            Some(frame) => (Parent::Group(frame), doc.find_object(frame)?.children().len()),
+            None => (Parent::Page(page.id), page.objects.len()),
+        };
         let id = doc.new_id();
         let command = Command::Insert {
-            parent: Parent::Page(page_id),
+            parent,
             index,
             object: Object::new(id, kind),
         };

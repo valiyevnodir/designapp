@@ -40,6 +40,9 @@ pub struct Overlay {
     /// Number labels (distances): center in points, and the text. Only the
     /// characters 0-9 . - are drawn (a small built-in number font).
     pub labels: Vec<(f64, f64, String)>,
+    /// Objects drawn shifted for a moment (a short sliding animation): the
+    /// object's ID and the shift in points.
+    pub slides: Vec<(document::model::Id, f64, f64)>,
 }
 
 /// Resize handles: squares of this many window pixels.
@@ -203,7 +206,14 @@ impl Renderer {
         let context = self
             .context
             .get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
-        draw_page(context, page, &view);
+        if overlay.slides.is_empty() {
+            draw_page(context, page, &view);
+        } else {
+            // Draw a copy with the sliding objects shifted.
+            let mut shifted = page.clone();
+            shift_objects(&mut shifted.objects, &overlay.slides);
+            draw_page(context, &shifted, &view);
+        }
         if let Some(kind) = &overlay.preview {
             draw_kind(context, kind, &view);
         }
@@ -281,6 +291,16 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         ctx.fill_rect(&area);
         ctx.set_paint(SELECTION_BLUE);
         ctx.stroke_rect(&area);
+    }
+}
+
+fn shift_objects(objects: &mut [Object], slides: &[(document::model::Id, f64, f64)]) {
+    for o in objects {
+        if let Some((_, dx, dy)) = slides.iter().find(|(id, _, _)| *id == o.id) {
+            document::edit::translate_object(o, Length::from_pt(*dx), Length::from_pt(*dy));
+        } else if let Some(children) = o.children_mut() {
+            shift_objects(children, slides);
+        }
     }
 }
 
@@ -522,6 +542,7 @@ mod tests {
             preview: None,
             handles: Vec::new(),
             labels: vec![(40.0, 160.0, "12.5".to_string())],
+            slides: Vec::new(),
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");

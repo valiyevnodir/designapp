@@ -54,6 +54,8 @@ enum Gesture {
         shift: bool,
         before: Vec<Id>,
     },
+    /// Dragging an item of an auto layout frame to another place.
+    Reordering(Box<crate::reorder::Reorder>),
     /// Dragging one of the eight handles on the selection's box.
     Resizing {
         handle: Handle,
@@ -204,6 +206,15 @@ impl Default for SelectTool {
     }
 }
 
+/// A click on a frame reaches the item inside it under the point (frames are
+/// worked inside, unlike groups). Returns that item's ID, if there is one.
+fn item_in_frame(object: &Object, at: (f64, f64), tol: f64) -> Option<Id> {
+    match &object.kind {
+        document::model::ObjectKind::Frame(f) => hit::top_most(&f.children, at.0, at.1, tol).map(|o| o.id),
+        _ => None,
+    }
+}
+
 /// The deepest shape under the point (inside groups too), and the group it is in.
 fn deepest(objects: &[Object], at: (f64, f64), tol: f64, parent: Option<Id>) -> Option<(Id, Option<Id>)> {
     let object = hit::top_most(objects, at.0, at.1, tol)?;
@@ -326,10 +337,28 @@ impl SelectTool {
             // Something under the mouse at this level wins; otherwise the
             // selection can be grabbed anywhere inside its blue box, so a drag
             // does not miss it (a group, a thin line, several objects).
-            let at_level = hit::top_most(self.level(doc, page), at.0, at.1, tol).map(|o| o.id);
-            at_level
-                .or_else(|| self.selection_box_at(doc, at, tol))
-                .or_else(|| self.pick(doc, page, at, tol))
+            let at_level = hit::top_most(self.level(doc, page), at.0, at.1, tol).map(|o| {
+                match item_in_frame(o, at, tol) {
+                    // An item of a frame: select it directly, working inside the frame.
+                    Some(item) => (item, Some(o.id)),
+                    None => (o.id, None),
+                }
+            });
+            match at_level {
+                Some((id, Some(frame))) => {
+                    if self.selection.scope != Some(frame) {
+                        self.selection.scope = Some(frame);
+                        if !shift {
+                            self.selection.ids.clear();
+                        }
+                    }
+                    Some(id)
+                }
+                Some((id, None)) => Some(id),
+                None => self
+                    .selection_box_at(doc, at, tol)
+                    .or_else(|| self.pick(doc, page, at, tol)),
+            }
         };
         let ids = &mut self.selection.ids;
         let on_selected_object = match picked {
@@ -394,6 +423,52 @@ impl SelectTool {
         if matches!(self.gesture, Gesture::Resizing { .. }) {
             return self.resize_to(doc, at, snap_distance, keys);
         }
+        // Near a frame counts as over it (easier to drop into): the snap distance.
+        let margin = snap_distance.to_pt();
+        if let Gesture::Reordering(r) = &mut self.gesture {
+            r.update_near(doc, page, at, margin);
+            if r.from_frame() || r.has_slot() {
+                return true;
+            }
+            // An object from the page (or a group) is back over empty space: an
+            // ordinary move again, with snapping.
+            if let Gesture::Reordering(r) = std::mem::replace(&mut self.gesture, Gesture::Idle) {
+                let start = r.start_point();
+                r.cancel(doc);
+                if let Some(b) = hit::bounds_of_all(self.selected(doc).into_iter()) {
+                    self.gesture = Gesture::Moving {
+                        start,
+                        start_bounds: b,
+                        targets: snap::targets(doc, page, &self.selection.ids),
+                        moved: (Length::default(), Length::default()),
+                        guides: Vec::new(),
+                    };
+                }
+            }
+        }
+        // Moving one object over an auto layout frame (not its own): it floats
+        // into the frame instead, and the frame makes room for it.
+        if let (Gesture::Moving { start, moved, .. }, [id]) = (&self.gesture, self.selection.ids.as_slice()) {
+            let (start, moved, id) = (*start, *moved, *id);
+            let objects = doc.pages.get(page).map_or(&[][..], |p| &p.objects);
+            let target = crate::reorder::frame_near_at(objects, at, margin);
+            let own = target.is_some_and(|f| {
+                f == id || doc.find_object(id).is_some_and(|o| {
+                    let mut inside = false;
+                    document::model::for_each_object(o.children(), &mut |c| inside |= c.id == f);
+                    inside
+                })
+            });
+            if target.is_some() && !own && !keys.ctrl {
+                let back = Command::Move { ids: vec![id], dx: -moved.0, dy: -moved.1 };
+                let _ = back.apply(doc);
+                if let Some(mut r) = crate::reorder::Reorder::start(doc, id, start) {
+                    r.update_near(doc, page, at, margin);
+                    self.gesture = Gesture::Reordering(Box::new(r));
+                    return true;
+                }
+            }
+        }
         let free = keys.ctrl;
         if let Gesture::Pressed {
             at: start,
@@ -405,7 +480,18 @@ impl SelectTool {
             if (at.0 - start.0).hypot(at.1 - start.1) < threshold {
                 return false;
             }
-            self.gesture = if on_selected_object {
+            let single = match self.selection.ids.as_slice() {
+                [id] => Some(*id),
+                _ => None,
+            };
+            let in_layout = single.filter(|id| crate::reorder::layout_parent(doc, *id).is_some());
+            self.gesture = if let (true, Some(id)) = (on_selected_object, in_layout) {
+                // An item of an auto layout frame: it floats, the others make room.
+                match crate::reorder::Reorder::start(doc, id, start) {
+                    Some(r) => Gesture::Reordering(Box::new(r)),
+                    None => Gesture::Idle,
+                }
+            } else if on_selected_object {
                 match hit::bounds_of_all(self.selected(doc).into_iter()) {
                     Some(b) => Gesture::Moving {
                         start,
@@ -428,6 +514,11 @@ impl SelectTool {
 
         let (reference, snapping, step) = (self.reference, self.snapping, self.step);
         match &mut self.gesture {
+            // Just started (above): follow the mouse right away.
+            Gesture::Reordering(r) => {
+                r.update_near(doc, page, at, snap_distance.to_pt());
+                true
+            }
             Gesture::Moving {
                 start,
                 start_bounds: b,
@@ -638,6 +729,10 @@ impl SelectTool {
     /// the document changed.
     pub fn escape(&mut self, doc: &mut Document) -> bool {
         match std::mem::replace(&mut self.gesture, Gesture::Idle) {
+            Gesture::Reordering(r) => {
+                r.cancel(doc);
+                true
+            }
             Gesture::Resizing { originals, changed, .. } => {
                 for object in originals {
                     let _ = Command::Replace { object }.apply(doc);
@@ -666,7 +761,32 @@ impl SelectTool {
 
     /// Is a move in progress (the document differs from the last undo step)?
     pub fn is_moving(&self) -> bool {
-        matches!(self.gesture, Gesture::Moving { .. } | Gesture::Resizing { .. })
+        matches!(
+            self.gesture,
+            Gesture::Moving { .. } | Gesture::Resizing { .. } | Gesture::Reordering(_)
+        )
+    }
+
+    /// While an item of an auto layout frame is dragged: the item where it
+    /// floats, and the box where it would land (if over a frame).
+    pub fn reordering(&self, doc: &Document) -> Option<(Object, Option<Bounds>)> {
+        match &self.gesture {
+            Gesture::Reordering(r) => Some((r.floating(), r.slot_box(doc))),
+            _ => None,
+        }
+    }
+
+    /// The button was released, with the document at hand: finishes dragging
+    /// an item of an auto layout frame; otherwise like `release`.
+    pub fn release_in(&mut self, doc: &mut Document, history: &mut History) -> bool {
+        if matches!(self.gesture, Gesture::Reordering(_)) {
+            let Gesture::Reordering(r) = std::mem::replace(&mut self.gesture, Gesture::Idle) else {
+                return false;
+            };
+            self.last_move = None;
+            return r.finish(doc, history, self.step);
+        }
+        self.release(history)
     }
 
     /// If the point is inside the blue box around the selection (widened by
@@ -686,15 +806,14 @@ impl SelectTool {
         if !matches!(self.gesture, Gesture::Idle) {
             return None;
         }
-        let id = hit::top_most(self.level(doc, page), at.0, at.1, tol)
-            .or_else(|| {
-                // Outside the entered group, a click would leave it.
-                self.selection.scope.and_then(|_| {
-                    let page_objects = doc.pages.get(page).map_or(&[][..], |p| &p.objects);
-                    hit::top_most(page_objects, at.0, at.1, tol)
-                })
-            })?
-            .id;
+        let object = hit::top_most(self.level(doc, page), at.0, at.1, tol).or_else(|| {
+            // Outside the entered group, a click would leave it.
+            self.selection.scope.and_then(|_| {
+                let page_objects = doc.pages.get(page).map_or(&[][..], |p| &p.objects);
+                hit::top_most(page_objects, at.0, at.1, tol)
+            })
+        })?;
+        let id = item_in_frame(object, at, tol).unwrap_or(object.id);
         (!self.selection.ids.contains(&id)).then_some(id)
     }
 

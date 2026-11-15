@@ -33,7 +33,10 @@ pub enum Field {
     Columns,
     GapH,
     GapV,
-    Padding,
+    PadTop,
+    PadRight,
+    PadBottom,
+    PadLeft,
 }
 
 /// Something the user typed or picked.
@@ -307,7 +310,7 @@ impl Panel {
         entries.push((Field::Columns, columns));
         let gap_grid = gtk::Grid::builder().row_spacing(4).column_spacing(6).build();
         let gap_unit = small_label("mm");
-        for (i, (name, field)) in [("Gap \u{2194}", Field::GapH), ("Gap \u{2195}", Field::GapV), ("Padding", Field::Padding)]
+        for (i, (name, field)) in [("Gap \u{2194}", Field::GapH), ("Gap \u{2195}", Field::GapV)]
             .into_iter()
             .enumerate()
         {
@@ -323,6 +326,26 @@ impl Panel {
         ));
         gap_grid.attach(&auto_gap, 2, 1, 1, 1);
         layout_box.append(&gap_grid);
+        // Padding: the four sides, each on its own.
+        layout_box.append(&small_label("Padding"));
+        let pad_grid = gtk::Grid::builder().row_spacing(4).column_spacing(6).build();
+        for (i, (name, field)) in [
+            ("\u{2191}", Field::PadTop),
+            ("\u{2192}", Field::PadRight),
+            ("\u{2193}", Field::PadBottom),
+            ("\u{2190}", Field::PadLeft),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = make_entry(field);
+            let (col, row) = ((i % 2) as i32 * 2, (i / 2) as i32);
+            pad_grid.attach(&small_label(name), col, row, 1, 1);
+            pad_grid.attach(&entry, col + 1, row, 1, 1);
+            entries.push((field, entry));
+        }
+        pad_grid.set_tooltip_text(Some("Top, right, bottom, left"));
+        layout_box.append(&pad_grid);
         // Alignment: a 3 x 3 grid of buttons, like the reference point.
         let align_grid = gtk::Grid::new();
         align_grid.set_tooltip_text(Some("Where the contents sit inside the frame"));
@@ -534,7 +557,10 @@ impl Panel {
         };
         // Auto layout: which gap is horizontal depends on the direction.
         use document::model::{Direction, ItemAlign, Sizing};
-        let (gap_h, gap_v, padding, columns) = match p.layout {
+        let pad = |pick: fn(&document::model::Padding) -> Length| {
+            p.layout.map_or((String::new(), ""), |l| (fmt(pick(&l.padding)), ""))
+        };
+        let (gap_h, gap_v, columns) = match p.layout {
             Some(l) => {
                 let (h, v) = match l.direction {
                     Direction::Column => (l.gap_cross, l.gap),
@@ -556,7 +582,7 @@ impl Panel {
                     Direction::Grid { .. } => (true, true),
                 };
                 let (h_auto, v_auto) = (h_auto && l.width != Sizing::Hug, v_auto && l.height != Sizing::Hug);
-                (auto(h_auto, h), auto(v_auto, v), (fmt(l.padding.top), ""), (cols, ""))
+                (auto(h_auto, h), auto(v_auto, v), (cols, ""))
             }
             None => Default::default(),
         };
@@ -575,7 +601,10 @@ impl Panel {
             (Field::CornerSize, p.corner_size.map_or((String::new(), ""), length)),
             (Field::GapH, gap_h),
             (Field::GapV, gap_v),
-            (Field::Padding, padding),
+            (Field::PadTop, pad(|p| p.top)),
+            (Field::PadRight, pad(|p| p.right)),
+            (Field::PadBottom, pad(|p| p.bottom)),
+            (Field::PadLeft, pad(|p| p.left)),
             (Field::Columns, columns),
         ];
         {

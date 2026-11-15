@@ -103,8 +103,8 @@ pub enum LayoutChange {
     Gap(Length),
     /// Between lines (between rows in a grid).
     GapCross(Length),
-    /// The same padding on all four sides.
-    Padding(Length),
+    /// One side's padding: 0 top, 1 right, 2 bottom, 3 left.
+    Padding(u8, Length),
     /// Where the contents sit: (left/center/right, top/middle/bottom).
     Align(ItemAlign, ItemAlign),
     AutoGap(bool),
@@ -330,9 +330,14 @@ pub fn apply(
                             l.gap_cross = g.max(Length::default());
                             l.auto_gap = false;
                         }
-                        LayoutChange::Padding(p) => {
+                        LayoutChange::Padding(side, p) => {
                             let p = p.max(Length::default());
-                            l.padding = document::model::Padding { top: p, right: p, bottom: p, left: p };
+                            match side {
+                                0 => l.padding.top = p,
+                                1 => l.padding.right = p,
+                                2 => l.padding.bottom = p,
+                                _ => l.padding.left = p,
+                            }
                         }
                         LayoutChange::Align(x, y) => (l.align_x, l.align_y) = (x, y),
                         LayoutChange::AutoGap(a) => l.auto_gap = a,

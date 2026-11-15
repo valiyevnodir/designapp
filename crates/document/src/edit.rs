@@ -239,6 +239,12 @@ fn move_listed(objects: &mut [Object], set: &HashSet<Id>, dx: Length, dy: Length
     }
 }
 
+/// Move an object (and everything inside it) by a distance (outside any command,
+/// for example to draw it somewhere else for a moment).
+pub fn translate_object(object: &mut Object, dx: Length, dy: Length) {
+    translate(object, dx, dy);
+}
+
 /// Move an object (and everything inside it) by a distance.
 pub(crate) fn translate(object: &mut Object, dx: Length, dy: Length) {
     let shift = |p: &mut Point| {

@@ -11,6 +11,9 @@ use editor::draw::{DrawTool, Keys, Shape};
 use editor::input::{parse_hex_color, parse_length};
 use editor::props::{self, Change, LayoutChange};
 
+/// An item sliding to its new place: how far it started from it (points), and when.
+type Slide = ((f64, f64), std::time::Instant);
+
 /// Which sizing list was changed in the panel.
 enum EditKind {
     Width,
@@ -44,6 +47,8 @@ const WHEEL_ZOOM_STEP: f64 = 0.1;
 /// Auto-save waits this long after the last change, so a quick series of
 /// changes becomes one save.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// Items making room in an auto layout frame slide there in this long.
+const SLIDE_TIME: Duration = Duration::from_millis(150);
 /// After a failed save, try again this often.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// How often to check that the saved file is still there and unchanged.
@@ -409,6 +414,13 @@ struct App {
     measure_locked: Cell<bool>,
     /// When Alt last went down (for the double tap), if no other key since.
     last_alt_tap: Cell<Option<std::time::Instant>>,
+    /// Items of auto layout frames sliding to their new place: how far they
+    /// were from it (points) and when they started.
+    slides: RefCell<std::collections::HashMap<document::model::Id, Slide>>,
+    /// Where the items of auto layout frames were (top-left, points), to see
+    /// which ones moved.
+    layout_positions: RefCell<std::collections::HashMap<document::model::Id, (f64, f64)>>,
+    animating: Cell<bool>,
     /// Where the mouse is over the page (window pixels), if it is.
     pointer_at: Cell<Option<(f64, f64)>>,
 }
@@ -967,8 +979,16 @@ impl App {
                 .map(|(_, (x, y))| [x.to_pt(), y.to_pt()])
                 .collect(),
             labels: Vec::new(),
+            slides: self.current_slides(),
         };
         let mut overlay = overlay;
+        // Dragging an item of an auto layout frame: it floats under the mouse,
+        // and a blue box shows where it will land.
+        if let Some((floating, slot)) = tool.reordering(&session.doc) {
+            overlay.preview = Some(floating.kind);
+            overlay.hover = slot.map(box_of);
+            overlay.handles.clear();
+        }
         // Alt + hover: distances from the selection to the object under the
         // mouse, or to the page edges (lines in red, numbers in the unit).
         if tool.selection.ids.is_empty() {
@@ -1158,7 +1178,10 @@ impl App {
                     Field::OutlineHex => color().map(|c| Change::Outline(Some(c))),
                     Field::Columns => text.trim().parse::<u32>().ok().filter(|n| *n > 0)
                         .map(|n| Change::Layout(LayoutChange::Columns(n))),
-                    Field::Padding => length().map(|l| Change::Layout(LayoutChange::Padding(l))),
+                    Field::PadTop => length().map(|l| Change::Layout(LayoutChange::Padding(0, l))),
+                    Field::PadRight => length().map(|l| Change::Layout(LayoutChange::Padding(1, l))),
+                    Field::PadBottom => length().map(|l| Change::Layout(LayoutChange::Padding(2, l))),
+                    Field::PadLeft => length().map(|l| Change::Layout(LayoutChange::Padding(3, l))),
                     Field::GapH | Field::GapV => {
                         // A column's main gap is the vertical one.
                         let column = self.selected_layout().is_some_and(|l| l.direction == document::model::Direction::Column);
@@ -1238,6 +1261,80 @@ impl App {
         let session = self.session.borrow();
         let tool = self.tool.borrow();
         props::read(&session.doc, &tool.selection.ids, tool.reference).and_then(|p| p.layout)
+    }
+
+    /// Where each item of an auto layout frame on this page is (top-left, points).
+    fn layout_item_positions(&self) -> std::collections::HashMap<document::model::Id, (f64, f64)> {
+        fn walk(objects: &[document::model::Object], out: &mut std::collections::HashMap<document::model::Id, (f64, f64)>) {
+            for o in objects {
+                if let document::model::ObjectKind::Frame(f) = &o.kind {
+                    if f.layout.is_some() {
+                        for c in &f.children {
+                            if let Some(b) = editor::hit::bounds(c) {
+                                out.insert(c.id, (b.left.to_pt(), b.top.to_pt()));
+                            }
+                        }
+                    }
+                }
+                walk(o.children(), out);
+            }
+        }
+        let session = self.session.borrow();
+        let mut out = std::collections::HashMap::new();
+        if let Some(page) = session.doc.pages.get(self.canvas.current_page()) {
+            walk(&page.objects, &mut out);
+        }
+        out
+    }
+
+    /// How far each sliding item still is from its place (it eases in).
+    fn current_slides(&self) -> Vec<(document::model::Id, f64, f64)> {
+        let now = std::time::Instant::now();
+        let mut slides = self.slides.borrow_mut();
+        slides.retain(|_, (_, start)| now.duration_since(*start) < SLIDE_TIME);
+        slides
+            .iter()
+            .map(|(id, ((dx, dy), start))| {
+                let t = now.duration_since(*start).as_secs_f64() / SLIDE_TIME.as_secs_f64();
+                let left = (1.0 - t).powi(3); // fast at first, gentle at the end
+                (*id, dx * left, dy * left)
+            })
+            .collect()
+    }
+
+    /// After the items of auto layout frames may have moved (while dragging
+    /// one): let the moved ones slide from where they were seen.
+    fn slide_moved_items(self: &Rc<Self>) {
+        let now_positions = self.layout_item_positions();
+        let still: std::collections::HashMap<_, _> =
+            self.current_slides().into_iter().map(|(id, dx, dy)| (id, (dx, dy))).collect();
+        let mut moved_any = false;
+        {
+            let before = self.layout_positions.borrow();
+            let mut slides = self.slides.borrow_mut();
+            for (id, (x, y)) in &now_positions {
+                if let Some((ox, oy)) = before.get(id) {
+                    if (ox - x).abs() > 0.01 || (oy - y).abs() > 0.01 {
+                        let (rx, ry) = still.get(id).copied().unwrap_or((0.0, 0.0));
+                        slides.insert(*id, ((ox + rx - x, oy + ry - y), std::time::Instant::now()));
+                        moved_any = true;
+                    }
+                }
+            }
+        }
+        *self.layout_positions.borrow_mut() = now_positions;
+        if moved_any && !self.animating.replace(true) {
+            let app = self.clone();
+            self.canvas.add_tick_callback(move |_, _| {
+                app.update_selection();
+                if app.slides.borrow().is_empty() {
+                    app.animating.set(false);
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+        }
     }
 
     /// Remember the snapping and reference point choices for next time.
@@ -1410,6 +1507,8 @@ impl App {
     }
 
     fn press(&self, wx: f64, wy: f64, shift: bool, ctrl: bool) {
+        // Where the items of auto layout frames are now (for sliding them).
+        *self.layout_positions.borrow_mut() = self.layout_item_positions();
         self.tool.borrow_mut().step = self.canvas.unit().step();
         self.hovered.set(None);
         let Some(at) = self.canvas.page_point(wx, wy) else {
@@ -1442,6 +1541,9 @@ impl App {
                 .drag_with(&mut session.doc, page, at, threshold, snap_distance, keys)
         };
         if moved {
+            if self.tool.borrow().reordering(&self.session.borrow().doc).is_some() {
+                self.slide_moved_items();
+            }
             // The document now differs from the file: the icon must not say
             // "saved". It is saved when the button is released.
             self.session.borrow_mut().mark_changed();
@@ -1453,8 +1555,10 @@ impl App {
 
     fn release(self: &Rc<Self>) {
         let recorded = {
-            let mut session = self.session.borrow_mut();
-            self.tool.borrow_mut().release(&mut session.history)
+            let session = &mut *self.session.borrow_mut();
+            self.tool
+                .borrow_mut()
+                .release_in(&mut session.doc, &mut session.history)
         };
         if recorded {
             let memory = self.duplicate_memory.borrow_mut().take();
@@ -2000,6 +2104,9 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         alt_down: Cell::new(false),
         measure_locked: Cell::new(false),
         last_alt_tap: Cell::new(None),
+        slides: RefCell::new(Default::default()),
+        layout_positions: RefCell::new(Default::default()),
+        animating: Cell::new(false),
         pointer_at: Cell::new(None),
     });
 

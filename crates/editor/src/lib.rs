@@ -12,6 +12,7 @@ pub mod input;
 pub mod library;
 pub mod measure;
 pub mod props;
+pub mod reorder;
 pub mod select;
 pub mod session;
 pub mod settings;

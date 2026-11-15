@@ -216,9 +216,23 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
         return Err(LoadError::OldDevelopmentFormat);
     }
 
-    let document: Document =
+    // Files from before shared page sizes: the first page's size becomes the
+    // document page size; pages with another size keep it as their own.
+    let mut doc_value = doc_value;
+    if doc_value.get("page_size").is_none() {
+        let first = doc_value.pointer("/pages/0").cloned();
+        let size = match first {
+            Some(page) => serde_json::json!({ "width": page["width"], "height": page["height"] }),
+            None => serde_json::to_value(crate::model::Size::a4())
+                .map_err(|e| LoadError::BadData(e.to_string()))?,
+        };
+        doc_value["page_size"] = size;
+    }
+
+    let mut document: Document =
         serde_json::from_value(doc_value).map_err(|e| LoadError::BadData(e.to_string()))?;
     document.check_ids().map_err(LoadError::BadData)?;
+    document.fix_page_sizes();
     let status = if content_unchanged(&pdf, &document, stored_fingerprint.as_deref()) {
         ContentStatus::Unchanged
     } else {
@@ -401,5 +415,37 @@ mod tests {
         });
         let err = from_pdf_bytes(&bytes).unwrap_err();
         assert!(matches!(&err, LoadError::BadData(m) if m.contains("used twice")), "got: {err}");
+    }
+
+    #[test]
+    fn files_from_before_shared_page_sizes_open() {
+        let bytes = bytes_with_edited_json(|doc| {
+            doc.as_object_mut().unwrap().remove("page_size");
+            doc["pages"][0]["width"] = serde_json::json!(36_000_000); // 100 mm
+        });
+        let doc = from_pdf_bytes(&bytes).unwrap();
+        assert_eq!(doc.page_size.width, crate::units::Length::from_mm(100.0));
+        assert!(!doc.pages[0].own_size);
+    }
+
+    #[test]
+    fn a_page_not_matching_the_document_size_gets_its_own_size() {
+        let bytes = bytes_with_edited_json(|doc| {
+            doc["pages"][0]["width"] = serde_json::json!(36_000_000);
+        });
+        let doc = from_pdf_bytes(&bytes).unwrap();
+        assert!(doc.pages[0].own_size);
+        assert_eq!(doc.pages[0].width, crate::units::Length::from_mm(100.0));
+    }
+
+    #[test]
+    fn page_settings_survive_save_and_load() {
+        let mut doc = Document::sample_pages(3);
+        doc.facing_pages = true;
+        doc.pages[1].width = crate::units::Length::from_mm(150.0);
+        doc.pages[1].own_size = true;
+        let loaded = from_pdf_bytes_checked(&to_pdf_bytes(&doc).unwrap()).unwrap();
+        assert_eq!(loaded.document, doc);
+        assert_eq!(loaded.status, ContentStatus::Unchanged);
     }
 }

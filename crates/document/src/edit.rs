@@ -2,7 +2,7 @@
 //! command that reverses it exactly, so undo and redo are the same operation.
 //! A command that cannot be applied returns an error and leaves the document untouched.
 
-use crate::model::{for_each_object, Document, Id, Object, ObjectKind, Point, Segment};
+use crate::model::{for_each_object, Document, Id, Object, ObjectKind, Page, Point, Segment, Size};
 use crate::units::Length;
 use std::collections::HashSet;
 use std::fmt;
@@ -35,6 +35,20 @@ pub enum Command {
     Replace { object: Object },
     /// Show and type lengths in another unit (display only).
     SetUnit { unit: crate::units::Unit },
+    /// Put a page (with its objects) at a place in the page list (0 = first).
+    /// Its IDs must come from `Document::new_id`; a page without its own size
+    /// must have the document page size.
+    InsertPage { index: usize, page: Page },
+    /// Remove a page with all its objects (never the last page).
+    DeletePage { id: Id },
+    /// Move a page to another place in the page list.
+    MovePage { id: Id, index: usize },
+    /// Give a page its own size (Some), or let it follow the document page size (None).
+    SetPageSize { id: Id, size: Option<Size> },
+    /// Change the document page size: every page without its own size follows.
+    SetDocumentPageSize { size: Size },
+    /// Show and print pages as spreads, or each on its own.
+    SetFacingPages { on: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +60,13 @@ pub enum EditError {
     IdNotAllocated(Id),
     /// A replacement must hold the same objects (by ID) as the original.
     ContentsDiffer(Id),
+    NoSuchPage(Id),
+    /// A document always keeps at least one page.
+    LastPage,
+    /// A page that follows the document size must have exactly that size.
+    PageSizeDiffers(Id),
+    /// Pages must be at least 1 length unit wide and high.
+    BadPageSize,
 }
 
 impl fmt::Display for EditError {
@@ -70,6 +91,14 @@ impl fmt::Display for EditError {
             EditError::IdNotAllocated(id) => {
                 write!(f, "ID {} was not handed out by the document", id.get())
             }
+            EditError::NoSuchPage(id) => write!(f, "there is no page with ID {}", id.get()),
+            EditError::LastPage => write!(f, "the last page cannot be deleted"),
+            EditError::PageSizeDiffers(id) => write!(
+                f,
+                "page {} follows the document size but has another size",
+                id.get()
+            ),
+            EditError::BadPageSize => write!(f, "a page must be wider and higher than zero"),
         }
     }
 }
@@ -149,6 +178,67 @@ impl Command {
                 let old = std::mem::replace(&mut doc.display_unit, unit);
                 Ok(Command::SetUnit { unit: old })
             }
+            Command::InsertPage { index, page } => {
+                check_new_page(doc, &page)?;
+                if index > doc.pages.len() {
+                    return Err(EditError::IndexOutOfRange {
+                        index,
+                        len: doc.pages.len(),
+                    });
+                }
+                let id = page.id;
+                doc.pages.insert(index, page);
+                Ok(Command::DeletePage { id })
+            }
+            Command::DeletePage { id } => {
+                let index = doc.page_index(id).ok_or(EditError::NoSuchPage(id))?;
+                if doc.pages.len() == 1 {
+                    return Err(EditError::LastPage);
+                }
+                let page = doc.pages.remove(index);
+                Ok(Command::InsertPage { index, page })
+            }
+            Command::MovePage { id, index } => {
+                let old = doc.page_index(id).ok_or(EditError::NoSuchPage(id))?;
+                if index >= doc.pages.len() {
+                    return Err(EditError::IndexOutOfRange {
+                        index,
+                        len: doc.pages.len(),
+                    });
+                }
+                let page = doc.pages.remove(old);
+                doc.pages.insert(index, page);
+                Ok(Command::MovePage { id, index: old })
+            }
+            Command::SetPageSize { id, size } => {
+                if size.is_some_and(|s| !valid_size(s)) {
+                    return Err(EditError::BadPageSize);
+                }
+                let document_size = doc.page_size;
+                let index = doc.page_index(id).ok_or(EditError::NoSuchPage(id))?;
+                let page = &mut doc.pages[index];
+                let old = page.own_size.then(|| page.size());
+                let new = size.unwrap_or(document_size);
+                page.own_size = size.is_some();
+                page.width = new.width;
+                page.height = new.height;
+                Ok(Command::SetPageSize { id, size: old })
+            }
+            Command::SetDocumentPageSize { size } => {
+                if !valid_size(size) {
+                    return Err(EditError::BadPageSize);
+                }
+                let old = std::mem::replace(&mut doc.page_size, size);
+                for page in doc.pages.iter_mut().filter(|p| !p.own_size) {
+                    page.width = size.width;
+                    page.height = size.height;
+                }
+                Ok(Command::SetDocumentPageSize { size: old })
+            }
+            Command::SetFacingPages { on } => {
+                let old = std::mem::replace(&mut doc.facing_pages, on);
+                Ok(Command::SetFacingPages { on: old })
+            }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.
                 // If one fails, the ones already applied are undone, so the
@@ -225,6 +315,46 @@ fn check_new_ids(doc: &Document, object: &Object) -> Result<(), EditError> {
         }
     });
     problem.map_or(Ok(()), Err)
+}
+
+/// A new page: its ID and all IDs on it were handed out and are not in use,
+/// and its size is right.
+fn check_new_page(doc: &Document, page: &Page) -> Result<(), EditError> {
+    if page.id.get() == 0 || page.id.get() >= doc.next_id {
+        return Err(EditError::IdNotAllocated(page.id));
+    }
+    if doc.page_index(page.id).is_some() || doc.find_object(page.id).is_some() {
+        return Err(EditError::IdInUse(page.id));
+    }
+    let mut seen = HashSet::from([page.id]);
+    let mut problem = None;
+    for_each_object(&page.objects, &mut |o| {
+        if problem.is_some() {
+            return;
+        }
+        if o.id.get() == 0 || o.id.get() >= doc.next_id {
+            problem = Some(EditError::IdNotAllocated(o.id));
+        } else if !seen.insert(o.id)
+            || doc.find_object(o.id).is_some()
+            || doc.page_index(o.id).is_some()
+        {
+            problem = Some(EditError::IdInUse(o.id));
+        }
+    });
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+    if !valid_size(page.size()) {
+        return Err(EditError::BadPageSize);
+    }
+    if !page.own_size && page.size() != doc.page_size {
+        return Err(EditError::PageSizeDiffers(page.id));
+    }
+    Ok(())
+}
+
+fn valid_size(size: Size) -> bool {
+    size.width.units() > 0 && size.height.units() > 0
 }
 
 /// Move the listed objects. A listed object is moved with its whole contents,
@@ -559,5 +689,114 @@ pub(crate) mod tests {
     fn changing_the_unit_is_reversible() {
         let doc = Document::sample();
         assert_reversible(&doc, Command::SetUnit { unit: crate::units::Unit::In });
+    }
+
+    fn three_pages() -> Document {
+        Document::sample_pages(3)
+    }
+
+    #[test]
+    fn inserting_and_deleting_pages_is_reversible() {
+        let mut doc = three_pages();
+        let page = crate::pages::duplicate(&mut doc, 0);
+        assert_reversible(&doc, Command::InsertPage { index: 1, page });
+        let id = doc.pages[2].id;
+        assert_reversible(&doc, Command::DeletePage { id });
+    }
+
+    #[test]
+    fn a_duplicated_page_has_new_ids_and_the_same_objects() {
+        let mut doc = three_pages();
+        let page = crate::pages::duplicate(&mut doc, 0);
+        assert_ne!(page.id, doc.pages[0].id);
+        assert_ne!(page.objects[0].id, doc.pages[0].objects[0].id);
+        assert_eq!(page.objects[0].kind, doc.pages[0].objects[0].kind);
+        Command::InsertPage { index: 1, page }.apply(&mut doc).unwrap();
+        doc.check_ids().unwrap();
+    }
+
+    #[test]
+    fn a_page_cannot_be_inserted_twice() {
+        let mut doc = three_pages();
+        let page = doc.pages[0].clone();
+        let err = Command::InsertPage { index: 0, page }.apply(&mut doc).unwrap_err();
+        assert_eq!(err, EditError::IdInUse(doc.pages[0].id));
+    }
+
+    #[test]
+    fn the_last_page_cannot_be_deleted() {
+        let mut doc = Document::sample();
+        let id = doc.pages[0].id;
+        assert_eq!(Command::DeletePage { id }.apply(&mut doc), Err(EditError::LastPage));
+    }
+
+    #[test]
+    fn moving_pages_is_reversible() {
+        let doc = three_pages();
+        let (first, last) = (doc.pages[0].id, doc.pages[2].id);
+        assert_reversible(&doc, Command::MovePage { id: first, index: 2 });
+        assert_reversible(&doc, Command::MovePage { id: last, index: 0 });
+        let mut moved = doc.clone();
+        Command::MovePage { id: first, index: 2 }.apply(&mut moved).unwrap();
+        assert_eq!(moved.pages[2].id, first);
+    }
+
+    #[test]
+    fn a_page_with_its_own_size_keeps_it_when_the_document_size_changes() {
+        let mut doc = three_pages();
+        let id = doc.pages[1].id;
+        let a5 = Size::mm(148.0, 210.0);
+        assert_reversible(&doc, Command::SetPageSize { id, size: Some(a5) });
+        Command::SetPageSize { id, size: Some(a5) }.apply(&mut doc).unwrap();
+        assert!(doc.pages[1].own_size);
+        assert_eq!(doc.pages[1].size(), a5);
+
+        let letter = Size {
+            width: Length::from_inch(8.5),
+            height: Length::from_inch(11.0),
+        };
+        assert_reversible(&doc, Command::SetDocumentPageSize { size: letter });
+        Command::SetDocumentPageSize { size: letter }.apply(&mut doc).unwrap();
+        assert_eq!(doc.pages[0].size(), letter);
+        assert_eq!(doc.pages[1].size(), a5);
+        assert_eq!(doc.pages[2].size(), letter);
+
+        // Reset: the page follows the document size again.
+        assert_reversible(&doc, Command::SetPageSize { id, size: None });
+        Command::SetPageSize { id, size: None }.apply(&mut doc).unwrap();
+        assert!(!doc.pages[1].own_size);
+        assert_eq!(doc.pages[1].size(), letter);
+    }
+
+    #[test]
+    fn page_sizes_must_be_above_zero() {
+        let mut doc = three_pages();
+        let zero = Size::mm(0.0, 10.0);
+        let id = doc.pages[0].id;
+        assert_eq!(
+            Command::SetDocumentPageSize { size: zero }.apply(&mut doc),
+            Err(EditError::BadPageSize)
+        );
+        assert_eq!(
+            Command::SetPageSize { id, size: Some(zero) }.apply(&mut doc),
+            Err(EditError::BadPageSize)
+        );
+    }
+
+    #[test]
+    fn a_new_page_following_the_document_must_have_its_size() {
+        let mut doc = three_pages();
+        let mut page = crate::pages::blank_like(&mut doc, 0);
+        page.width = Length::from_mm(100.0);
+        let id = page.id;
+        assert_eq!(
+            Command::InsertPage { index: 0, page }.apply(&mut doc),
+            Err(EditError::PageSizeDiffers(id))
+        );
+    }
+
+    #[test]
+    fn switching_facing_pages_is_reversible() {
+        assert_reversible(&three_pages(), Command::SetFacingPages { on: true });
     }
 }

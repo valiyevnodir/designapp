@@ -29,14 +29,14 @@ LMDE 7 (Debian 13 based), KDE Plasma on Wayland, mostly a trackpad. Scribus, Oku
 
 ## Repository layout
 
-- `crates/document`: library with the model, units, PDF save and load, box measuring (`bounds.rs`) and the auto layout engine (`layout.rs`). NO UI code.
+- `crates/document`: library with the model, units, PDF save and load, box measuring (`bounds.rs`), the auto layout engine (`layout.rs`) and spreads (`pages.rs`: which pages pair up, partner offsets, blank/duplicate page). NO UI code.
 - `crates/render`: pure-Rust renderer (Vello CPU). Draws a page into pixels and holds `View`, the one place that converts between page and window positions. NO GTK.
 - `crates/editor`: application state without GTK: `Session` (open document, undo history, library file, save state), the library folder rules, settings (`~/.config/designapp/settings.json`), `hit.rs` (object boxes, what is under a point) `select.rs` (`SelectTool`: click, Shift+click, Ctrl+click, selection box, drag, Esc, groups, arrow keys, Delete) `snap.rs` (snap targets, reference point, mm rounding) `draw.rs` (`DrawTool`: rectangle, ellipse, line with snapping, Shift/Alt/Ctrl, click = 50 mm), `props.rs` (properties panel logic: read values, apply changes as one undo step, exact resizing), `input.rs` (typed lengths with units and sums, hex colors) and `clipboard.rs` (copy/cut/paste/duplicate, JSON + SVG), `align.rs` (Alt alignment, distribute), `group.rs` (Ctrl+G) and `measure.rs` (Alt distances).
 - `crates/app`: package `designapp`, with `main.rs` (command line), `gtk_gui.rs` (window: a thin GTK frame that shows the renderer's pixels) and `panel.rs` (the properties panel widgets).
 - Shape outlines (rectangle, the 4-curve ellipse) are built once in `document/src/geometry.rs`, used by both the PDF and the screen.
 - Normal builds optimize libraries and `render` (`[profile.dev.package]` in `Cargo.toml`), because unoptimized Vello took about 100 ms per redraw. Timing check: `cargo run --release -p render --example timing`.
 - Command line: `designapp sample <file.pdf> [pages]`, `info <file.pdf>`, `extract <file.pdf>`, `window [file.pdf]` (no file = a new document; a file from outside the library is copied into it).
-- Last state: Step 9b committed (9a8efa8). Next: pages panel (Step 10, questions asked). Tests: 72 in `document`, 1 in `tests/pdf_origin.rs`, 121 in `editor`, 9 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
+- Last state: Step 10a built (page model, page commands, spread printing in the PDF), waiting for the owner's commit. Next: 10b (all pages on the canvas). Tests: 92 in `document`, 1 in `tests/pdf_origin.rs`, 121 in `editor`, 9 in `render`. The owner's first-chat handoff is `~/HANDOFF.md` (outside the repo).
 
 ## Decisions that stand
 
@@ -130,12 +130,15 @@ Step 5c answers (9 Nov 2026): objects outside the page are shown in full on the 
 - **Step 9b (15 Nov): working inside frames.** A click on an item inside a frame selects the ITEM directly (working inside the frame); the frame's empty area selects the frame; groups are unchanged. Dragging an item of an auto layout frame: it floats under the mouse while an invisible placeholder of its size holds its slot, so the others make room; a blue box shows where it will land; over another auto layout frame the slot moves there (nearest place in reading order; nearest cell in a grid); outside any frame it lands where dropped (whole steps), next to the frame it came from. Esc puts it back; one undo step (`editor::reorder`). After the owner's test: the slot follows Figma's rule (it moves once the mouse passes the middle of the next item; no flipping), items making room SLIDE there in 0.15 s (eased), ANY single object dragged over an auto layout frame floats into it (back over empty space it is an ordinary move with snapping again; Ctrl keeps it an ordinary move), and new shapes drawn inside a frame go into that frame. Padding in the panel: four separate fields (↑ → ↓ ←).
 - Frames are clicked anywhere in their box (like rectangles); a click on an item inside reaches the item. Resizing an auto layout frame makes that side Fixed; the contents are placed again (not scaled). A plain frame scales its contents like a group.
 
-**Step 10 (pages): questions ASKED on 15 Nov 2026, NOT yet answered.** Ask them again in a new chat:
-1. Showing pages: A one at a time (as now) / B all pages one below the other, scroll through them, drag objects between pages (recommended B).
-2. Page size: A per page, with "apply to all pages" (recommended) / B one size for the whole document.
-3. When nothing is selected, the right panel shows the PAGE: size presets (A3, A4, A5, A6, B5, Letter, Legal, Tabloid, Business card 85x55, Custom), W and H in the unit, orientation switch. Owner to confirm or change the presets.
-4. Page list on the left: A small thumbnails with numbers (recommended) / B text only.
-5. Page actions: add after the current, duplicate, delete, drag in the list to reorder; right-click on a page and a new Page menu; one undo step each.
+**Step 10 answers (15 Nov 2026): pages.**
+- All pages one below the other (scroll), **50 mm** gap (on the page, grows with zoom). Objects can be dragged between pages. The **current page** (page panel, page actions) is the page of the last selected/clicked thing, not the page under the mouse.
+- **Facing pages** (a document switch in the page settings, can be changed any time): spreads of two pages side by side, no gap. Page 1 alone on the right, then 2-3, 4-5 (book convention; a setting for pairs from page 1 maybe later).
+- **Objects belong to one page** (the page holding their center when dropped; coordinates stay page-relative). An object crossing into the OTHER page of its spread stays one object in the file; the PDF prints the overlapping part on that page too (one photo over two pages). In a spread the left page's objects are below the right page's objects (screen and PDF agree). Outside a spread nothing prints on a neighbour page: on screen other pages are drawn above it (it looks hidden behind them, as if a layer higher), never cut off, so it can be moved back.
+- **Page size: Figma-component style.** The document has one page size; every page follows it. Changing one page gives only that page its own size ("This page only", marked "Own size · Reset"); a separate "Document size" row changes all pages without their own size.
+- Right panel with nothing selected = page settings: presets A3, A4, A5, A6, B5, Letter, Legal, Tabloid, Business card 85x55, Custom; W/H in the unit; orientation switch; facing pages switch.
+- Left list: thumbnails with page numbers; each page has a drop-down (closed by default) with its object tree (Figma-style layers: groups/frames open up, click selects). Document-wide layers (Scribus/InDesign: hide/lock levels) are a later step.
+- Page actions: add after current (copies the current page's size), duplicate, delete, drag to reorder; right-click and a new Page menu; one undo step each.
+- Order: 10a model + page commands + PDF spread printing; 10b canvas with all pages/spreads, tools across pages, drag between pages; 10c page panel; 10d page list with thumbnails, actions, reorder, Page menu; 10e layers drop-down. Margins, bleed, guides: a later step.
 
 Suggested order, one commit each: 5a model tree plus IDs plus tests; 5b command and undo system in `document`, with tests; 5c Vello CPU renderer in a new crate, with GTK showing its pixels; 5d app state plus unsaved-changes handling; 5e selection, moving, nudge, undo keys.
 

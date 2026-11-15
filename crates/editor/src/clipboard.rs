@@ -44,16 +44,6 @@ pub fn copy(doc: &Document, ids: &[Id]) -> Option<(String, String)> {
     Some((serde_json::to_string(&clip).ok()?, svg))
 }
 
-/// Give an object (and everything inside it) new IDs.
-fn renumber(object: &mut Object, doc: &mut Document) {
-    object.id = doc.new_id();
-    if let Some(children) = object.children_mut() {
-        for child in children {
-            renumber(child, doc);
-        }
-    }
-}
-
 /// Paste clipboard JSON onto a page: the command (one undo step) and the new
 /// objects' IDs. `visible`: the part of the page in view; if the objects' own
 /// position is outside it, they are moved to its middle. None if the text is
@@ -75,7 +65,7 @@ pub fn paste(
     let first_index = doc.pages[page].objects.len();
     let mut objects = clip.objects;
     for o in &mut objects {
-        renumber(o, doc);
+        doc.renumber(o);
     }
     let ids: Vec<Id> = objects.iter().map(|o| o.id).collect();
     let mut commands: Vec<Command> = objects
@@ -120,7 +110,7 @@ pub fn duplicate(doc: &mut Document, ids: &[Id], offset: (Length, Length)) -> Op
     for id in ids {
         let Some((parent, index)) = locate(&scratch, *id) else { continue };
         let Some(mut copy) = scratch.find_object(*id).cloned() else { continue };
-        renumber(&mut copy, doc);
+        doc.renumber(&mut copy);
         scratch.next_id = doc.next_id;
         new_ids.push(copy.id);
         let insert = Command::Insert { parent, index: index + 1, object: copy };

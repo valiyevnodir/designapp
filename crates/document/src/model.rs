@@ -33,7 +33,34 @@ pub struct Document {
     pub display_unit: crate::units::Unit,
     /// The next free ID. Only ever grows, so a deleted object's ID is never handed out again.
     pub next_id: u64,
+    /// The document page size: every page without its own size has exactly
+    /// this size (like a component: changing it changes all of those pages).
+    pub page_size: Size,
+    /// Show and print pages as spreads (two pages side by side, like a book).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub facing_pages: bool,
     pub pages: Vec<Page>,
+}
+
+/// A width and a height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub width: Length,
+    pub height: Length,
+}
+
+impl Size {
+    pub fn mm(width: f64, height: f64) -> Self {
+        Size {
+            width: Length::from_mm(width),
+            height: Length::from_mm(height),
+        }
+    }
+
+    /// The size of a new document's pages: A4 upright.
+    pub fn a4() -> Self {
+        Size::mm(210.0, 297.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,8 +68,20 @@ pub struct Page {
     pub id: Id,
     pub width: Length,
     pub height: Length,
+    /// This page has a size of its own; otherwise it follows `Document::page_size`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_size: bool,
     /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
+}
+
+impl Page {
+    pub fn size(&self) -> Size {
+        Size {
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -345,6 +384,8 @@ impl Document {
             length_unit: LENGTH_UNIT.to_string(),
             display_unit: crate::units::Unit::default(),
             next_id: 1,
+            page_size: Size::a4(),
+            facing_pages: false,
             pages: Vec::new(),
         }
     }
@@ -356,16 +397,40 @@ impl Document {
         id
     }
 
-    /// Add an empty page at the end and return it.
+    /// Give an object (and everything inside it) new IDs.
+    pub fn renumber(&mut self, object: &mut Object) {
+        object.id = self.new_id();
+        if let Some(children) = object.children_mut() {
+            for child in children {
+                self.renumber(child);
+            }
+        }
+    }
+
+    /// Add an empty page at the end and return it. A size other than the
+    /// document page size becomes the page's own size.
     pub fn add_page(&mut self, width: Length, height: Length) -> &mut Page {
         let id = self.new_id();
+        let own_size = Size { width, height } != self.page_size;
         self.pages.push(Page {
             id,
             width,
             height,
+            own_size,
             objects: Vec::new(),
         });
         self.pages.last_mut().expect("a page was just added")
+    }
+
+    /// Pages that follow the document size but have another size get their
+    /// own size (for files from before page sizes were shared, or edited by hand).
+    pub fn fix_page_sizes(&mut self) {
+        let size = self.page_size;
+        for page in &mut self.pages {
+            if !page.own_size && page.size() != size {
+                page.own_size = true;
+            }
+        }
     }
 
     /// Where the page with this ID is (0 = first page), if it exists.

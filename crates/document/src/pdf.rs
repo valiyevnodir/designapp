@@ -1,7 +1,9 @@
 //! Saving a Document as a valid PDF. The editable data is embedded as a standard
 //! PDF "Associated File" (relationship: Source), so the PDF carries its own source.
 
+use crate::bounds::{bounds, Bounds};
 use crate::geometry::{ellipse_segments, rect_segments};
+use crate::pages;
 use crate::model::{Color, Document, Join, Object as DocObject, ObjectKind, Page, Point, Segment, Style};
 use crate::units::Length;
 use lopdf::{dictionary, Document as PdfDoc, Object, Stream};
@@ -146,15 +148,74 @@ impl PageWriter<'_> {
     }
 }
 
-/// The drawing instructions of one page (what any PDF viewer shows).
+/// The drawing instructions of one page's own objects.
 /// Objects are written back to front; groups are written as their children.
-pub(crate) fn page_content(page: &Page) -> String {
+fn objects_content(page: &Page) -> String {
     let mut writer = PageWriter {
         page,
         out: String::new(),
     };
     writer.objects(&page.objects);
     writer.out
+}
+
+/// Everything an object paints, also contents sticking out of a frame.
+fn painted_extent(object: &DocObject) -> Option<Bounds> {
+    let own = bounds(object);
+    let inner = object
+        .children()
+        .iter()
+        .filter_map(painted_extent)
+        .reduce(Bounds::union);
+    match (own, inner) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Overlap with some area (only touching at an edge does not count).
+fn overlaps(a: &Bounds, b: &Bounds) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// The drawing instructions of the page at `index` (what any PDF viewer
+/// shows). With facing pages, the objects of the other page of the spread
+/// that reach onto this page are printed too (moved by the page offset;
+/// the page edge cuts them off). The left page's objects lie below the right
+/// page's, as on screen.
+pub(crate) fn page_content(doc: &Document, index: usize) -> String {
+    let page = &doc.pages[index];
+    let own = objects_content(page);
+    let Some((other, dx)) = pages::partner(doc, index) else {
+        return own;
+    };
+    let other_page = &doc.pages[other];
+    let this_box = Bounds {
+        left: -dx,
+        top: Length::from_units(0),
+        right: page.width - dx,
+        bottom: page.height,
+    };
+    let reaching: Vec<DocObject> = other_page
+        .objects
+        .iter()
+        .filter(|o| painted_extent(o).is_some_and(|b| overlaps(&b, &this_box)))
+        .cloned()
+        .collect();
+    if reaching.is_empty() {
+        return own;
+    }
+    // Written with this page's height, so the y flip matches (tops line up).
+    let borrowed = Page {
+        objects: reaching,
+        ..page.clone()
+    };
+    let shifted = format!("q\n1 0 0 1 {} 0 cm\n{}Q\n", fmt_pt(dx), objects_content(&borrowed));
+    if pages::side(doc, index) == pages::Side::Left {
+        own + &shifted
+    } else {
+        shifted + &own
+    }
 }
 
 fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -206,8 +267,8 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
     // One PDF page per document page; rectangles are drawn so any viewer shows them.
     let mut kids: Vec<Object> = Vec::new();
     let mut contents: Vec<Vec<u8>> = Vec::new();
-    for page in &doc.pages {
-        let content = page_content(page).into_bytes();
+    for (index, page) in doc.pages.iter().enumerate() {
+        let content = page_content(doc, index).into_bytes();
         contents.push(content.clone());
         let content_id = pdf.add_object(Stream::new(dictionary! {}, content));
         let page_id = pdf.add_object(dictionary! {
@@ -327,6 +388,7 @@ mod tests {
             id: doc.new_id(),
             width: Length::from_pt(100.0),
             height: Length::from_pt(200.0),
+            own_size: true,
             objects: Vec::new(),
         };
         for kind in kinds {
@@ -363,7 +425,7 @@ mod tests {
                 rect(3.0, RED),
             ],
         );
-        let text = page_content(&page);
+        let text = objects_content(&page);
         let a = text.find("\n1 190 10 10 re").unwrap();
         let b = text.find("\n2 190 10 10 re").unwrap();
         let c = text.find("\n3 190 10 10 re").unwrap();
@@ -384,7 +446,7 @@ mod tests {
                 style: Style::fill(RED),
             })],
         );
-        let text = page_content(&page);
+        let text = objects_content(&page);
         // Box: x 10..50, model y 20..40, so PDF y 160..180; centre (30, 170).
         assert!(text.contains("50 170 m\n"), "page content was: {text}");
         assert_eq!(text.matches(" c\n").count(), 4, "page content was: {text}");
@@ -413,7 +475,7 @@ mod tests {
                 },
             })],
         );
-        let text = page_content(&page);
+        let text = objects_content(&page);
         let expected = "q\n1.0000 0.0000 0.0000 rg\n0.0000 0.0000 1.0000 RG\n0.5 w\n\
             0 200 m\n10 200 l\n\
             10 195 5 190 0 190 c\nh\nB\nQ\n";
@@ -434,7 +496,7 @@ mod tests {
                 style: Style { fill: None, stroke: None },
             })],
         );
-        assert_eq!(page_content(&page), "");
+        assert_eq!(objects_content(&page), "");
     }
 
     #[test]
@@ -465,8 +527,68 @@ mod tests {
             style,
         });
         let page = page_with(&mut doc, vec![rect(stroke(Join::Sharp)), rect(stroke(Join::Round)), rect(stroke(Join::Cut))]);
-        let text = page_content(&page);
+        let text = objects_content(&page);
         assert_eq!(text.matches(" j\n").count(), 2, "page content was: {text}");
         assert!(text.contains("1 j\n") && text.contains("2 j\n"));
+    }
+
+    /// Three A4 pages (page 2 left of page 3 with facing pages), and a
+    /// 20 mm wide rectangle on page 2 at x.
+    fn spread_doc(x_mm: f64) -> Document {
+        let mut doc = Document::new();
+        for _ in 0..3 {
+            doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
+        }
+        let id = doc.new_id();
+        doc.pages[1].objects.push(DocObject::new(
+            id,
+            ObjectKind::Rect(BoxShape {
+                x: Length::from_mm(x_mm),
+                y: Length::from_mm(10.0),
+                width: Length::from_mm(20.0),
+                height: Length::from_mm(10.0),
+                corner: crate::model::Corner::default(),
+                style: Style::fill(Color { r: 255, g: 0, b: 0 }),
+            }),
+        ));
+        doc.facing_pages = true;
+        doc
+    }
+
+    #[test]
+    fn an_object_across_the_spine_prints_on_both_pages() {
+        let doc = spread_doc(200.0); // 10 mm on page 2, 10 mm on page 3
+        assert!(page_content(&doc, 1).contains(" re\n"));
+        let right = page_content(&doc, 2);
+        // Moved left by page 2's width (210 mm = 595.27559 pt).
+        assert!(right.starts_with("q\n1 0 0 1 -595.27559 0 cm\n"), "{right}");
+        assert!(right.contains(" re\n"));
+        assert_eq!(page_content(&doc, 0), "");
+    }
+
+    #[test]
+    fn objects_inside_their_page_print_only_there() {
+        let doc = spread_doc(190.0); // ends exactly at the spine
+        assert_eq!(page_content(&doc, 2), "");
+    }
+
+    #[test]
+    fn without_facing_pages_nothing_prints_on_the_neighbour() {
+        let mut doc = spread_doc(200.0);
+        doc.facing_pages = false;
+        assert_eq!(page_content(&doc, 2), "");
+    }
+
+    #[test]
+    fn the_right_pages_objects_lie_above_the_left_pages() {
+        let mut doc = spread_doc(200.0);
+        let id = doc.new_id();
+        doc.pages[2].objects.push(DocObject::new(id, rect(-5.0, Color { r: 0, g: 0, b: 255 }))); // crosses the spine
+        // On page 2 (left) the borrowed blue rectangle comes after its own red one.
+        let left = page_content(&doc, 1);
+        assert!(left.find("1.0000 0.0000 0.0000 rg").unwrap() < left.find("0.0000 0.0000 1.0000 rg").unwrap());
+        // On page 3 (right) the borrowed red one comes first.
+        let right = page_content(&doc, 2);
+        assert!(right.find("1.0000 0.0000 0.0000 rg").unwrap() < right.find("0.0000 0.0000 1.0000 rg").unwrap());
     }
 }

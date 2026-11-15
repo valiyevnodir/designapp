@@ -2,8 +2,103 @@
 //! page 1 stands alone on the right, then 2-3, 4-5, ... Pages in a spread
 //! touch (no gap) and their top edges line up.
 
-use crate::model::{Document, Page};
+use crate::bounds::{bounds_of_all, Bounds};
+use crate::edit::{translate, Command, Parent};
+use crate::model::{Document, Id, Page};
 use crate::units::Length;
+
+/// The space between spreads (or pages) on the canvas, measured on the page.
+pub const GAP_MM: f64 = 50.0;
+
+/// Where each page's top-left corner sits on the canvas, one per page. The
+/// pages stand in one column, spreads one below the other with `GAP_MM`
+/// between them. The column's middle is x = 0: a single page is centered on
+/// it; in a spread the spine (where the two pages touch) is on it.
+pub fn canvas_positions(doc: &Document) -> Vec<(Length, Length)> {
+    let mut out = vec![(Length::from_units(0), Length::from_units(0)); doc.pages.len()];
+    let gap = Length::from_mm(GAP_MM);
+    let mut top = Length::from_units(0);
+    for spread in spreads(doc) {
+        let mut height = Length::from_units(0);
+        for &i in &spread {
+            let page = &doc.pages[i];
+            let left = match side(doc, i) {
+                Side::Single => Length::from_units(-page.width.units() / 2),
+                Side::Left => -page.width,
+                Side::Right => Length::from_units(0),
+            };
+            out[i] = (left, top);
+            height = height.max(page.height);
+        }
+        top = top + height + gap;
+    }
+    out
+}
+
+/// The page whose area holds the canvas point (x, y), if any.
+pub fn page_at(doc: &Document, x: Length, y: Length) -> Option<usize> {
+    canvas_positions(doc).iter().enumerate().position(|(i, &(left, top))| {
+        let page = &doc.pages[i];
+        x >= left && x <= left + page.width && y >= top && y <= top + page.height
+    })
+}
+
+/// The page closest to the canvas point (x, y) (0 if inside). None without pages.
+pub fn nearest_page(doc: &Document, x: Length, y: Length) -> Option<usize> {
+    let distance = |v: i64, low: i64, high: i64| (low - v).max(0).max(v - high);
+    canvas_positions(doc)
+        .iter()
+        .enumerate()
+        .map(|(i, &(left, top))| {
+            let page = &doc.pages[i];
+            let dx = distance(x.units(), left.units(), (left + page.width).units()) as i128;
+            let dy = distance(y.units(), top.units(), (top + page.height).units()) as i128;
+            (dx * dx + dy * dy, i)
+        })
+        .min()
+        .map(|(_, i)| i)
+}
+
+/// The page an object is on (at any depth).
+pub fn page_of_object(doc: &Document, id: Id) -> Option<usize> {
+    doc.pages.iter().position(|page| {
+        let mut found = false;
+        crate::model::for_each_object(&page.objects, &mut |o| found |= o.id == id);
+        found
+    })
+}
+
+/// How far page `from`'s positions move when measured on page `to`
+/// (a position on `from` plus this = the same canvas spot on `to`).
+pub fn offset_between(doc: &Document, from: usize, to: usize) -> (Length, Length) {
+    let positions = canvas_positions(doc);
+    let (a, b) = (positions[from], positions[to]);
+    (a.0 - b.0, a.1 - b.1)
+}
+
+/// After a move: if the center of the objects' combined box is now on another
+/// page, the command that puts them on that page (on top, same place on the
+/// canvas). Only objects lying directly on page `from` change pages; objects
+/// inside groups or frames go with their group. The new page's index too.
+pub fn move_to_page(doc: &Document, from: usize, ids: &[Id]) -> Option<(Command, usize)> {
+    let page = doc.pages.get(from)?;
+    let on_page: Vec<_> = page.objects.iter().filter(|o| ids.contains(&o.id)).collect();
+    let b: Bounds = bounds_of_all(on_page.iter().copied())?;
+    let positions = canvas_positions(doc);
+    let (left, top) = positions[from];
+    let cx = left + Length::from_units((b.left.units() + b.right.units()) / 2);
+    let cy = top + Length::from_units((b.top.units() + b.bottom.units()) / 2);
+    let to = page_at(doc, cx, cy).filter(|&to| to != from)?;
+    let (dx, dy) = (left - positions[to].0, top - positions[to].1);
+    let target = Parent::Page(doc.pages[to].id);
+    let mut commands: Vec<Command> = on_page.iter().map(|o| Command::Delete { id: o.id }).collect();
+    for (index, o) in (doc.pages[to].objects.len()..).zip(on_page) {
+        let mut moved = o.clone();
+        translate(&mut moved, dx, dy);
+        commands.push(Command::Insert { parent: target, index, object: moved });
+    }
+    Some((Command::Batch(commands), to))
+}
 
 /// A new empty page with the same size as the page at `index` (its own size,
 /// or following the document size), ready for `Command::InsertPage`.
@@ -134,5 +229,59 @@ mod tests {
         // Page 2 (index 1) is left of page 3 (index 2).
         assert_eq!(partner(&d, 1), Some((2, Length::from_mm(150.0))));
         assert_eq!(partner(&d, 2), Some((1, Length::from_mm(-150.0))));
+    }
+
+    #[test]
+    fn pages_stand_in_a_centered_column_with_gaps() {
+        let d = doc(3, false);
+        let p = canvas_positions(&d);
+        let mm = Length::from_mm;
+        assert_eq!(p[0], (mm(-105.0), mm(0.0)));
+        assert_eq!(p[1], (mm(-105.0), mm(297.0 + 50.0)));
+        assert_eq!(p[2], (mm(-105.0), mm(2.0 * 347.0)));
+    }
+
+    #[test]
+    fn spreads_have_the_spine_in_the_middle() {
+        let d = doc(4, true);
+        let p = canvas_positions(&d);
+        let mm = Length::from_mm;
+        assert_eq!(p[0], (mm(0.0), mm(0.0)));
+        assert_eq!(p[1], (mm(-210.0), mm(347.0)));
+        assert_eq!(p[2], (mm(0.0), mm(347.0)));
+        assert_eq!(p[3], (mm(-210.0), mm(694.0)));
+        assert_eq!(page_at(&d, mm(10.0), mm(400.0)), Some(2));
+        assert_eq!(page_at(&d, mm(-10.0), mm(400.0)), Some(1));
+        assert_eq!(page_at(&d, mm(10.0), mm(320.0)), None); // in the gap
+        assert_eq!(nearest_page(&d, mm(10.0), mm(330.0)), Some(2));
+        assert_eq!(nearest_page(&d, mm(10.0), mm(310.0)), Some(0));
+    }
+
+    #[test]
+    fn an_object_dropped_on_another_page_moves_there() {
+        let mut d = doc(2, false);
+        let id = d.pages[0].objects[0].id; // 100 x 50 mm at (20, 20)
+        // Move it down by one page plus the gap: same place on page 2.
+        Command::Move { ids: vec![id], dx: Length::from_units(0), dy: Length::from_mm(347.0) }
+            .apply(&mut d)
+            .unwrap();
+        let (command, to) = move_to_page(&d, 0, &[id]).unwrap();
+        assert_eq!(to, 1);
+        command.apply(&mut d).unwrap();
+        assert!(d.pages[0].objects.is_empty());
+        let moved = d.pages[1].objects.last().unwrap();
+        assert_eq!(moved.id, id);
+        assert_eq!(crate::bounds::bounds(moved).unwrap().top, Length::from_mm(20.0));
+    }
+
+    #[test]
+    fn an_object_in_the_gap_or_on_its_page_stays() {
+        let mut d = doc(2, false);
+        let id = d.pages[0].objects[0].id;
+        assert!(move_to_page(&d, 0, &[id]).is_none());
+        Command::Move { ids: vec![id], dx: Length::from_units(0), dy: Length::from_mm(290.0) }
+            .apply(&mut d)
+            .unwrap();
+        assert!(move_to_page(&d, 0, &[id]).is_none());
     }
 }

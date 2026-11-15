@@ -3,7 +3,7 @@
 //! window toolkit can be replaced without touching the drawing.
 
 use document::geometry::{ellipse_segments, rect_segments};
-use document::model::{Color, Object, ObjectKind, Page, Point, Segment, Style};
+use document::model::{Color, Document, Object, ObjectKind, Page, Point, Segment, Style};
 use document::units::Length;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{self, BezPath, Cap, Join, Rect};
@@ -43,6 +43,9 @@ pub struct Overlay {
     /// Objects drawn shifted for a moment (a short sliding animation): the
     /// object's ID and the shift in points.
     pub slides: Vec<(document::model::Id, f64, f64)>,
+    /// Something of the current page is being dragged: its objects are drawn
+    /// over everything (so the dragged object stays visible over other pages).
+    pub dragging: bool,
 }
 
 /// Resize handles: squares of this many window pixels.
@@ -130,6 +133,31 @@ impl View {
         }
     }
 
+    /// Fit a box (in points: left, top, right, bottom) into a window area of
+    /// the given size, keeping its proportions.
+    pub fn fit_box(area_width: f64, area_height: f64, b: [f64; 4]) -> Self {
+        let (w, h) = ((b[2] - b[0]).max(1e-9), (b[3] - b[1]).max(1e-9));
+        let margin = 24.0;
+        let scale = ((area_width - 2.0 * margin) / w)
+            .min((area_height - 2.0 * margin) / h)
+            .max(0.01);
+        View {
+            scale,
+            left: (area_width - w * scale) / 2.0 - b[0] * scale,
+            top: (area_height - h * scale) / 2.0 - b[1] * scale,
+        }
+    }
+
+    /// The view of something whose origin sits at (x, y) points in this view's
+    /// positions (for example one page on the canvas).
+    pub fn shifted(&self, x: f64, y: f64) -> View {
+        View {
+            scale: self.scale,
+            left: self.left + x * self.scale,
+            top: self.top + y * self.scale,
+        }
+    }
+
     /// A page position as a window position.
     pub fn to_window(&self, x: Length, y: Length) -> (f64, f64) {
         (
@@ -187,6 +215,30 @@ impl Renderer {
         width: u16,
         height: u16,
     ) -> &[u8] {
+        let mut doc = Document::new();
+        doc.page_size = page.size();
+        doc.pages.push(page.clone());
+        // On the canvas the page sits left of the middle; put it back at the view's origin.
+        let (x, y) = document::pages::canvas_positions(&doc)[0];
+        let view = view.shifted(-x.to_pt(), -y.to_pt());
+        self.render_document(&doc, 0, overlay, view, pixel_factor, width, height)
+    }
+
+    /// Draw all pages of `doc` in their places on the canvas
+    /// (`document::pages::canvas_positions`), as seen through `view` (canvas
+    /// positions in points). The overlay belongs to page `current` (its
+    /// positions are that page's). Returns the pixels like `render`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_document(
+        &mut self,
+        doc: &Document,
+        current: usize,
+        overlay: &Overlay,
+        view: View,
+        pixel_factor: f64,
+        width: u16,
+        height: u16,
+    ) -> &[u8] {
         if width == 0 || height == 0 {
             return &[];
         }
@@ -206,18 +258,15 @@ impl Renderer {
         let context = self
             .context
             .get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
-        if overlay.slides.is_empty() {
-            draw_page(context, page, &view);
-        } else {
-            // Draw a copy with the sliding objects shifted.
-            let mut shifted = page.clone();
-            shift_objects(&mut shifted.objects, &overlay.slides);
-            draw_page(context, &shifted, &view);
-        }
+        draw_pages(context, doc, current, overlay, &view);
+        let positions = document::pages::canvas_positions(doc);
+        let page_view = positions
+            .get(current)
+            .map_or(view, |(x, y)| view.shifted(x.to_pt(), y.to_pt()));
         if let Some(kind) = &overlay.preview {
-            draw_kind(context, kind, &view);
+            draw_kind(context, kind, &page_view);
         }
-        draw_overlay(context, overlay, &view, pixel_factor);
+        draw_overlay(context, overlay, &page_view, pixel_factor);
         context.flush();
 
         let pixmap = self.pixmap.get_or_insert_with(|| Pixmap::new(width, height));
@@ -227,17 +276,112 @@ impl Renderer {
     }
 }
 
-fn draw_page(ctx: &mut RenderContext, page: &Page, view: &View) {
+/// A box in points as a window rectangle.
+fn window_rect(view: &View, b: [f64; 4]) -> Rect {
+    Rect::new(
+        view.left + b[0] * view.scale,
+        view.top + b[1] * view.scale,
+        view.left + b[2] * view.scale,
+        view.top + b[3] * view.scale,
+    )
+}
+
+/// The gray, then spread by spread: the paper of its pages, then their
+/// objects (the left page's below the right page's). Parts of objects that
+/// stick out of their spread show on the gray but hide behind other pages
+/// (only the spread's own pages print them).
+fn draw_pages(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: &Overlay, view: &View) {
+    let screen = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     ctx.set_paint(BACKGROUND);
-    ctx.fill_rect(&Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64));
+    ctx.fill_rect(&screen);
 
-    let (x0, y0) = view.to_window(Length::from_units(0), Length::from_units(0));
-    let (x1, y1) = view.to_window(page.width, page.height);
-    ctx.set_paint(PAPER);
-    ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
+    let positions = document::pages::canvas_positions(doc);
+    let page_box = |i: usize| {
+        let (x, y) = positions[i];
+        let page = &doc.pages[i];
+        [x.to_pt(), y.to_pt(), (x + page.width).to_pt(), (y + page.height).to_pt()]
+    };
+    let union = |a: [f64; 4], b: [f64; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+    let overlaps = |r: &Rect| r.x0 < screen.x1 && r.x1 > screen.x0 && r.y0 < screen.y1 && r.y1 > screen.y0;
+    let visible_pages: Vec<usize> = (0..doc.pages.len())
+        .filter(|&i| overlaps(&window_rect(view, page_box(i))))
+        .collect();
 
-    // Objects are not cut off at the page edge: parts outside show on the gray.
-    draw_objects(ctx, &page.objects, view);
+    for spread in document::pages::spreads(doc) {
+        let paper = spread.iter().map(|&i| page_box(i)).reduce(union).expect("a spread has pages");
+        // Everything the spread's objects paint, in canvas points.
+        let mut extent = paper;
+        for &i in &spread {
+            let (x, y) = positions[i];
+            if let Some(b) = document::bounds::bounds_of_all(doc.pages[i].objects.iter()) {
+                extent = union(extent, [
+                    (x + b.left).to_pt() - 1.0,
+                    (y + b.top).to_pt() - 1.0,
+                    (x + b.right).to_pt() + 1.0,
+                    (y + b.bottom).to_pt() + 1.0,
+                ]);
+            }
+        }
+        if !overlaps(&window_rect(view, extent)) {
+            continue;
+        }
+        ctx.set_paint(PAPER);
+        for &i in &spread {
+            ctx.fill_rect(&window_rect(view, page_box(i)));
+        }
+        let sticks_out = extent != paper;
+        for &i in &spread {
+            let page_view = view.shifted(positions[i].0.to_pt(), positions[i].1.to_pt());
+            // Hide behind the other visible pages: clip to the screen minus them.
+            let others: Vec<usize> = visible_pages.iter().copied().filter(|j| !spread.contains(j)).collect();
+            if overlay.dragging && i == current {
+                continue; // drawn last, over everything
+            }
+            let clip = sticks_out && !others.is_empty();
+            if clip {
+                // The screen one way round, the pages the other way: their
+                // insides add up to zero, so they are holes.
+                let mut path = BezPath::new();
+                let mut add = |r: Rect, reverse: bool| {
+                    let mut corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
+                    if reverse {
+                        corners.reverse();
+                    }
+                    path.move_to(corners[0]);
+                    for c in &corners[1..] {
+                        path.line_to(*c);
+                    }
+                    path.close_path();
+                };
+                add(screen, false);
+                for j in others {
+                    add(window_rect(view, page_box(j)), true);
+                }
+                ctx.set_fill_rule(Fill::NonZero);
+                ctx.push_clip_layer(&path);
+            }
+            draw_page_objects(ctx, doc, i, current, overlay, &page_view);
+            if clip {
+                ctx.pop_layer();
+            }
+        }
+    }
+    if overlay.dragging && current < doc.pages.len() {
+        let (x, y) = positions[current];
+        draw_page_objects(ctx, doc, current, current, overlay, &view.shifted(x.to_pt(), y.to_pt()));
+    }
+}
+
+/// The objects of page `i` (the current page's sliding items shifted).
+fn draw_page_objects(ctx: &mut RenderContext, doc: &Document, i: usize, current: usize, overlay: &Overlay, view: &View) {
+    if i == current && !overlay.slides.is_empty() {
+        // Draw a copy with the sliding objects shifted.
+        let mut shifted = doc.pages[i].objects.clone();
+        shift_objects(&mut shifted, &overlay.slides);
+        draw_objects(ctx, &shifted, view);
+    } else {
+        draw_objects(ctx, &doc.pages[i].objects, view);
+    }
 }
 
 /// Lines about one window pixel wide whatever the zoom, placed on whole pixels
@@ -397,7 +541,11 @@ mod tests {
     }
 
     fn pixel(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
-        let i = (y * 120 + x) * 4;
+        pixel_in(pixels, 120, x, y)
+    }
+
+    fn pixel_in(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * width + x) * 4;
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
     }
 
@@ -543,6 +691,7 @@ mod tests {
             handles: Vec::new(),
             labels: vec![(40.0, 160.0, "12.5".to_string())],
             slides: Vec::new(),
+            dragging: false,
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");
@@ -551,5 +700,67 @@ mod tests {
         assert_ne!(pixel(&px, 100, 110), [242, 72, 34, 255], "it stops at x 50 pt");
         // The label: a red box around (50, 170) in pixels.
         assert_eq!(pixel(&px, 50 - 9, 170 - 6), [242, 72, 34, 255], "label box");
+    }
+
+    /// Two pages 100 x 100 pt, and on the first one a red rectangle 20 pt wide
+    /// at x, from y 50 to 250 pt (into the gap and beyond).
+    fn two_pages(x: f64, facing: bool) -> Document {
+        let mut doc = Document::new();
+        doc.page_size = document::model::Size {
+            width: Length::from_pt(100.0),
+            height: Length::from_pt(100.0),
+        };
+        doc.add_page(Length::from_pt(100.0), Length::from_pt(100.0));
+        doc.add_page(Length::from_pt(100.0), Length::from_pt(100.0));
+        doc.facing_pages = facing;
+        let first = if facing { 1 } else { 0 };
+        if facing {
+            doc.add_page(Length::from_pt(100.0), Length::from_pt(100.0));
+        }
+        let id = doc.new_id();
+        doc.pages[first].objects.push(Object::new(
+            id,
+            ObjectKind::Rect(BoxShape {
+                x: Length::from_pt(x),
+                y: Length::from_pt(50.0),
+                width: Length::from_pt(20.0),
+                height: Length::from_pt(200.0),
+                corner: document::model::Corner::default(),
+                style: Style::fill(RED),
+            }),
+        ));
+        doc
+    }
+
+    #[test]
+    fn objects_hide_behind_other_pages_but_show_on_the_gray() {
+        let doc = two_pages(40.0, false);
+        // Canvas: pages at x -50..50; page 2 starts at y 100 pt + 50 mm = 241.73 pt
+        // (window y 251.73); the rectangle ends at window y 260.
+        let view = View { scale: 1.0, left: 60.0, top: 10.0 };
+        let px = Renderer::new()
+            .render_document(&doc, 0, &Overlay::default(), view, 1.0, 120, 400)
+            .to_vec();
+        let red = [255, 0, 0, 255];
+        assert_eq!(pixel(&px, 60, 70), red, "on its own page");
+        assert_eq!(pixel(&px, 60, 200), red, "on the gray between the pages");
+        assert_eq!(pixel(&px, 60, 256), WHITE, "hidden behind page 2");
+        // While dragging, it stays visible.
+        let dragging = Overlay { dragging: true, ..Overlay::default() };
+        let px = Renderer::new().render_document(&doc, 0, &dragging, view, 1.0, 120, 400).to_vec();
+        assert_eq!(pixel(&px, 60, 256), red);
+    }
+
+    #[test]
+    fn in_a_spread_objects_show_on_both_pages() {
+        // Page 2 (left, x -100..0) and page 3 (right, 0..100), at y 241.73 pt.
+        let doc = two_pages(90.0, true); // 10 pt on each side of the spine
+        let view = View { scale: 1.0, left: 110.0, top: -230.0 };
+        let px = Renderer::new()
+            .render_document(&doc, 1, &Overlay::default(), view, 1.0, 220, 120)
+            .to_vec();
+        let red = [255, 0, 0, 255];
+        assert_eq!(pixel_in(&px, 220, 105, 80), red, "on page 2");
+        assert_eq!(pixel_in(&px, 220, 115, 80), red, "across the spine on page 3");
     }
 }

@@ -45,6 +45,17 @@ impl History {
         self.redo.clear();
     }
 
+    /// Apply a command as part of the latest step (one undo takes back both).
+    /// Without a latest step it becomes a step of its own.
+    pub fn execute_joined(&mut self, doc: &mut Document, command: Command) -> Result<(), EditError> {
+        let undo = command.apply(doc)?;
+        match self.undo.pop() {
+            Some(last) => self.record_done(Command::Batch(vec![undo, last.command])),
+            None => self.record_done(undo),
+        }
+        Ok(())
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

@@ -88,7 +88,9 @@ mod canvas {
         pub struct Canvas {
             /// The open document (shared with the rest of the window).
             pub session: RefCell<Option<Rc<RefCell<Session>>>>,
-            /// The user's zoom and pan. None means: fit the page to the window.
+            /// The user's zoom and pan, in canvas positions (all pages, see
+            /// `document::pages::canvas_positions`). None means: fit the
+            /// current page (or its spread) to the window.
             pub user_view: Cell<Option<View>>,
             pub page_index: Cell<usize>,
             pub renderer: RefCell<Renderer>,
@@ -110,16 +112,16 @@ mod canvas {
                 let obj = self.obj();
                 let w = WidgetExt::width(&*obj) as f64;
                 let h = WidgetExt::height(&*obj) as f64;
-                let Some(view) = obj.view() else {
+                let Some(view) = obj.canvas_view() else {
                     return;
                 };
                 let shared = self.session.borrow();
                 let Some(session) = shared.as_ref().map(|s| s.borrow()) else {
                     return;
                 };
-                let Some(page) = session.doc.pages.get(self.page_index.get()) else {
+                if session.doc.pages.is_empty() {
                     return;
-                };
+                }
 
                 // Real screen pixels per window pixel (for example 1.25 or 2 on
                 // high-resolution screens), so the picture is sharp.
@@ -137,7 +139,9 @@ mod canvas {
 
                 let mut renderer = self.renderer.borrow_mut();
                 let overlay = self.overlay.borrow();
-                let pixels = renderer.render(page, &overlay, view, factor, real_w, real_h);
+                let current = self.page_index.get().min(session.doc.pages.len() - 1);
+                let pixels =
+                    renderer.render_document(&session.doc, current, &overlay, view, factor, real_w, real_h);
                 let texture = gdk::MemoryTexture::new(
                     real_w as i32,
                     real_h as i32,
@@ -239,21 +243,69 @@ mod canvas {
             )
         }
 
-        /// The current view: the user's zoom/pan, or the page fit to the window.
-        pub(crate) fn view(&self) -> Option<View> {
+        /// Where the current page's top-left corner is on the canvas, in points.
+        fn page_origin(&self) -> Option<(f64, f64)> {
             let shared = self.imp().session.borrow();
             let session = shared.as_ref()?.borrow();
-            let page = session.doc.pages.get(self.imp().page_index.get())?;
-            let (w, h) = self.canvas_size();
-            Some(
-                self.imp()
-                    .user_view
-                    .get()
-                    .unwrap_or_else(|| View::fit(w, h, page)),
-            )
+            let positions = document::pages::canvas_positions(&session.doc);
+            let (x, y) = positions.get(self.imp().page_index.get())?;
+            Some((x.to_pt(), y.to_pt()))
         }
 
-        /// Fit the whole page into the window again.
+        /// The view of the whole canvas: the user's zoom/pan, or the current
+        /// page (or its spread) fit to the window.
+        pub(crate) fn canvas_view(&self) -> Option<View> {
+            if let Some(v) = self.imp().user_view.get() {
+                return Some(v);
+            }
+            let shared = self.imp().session.borrow();
+            let session = shared.as_ref()?.borrow();
+            let doc = &session.doc;
+            let current = self.imp().page_index.get();
+            let positions = document::pages::canvas_positions(doc);
+            let spread = document::pages::spreads(doc).into_iter().find(|s| s.contains(&current))?;
+            let b = spread
+                .iter()
+                .map(|&i| {
+                    let (x, y) = positions[i];
+                    let p = &doc.pages[i];
+                    [x.to_pt(), y.to_pt(), (x + p.width).to_pt(), (y + p.height).to_pt()]
+                })
+                .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
+            let (w, h) = self.canvas_size();
+            Some(View::fit_box(w, h, b))
+        }
+
+        /// The current view of the current page: page positions <-> window.
+        pub(crate) fn view(&self) -> Option<View> {
+            let (x, y) = self.page_origin()?;
+            Some(self.canvas_view()?.shifted(x, y))
+        }
+
+        /// Set the view from a view of the current page.
+        fn set_page_view(&self, v: View) {
+            if let Some((x, y)) = self.page_origin() {
+                self.imp().user_view.set(Some(v.shifted(-x, -y)));
+                self.queue_draw();
+            }
+        }
+
+        /// Make another page the current one without moving the picture.
+        pub(crate) fn set_current_page(&self, index: usize) {
+            if index == self.imp().page_index.get() || index >= self.page_count() {
+                return;
+            }
+            self.imp().user_view.set(self.canvas_view());
+            self.imp().page_index.set(index);
+            self.queue_draw();
+        }
+
+        /// A window position as a canvas position (for finding the page there).
+        pub(crate) fn canvas_point(&self, wx: f64, wy: f64) -> Option<(document::units::Length, document::units::Length)> {
+            Some(self.canvas_view()?.to_page(wx, wy))
+        }
+
+        /// Fit the current page (or spread) into the window again.
         pub(crate) fn fit_page(&self) {
             self.imp().user_view.set(None);
             self.queue_draw();
@@ -266,12 +318,11 @@ mod canvas {
             };
             let scale = (v.scale * factor).clamp(MIN_SCALE, MAX_SCALE);
             let ratio = scale / v.scale;
-            self.imp().user_view.set(Some(View {
+            self.set_page_view(View {
                 scale,
                 left: px - (px - v.left) * ratio,
                 top: py - (py - v.top) * ratio,
-            }));
-            self.queue_draw();
+            });
         }
 
         /// Move the page's top-left corner to (left, top), keeping the zoom.
@@ -279,8 +330,7 @@ mod canvas {
             let Some(v) = self.view() else {
                 return;
             };
-            self.imp().user_view.set(Some(View { left, top, ..v }));
-            self.queue_draw();
+            self.set_page_view(View { left, top, ..v });
         }
 
         /// For a point in window pixels: its position on the page, as text in
@@ -943,6 +993,24 @@ impl App {
         self.refresh();
     }
 
+    /// Show and print pages as spreads, or each on its own (one undo step).
+    /// The current page (or its new spread) is fitted to the window.
+    fn toggle_facing_pages(self: &Rc<Self>) {
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            let on = !session.doc.facing_pages;
+            session
+                .history
+                .execute(&mut session.doc, document::edit::Command::SetFacingPages { on })
+                .is_ok()
+        };
+        if done {
+            self.canvas.fit_page();
+            self.changed();
+            self.update_selection();
+        }
+    }
+
     // --- Selecting, moving, undo -------------------------------------------
 
     /// Show the selection: blue boxes on the page, numbers in the status line.
@@ -966,12 +1034,7 @@ impl App {
                 .iter()
                 .map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt()))
                 .collect(),
-            hover: self
-                .hovered
-                .get()
-                .and_then(|id| session.doc.find_object(id))
-                .and_then(editor::hit::bounds)
-                .map(box_of),
+            hover: self.hovered_bounds(&session.doc).map(box_of),
             preview: None,
             handles: tool
                 .handles(&session.doc)
@@ -980,6 +1043,7 @@ impl App {
                 .collect(),
             labels: Vec::new(),
             slides: self.current_slides(),
+            dragging: tool.is_moving(),
         };
         let mut overlay = overlay;
         // Dragging an item of an auto layout frame: it floats under the mouse,
@@ -1015,12 +1079,7 @@ impl App {
                         right: page.width,
                         bottom: page.height,
                     };
-                    match self
-                        .hovered
-                        .get()
-                        .and_then(|id| session.doc.find_object(id))
-                        .and_then(editor::hit::bounds)
-                    {
+                    match self.hovered_bounds(&session.doc) {
                         Some(b) => {
                             let around = b.left <= sel.left
                                 && b.top <= sel.top
@@ -1374,6 +1433,12 @@ impl App {
 
     /// Returns false if no drawing tool is chosen.
     fn draw_press(&self, wx: f64, wy: f64, keys: Keys) -> bool {
+        if self.draw.borrow().is_none() {
+            return false;
+        }
+        if let Some(page) = self.page_for_press(wx, wy, false) {
+            self.switch_page(page);
+        }
         let mut draw = self.draw.borrow_mut();
         let Some(tool) = draw.as_mut() else {
             return false;
@@ -1407,12 +1472,17 @@ impl App {
                 .and_then(|t| t.release(&mut session.doc, &mut session.history))
         };
         if let Some(id) = made {
-            self.changed();
-            if !keep_tool {
-                self.set_tool(None);
+            {
                 let mut tool = self.tool.borrow_mut();
                 tool.clear();
                 tool.selection.ids = vec![id];
+            }
+            self.settle_on_page();
+            self.changed();
+            if !keep_tool {
+                self.set_tool(None);
+            } else {
+                self.tool.borrow_mut().clear();
             }
         }
         self.update_selection();
@@ -1433,12 +1503,19 @@ impl App {
         });
         self.canvas
             .set_cursor_from_name(Some(handle.map_or("default", |h| h.cursor())));
-        let found = self.canvas.page_point(wx, wy).and_then(|at| {
+        let page = self.page_for_press(wx, wy, true);
+        let found = self.canvas.page_point(wx, wy).zip(page).and_then(|(at, page)| {
             let session = self.session.borrow();
-            let page = self.canvas.current_page();
-            self.tool
-                .borrow()
-                .hover(&session.doc, page, at, self.tolerance())
+            let current = self.canvas.current_page();
+            let (dx, dy) = document::pages::offset_between(&session.doc, current, page);
+            let at = (at.0 + dx.to_pt(), at.1 + dy.to_pt());
+            let tool = self.tool.borrow();
+            if page == current {
+                tool.hover(&session.doc, page, at, self.tolerance())
+            } else {
+                // On another page a click starts there, outside any group.
+                editor::select::SelectTool::new().hover(&session.doc, page, at, self.tolerance())
+            }
         });
         if self.hovered.replace(found) != found || self.alt_down.get() || self.measure_locked.get() {
             self.update_selection();
@@ -1502,11 +1579,100 @@ impl App {
         }
     }
 
+    /// The box of the object under the mouse, measured on the current page
+    /// (it may be on another page).
+    fn hovered_bounds(&self, doc: &Document) -> Option<editor::hit::Bounds> {
+        let id = self.hovered.get()?;
+        let b = editor::hit::bounds(doc.find_object(id)?)?;
+        let page = document::pages::page_of_object(doc, id)?;
+        let (dx, dy) = document::pages::offset_between(doc, page, self.canvas.current_page());
+        Some(editor::hit::Bounds {
+            left: b.left + dx,
+            top: b.top + dy,
+            right: b.right + dx,
+            bottom: b.bottom + dy,
+        })
+    }
+
+    /// The page a press at the window point (wx, wy) works on: the current
+    /// page if the point is on its selection (box or handles); otherwise the
+    /// nearest page, or the other page of its spread if only that page has
+    /// something there (the right page's objects lie on top). With
+    /// `with_objects` false, simply the nearest page.
+    fn page_for_press(&self, wx: f64, wy: f64, with_objects: bool) -> Option<usize> {
+        let session = self.session.borrow();
+        let doc = &session.doc;
+        let current = self.canvas.current_page();
+        let (cx, cy) = self.canvas.canvas_point(wx, wy)?;
+        let nearest = document::pages::nearest_page(doc, cx, cy)?;
+        if !with_objects {
+            return Some(nearest);
+        }
+        let tol = self.tolerance();
+        let at = self.canvas.page_point(wx, wy)?;
+        let tool = self.tool.borrow();
+        if tool.handle_at(doc, at, tol * 1.5).is_some() {
+            return Some(current);
+        }
+        if let Some((b, _)) = tool.selection_bounds(doc) {
+            let inside = at.0 >= b.left.to_pt() - tol
+                && at.0 <= b.right.to_pt() + tol
+                && at.1 >= b.top.to_pt() - tol
+                && at.1 <= b.bottom.to_pt() + tol;
+            if inside {
+                return Some(current);
+            }
+        }
+        let mut candidates = vec![nearest];
+        if let Some((other, _)) = document::pages::partner(doc, nearest) {
+            candidates.push(other);
+            if document::pages::side(doc, other) == document::pages::Side::Right {
+                candidates.reverse();
+            }
+        }
+        let hit = candidates.iter().copied().find(|&page| {
+            let (dx, dy) = document::pages::offset_between(doc, current, page);
+            let (x, y) = (at.0 + dx.to_pt(), at.1 + dy.to_pt());
+            editor::hit::top_most(&doc.pages[page].objects, x, y, tol).is_some()
+        });
+        Some(hit.unwrap_or(nearest))
+    }
+
+    /// Work on another page: the selection (which stays on one page) is
+    /// dropped; the picture does not move.
+    fn switch_page(&self, page: usize) {
+        if page != self.canvas.current_page() {
+            self.tool.borrow_mut().clear();
+            self.canvas.set_current_page(page);
+            self.refresh();
+        }
+    }
+
+    /// After a move or a new shape: if the selection's center now lies on
+    /// another page, it goes there (part of the same undo step).
+    fn settle_on_page(&self) {
+        let moved = {
+            let session = &mut *self.session.borrow_mut();
+            let ids = self.tool.borrow().selection.ids.clone();
+            let from = self.canvas.current_page();
+            document::pages::move_to_page(&session.doc, from, &ids).and_then(|(command, to)| {
+                session.history.execute_joined(&mut session.doc, command).ok().map(|_| to)
+            })
+        };
+        if let Some(to) = moved {
+            self.canvas.set_current_page(to);
+            self.refresh();
+        }
+    }
+
     fn tolerance(&self) -> f64 {
         self.canvas.px_to_pt(HIT_TOLERANCE_PX)
     }
 
     fn press(&self, wx: f64, wy: f64, shift: bool, ctrl: bool) {
+        if let Some(page) = self.page_for_press(wx, wy, true) {
+            self.switch_page(page);
+        }
         // Where the items of auto layout frames are now (for sliding them).
         *self.layout_positions.borrow_mut() = self.layout_item_positions();
         self.tool.borrow_mut().step = self.canvas.unit().step();
@@ -1561,6 +1727,7 @@ impl App {
                 .release_in(&mut session.doc, &mut session.history)
         };
         if recorded {
+            self.settle_on_page();
             let memory = self.duplicate_memory.borrow_mut().take();
             self.changed();
             self.remember_move(memory);
@@ -1854,6 +2021,16 @@ impl App {
                 self.tool
                     .borrow_mut()
                     .forget_missing(&self.session.borrow().doc);
+                // The selection may now be on another page (an undone move
+                // between pages): work on that page.
+                let page = {
+                    let session = self.session.borrow();
+                    let first = self.tool.borrow().selection.ids.first().copied();
+                    first.and_then(|id| document::pages::page_of_object(&session.doc, id))
+                };
+                if let Some(page) = page {
+                    self.canvas.set_current_page(page);
+                }
                 self.changed();
                 self.update_selection();
             }
@@ -1950,6 +2127,9 @@ fn build_menu_bar() -> gio::Menu {
     view_menu.append_section(None, &view_zoom);
     view_menu.append_section(None, &view_snap);
     menubar.append_submenu(Some("_View"), &view_menu);
+    let page_menu = gio::Menu::new();
+    page_menu.append(Some("_Facing pages on/off"), Some("app.facing-pages"));
+    menubar.append_submenu(Some("_Page"), &page_menu);
     menubar
 }
 
@@ -2570,6 +2750,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     {
         let a = app.clone();
         add_action(gtk_app, "fit-page", "<Control>0", move || a.fit_page());
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "facing-pages", "", move || a.toggle_facing_pages());
     }
 
     // Keyboard for the page view: Space (for Space + drag), 0 fits the page,

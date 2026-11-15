@@ -129,11 +129,11 @@ impl Targets {
 }
 
 /// The page's edges and center lines, and the edges and centers of every object
-/// on the page except the moving ones, their contents, and the groups that
+/// on the page (with facing pages: also on the other page of the spread) except the moving ones, their contents, and the groups that
 /// contain them (those move along).
-pub fn targets(doc: &Document, page: usize, moving: &[Id]) -> Targets {
+pub fn targets(doc: &Document, index: usize, moving: &[Id]) -> Targets {
     let mut t = Targets::default();
-    let Some(page) = doc.pages.get(page) else {
+    let Some(page) = doc.pages.get(index) else {
         return t;
     };
     let zero = Length::from_units(0);
@@ -145,6 +145,21 @@ pub fn targets(doc: &Document, page: usize, moving: &[Id]) -> Targets {
     });
     let moving_set: HashSet<Id> = moving.iter().copied().collect();
     collect(&page.objects, &moving_set, &mut t);
+    // Facing pages: the other page of the spread too (its edges, so also the
+    // spine, and its objects), moved to this page's positions.
+    if let Some((other, dx)) = document::pages::partner(doc, index) {
+        let other = &doc.pages[other];
+        let mut o = Targets::default();
+        o.add_box(&Bounds {
+            left: zero,
+            top: zero,
+            right: other.width,
+            bottom: other.height,
+        });
+        collect(&other.objects, &moving_set, &mut o);
+        t.xs.extend(o.xs.into_iter().map(|l| Line { at: l.at + dx, ..l }));
+        t.ys.extend(o.ys.into_iter().map(|l| Line { from: l.from + dx, to: l.to + dx, ..l }));
+    }
     // Siblings: the other objects in the same page or group as the first moving one.
     let level = match moving.first().and_then(|id| document::edit::locate(doc, *id)) {
         Some((document::edit::Parent::Group(g), _)) => doc.find_object(g).map(|o| o.children()),
@@ -507,5 +522,21 @@ mod tests {
         let places = spacing_positions(&b(0.0, 20.0), &siblings, true);
         assert!(places.contains(&mm(40.0)), "{places:?}");
         assert_eq!(spacing_guides(&b(40.0, 60.0), &siblings).len(), 2);
+    }
+
+    #[test]
+    fn in_a_spread_the_other_page_is_a_target_too() {
+        let mut doc = Document::sample_pages(3);
+        doc.facing_pages = true;
+        // On page 3 (right of page 2): page 2's rectangle (x 20..120 mm) is
+        // 210 mm further left; the spine is x = 0.
+        let t = targets(&doc, 2, &[]);
+        assert!(t.xs.iter().any(|l| l.at == mm(20.0 - 210.0)));
+        assert!(t.xs.iter().any(|l| l.at == mm(-210.0)));
+        // Page 2's own targets stay; page 1 is not in its spread.
+        let alone = targets(&doc, 0, &[]);
+        assert!(alone.xs.iter().all(|l| l.at >= mm(0.0)));
+        doc.facing_pages = false;
+        assert!(targets(&doc, 2, &[]).xs.iter().all(|l| l.at >= mm(0.0)));
     }
 }

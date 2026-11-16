@@ -59,6 +59,12 @@ const PANEL_WIDTH: i32 = 180;
 const HIT_TOLERANCE_PX: f64 = 4.0;
 /// The mouse must move this far (window pixels) before a click becomes a drag.
 const DRAG_THRESHOLD_PX: f64 = 3.0;
+/// Edge scrolling: holding something this close to the canvas edge (window
+/// pixels) scrolls the view: slowly at the start of the zone, faster deeper
+/// in it (on a curve), fastest at the edge and beyond (pixels per second).
+const EDGE_ZONE_PX: f64 = 56.0;
+const EDGE_SPEED_MIN: f64 = 60.0;
+const EDGE_SPEED_MAX: f64 = 1800.0;
 /// Snapping catches lines this close: whichever is larger, in window pixels or mm.
 const SNAP_DISTANCE_PX: f64 = 6.0;
 const SNAP_DISTANCE_MM: f64 = 1.0;
@@ -358,6 +364,7 @@ mod canvas {
 }
 
 use canvas::Canvas;
+use crate::pages_list::{PageEvent, PageList};
 
 // ---------------------------------------------------------------------------
 // The application: one window, one open document, auto-saved into the library
@@ -435,7 +442,7 @@ struct App {
     closing_anyway: Cell<bool>,
     name_label: gtk::EditableLabel,
     save_icon: gtk::Button,
-    page_list: gtk::ListBox,
+    page_list: Rc<PageList>,
     /// Redraws the status line at the bottom.
     status_line: RefCell<Option<Rc<dyn Fn()>>>,
     /// Selecting and moving objects.
@@ -471,6 +478,11 @@ struct App {
     /// which ones moved.
     layout_positions: RefCell<std::collections::HashMap<document::model::Id, (f64, f64)>>,
     animating: Cell<bool>,
+    /// While something is held: where the mouse is (window pixels) and the
+    /// keys, for scrolling the view when the mouse is at the canvas edge.
+    edge_pointer: Cell<Option<(f64, f64, Keys)>>,
+    /// The edge scrolling is running (one frame callback at a time).
+    edge_scrolling: Cell<bool>,
     /// Where the mouse is over the page (window pixels), if it is.
     pointer_at: Cell<Option<(f64, f64)>>,
 }
@@ -542,32 +554,10 @@ impl App {
         }
     }
 
-    /// One row per page; the shown page is selected.
+    /// The page pictures; the current page is marked.
     fn sync_page_list(&self) {
-        let count = self.canvas.page_count();
-        let mut rows = 0;
-        while self.page_list.row_at_index(rows).is_some() {
-            rows += 1;
-        }
-        if rows as usize != count {
-            while let Some(row) = self.page_list.row_at_index(0) {
-                self.page_list.remove(&row);
-            }
-            for i in 0..count {
-                let label = gtk::Label::builder()
-                    .label(format!("Page {}", i + 1))
-                    .xalign(0.0)
-                    .margin_start(8)
-                    .margin_top(4)
-                    .margin_bottom(4)
-                    .build();
-                self.page_list.append(&label);
-            }
-        }
-        let current = self.page_list.row_at_index(self.canvas.current_page() as i32);
-        if self.page_list.selected_row() != current {
-            self.page_list.select_row(current.as_ref());
-        }
+        let session = self.session.borrow();
+        self.page_list.sync(&session.doc, self.canvas.current_page());
     }
 
     // --- Saving ------------------------------------------------------------
@@ -991,6 +981,73 @@ impl App {
     fn fit_page(&self) {
         self.canvas.fit_page();
         self.refresh();
+    }
+
+    /// Something done in the page list.
+    fn page_event(self: &Rc<Self>, event: PageEvent) {
+        match event {
+            PageEvent::Select(index) => {
+                if index != self.canvas.current_page() {
+                    self.go_to_page(index as i64);
+                }
+            }
+            PageEvent::Show(index) => self.go_to_page(index as i64),
+            PageEvent::Move { from, to } => self.move_page(from, to),
+        }
+    }
+
+    /// Run a page command as one undo step; then show page `then` (fitted).
+    fn page_command(self: &Rc<Self>, make: impl FnOnce(&mut Document) -> Option<(document::edit::Command, usize)>) {
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            make(&mut session.doc).and_then(|(command, then)| {
+                session.history.execute(&mut session.doc, command).ok().map(|_| then)
+            })
+        };
+        if let Some(then) = done {
+            self.tool.borrow_mut().clear();
+            // The new current page first, so the page list never shows the old one.
+            self.go_to_page(then as i64);
+            self.changed();
+        }
+    }
+
+    /// A new empty page after the current one, with its size (Ctrl+Shift+N);
+    /// or a copy of the current page with all its objects (Ctrl+Shift+D).
+    fn add_page(self: &Rc<Self>, duplicate: bool) {
+        let current = self.canvas.current_page();
+        self.page_command(|doc| {
+            if current >= doc.pages.len() {
+                return None;
+            }
+            let page = if duplicate {
+                document::pages::duplicate(doc, current)
+            } else {
+                document::pages::blank_like(doc, current)
+            };
+            Some((document::edit::Command::InsertPage { index: current + 1, page }, current + 1))
+        });
+    }
+
+    /// Delete the current page with its objects (not the last page; Ctrl+Z
+    /// brings it back).
+    fn delete_page(self: &Rc<Self>) {
+        let current = self.canvas.current_page();
+        self.page_command(|doc| {
+            let id = doc.pages.get(current)?.id;
+            (doc.pages.len() > 1).then(|| {
+                let then = current.min(doc.pages.len() - 2);
+                (document::edit::Command::DeletePage { id }, then)
+            })
+        });
+    }
+
+    /// Move a page to another place in the list.
+    fn move_page(self: &Rc<Self>, from: usize, to: usize) {
+        self.page_command(|doc| {
+            let id = doc.pages.get(from)?.id;
+            (to < doc.pages.len() && to != from).then_some((document::edit::Command::MovePage { id, index: to }, to))
+        });
     }
 
     /// Show and print pages as spreads, or each on its own (one undo step).
@@ -1782,6 +1839,70 @@ impl App {
         self.update_selection();
     }
 
+    /// How fast the view should scroll for a mouse at (wx, wy), in window
+    /// pixels per second: zero away from the edges, faster closer to and
+    /// beyond an edge.
+    fn edge_speed(&self, wx: f64, wy: f64) -> (f64, f64) {
+        let (w, h) = self.canvas.canvas_size();
+        let axis = |v: f64, size: f64| {
+            let depth = if v < EDGE_ZONE_PX {
+                -(EDGE_ZONE_PX - v)
+            } else if v > size - EDGE_ZONE_PX {
+                v - (size - EDGE_ZONE_PX)
+            } else {
+                0.0
+            };
+            if depth == 0.0 {
+                return 0.0;
+            }
+            let t = (depth.abs() / EDGE_ZONE_PX).min(1.0);
+            depth.signum() * (EDGE_SPEED_MIN + (EDGE_SPEED_MAX - EDGE_SPEED_MIN) * t * t)
+        };
+        (axis(wx, w), axis(wy, h))
+    }
+
+    /// While something is held (moved, resized, drawn, or a selection box):
+    /// near the canvas edge the view scrolls by itself, and the held thing
+    /// keeps following the mouse. Only while the button is held, so nothing
+    /// moves by accident (two-finger scrolling stays off while holding).
+    fn edge_scroll(self: &Rc<Self>, wx: f64, wy: f64, keys: Keys) {
+        self.edge_pointer.set(Some((wx, wy, keys)));
+        let holding = {
+            let tool = self.tool.borrow();
+            tool.is_moving()
+                || tool.selection_box().is_some()
+                || self.draw.borrow().as_ref().is_some_and(|d| d.is_drawing())
+        };
+        if !holding || self.edge_speed(wx, wy) == (0.0, 0.0) || self.edge_scrolling.replace(true) {
+            return;
+        }
+        let app = self.clone();
+        let last = Cell::new(None::<i64>);
+        self.canvas.add_tick_callback(move |_, clock| {
+            let now = clock.frame_time(); // microseconds
+            let Some((wx, wy, keys)) = app.edge_pointer.get() else {
+                app.edge_scrolling.set(false);
+                return glib::ControlFlow::Break;
+            };
+            let (vx, vy) = app.edge_speed(wx, wy);
+            if (vx, vy) == (0.0, 0.0) {
+                app.edge_scrolling.set(false);
+                return glib::ControlFlow::Break;
+            }
+            let dt = last.replace(Some(now)).map_or(0.0, |t| ((now - t) as f64 / 1e6).min(0.05));
+            if let Some(v) = app.canvas.view() {
+                app.canvas.move_view_to(v.left - vx * dt, v.top - vy * dt);
+            }
+            // The same window point is now somewhere else on the page.
+            if app.draw.borrow().is_some() {
+                app.draw_drag(wx, wy, keys);
+            } else {
+                app.drag_to(wx, wy, keys);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     fn release(self: &Rc<Self>) {
         let recorded = {
             let session = &mut *self.session.borrow_mut();
@@ -2093,6 +2214,9 @@ impl App {
                 };
                 if let Some(page) = page {
                     self.canvas.set_current_page(page);
+                } else if self.canvas.current_page() >= self.canvas.page_count() {
+                    // An added page was taken back: show the last page.
+                    self.canvas.show_page(i64::MAX);
                 }
                 self.changed();
                 self.update_selection();
@@ -2192,7 +2316,14 @@ fn build_menu_bar() -> gio::Menu {
     view_menu.append_section(None, &view_snap);
     menubar.append_submenu(Some("_View"), &view_menu);
     let page_menu = gio::Menu::new();
-    page_menu.append(Some("_Facing pages on/off"), Some("app.facing-pages"));
+    let page_actions = gio::Menu::new();
+    page_actions.append(Some("_Add page after  (Ctrl+Shift+N)"), Some("app.page-add"));
+    page_actions.append(Some("D_uplicate page  (Ctrl+Shift+D)"), Some("app.page-duplicate"));
+    page_actions.append(Some("_Delete page"), Some("app.page-delete"));
+    page_menu.append_section(None, &page_actions);
+    let page_view = gio::Menu::new();
+    page_view.append(Some("_Facing pages on/off"), Some("app.facing-pages"));
+    page_menu.append_section(None, &page_view);
     menubar.append_submenu(Some("_Page"), &page_menu);
     menubar
 }
@@ -2226,7 +2357,7 @@ fn anchor(pointer: &Cell<Option<(f64, f64)>>, canvas: &Canvas) -> (f64, f64) {
 fn build_left_panel(
     name_label: &gtk::EditableLabel,
     save_icon: &gtk::Button,
-    page_list: &gtk::ListBox,
+    page_list: &gtk::ScrolledWindow,
 ) -> gtk::Box {
     name_label.set_hexpand(true);
     name_label.set_tooltip_text(Some("The document's name. Click to rename."));
@@ -2249,12 +2380,6 @@ fn build_left_panel(
         .build();
     pages_title.add_css_class("dim-label");
 
-    page_list.set_selection_mode(gtk::SelectionMode::Single);
-    let scroller = gtk::ScrolledWindow::builder()
-        .child(page_list)
-        .vexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .build();
 
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     panel.set_size_request(PANEL_WIDTH, -1);
@@ -2264,7 +2389,7 @@ fn build_left_panel(
     panel.append(&header);
     panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     panel.append(&pages_title);
-    panel.append(&scroller);
+    panel.append(page_list);
     panel
 }
 
@@ -2280,8 +2405,21 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
 
     let name_label = gtk::EditableLabel::new("");
     let save_icon = gtk::Button::with_label("");
-    let page_list = gtk::ListBox::new();
-    let panel = build_left_panel(&name_label, &save_icon, &page_list);
+    // The page list reports to the app, which exists only later.
+    let app_slot: Rc<std::cell::OnceCell<std::rc::Weak<App>>> = Rc::default();
+    let page_list = {
+        let slot = app_slot.clone();
+        PageList::new(Rc::new(move |event| {
+            // After the click is finished (the list may be rebuilt).
+            let slot = slot.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(app) = slot.get().and_then(|w| w.upgrade()) {
+                    app.page_event(event);
+                }
+            });
+        }))
+    };
+    let panel = build_left_panel(&name_label, &save_icon, &page_list.scroller);
 
     let status = gtk::Label::builder()
         .label("x        -        y        -    zoom -")
@@ -2351,6 +2489,8 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         slides: RefCell::new(Default::default()),
         layout_positions: RefCell::new(Default::default()),
         animating: Cell::new(false),
+        edge_pointer: Cell::new(None),
+        edge_scrolling: Cell::new(false),
         pointer_at: Cell::new(None),
     });
 
@@ -2505,16 +2645,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let app = app.clone();
         save_icon.connect_clicked(move |_| app.fix_save_problem());
     }
-    {
-        let app = app.clone();
-        page_list.connect_row_selected(move |_, row| {
-            if let Some(row) = row {
-                if row.index() as usize != app.canvas.current_page() {
-                    app.go_to_page(row.index() as i64);
-                }
-            }
-        });
-    }
+    let _ = app_slot.set(Rc::downgrade(&app));
 
     // Mouse position.
     let motion = gtk::EventControllerMotion::new();
@@ -2676,6 +2807,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                 } else {
                     a.drag_to(sx + dx, sy + dy, keys_of(state));
                 }
+                a.edge_scroll(sx + dx, sy + dy, keys_of(state));
                 return;
             }
             let button = gesture.current_button();
@@ -2690,6 +2822,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let a = app.clone();
         let selecting = selecting.clone();
         drag.connect_drag_end(move |gesture, _, _| {
+            a.edge_pointer.set(None);
             if selecting.replace(false) {
                 if a.draw.borrow().is_some() {
                     let shift = gesture
@@ -2833,6 +2966,18 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let a = app.clone();
         add_action(gtk_app, "facing-pages", "", move || a.toggle_facing_pages());
     }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "page-add", "<Control><Shift>n", move || a.add_page(false));
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "page-duplicate", "<Control><Shift>d", move || a.add_page(true));
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "page-delete", "", move || a.delete_page());
+    }
 
     // Keyboard for the page view: Space (for Space + drag), 0 fits the page,
     // Page Up/Down and Home/End change pages. These keys are looked at before
@@ -2969,6 +3114,11 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                 gdk::Key::o | gdk::Key::O => a.set_tool(Some(Shape::Ellipse)),
                 gdk::Key::l | gdk::Key::L => a.set_tool(Some(Shape::Line)),
                 gdk::Key::Escape => a.escape(),
+                gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace
+                    if gtk::prelude::GtkWindowExt::focus(&a.window).is_some_and(|w| a.page_list.contains(&w)) =>
+                {
+                    a.delete_page();
+                }
                 gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace => {
                     if !a.delete() {
                         return glib::Propagation::Proceed;

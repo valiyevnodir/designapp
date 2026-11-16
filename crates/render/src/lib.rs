@@ -264,7 +264,7 @@ impl Renderer {
             .context
             .get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
         draw_pages(context, doc, current, overlay, &view);
-        draw_page_edges(context, doc, &view, pixel_factor);
+        draw_page_edges(context, doc, current, &view, pixel_factor);
         let positions = document::pages::canvas_positions(doc);
         let page_view = positions
             .get(current)
@@ -429,7 +429,9 @@ const PAGE_EDGE_MAX_MM: f64 = 0.35;
 /// (crisp, touching the paper). Where one pixel is more than 0.35 mm on the
 /// paper (low zoom), the line is made lighter in proportion, so it never
 /// looks heavier than 0.35 mm.
-fn draw_page_edges(ctx: &mut RenderContext, doc: &Document, view: &View, pixel_factor: f64) {
+/// The current page (or its spread) gets the line in the selection blue, at
+/// full strength, like the selection box.
+fn draw_page_edges(ctx: &mut RenderContext, doc: &Document, current: usize, view: &View, pixel_factor: f64) {
     let width = pixel_factor;
     let max = Length::from_mm(PAGE_EDGE_MAX_MM).to_pt() * view.scale;
     let strength = (max / width).clamp(0.0, 1.0) as f32;
@@ -464,7 +466,11 @@ fn draw_page_edges(ctx: &mut RenderContext, doc: &Document, view: &View, pixel_f
         for r in &pages {
             add_rect(&mut band, r.inflate(width, width), false);
         }
-        ctx.set_paint(PAGE_EDGE.multiply_alpha(strength));
+        if spread.contains(&current) {
+            ctx.set_paint(SELECTION_BLUE);
+        } else {
+            ctx.set_paint(PAGE_EDGE.multiply_alpha(strength));
+        }
         ctx.fill_path(&band);
         ctx.set_aliasing_threshold(None);
         ctx.pop_layer();
@@ -942,8 +948,9 @@ mod tests {
         let mut doc = two_pages(0.0, true);
         doc.pages[1].objects.clear();
         let view = View { scale: 1.0, left: 110.0, top: -230.0 };
+        // Another page is the current one (99: none of these).
         let px = Renderer::new()
-            .render_document(&doc, 1, &Overlay::default(), view, 1.0, 220, 120)
+            .render_document(&doc, 99, &Overlay::default(), view, 1.0, 220, 120)
             .to_vec();
         // At this zoom 0.35 mm is 0.99 pixel: the line is a hair lighter than 48.
         let is_edge = |p: [u8; 4]| p[0] <= 52 && p[0] == p[1] && p[1] == p[2];
@@ -1000,9 +1007,24 @@ mod tests {
         let mut doc = Document::new();
         doc.add_page(Length::from_pt(100.0), Length::from_pt(100.0));
         let view = View { scale: 0.5, left: 35.0, top: 10.0 };
-        let px = Renderer::new().render_document(&doc, 0, &Overlay::default(), view, 1.0, 120, 220).to_vec();
+        let px = Renderer::new().render_document(&doc, 99, &Overlay::default(), view, 1.0, 120, 220).to_vec();
         let p = pixel(&px, 9, 30);
         assert!(p[0] > 60 && p[0] < 80, "a lighter line: {p:?}");
         assert_eq!(pixel(&px, 8, 30), GRAY, "still one pixel wide");
+    }
+
+    #[test]
+    fn the_current_spread_is_outlined_in_blue() {
+        // Spread 2-3 is current (page index 2); the line goes round both pages.
+        let mut doc = two_pages(0.0, true);
+        doc.pages[1].objects.clear();
+        let view = View { scale: 1.0, left: 110.0, top: -230.0 };
+        let px = Renderer::new()
+            .render_document(&doc, 2, &Overlay::default(), view, 1.0, 220, 120)
+            .to_vec();
+        let blue = [13, 153, 255, 255];
+        assert_eq!(pixel_in(&px, 220, 9, 60), blue, "left side of the spread");
+        assert_eq!(pixel_in(&px, 220, 210, 60), blue, "right side of the spread");
+        assert_eq!(pixel_in(&px, 220, 110, 60), WHITE, "nothing at the spine");
     }
 }

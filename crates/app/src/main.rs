@@ -1,4 +1,5 @@
 mod gtk_gui;
+mod pages_list;
 mod panel;
 
 use document::file::{open_checked_from_path, save_to_path};

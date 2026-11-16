@@ -557,7 +557,8 @@ impl App {
     /// The page pictures; the current page is marked.
     fn sync_page_list(&self) {
         let session = self.session.borrow();
-        self.page_list.sync(&session.doc, self.canvas.current_page());
+        let selected = self.tool.borrow().selection.ids.clone();
+        self.page_list.sync(&session.doc, self.canvas.current_page(), &selected);
     }
 
     // --- Saving ------------------------------------------------------------
@@ -993,7 +994,66 @@ impl App {
             }
             PageEvent::Show(index) => self.go_to_page(index as i64),
             PageEvent::Move { from, to } => self.move_page(from, to),
+            PageEvent::SelectObject { page, id, shift } => self.select_from_list(page, id, shift),
+            PageEvent::Rename { id, name } => self.rename_object(id, &name),
+            PageEvent::HoverObject(id) => {
+                if self.hovered.replace(id) != id {
+                    self.update_selection();
+                }
+            }
+            PageEvent::Refresh => self.sync_page_list(),
         }
+    }
+
+    /// A layer was clicked: select its object (on its page, which becomes
+    /// the current page). Shift adds or removes, at the same level only (a
+    /// selection stays at one level of one page).
+    fn select_from_list(&self, page: usize, id: document::model::Id, shift: bool) {
+        if page != self.canvas.current_page() {
+            self.switch_page(page);
+        }
+        {
+            let session = self.session.borrow();
+            let parent = document::edit::locate(&session.doc, id).map(|(p, _)| p);
+            let mut tool = self.tool.borrow_mut();
+            let same_level = tool
+                .selection
+                .ids
+                .first()
+                .and_then(|first| document::edit::locate(&session.doc, *first))
+                .map(|(p, _)| p)
+                == parent;
+            if shift && same_level && !tool.selection.ids.is_empty() {
+                if let Some(at) = tool.selection.ids.iter().position(|x| *x == id) {
+                    tool.selection.ids.remove(at);
+                } else {
+                    tool.selection.ids.push(id);
+                }
+            } else {
+                tool.selection.ids = vec![id];
+            }
+            // Working inside the group or frame it is in (Esc steps out).
+            tool.selection.scope = match parent {
+                Some(document::edit::Parent::Group(g)) => Some(g),
+                _ => None,
+            };
+        }
+        self.update_selection();
+        self.refresh();
+    }
+
+    /// A layer was renamed (one undo step).
+    fn rename_object(self: &Rc<Self>, id: document::model::Id, name: &str) {
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            editor::layers::rename(&session.doc, id, name)
+                .is_some_and(|command| session.history.execute(&mut session.doc, command).is_ok())
+        };
+        if done {
+            self.changed();
+        }
+        self.sync_page_list();
+        self.update_selection();
     }
 
     /// Run a page command as one undo step; then show page `then` (fitted).
@@ -1209,6 +1269,8 @@ impl App {
         self.selection_label.set_text(&text);
         self.refresh_panel();
         self.canvas.set_overlay(overlay);
+        // The layers list marks the selection (and opens its page and groups).
+        self.sync_page_list();
     }
 
     /// Show the selection's values in the properties panel.
@@ -2770,8 +2832,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let space = space_down.clone();
         let selecting = selecting.clone();
         drag.connect_drag_begin(move |gesture, x, y| {
-            // Clicking the page finishes typing in a panel field (it then applies).
+            // Clicking the page finishes typing in a panel field (it then
+            // applies), and a layer rename in progress.
             gtk::prelude::GtkWindowExt::set_focus(&a.window, gtk::Widget::NONE);
+            a.page_list.finish_rename();
             if let Some(v) = a.canvas.view() {
                 origin.set((v.left, v.top));
             }

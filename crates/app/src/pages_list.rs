@@ -1,10 +1,14 @@
 //! The page list in the left panel: a small picture of every page with its
-//! number, one page per row (also with facing pages: each page gets its own
-//! objects listed under it). Click a page to go there, right-click for the
-//! page actions, drag a page up or down to move it. It only shows and
-//! reports; the window makes the changes.
+//! number, one page per row (also with facing pages), and under each page a
+//! drop-down with its objects (layers: the top-most first, groups and frames
+//! opening up). Click a page to go there, right-click for the page actions,
+//! drag a page up or down to move it; click a layer to select it,
+//! double-click to rename it. It only shows and reports; the window makes
+//! the changes.
 
 use document::model::{Document, Id, Page};
+use editor::layers::{self, LayerRow};
+use std::collections::{HashMap, HashSet};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use gtk4 as gtk;
@@ -28,6 +32,15 @@ pub enum PageEvent {
     Show(usize),
     /// Move the page at `from` to the place `to`.
     Move { from: usize, to: usize },
+    /// A layer was clicked: select that object (Shift: add or remove).
+    SelectObject { page: usize, id: Id, shift: bool },
+    /// A layer was renamed (empty: back to its type name).
+    Rename { id: Id, name: String },
+    /// The mouse is over a layer (its object gets the blue hover box), or left it.
+    HoverObject(Option<Id>),
+    /// Something only the list shows changed (a drop-down opened or closed):
+    /// show the list again.
+    Refresh,
 }
 
 /// One page in the list.
@@ -40,6 +53,10 @@ struct Thumb {
     row: gtk::Box,
     picture: gtk::Picture,
     menu: gtk::PopoverMenu,
+    /// The ▸ / ▾ button that opens the page's layers.
+    toggle: gtk::Button,
+    /// The page's layers (empty and hidden while closed).
+    layers: gtk::Box,
 }
 
 pub struct PageList {
@@ -68,7 +85,32 @@ pub struct PageList {
     center_target: Cell<Option<usize>>,
     /// Counts the glides: an older glide stops when a newer one starts.
     glide_number: Rc<Cell<u64>>,
+    /// The page whose layers are open (only one at a time), and the groups
+    /// and frames opened in it. Not saved in the document.
+    open_pages: Rc<RefCell<HashSet<Id>>>,
+    open_groups: Rc<RefCell<HashSet<Id>>>,
+    /// The selection last time (a new selection opens its page and groups).
+    last_selection: RefCell<Vec<Id>>,
+    /// Per open page: the layer rows shown (without the selection marks) and
+    /// their widgets. Rebuilt when the rows change; a new selection only
+    /// recolors them (a rebuild between the two clicks of a double-click
+    /// would lose the double-click).
+    layers_shown: RefCell<HashMap<Id, ShownLayers>>,
+    /// The current page last time (going to another page closes the others' layers).
+    layers_current: Cell<Option<usize>>,
+    /// A layer being renamed: its object and the text field. Applied before
+    /// the rows are rebuilt (a click elsewhere must not lose the new name).
+    renaming: Rc<RefCell<Option<(Id, gtk::Entry)>>>,
+    /// Build the layer rows again even if they look the same (after renaming).
+    force_layers: Rc<Cell<bool>>,
 }
+
+/// One open page's layers as shown: the rows (without selection marks) and
+/// each row's widget.
+type ShownLayers = (Vec<LayerRow>, Vec<(Id, gtk::Box)>);
+
+/// How far each level of the layers list is indented, in window pixels.
+const LAYER_INDENT_PX: i32 = 12;
 
 /// Holding a page this close to the top or bottom of the list (window
 /// pixels) scrolls the list: slowly at the start of the zone, faster deeper
@@ -127,9 +169,27 @@ impl PageList {
             shown_current: Cell::new(None),
             center_target: Cell::new(None),
             glide_number: Rc::new(Cell::new(0)),
+            open_pages: Rc::new(RefCell::new(HashSet::new())),
+            open_groups: Rc::new(RefCell::new(HashSet::new())),
+            last_selection: RefCell::new(Vec::new()),
+            layers_shown: RefCell::new(HashMap::new()),
+            layers_current: Cell::new(None),
+            renaming: Rc::new(RefCell::new(None)),
+            force_layers: Rc::new(Cell::new(false)),
         });
         list.watch_drags();
         list
+    }
+
+    /// A rename in progress is applied and its field closed (a click
+    /// anywhere else). Returns true if one was in progress.
+    pub fn finish_rename(&self) -> bool {
+        let Some((id, entry)) = self.renaming.borrow_mut().take() else {
+            return false;
+        };
+        self.force_layers.set(true);
+        (self.on_event)(PageEvent::Rename { id, name: entry.text().to_string() });
+        true
     }
 
     /// Does this widget belong to the list (for example a focused page)?
@@ -168,7 +228,8 @@ impl PageList {
                 let from = match list.dragging.get() {
                     Some((from, _)) => from,
                     None if dx.hypot(dy) >= DRAG_START_PX => {
-                        let Some(from) = list.page_at(y) else { return };
+                        // Only a page's own row starts a page drag (not its layers).
+                        let Some(from) = list.page_exactly_at(y) else { return };
                         // From now on it is a drag, not a click.
                         gesture.set_state(gtk::EventSequenceState::Claimed);
                         from
@@ -198,6 +259,27 @@ impl PageList {
             });
         }
         self.scroller.add_controller(drag);
+
+        // A click in the list outside the rename field closes the field
+        // (keeping the typed name), even where the click takes no focus.
+        let outside = gtk::GestureClick::new();
+        outside.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let list = Rc::downgrade(self);
+            outside.connect_pressed(move |gesture, _, x, y| {
+                let Some(list) = list.upgrade() else { return };
+                let entry = list.renaming.borrow().as_ref().map(|(_, e)| e.clone());
+                let Some(entry) = entry else { return };
+                let on_entry = gesture
+                    .widget()
+                    .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT))
+                    .is_some_and(|w| w == entry.clone().upcast::<gtk::Widget>() || w.is_ancestor(&entry));
+                if !on_entry {
+                    list.finish_rename();
+                }
+            });
+        }
+        self.scroller.add_controller(outside);
 
     }
 
@@ -318,19 +400,13 @@ impl PageList {
         });
     }
 
-    /// The page whose row is at height `y` (in the visible part of the list);
-    /// below the last row it is the last page.
-    fn page_at(&self, y: f64) -> Option<usize> {
-        let thumbs = self.thumbs.borrow();
-        let mut last = None;
-        for (i, thumb) in thumbs.iter().enumerate() {
-            let b = thumb.row.compute_bounds(&self.scroller)?;
-            if y < (b.y() + b.height()) as f64 {
-                return Some(i);
-            }
-            last = Some(i);
-        }
-        last
+    /// The page whose own row (picture and number) holds height `y` exactly.
+    fn page_exactly_at(&self, y: f64) -> Option<usize> {
+        self.thumbs.borrow().iter().position(|t| {
+            t.row
+                .compute_bounds(&self.scroller)
+                .is_some_and(|b| y >= b.y() as f64 && y < (b.y() + b.height()) as f64)
+        })
     }
 
     /// The gap nearest to height `y` (in the visible part of the list): the
@@ -357,8 +433,10 @@ impl PageList {
         }
     }
 
-    /// Show the document's pages; `current` is marked.
-    pub fn sync(&self, doc: &Document, current: usize) {
+    /// Show the document's pages; `current` is marked; `selected` are the
+    /// selected objects (marked in the layers; a new selection opens its
+    /// page's layers and the groups around it).
+    pub fn sync(&self, doc: &Document, current: usize, selected: &[Id]) {
         // One picture scale for all pages, so sizes compare: the largest
         // page fits THUMB_MAX_W x THUMB_MAX_H.
         let (max_w, max_h) = doc.pages.iter().fold((1.0_f64, 1.0_f64), |(w, h), p| {
@@ -373,6 +451,30 @@ impl PageList {
             kept = self.scroller().map(|s| s.vadjustment().value());
             self.rebuild(doc, scale);
             *self.built_for.borrow_mut() = Some(key);
+            self.layers_shown.borrow_mut().clear();
+        }
+        // Which pages' layers are open: going to another page closes the
+        // others (except when the selection itself moved there: then both
+        // stay open); a new selection opens its page and the groups around it.
+        let selection_changed = *self.last_selection.borrow() != selected;
+        if self.layers_current.replace(Some(current)) != Some(current) {
+            let mut open = self.open_pages.borrow_mut();
+            let current_id = doc.pages.get(current).map(|p| p.id);
+            if selection_changed || selected.is_empty() {
+                open.retain(|id| Some(*id) == current_id);
+            } else {
+                open.extend(current_id);
+            }
+        }
+        if selection_changed {
+            *self.last_selection.borrow_mut() = selected.to_vec();
+            if let Some(page) = selected.first().and_then(|id| document::pages::page_of_object(doc, *id)) {
+                self.open_pages.borrow_mut().insert(doc.pages[page].id);
+                let mut open = self.open_groups.borrow_mut();
+                for id in selected {
+                    open.extend(layers::ancestors(doc, *id));
+                }
+            }
         }
         if rebuilt || self.shown_current.get() != Some(current) {
             self.shown_current.set(Some(current));
@@ -397,6 +499,134 @@ impl PageList {
                 thumb.button.remove_css_class("page-current");
             }
         }
+        drop(thumbs);
+        self.sync_layers(doc, selected);
+    }
+
+    /// Show the layers of the open pages (the others are closed).
+    fn sync_layers(&self, doc: &Document, selected: &[Id]) {
+        let open_pages = self.open_pages.borrow().clone();
+        let thumbs = self.thumbs.borrow();
+        let mut shown = self.layers_shown.borrow_mut();
+        shown.retain(|id, _| open_pages.contains(id));
+        for (index, thumb) in thumbs.iter().enumerate() {
+            let open = open_pages.contains(&thumb.id);
+            thumb.toggle.set_label(if open { "\u{25BE}" } else { "\u{25B8}" });
+            thumb.layers.set_visible(open);
+            if !open {
+                continue;
+            }
+            let rows = layers::rows(&doc.pages[index], &self.open_groups.borrow(), selected);
+            // Compared without the selection marks: those only recolor.
+            let plain: Vec<LayerRow> = rows.iter().cloned().map(|r| LayerRow { selected: false, ..r }).collect();
+            let same = shown.get(&thumb.id).is_some_and(|(old, _)| *old == plain);
+            if same && !self.force_layers.get() {
+                if let Some((_, lines)) = shown.get(&thumb.id) {
+                    for (row, (_, line)) in rows.iter().zip(lines) {
+                        if row.selected {
+                            line.add_css_class("layer-selected");
+                        } else {
+                            line.remove_css_class("layer-selected");
+                        }
+                    }
+                }
+                continue;
+            }
+            // A rename in progress is applied before its field goes away.
+            if let Some((id, entry)) = self.renaming.borrow_mut().take() {
+                (self.on_event)(PageEvent::Rename { id, name: entry.text().to_string() });
+            }
+            while let Some(child) = thumb.layers.first_child() {
+                thumb.layers.remove(&child);
+            }
+            if rows.is_empty() {
+                let empty = gtk::Label::new(Some("No objects"));
+                empty.add_css_class("dim-label");
+                empty.set_xalign(0.0);
+                empty.set_margin_start(8);
+                thumb.layers.append(&empty);
+            }
+            let mut lines = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let line = self.layer_row(index, row);
+                thumb.layers.append(&line);
+                lines.push((row.id, line));
+            }
+            shown.insert(thumb.id, (plain, lines));
+        }
+        self.force_layers.set(false);
+    }
+
+    /// One row of the layers list: indent, ▸/▾ for groups and frames, the
+    /// type sign and the name. Click selects, Shift+click adds or removes,
+    /// double-click renames; the mouse over it shows the object's blue box.
+    fn layer_row(&self, page: usize, row: &LayerRow) -> gtk::Box {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        line.add_css_class("layer-row");
+        if row.selected {
+            line.add_css_class("layer-selected");
+        }
+        line.set_margin_start(4 + LAYER_INDENT_PX * row.depth as i32);
+        let id = row.id;
+        if row.has_children {
+            let expander = gtk::Button::with_label(if row.open { "\u{25BE}" } else { "\u{25B8}" });
+            expander.add_css_class("flat");
+            expander.add_css_class("layer-expander");
+            let (open, on_event) = (self.open_groups.clone(), self.on_event.clone());
+            expander.connect_clicked(move |_| {
+                {
+                    let mut open = open.borrow_mut();
+                    if !open.remove(&id) {
+                        open.insert(id);
+                    }
+                }
+                on_event(PageEvent::Refresh);
+            });
+            line.append(&expander);
+        } else {
+            let space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            space.set_size_request(18, -1);
+            line.append(&space);
+        }
+        line.append(&gtk::Label::new(Some(row.icon)));
+        let name = gtk::Label::new(Some(&row.name));
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        line.append(&name);
+
+        let clicks = gtk::GestureClick::new();
+        clicks.set_button(1);
+        {
+            let (on_event, line_ref, name_ref, force, renaming) = (
+                self.on_event.clone(),
+                line.clone(),
+                name.clone(),
+                self.force_layers.clone(),
+                self.renaming.clone(),
+            );
+            let current_name = row.name.clone();
+            clicks.connect_pressed(move |gesture, n_press, _, _| {
+                if n_press == 1 {
+                    let shift = gesture.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
+                    on_event(PageEvent::SelectObject { page, id, shift });
+                } else if n_press == 2 {
+                    start_rename(&line_ref, &name_ref, id, &current_name, on_event.clone(), force.clone(), renaming.clone());
+                }
+            });
+        }
+        line.add_controller(clicks);
+        let motion = gtk::EventControllerMotion::new();
+        {
+            let on_event = self.on_event.clone();
+            motion.connect_enter(move |_, _, _| on_event(PageEvent::HoverObject(Some(id))));
+        }
+        {
+            let on_event = self.on_event.clone();
+            motion.connect_leave(move |_| on_event(PageEvent::HoverObject(None)));
+        }
+        line.add_controller(motion);
+        line
     }
 
     /// Draw one page's picture (exactly the page, as it prints).
@@ -436,6 +666,7 @@ impl PageList {
             if i < doc.pages.len() {
                 let thumb = self.make_thumb(doc, i, scale, slot_w);
                 self.root.append(&thumb.row);
+                self.root.append(&thumb.layers);
                 thumbs.push(thumb);
             }
         }
@@ -470,8 +701,12 @@ impl PageList {
         button.set_tooltip_text(Some(&format!("Page {}", index + 1)));
         button.set_valign(gtk::Align::Start);
         {
-            let on_event = self.on_event.clone();
-            button.connect_clicked(move |_| on_event(PageEvent::Show(index)));
+            // A click on the page also opens its layers.
+            let (on_event, open_pages, page_id) = (self.on_event.clone(), self.open_pages.clone(), page.id);
+            button.connect_clicked(move |_| {
+                open_pages.borrow_mut().insert(page_id);
+                on_event(PageEvent::Show(index));
+            });
         }
         // Right-click: go to the page, then the page actions.
         let menu = gtk::PopoverMenu::from_model(Some(&page_menu()));
@@ -488,21 +723,109 @@ impl PageList {
             });
         }
         button.add_controller(right);
-        let row = thumb_box(&button, index);
-        Thumb { id: page.id, drawn: None, button, row, picture, menu }
+        // ▸ / ▾ next to the number: open or close this page's layers.
+        let toggle = gtk::Button::with_label("\u{25B8}");
+        toggle.add_css_class("flat");
+        toggle.add_css_class("layer-expander");
+        toggle.set_tooltip_text(Some("Show the objects on this page"));
+        {
+            let (open_pages, on_event, page_id) = (self.open_pages.clone(), self.on_event.clone(), page.id);
+            toggle.connect_clicked(move |_| {
+                {
+                    let mut open = open_pages.borrow_mut();
+                    if !open.remove(&page_id) {
+                        open.insert(page_id);
+                    }
+                }
+                on_event(PageEvent::Refresh);
+            });
+        }
+        let layers = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        layers.set_visible(false);
+        layers.set_margin_bottom(4);
+        let row = thumb_box(&button, &toggle, index);
+        Thumb { id: page.id, drawn: None, button, row, picture, menu, toggle, layers }
     }
 }
 
-/// A page picture with its number below.
-fn thumb_box(button: &gtk::Button, index: usize) -> gtk::Box {
+/// A page picture with its number below, and the ▸ that opens its layers.
+fn thumb_box(button: &gtk::Button, toggle: &gtk::Button, index: usize) -> gtk::Box {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
     column.set_halign(gtk::Align::Center);
     column.set_vexpand(false);
     column.append(button);
+    let below = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    below.set_halign(gtk::Align::Center);
+    below.append(toggle);
     let number = gtk::Label::new(Some(&(index + 1).to_string()));
     number.add_css_class("dim-label");
-    column.append(&number);
+    below.append(&number);
+    column.append(&below);
     column
+}
+
+/// Double-click on a layer: its name becomes a text field. Enter or leaving
+/// the field renames (empty: back to the type name); Esc keeps the old name.
+fn start_rename(
+    line: &gtk::Box,
+    name: &gtk::Label,
+    id: Id,
+    current: &str,
+    on_event: Rc<dyn Fn(PageEvent)>,
+    force: Rc<Cell<bool>>,
+    renaming: Rc<RefCell<Option<(Id, gtk::Entry)>>>,
+) {
+    if !name.is_visible() {
+        return; // already renaming
+    }
+    let entry = gtk::Entry::builder().text(current).hexpand(true).build();
+    name.set_visible(false);
+    line.insert_child_after(&entry, Some(name));
+    entry.grab_focus();
+    renaming.replace(Some((id, entry.clone())));
+    let done = Rc::new(Cell::new(false));
+    let finish = {
+        let (entry, name, done) = (entry.clone(), name.clone(), done.clone());
+        move |keep: bool| {
+            // Already applied (by the list, before it rebuilt the rows)?
+            let still_renaming = renaming.borrow().as_ref().is_some_and(|(_, e)| *e == entry);
+            if done.replace(true) || !still_renaming {
+                return;
+            }
+            renaming.replace(None);
+            let text = entry.text().to_string();
+            force.set(true);
+            name.set_visible(true);
+            if keep {
+                on_event(PageEvent::Refresh);
+            } else {
+                on_event(PageEvent::Rename { id, name: text });
+            }
+        }
+    };
+    let finish = Rc::new(finish);
+    {
+        let finish = finish.clone();
+        entry.connect_activate(move |_| finish(false));
+    }
+    let focus = gtk::EventControllerFocus::new();
+    {
+        let finish = finish.clone();
+        focus.connect_leave(move |_| finish(false));
+    }
+    entry.add_controller(focus);
+    let keys = gtk::EventControllerKey::new();
+    {
+        let finish = finish.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                finish(true);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    entry.add_controller(keys);
 }
 
 /// The space between two pages, and the thin line in its middle that turns
@@ -529,7 +852,11 @@ fn install_css() {
         ".page-thumb { padding: 2px; min-height: 0; min-width: 0; }\n\
          .page-thumb picture { outline: 1px solid rgba(0,0,0,0.35); }\n\
          .page-current picture { outline: 2px solid #0d99ff; }\n\
-         .page-gap-target { background-color: #0d99ff; }\n",
+         .page-gap-target { background-color: #0d99ff; }\n\
+         .layer-row { padding: 1px 4px; border-radius: 3px; }\n\
+         .layer-row:hover { background-color: rgba(13,153,255,0.12); }\n\
+         .layer-selected { background-color: rgba(13,153,255,0.30); }\n\
+         .layer-expander { padding: 0 2px; min-height: 0; min-width: 14px; }\n",
     );
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);

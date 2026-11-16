@@ -9,6 +9,7 @@ pub mod draw;
 pub mod group;
 pub mod hit;
 pub mod input;
+pub mod layers;
 pub mod library;
 pub mod measure;
 pub mod pagesize;

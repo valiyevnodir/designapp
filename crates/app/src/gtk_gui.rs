@@ -978,9 +978,9 @@ impl App {
     fn go_to_page(&self, page: i64) {
         if self.canvas.current_page() as i64 != page {
             self.tool.borrow_mut().clear();
-            self.update_selection();
         }
         self.canvas.show_page(page);
+        self.update_selection();
         self.refresh();
     }
 
@@ -1044,6 +1044,7 @@ impl App {
             labels: Vec::new(),
             slides: self.current_slides(),
             dragging: tool.is_moving(),
+            clip_content: self.settings.borrow().clip_content,
         };
         let mut overlay = overlay;
         // Dragging an item of an auto layout frame: it floats under the mouse,
@@ -1182,13 +1183,71 @@ impl App {
         };
         drop(tool);
         drop(session);
+        let session = self.session.borrow();
+        let unit = session.doc.display_unit;
+        let page = editor::pagesize::info(&session.doc, self.canvas.current_page());
+        drop(session);
+        panel.show(&title, unit, props.as_ref(), page.as_ref());
+    }
+
+    /// A change in the page settings (nothing selected): one undo step.
+    /// Returns false if the edit is not about pages.
+    fn edit_page(self: &Rc<Self>, panel: &Panel, edit: &Edit) -> bool {
+        use editor::pagesize::{self, SizeChange};
         let unit = self.session.borrow().doc.display_unit;
-        panel.show(&title, unit, props.as_ref());
+        let current = self.canvas.current_page();
+        let anchor = self.tool.borrow().reference;
+        let (command, field) = {
+            let session = self.session.borrow();
+            let doc = &session.doc;
+            let target = |document: bool| if document { None } else { Some(current) };
+            match edit {
+                Edit::Text(field @ (Field::DocW | Field::DocH | Field::PageW | Field::PageH), text) => {
+                    let document = matches!(field, Field::DocW | Field::DocH);
+                    let change = parse_length(text, unit).ok().map(|l| match field {
+                        Field::DocW | Field::PageW => SizeChange::Width(l),
+                        _ => SizeChange::Height(l),
+                    });
+                    (change.and_then(|c| pagesize::command(doc, target(document), c, anchor)), Some(*field))
+                }
+                Edit::PagePreset { document, index } => {
+                    (pagesize::command(doc, target(*document), SizeChange::Preset(*index), anchor), None)
+                }
+                Edit::PageSideways { document, sideways } => {
+                    (pagesize::command(doc, target(*document), SizeChange::Sideways(*sideways), anchor), None)
+                }
+                Edit::PageReset => (pagesize::reset(doc, current, anchor), None),
+                Edit::FacingPages(on) => (
+                    (*on != doc.facing_pages).then_some(document::edit::Command::SetFacingPages { on: *on }),
+                    None,
+                ),
+                _ => return false,
+            }
+        };
+        let done = command.is_some_and(|command| {
+            let session = &mut *self.session.borrow_mut();
+            session.history.execute(&mut session.doc, command).is_ok()
+        });
+        if done {
+            if matches!(edit, Edit::FacingPages(_)) {
+                self.canvas.fit_page();
+            }
+            self.changed();
+        } else if let Some(field) = field {
+            // Not understood, outside PDF's limits, or unchanged: show the value again.
+            panel.revert(field);
+        }
+        self.canvas.queue_draw();
+        self.update_selection();
+        true
     }
 
     /// Something was typed or picked in the properties panel.
     fn edit_props(self: &Rc<Self>, edit: Edit) {
         let Some(panel) = self.panel.get() else { return };
+        if self.edit_page(panel, &edit) {
+            return;
+        }
         let unit = self.session.borrow().doc.display_unit;
         let linked = panel.linked();
         let edited = match &edit {
@@ -1241,6 +1300,7 @@ impl App {
                     Field::PadRight => length().map(|l| Change::Layout(LayoutChange::Padding(1, l))),
                     Field::PadBottom => length().map(|l| Change::Layout(LayoutChange::Padding(2, l))),
                     Field::PadLeft => length().map(|l| Change::Layout(LayoutChange::Padding(3, l))),
+                    Field::DocW | Field::DocH | Field::PageW | Field::PageH => None, // see edit_page
                     Field::GapH | Field::GapV => {
                         // A column's main gap is the vertical one.
                         let column = self.selected_layout().is_some_and(|l| l.direction == document::model::Direction::Column);
@@ -1278,6 +1338,9 @@ impl App {
                 Change::Layout(LayoutChange::Align(a(k % 3), a(k / 3)))
             }
             Edit::AutoGap(on) => Change::Layout(LayoutChange::AutoGap(on)),
+            Edit::PagePreset { .. } | Edit::PageSideways { .. } | Edit::PageReset | Edit::FacingPages(_) => {
+                return; // see edit_page
+            }
             Edit::WidthSizing(k) | Edit::HeightSizing(k) => {
                 let s = match k {
                     1 => document::model::Sizing::Fixed,
@@ -2122,6 +2185,7 @@ fn build_menu_bar() -> gio::Menu {
     view_zoom.append(Some("_Fit page"), Some("app.fit-page"));
     let view_snap = gio::Menu::new();
     view_snap.append(Some("_Snapping  (hold Ctrl to move freely)"), Some("app.snapping"));
+    view_snap.append(Some("_Clip content to pages"), Some("app.clip-content"));
     let view_menu = gio::Menu::new();
     view_menu.append_section(None, &view_pages);
     view_menu.append_section(None, &view_zoom);
@@ -2317,6 +2381,20 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             action.set_state(&on.to_variant());
             a.tool.borrow_mut().snapping = on;
             a.save_view_settings();
+        });
+        gtk_app.add_action(&action);
+    }
+    {
+        let initial = app.settings.borrow().clip_content;
+        let action = gio::SimpleAction::new_stateful("clip-content", None, &initial.to_variant());
+        let a = app.clone();
+        action.connect_activate(move |action, _| {
+            let on = !action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+            action.set_state(&on.to_variant());
+            a.settings.borrow_mut().clip_content = on;
+            a.save_view_settings();
+            a.update_selection();
+            a.canvas.queue_draw();
         });
         gtk_app.add_action(&action);
     }

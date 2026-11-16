@@ -13,6 +13,9 @@ use vello_cpu::{Pixmap, RenderContext, RenderSettings, Resources};
 /// The gray around the page.
 const BACKGROUND: AlphaColor<Srgb> = AlphaColor::from_rgb8(89, 89, 89);
 const PAPER: AlphaColor<Srgb> = AlphaColor::from_rgb8(255, 255, 255);
+/// The thin line just outside every page edge, over all objects (screen only),
+/// so the page edge shows even under an object that sticks out.
+const PAGE_EDGE: AlphaColor<Srgb> = AlphaColor::from_rgb8(48, 48, 48);
 /// PDF's default for sharp corners, so outlines look the same on screen and on paper.
 const PDF_MITER_LIMIT: f64 = 10.0;
 /// Selection marks.
@@ -46,6 +49,8 @@ pub struct Overlay {
     /// Something of the current page is being dragged: its objects are drawn
     /// over everything (so the dragged object stays visible over other pages).
     pub dragging: bool,
+    /// Hide the parts of objects outside their page or spread (how they print).
+    pub clip_content: bool,
 }
 
 /// Resize handles: squares of this many window pixels.
@@ -259,6 +264,7 @@ impl Renderer {
             .context
             .get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
         draw_pages(context, doc, current, overlay, &view);
+        draw_page_edges(context, doc, &view, pixel_factor);
         let positions = document::pages::canvas_positions(doc);
         let page_view = positions
             .get(current)
@@ -325,10 +331,17 @@ fn draw_pages(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: 
         if !overlaps(&window_rect(view, extent)) {
             continue;
         }
-        ctx.set_paint(PAPER);
+        // The spread's paper as ONE shape: two separate fills would let a
+        // little gray show through where the pages meet inside a pixel.
+        let mut paper_path = BezPath::new();
         for &i in &spread {
-            ctx.fill_rect(&window_rect(view, page_box(i)));
+            add_rect(&mut paper_path, window_rect(view, page_box(i)), false);
         }
+        ctx.set_fill_rule(Fill::NonZero);
+        ctx.set_paint(PAPER);
+        ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
+        ctx.fill_path(&paper_path);
+        ctx.set_aliasing_threshold(None);
         let sticks_out = extent != paper;
         for &i in &spread {
             let page_view = view.shifted(positions[i].0.to_pt(), positions[i].1.to_pt());
@@ -336,6 +349,25 @@ fn draw_pages(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: 
             let others: Vec<usize> = visible_pages.iter().copied().filter(|j| !spread.contains(j)).collect();
             if overlay.dragging && i == current {
                 continue; // drawn last, over everything
+            }
+            if overlay.clip_content {
+                // Only the spread's own pages show the objects, as they print.
+                let mut path = BezPath::new();
+                for &j in &spread {
+                    let r = window_rect(view, page_box(j));
+                    path.move_to((r.x0, r.y0));
+                    path.line_to((r.x1, r.y0));
+                    path.line_to((r.x1, r.y1));
+                    path.line_to((r.x0, r.y1));
+                    path.close_path();
+                }
+                ctx.set_fill_rule(Fill::NonZero);
+                ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
+                ctx.push_clip_layer(&path);
+                ctx.set_aliasing_threshold(None);
+                draw_page_objects(ctx, doc, i, current, overlay, &page_view);
+                ctx.pop_layer();
+                continue;
             }
             let clip = sticks_out && !others.is_empty();
             if clip {
@@ -358,7 +390,9 @@ fn draw_pages(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: 
                     add(window_rect(view, page_box(j)), true);
                 }
                 ctx.set_fill_rule(Fill::NonZero);
+                ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
                 ctx.push_clip_layer(&path);
+                ctx.set_aliasing_threshold(None);
             }
             draw_page_objects(ctx, doc, i, current, overlay, &page_view);
             if clip {
@@ -369,6 +403,71 @@ fn draw_pages(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: 
     if overlay.dragging && current < doc.pages.len() {
         let (x, y) = positions[current];
         draw_page_objects(ctx, doc, current, current, overlay, &view.shifted(x.to_pt(), y.to_pt()));
+    }
+}
+
+/// A rectangle added to a path; `reverse` winds it the other way (a hole).
+fn add_rect(path: &mut BezPath, r: Rect, reverse: bool) {
+    let mut corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
+    if reverse {
+        corners.reverse();
+    }
+    path.move_to(corners[0]);
+    for c in &corners[1..] {
+        path.line_to(*c);
+    }
+    path.close_path();
+}
+
+/// The page edge line is at most this thick on the paper (at low zoom one
+/// pixel would be more).
+const PAGE_EDGE_MAX_MM: f64 = 0.35;
+
+/// A line around each spread (or single page), from the page edge outwards:
+/// never over the page, no gap, and not between the two pages of a spread.
+/// Always one window pixel wide, by the same whole-pixel rule as the paper
+/// (crisp, touching the paper). Where one pixel is more than 0.35 mm on the
+/// paper (low zoom), the line is made lighter in proportion, so it never
+/// looks heavier than 0.35 mm.
+fn draw_page_edges(ctx: &mut RenderContext, doc: &Document, view: &View, pixel_factor: f64) {
+    let width = pixel_factor;
+    let max = Length::from_mm(PAGE_EDGE_MAX_MM).to_pt() * view.scale;
+    let strength = (max / width).clamp(0.0, 1.0) as f32;
+    let screen = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
+    let positions = document::pages::canvas_positions(doc);
+    for spread in document::pages::spreads(doc) {
+        let pages: Vec<Rect> = spread
+            .iter()
+            .map(|&i| {
+                let (x, y) = positions[i];
+                let page = &doc.pages[i];
+                window_rect(view, [x.to_pt(), y.to_pt(), (x + page.width).to_pt(), (y + page.height).to_pt()])
+            })
+            .collect();
+        let visible = pages.iter().any(|r| {
+            r.x1 + width > screen.x0 && r.x0 - width < screen.x1 && r.y1 + width > screen.y0 && r.y0 - width < screen.y1
+        });
+        if !visible {
+            continue;
+        }
+        // Clip: the screen with the spread's pages cut out (one path, so the
+        // spine leaves no trace).
+        let mut clip = BezPath::new();
+        add_rect(&mut clip, screen.inflate(width, width), false);
+        for r in &pages {
+            add_rect(&mut clip, *r, true);
+        }
+        ctx.set_fill_rule(Fill::NonZero);
+        ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
+        ctx.push_clip_layer(&clip);
+        let mut band = BezPath::new();
+        for r in &pages {
+            add_rect(&mut band, r.inflate(width, width), false);
+        }
+        ctx.set_paint(PAGE_EDGE.multiply_alpha(strength));
+        ctx.fill_path(&band);
+        ctx.set_aliasing_threshold(None);
+        ctx.pop_layer();
     }
 }
 
@@ -469,13 +568,57 @@ fn draw_kind(ctx: &mut RenderContext, kind: &ObjectKind, view: &View) {
     }
 }
 
+/// A pixel belongs to a straight-edged area when MORE than half of it is
+/// covered (on a 0-255 scale). Two areas that meet inside a pixel then never
+/// leave a lighter seam between them: one of them takes the whole pixel.
+const WHOLE_PIXEL_RULE: Option<u8> = Some(127);
+
+/// Only straight horizontal and vertical edges (rectangles, frames, pages)?
+/// Those are drawn by the whole-pixel rule; curves and slanted edges stay
+/// smooth (blended), or they would look like stairs.
+fn upright_edges(segments: &[Segment]) -> bool {
+    let mut at: Option<Point> = None;
+    let mut start: Option<Point> = None;
+    for segment in segments {
+        match *segment {
+            Segment::Move { to } => {
+                at = Some(to);
+                start = Some(to);
+            }
+            Segment::Line { to } => {
+                let Some(from) = at else { return false };
+                if from.x != to.x && from.y != to.y {
+                    return false;
+                }
+                at = Some(to);
+            }
+            Segment::Curve { .. } => return false,
+            Segment::Close => {
+                if let (Some(a), Some(b)) = (at, start) {
+                    if a.x != b.x && a.y != b.y {
+                        return false;
+                    }
+                }
+                at = start;
+            }
+        }
+    }
+    true
+}
+
 /// Fill, then outline, like the PDF's "fill and stroke" (the outline is drawn on top).
 fn draw_shape(ctx: &mut RenderContext, segments: &[Segment], style: &Style, view: &View) {
     let path = bez_path(segments, view);
     if let Some(fill) = style.fill {
         ctx.set_fill_rule(Fill::NonZero);
         ctx.set_paint(color(fill));
-        ctx.fill_path(&path);
+        if upright_edges(segments) {
+            ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
+            ctx.fill_path(&path);
+            ctx.set_aliasing_threshold(None);
+        } else {
+            ctx.fill_path(&path);
+        }
     }
     if let Some(stroke) = style.stroke {
         let width = stroke.width.to_pt() * view.scale;
@@ -692,6 +835,7 @@ mod tests {
             labels: vec![(40.0, 160.0, "12.5".to_string())],
             slides: Vec::new(),
             dragging: false,
+            clip_content: false,
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");
@@ -762,5 +906,103 @@ mod tests {
         let red = [255, 0, 0, 255];
         assert_eq!(pixel_in(&px, 220, 105, 80), red, "on page 2");
         assert_eq!(pixel_in(&px, 220, 115, 80), red, "across the spine on page 3");
+    }
+
+    #[test]
+    fn the_page_edge_shows_over_objects_that_stick_out() {
+        // The red rectangle hangs over page 1's bottom edge (window y 110).
+        let doc = two_pages(40.0, false);
+        let view = View { scale: 1.0, left: 60.0, top: 10.0 };
+        let px = Renderer::new()
+            .render_document(&doc, 0, &Overlay::default(), view, 1.0, 120, 400)
+            .to_vec();
+        assert!(pixel(&px, 60, 110)[0] <= 52, "the edge line, just below the page");
+        assert_eq!(pixel(&px, 60, 109), [255, 0, 0, 255], "inside the page: the object");
+        assert_eq!(pixel(&px, 60, 111), [255, 0, 0, 255], "below the line: the object again");
+    }
+
+    #[test]
+    fn clip_content_hides_everything_outside_the_page() {
+        let doc = two_pages(40.0, false);
+        let view = View { scale: 1.0, left: 60.0, top: 10.0 };
+        let clipped = Overlay { clip_content: true, ..Overlay::default() };
+        let px = Renderer::new().render_document(&doc, 0, &clipped, view, 1.0, 120, 400).to_vec();
+        assert_eq!(pixel(&px, 60, 70), [255, 0, 0, 255], "on its page");
+        assert_eq!(pixel(&px, 60, 200), GRAY, "the gray between the pages stays gray");
+        // In a spread it still shows on both pages.
+        let doc = two_pages(90.0, true);
+        let view = View { scale: 1.0, left: 110.0, top: -230.0 };
+        let px = Renderer::new().render_document(&doc, 1, &clipped, view, 1.0, 220, 120).to_vec();
+        assert_eq!(pixel_in(&px, 220, 115, 80), [255, 0, 0, 255], "across the spine");
+    }
+
+    #[test]
+    fn the_spread_edge_is_outside_and_not_at_the_spine() {
+        // Spread 2-3 spans window x 10..210 (spine at 110), y 11.73..111.73.
+        let mut doc = two_pages(0.0, true);
+        doc.pages[1].objects.clear();
+        let view = View { scale: 1.0, left: 110.0, top: -230.0 };
+        let px = Renderer::new()
+            .render_document(&doc, 1, &Overlay::default(), view, 1.0, 220, 120)
+            .to_vec();
+        // At this zoom 0.35 mm is 0.99 pixel: the line is a hair lighter than 48.
+        let is_edge = |p: [u8; 4]| p[0] <= 52 && p[0] == p[1] && p[1] == p[2];
+        assert_eq!(pixel_in(&px, 220, 109, 60), WHITE, "left of the spine: no seam");
+        assert_eq!(pixel_in(&px, 220, 110, 60), WHITE, "right of the spine: no seam");
+        assert_eq!(pixel_in(&px, 220, 10, 60), WHITE, "the left page's first column");
+        assert!(is_edge(pixel_in(&px, 220, 9, 60)), "the line just outside it");
+        assert_eq!(pixel_in(&px, 220, 8, 60), GRAY, "one pixel wide");
+        // The top edge at y 11.73: row 11 is only 27 % paper, so it is not
+        // paper; it is 73 % line, so it is line. Crisp, no gap.
+        let row = |y| pixel_in(&px, 220, 60, y);
+        assert_eq!(row(12), WHITE);
+        assert!(is_edge(row(11)));
+        assert_eq!(row(10), GRAY);
+    }
+
+
+    #[test]
+    fn rectangles_side_by_side_leave_no_seam() {
+        // Two rectangles meeting at x = 50.4 pt, inside a pixel.
+        let px = render(vec![
+            rect(10.0, 10.0, 40.4, 50.0, Style::fill(RED)),
+            rect(50.4, 10.0, 40.0, 50.0, Style::fill(BLUE)),
+        ]);
+        // Window x = 10 + 50.4: pixel 60 is 40 % red, 60 % blue: blue takes it.
+        assert_eq!(pixel(&px, 59, 40), RED_PX);
+        assert_eq!(pixel(&px, 60, 40), BLUE_PX);
+        assert_eq!(pixel(&px, 61, 40), BLUE_PX);
+    }
+
+    #[test]
+    fn only_upright_edges_use_whole_pixels() {
+        let p = |x, y| Point::mm(x, y);
+        let square = [
+            Segment::Move { to: p(0.0, 0.0) },
+            Segment::Line { to: p(5.0, 0.0) },
+            Segment::Line { to: p(5.0, 5.0) },
+            Segment::Line { to: p(0.0, 5.0) },
+            Segment::Close,
+        ];
+        assert!(upright_edges(&square));
+        let triangle = [
+            Segment::Move { to: p(0.0, 0.0) },
+            Segment::Line { to: p(5.0, 0.0) },
+            Segment::Line { to: p(5.0, 5.0) },
+            Segment::Close,
+        ];
+        assert!(!upright_edges(&triangle));
+    }
+
+    #[test]
+    fn the_page_edge_is_at_most_0_35_mm_at_low_zoom() {
+        // At 0.5 pixels per point, 0.35 mm is 0.5 pixel: a half-strength line.
+        let mut doc = Document::new();
+        doc.add_page(Length::from_pt(100.0), Length::from_pt(100.0));
+        let view = View { scale: 0.5, left: 35.0, top: 10.0 };
+        let px = Renderer::new().render_document(&doc, 0, &Overlay::default(), view, 1.0, 120, 220).to_vec();
+        let p = pixel(&px, 9, 30);
+        assert!(p[0] > 60 && p[0] < 80, "a lighter line: {p:?}");
+        assert_eq!(pixel(&px, 8, 30), GRAY, "still one pixel wide");
     }
 }

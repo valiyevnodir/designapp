@@ -11,6 +11,7 @@ pub mod hit;
 pub mod input;
 pub mod library;
 pub mod measure;
+pub mod pagesize;
 pub mod props;
 pub mod reorder;
 pub mod select;

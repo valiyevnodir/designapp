@@ -5,6 +5,7 @@
 use document::model::{Color, Join};
 use document::units::{Length, Unit};
 use editor::input::hex_of;
+use editor::pagesize::PageInfo;
 use editor::props::{Props, Shared};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -37,6 +38,11 @@ pub enum Field {
     PadRight,
     PadBottom,
     PadLeft,
+    /// Page settings: the document size and this page's size.
+    DocW,
+    DocH,
+    PageW,
+    PageH,
 }
 
 /// Something the user typed or picked.
@@ -58,6 +64,21 @@ pub enum Edit {
     /// 0 hug, 1 fixed, 2 fill.
     WidthSizing(u32),
     HeightSizing(u32),
+    /// A page size preset, for the document size (`document` true) or this page.
+    PagePreset { document: bool, index: usize },
+    /// Upright (false) or sideways (true).
+    PageSideways { document: bool, sideways: bool },
+    /// This page follows the document size again.
+    PageReset,
+    FacingPages(bool),
+}
+
+/// One row of page size settings: preset list, W, H, upright/sideways.
+struct SizeRow {
+    preset: gtk::DropDown,
+    presets: gtk::StringList,
+    turn: gtk::DropDown,
+    w_unit: gtk::Label,
 }
 
 pub struct Panel {
@@ -88,6 +109,16 @@ pub struct Panel {
     width_sizing: gtk::DropDown,
     height_sizing: gtk::DropDown,
     gap_unit: gtk::Label,
+    /// Page settings (shown when nothing is selected).
+    page_box: gtk::Box,
+    doc_size: SizeRow,
+    page_title: gtk::Label,
+    page_size: SizeRow,
+    own_size: gtk::Label,
+    reset: gtk::Button,
+    facing: gtk::CheckButton,
+    /// The unit the preset lists are written in.
+    preset_unit: Cell<Option<Unit>>,
     /// True while the panel itself sets values (so that is not reported as an edit).
     updating: Rc<Cell<bool>>,
     /// What each text field showed last: Esc and wrong input go back to it.
@@ -376,6 +407,48 @@ impl Panel {
         layout_box.append(&size_grid);
         content.append(&layout_box);
 
+        // Page settings: the document size first, then this page's.
+        let page_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let size_row = |title: &gtk::Label, w: Field, h: Field, entries: &mut Vec<(Field, gtk::Entry)>| {
+            page_box.append(title);
+            let presets = gtk::StringList::new(&[]);
+            let preset = gtk::DropDown::new(Some(presets.clone()), gtk::Expression::NONE);
+            page_box.append(&preset);
+            let grid = gtk::Grid::builder().row_spacing(4).column_spacing(6).build();
+            for (i, (name, field)) in [("W", w), ("H", h)].into_iter().enumerate() {
+                let entry = make_entry(field);
+                grid.attach(&small_label(name), 0, i as i32, 1, 1);
+                grid.attach(&entry, 1, i as i32, 1, 1);
+                entries.push((field, entry));
+            }
+            let w_unit = small_label("mm");
+            grid.attach(&w_unit, 2, 0, 1, 1);
+            page_box.append(&grid);
+            let turn = gtk::DropDown::from_strings(&["Upright", "Sideways"]);
+            page_box.append(&turn);
+            SizeRow { preset, presets, turn, w_unit }
+        };
+        let doc_size = size_row(&section("Document size (all pages)"), Field::DocW, Field::DocH, &mut entries);
+        let page_title = section("This page");
+        let page_size = size_row(&page_title, Field::PageW, Field::PageH, &mut entries);
+        let own_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let own_size = small_label("");
+        let reset = gtk::Button::with_label("Reset");
+        reset.set_tooltip_text(Some("Follow the document size again"));
+        own_row.append(&own_size);
+        own_row.append(&reset);
+        page_box.append(&own_row);
+        page_box.append(&section("Pages"));
+        let facing = gtk::CheckButton::with_label("Facing pages");
+        facing.set_tooltip_text(Some("Show and print pages in pairs, like a book: page 1 alone on the right, then 2-3, 4-5, ..."));
+        page_box.append(&facing);
+        page_box.set_visible(false);
+        root.append(&page_box);
+        {
+            let on_edit = on_edit.clone();
+            reset.connect_clicked(move |_| on_edit(Edit::PageReset));
+        }
+
         // Lists, check boxes and color buttons report at once.
         let guarded = |f: Box<dyn Fn()>| {
             let updating = updating.clone();
@@ -443,6 +516,31 @@ impl Panel {
             let f = guarded(Box::new(move || on_edit(Edit::AutoGap(b.is_active()))));
             auto_gap.connect_toggled(move |_| f());
         }
+        for (row, document) in [(&doc_size, true), (&page_size, false)] {
+            {
+                let (on_edit, d) = (on_edit.clone(), row.preset.clone());
+                let f = guarded(Box::new(move || {
+                    // The last entry is "Custom": picking it changes nothing.
+                    let index = d.selected() as usize;
+                    if index < editor::pagesize::PRESETS.len() {
+                        on_edit(Edit::PagePreset { document, index })
+                    }
+                }));
+                row.preset.connect_selected_notify(move |_| f());
+            }
+            {
+                let (on_edit, d) = (on_edit.clone(), row.turn.clone());
+                let f = guarded(Box::new(move || {
+                    on_edit(Edit::PageSideways { document, sideways: d.selected() == 1 })
+                }));
+                row.turn.connect_selected_notify(move |_| f());
+            }
+        }
+        {
+            let (on_edit, b) = (on_edit.clone(), facing.clone());
+            let f = guarded(Box::new(move || on_edit(Edit::FacingPages(b.is_active()))));
+            facing.connect_toggled(move |_| f());
+        }
 
         Panel {
             root,
@@ -471,6 +569,14 @@ impl Panel {
             width_sizing,
             height_sizing,
             gap_unit,
+            page_box,
+            doc_size,
+            page_title,
+            page_size,
+            own_size,
+            reset,
+            facing,
+            preset_unit: Cell::new(None),
             updating,
             shown,
         }
@@ -515,7 +621,7 @@ impl Panel {
 
     /// Show the selection's values (None = nothing selected). A field the user
     /// is typing in is left alone.
-    pub fn show(&self, title: &str, unit: Unit, props: Option<&Props>) {
+    pub fn show(&self, title: &str, unit: Unit, props: Option<&Props>, page: Option<&PageInfo>) {
         self.updating.set(true);
         self.title.set_text(title);
         let position = Unit::ALL.iter().position(|u| *u == unit).unwrap_or(0) as u32;
@@ -524,9 +630,14 @@ impl Panel {
         }
         let Some(p) = props else {
             self.content.set_visible(false);
+            match page {
+                Some(info) => self.show_page(unit, info),
+                None => self.page_box.set_visible(false),
+            }
             self.updating.set(false);
             return;
         };
+        self.page_box.set_visible(false);
         self.content.set_visible(true);
         let name = unit.name();
         self.size_title.set_text(&format!("Position and size  ({name}){}", if p.whole.is_some() { ", each object" } else { "" }));
@@ -674,5 +785,54 @@ impl Panel {
             _ => 0,
         });
         self.updating.set(false);
+    }
+
+    /// The page settings: the document size, this page's size, facing pages.
+    fn show_page(&self, unit: Unit, info: &PageInfo) {
+        use editor::pagesize::{is_sideways, preset_label, preset_of, PRESETS};
+        self.page_box.set_visible(true);
+        // The preset lists are written in the unit; rewrite them when it changes.
+        if self.preset_unit.get() != Some(unit) {
+            self.preset_unit.set(Some(unit));
+            let mut labels: Vec<String> = (0..PRESETS.len()).map(|i| preset_label(i, unit)).collect();
+            labels.push("Custom".to_string());
+            let labels: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            for row in [&self.doc_size, &self.page_size] {
+                row.presets.splice(0, row.presets.n_items(), &labels);
+            }
+        }
+        for (row, size) in [(&self.doc_size, info.document), (&self.page_size, info.page)] {
+            let index = preset_of(size).unwrap_or(PRESETS.len()) as u32;
+            if row.preset.selected() != index {
+                row.preset.set_selected(index);
+            }
+            let turn = is_sideways(size) as u32;
+            if row.turn.selected() != turn {
+                row.turn.set_selected(turn);
+            }
+            row.w_unit.set_text(unit.name());
+        }
+        self.page_title.set_text(&format!("This page ({})", info.number));
+        self.own_size.set_text(if info.own_size { "Own size" } else { "Follows the document size" });
+        self.reset.set_visible(info.own_size);
+        self.facing.set_active(info.facing);
+        let fmt = |l: Length| unit.format(l);
+        let values = [
+            (Field::DocW, fmt(info.document.width)),
+            (Field::DocH, fmt(info.document.height)),
+            (Field::PageW, fmt(info.page.width)),
+            (Field::PageH, fmt(info.page.height)),
+        ];
+        let mut shown = self.shown.borrow_mut();
+        shown.retain(|(f, _)| !values.iter().any(|(v, _)| v == f));
+        for (field, text) in values {
+            shown.push((field, text.clone()));
+            if let Some((_, entry)) = self.entries.iter().find(|(f, _)| *f == field) {
+                let typing = entry.has_focus() || entry.focus_child().is_some();
+                if !typing {
+                    entry.set_text(&text);
+                }
+            }
+        }
     }
 }

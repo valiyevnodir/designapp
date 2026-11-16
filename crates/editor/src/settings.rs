@@ -18,6 +18,10 @@ pub struct Settings {
     /// The selection point the numbers and mm rounding refer to.
     #[serde(default)]
     pub reference_point: RefPoint,
+    /// Hide the parts of objects outside their page (or spread), the way they
+    /// print (View > Clip content to pages). Screen only.
+    #[serde(default)]
+    pub clip_content: bool,
 }
 
 fn yes() -> bool {
@@ -30,6 +34,7 @@ impl Default for Settings {
             library: None,
             snapping: true,
             reference_point: RefPoint::default(),
+            clip_content: false,
         }
     }
 }
@@ -95,6 +100,7 @@ mod tests {
             library: Some(PathBuf::from("/home/someone/Documents/DesignApp")),
             snapping: false,
             reference_point: RefPoint::Center,
+            clip_content: true,
         };
         settings.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), settings);

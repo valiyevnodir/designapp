@@ -1,0 +1,282 @@
+//! Page size settings (the panel when nothing is selected): presets, upright
+//! or sideways, the PDF size limits, and turning an edit into a command.
+//! The document size comes first; a page can have its own size.
+
+use crate::hit::Bounds;
+use crate::snap::RefPoint;
+use document::edit::Command;
+use document::model::{Document, Size};
+use document::units::{Length, Unit};
+
+/// Common page sizes, upright. The A and B sizes are exact halvings (owner's
+/// choice, not ISO 216's rounded-down millimetres): A4 is 210 x 297 mm and
+/// each next size is the previous one cut in half, so A5 is 148.5 x 210 mm;
+/// B sizes are halved from B0 = 1000 x 1414 mm, so B5 is 176.75 x 250 mm.
+pub const PRESETS: [(&str, Size); 9] = [
+    ("A3", mm(297.0, 420.0)),
+    ("A4", mm(210.0, 297.0)),
+    ("A5", mm(148.5, 210.0)),
+    ("A6", mm(105.0, 148.5)),
+    ("B5", mm(176.75, 250.0)),
+    ("Letter", inch(8.5, 11.0)),
+    ("Legal", inch(8.5, 14.0)),
+    ("Tabloid", inch(11.0, 17.0)),
+    ("Business card", mm(85.0, 55.0)),
+];
+
+/// Sizes in mm with at most two decimals (so the result is exact).
+const fn mm(w: f64, h: f64) -> Size {
+    Size {
+        width: Length::from_units((w * 100.0) as i64 * Length::UNITS_PER_MM / 100),
+        height: Length::from_units((h * 100.0) as i64 * Length::UNITS_PER_MM / 100),
+    }
+}
+
+/// Sizes in inches (whole or half inches, so the result is exact).
+const fn inch(w: f64, h: f64) -> Size {
+    Size {
+        width: Length::from_units((w * 2.0) as i64 * Length::UNITS_PER_INCH / 2),
+        height: Length::from_units((h * 2.0) as i64 * Length::UNITS_PER_INCH / 2),
+    }
+}
+
+/// PDF's limits for a page side (ISO 32000, Annex C): 3 pt to 14,400 pt
+/// (about 1.06 mm to exactly 5080 mm).
+pub const MIN_SIDE: Length = Length::from_units(3 * Length::UNITS_PER_POINT);
+pub const MAX_SIDE: Length = Length::from_units(14_400 * Length::UNITS_PER_POINT);
+
+pub fn within_limits(size: Size) -> bool {
+    [size.width, size.height].iter().all(|s| *s >= MIN_SIDE && *s <= MAX_SIDE)
+}
+
+/// Sideways = wider than high.
+pub fn is_sideways(size: Size) -> bool {
+    size.width > size.height
+}
+
+/// The same size turned (width and height swapped).
+pub fn turned(size: Size) -> Size {
+    Size {
+        width: size.height,
+        height: size.width,
+    }
+}
+
+/// Which preset this size is, upright or sideways.
+pub fn preset_of(size: Size) -> Option<usize> {
+    PRESETS
+        .iter()
+        .position(|(_, p)| *p == size || turned(*p) == size)
+}
+
+/// The preset list's text, for example "A4 · 210 × 297 mm" (no rounding).
+pub fn preset_label(index: usize, unit: Unit) -> String {
+    let (name, size) = PRESETS[index];
+    format!(
+        "{name} \u{00B7} {} \u{00D7} {} {}",
+        unit.format(size.width),
+        unit.format(size.height),
+        unit.name()
+    )
+}
+
+/// What the page panel shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageInfo {
+    /// Counting from 1.
+    pub number: usize,
+    pub document: Size,
+    pub page: Size,
+    pub own_size: bool,
+    pub facing: bool,
+}
+
+pub fn info(doc: &Document, index: usize) -> Option<PageInfo> {
+    let page = doc.pages.get(index)?;
+    Some(PageInfo {
+        number: index + 1,
+        document: doc.page_size,
+        page: page.size(),
+        own_size: page.own_size,
+        facing: doc.facing_pages,
+    })
+}
+
+/// A change in the page panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SizeChange {
+    /// A preset, keeping the current orientation.
+    Preset(usize),
+    Width(Length),
+    Height(Length),
+    Sideways(bool),
+}
+
+/// The new size after a change, or None if it is outside PDF's limits.
+pub fn changed(size: Size, change: SizeChange) -> Option<Size> {
+    let new = match change {
+        SizeChange::Preset(i) => {
+            let p = PRESETS.get(i)?.1;
+            if is_sideways(size) != is_sideways(p) { turned(p) } else { p }
+        }
+        SizeChange::Width(w) => Size { width: w, ..size },
+        SizeChange::Height(h) => Size { height: h, ..size },
+        SizeChange::Sideways(s) if s != is_sideways(size) && size.width != size.height => turned(size),
+        SizeChange::Sideways(_) => size,
+    };
+    within_limits(new).then_some(new)
+}
+
+/// How far the objects move when a page goes from `old` to `new`, so that
+/// they keep their place relative to the reference point (top-left: they
+/// stay; center: they stay centered; bottom-right: they keep their distance
+/// to the bottom-right corner).
+fn shift(old: Size, new: Size, anchor: RefPoint) -> (Length, Length) {
+    let box_of = |s: Size| Bounds {
+        left: Length::from_units(0),
+        top: Length::from_units(0),
+        right: s.width,
+        bottom: s.height,
+    };
+    let (a, b) = (anchor.of(&box_of(old)), anchor.of(&box_of(new)));
+    (b.0 - a.0, b.1 - a.1)
+}
+
+/// The size command, then the move of the objects on the resized pages (one step).
+fn with_shift(doc: &Document, size: Command, pages: Vec<usize>, old: Size, new: Size, anchor: RefPoint) -> Command {
+    let (dx, dy) = shift(old, new, anchor);
+    let ids: Vec<_> = pages
+        .iter()
+        .flat_map(|&i| doc.pages[i].objects.iter().map(|o| o.id))
+        .collect();
+    if ids.is_empty() || (dx.units() == 0 && dy.units() == 0) {
+        return size;
+    }
+    Command::Batch(vec![size, Command::Move { ids, dx, dy }])
+}
+
+/// The command for a change of the document size (`page` None) or of one
+/// page's size (it gets its own size). The objects keep their place relative
+/// to the reference point `anchor`. None if nothing changes or the size is
+/// outside PDF's limits.
+pub fn command(doc: &Document, page: Option<usize>, change: SizeChange, anchor: RefPoint) -> Option<Command> {
+    match page {
+        None => {
+            let old = doc.page_size;
+            let new = changed(old, change)?;
+            let following = (0..doc.pages.len()).filter(|&i| !doc.pages[i].own_size).collect();
+            (new != old).then(|| with_shift(doc, Command::SetDocumentPageSize { size: new }, following, old, new, anchor))
+        }
+        Some(i) => {
+            let p = doc.pages.get(i)?;
+            let new = changed(p.size(), change)?;
+            (new != p.size() || !p.own_size).then(|| {
+                with_shift(doc, Command::SetPageSize { id: p.id, size: Some(new) }, vec![i], p.size(), new, anchor)
+            })
+        }
+    }
+}
+
+/// "Reset": the page follows the document size again (objects as in `command`).
+pub fn reset(doc: &Document, page: usize, anchor: RefPoint) -> Option<Command> {
+    let p = doc.pages.get(page)?;
+    p.own_size.then(|| {
+        with_shift(doc, Command::SetPageSize { id: p.id, size: None }, vec![page], p.size(), doc.page_size, anchor)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mm_size(w: f64, h: f64) -> Size {
+        Size::mm(w, h)
+    }
+
+    #[test]
+    fn presets_are_exact() {
+        assert_eq!(PRESETS[1].1, Size::a4());
+        assert_eq!(PRESETS[0].1, mm_size(297.0, 420.0));
+        assert_eq!(PRESETS[2].1, mm_size(148.5, 210.0));
+        assert_eq!(PRESETS[3].1, mm_size(105.0, 148.5));
+        assert_eq!(PRESETS[4].1, mm_size(176.75, 250.0));
+        assert_eq!(PRESETS[5].1, mm_size(215.9, 279.4)); // Letter
+        assert_eq!(PRESETS[6].1.height, Length::from_mm(355.6)); // Legal
+        assert_eq!(PRESETS[7].1, mm_size(279.4, 431.8)); // Tabloid
+    }
+
+    #[test]
+    fn labels_show_every_decimal() {
+        assert_eq!(preset_label(1, Unit::Mm), "A4 \u{00B7} 210 \u{00D7} 297 mm");
+        assert_eq!(preset_label(2, Unit::Mm), "A5 \u{00B7} 148.5 \u{00D7} 210 mm");
+        assert_eq!(preset_label(5, Unit::Mm), "Letter \u{00B7} 215.9 \u{00D7} 279.4 mm");
+        assert_eq!(preset_label(5, Unit::In), "Letter \u{00B7} 8.5 \u{00D7} 11 in");
+    }
+
+    #[test]
+    fn sideways_sizes_are_the_same_preset() {
+        assert_eq!(preset_of(Size::a4()), Some(1));
+        assert_eq!(preset_of(turned(Size::a4())), Some(1));
+        assert_eq!(preset_of(mm_size(200.0, 200.0)), None);
+    }
+
+    #[test]
+    fn a_preset_keeps_the_orientation() {
+        let sideways = turned(Size::a4());
+        assert_eq!(changed(sideways, SizeChange::Preset(2)), Some(turned(PRESETS[2].1)));
+        assert_eq!(changed(Size::a4(), SizeChange::Sideways(true)), Some(sideways));
+        assert_eq!(changed(sideways, SizeChange::Sideways(true)), Some(sideways));
+    }
+
+    #[test]
+    fn sizes_outside_pdf_limits_are_refused() {
+        let a4 = Size::a4();
+        assert_eq!(changed(a4, SizeChange::Width(Length::from_mm(1.0))), None);
+        assert!(changed(a4, SizeChange::Width(Length::from_mm(1.06))).is_some());
+        assert!(changed(a4, SizeChange::Width(Length::from_mm(5080.0))).is_some());
+        assert_eq!(changed(a4, SizeChange::Width(Length::from_mm(5080.0001))), None);
+    }
+
+    #[test]
+    fn page_changes_give_the_page_its_own_size() {
+        let mut doc = Document::sample_pages(2);
+        let c = command(&doc, Some(1), SizeChange::Preset(2), RefPoint::TopLeft).unwrap();
+        c.apply(&mut doc).unwrap();
+        assert!(doc.pages[1].own_size);
+        assert_eq!(doc.pages[1].size(), PRESETS[2].1);
+        assert_eq!(doc.pages[0].size(), Size::a4());
+        // The document size changes the other page only.
+        command(&doc, None, SizeChange::Preset(5), RefPoint::TopLeft).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(doc.pages[0].size(), PRESETS[5].1);
+        assert_eq!(doc.pages[1].size(), PRESETS[2].1);
+        reset(&doc, 1, RefPoint::TopLeft).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(doc.pages[1].size(), PRESETS[5].1);
+        assert!(reset(&doc, 1, RefPoint::TopLeft).is_none());
+        assert!(command(&doc, None, SizeChange::Preset(5), RefPoint::TopLeft).is_none());
+    }
+
+    #[test]
+    fn objects_keep_their_place_relative_to_the_reference_point() {
+        let mut doc = Document::sample_pages(1); // rectangle at (20, 20) mm, 100 x 50
+        let x = |doc: &Document| crate::hit::bounds(&doc.pages[0].objects[0]).unwrap().left;
+        let y = |doc: &Document| crate::hit::bounds(&doc.pages[0].objects[0]).unwrap().top;
+        // A4 -> A5 (61.5 mm narrower, 87 mm lower), centered: half of that.
+        let c = command(&doc, None, SizeChange::Preset(2), RefPoint::Center).unwrap();
+        c.clone().apply(&mut doc).unwrap();
+        assert_eq!(x(&doc), Length::from_mm(20.0 - 30.75));
+        assert_eq!(y(&doc), Length::from_mm(20.0 - 43.5));
+        // Undo gives back exactly the start.
+        let mut start = Document::sample_pages(1);
+        let undo = c.apply(&mut start).unwrap();
+        undo.apply(&mut start).unwrap();
+        assert_eq!(start, Document::sample_pages(1));
+        // Bottom-right: the distance to the bottom-right corner stays.
+        let mut doc = Document::sample_pages(1);
+        command(&doc, None, SizeChange::Preset(2), RefPoint::BottomRight).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(x(&doc), Length::from_mm(20.0 - 61.5));
+        // Top-left: nothing moves.
+        let mut doc = Document::sample_pages(1);
+        command(&doc, None, SizeChange::Preset(2), RefPoint::TopLeft).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(x(&doc), Length::from_mm(20.0));
+    }
+}

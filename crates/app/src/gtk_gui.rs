@@ -996,6 +996,7 @@ impl App {
             PageEvent::Move { from, to } => self.move_page(from, to),
             PageEvent::SelectObject { page, id, shift } => self.select_from_list(page, id, shift),
             PageEvent::Rename { id, name } => self.rename_object(id, &name),
+            PageEvent::MoveLayers { ids, drop } => self.move_layers(&ids, drop),
             PageEvent::HoverObject(id) => {
                 if self.hovered.replace(id) != id {
                     self.update_selection();
@@ -1038,6 +1039,47 @@ impl App {
                 _ => None,
             };
         }
+        self.update_selection();
+        self.refresh();
+    }
+
+    /// Layers were dragged to another place in the list (one undo step).
+    /// They stay selected; their page becomes the current page.
+    fn move_layers(self: &Rc<Self>, ids: &[document::model::Id], drop: editor::layers::Drop) {
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            editor::layers::move_layers(&session.doc, ids, drop)
+                .is_some_and(|command| session.history.execute(&mut session.doc, command).is_ok())
+        };
+        if !done {
+            return;
+        }
+        let (page, parent) = {
+            let session = self.session.borrow();
+            let first = ids.first().copied();
+            (
+                first.and_then(|id| document::pages::page_of_object(&session.doc, id)),
+                first.and_then(|id| document::edit::locate(&session.doc, id)).map(|(p, _)| p),
+            )
+        };
+        if let Some(page) = page {
+            self.canvas.set_current_page(page);
+        }
+        {
+            let session = self.session.borrow();
+            let mut tool = self.tool.borrow_mut();
+            // Only the dragged objects that are still at the same level.
+            tool.selection.ids = ids
+                .iter()
+                .copied()
+                .filter(|id| document::edit::locate(&session.doc, *id).map(|(p, _)| p) == parent)
+                .collect();
+            tool.selection.scope = match parent {
+                Some(document::edit::Parent::Group(g)) => Some(g),
+                _ => None,
+            };
+        }
+        self.changed();
         self.update_selection();
         self.refresh();
     }

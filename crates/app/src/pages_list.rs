@@ -7,7 +7,7 @@
 //! the changes.
 
 use document::model::{Document, Id, Page};
-use editor::layers::{self, LayerRow};
+use editor::layers::{self, Drop, LayerRow};
 use std::collections::{HashMap, HashSet};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -34,6 +34,8 @@ pub enum PageEvent {
     Move { from: usize, to: usize },
     /// A layer was clicked: select that object (Shift: add or remove).
     SelectObject { page: usize, id: Id, shift: bool },
+    /// Layers were dragged somewhere else in the list.
+    MoveLayers { ids: Vec<Id>, drop: Drop },
     /// A layer was renamed (empty: back to its type name).
     Rename { id: Id, name: String },
     /// The mouse is over a layer (its object gets the blue hover box), or left it.
@@ -90,7 +92,22 @@ pub struct PageList {
     open_pages: Rc<RefCell<HashSet<Id>>>,
     open_groups: Rc<RefCell<HashSet<Id>>>,
     /// The selection last time (a new selection opens its page and groups).
-    last_selection: RefCell<Vec<Id>>,
+    last_selection: Rc<RefCell<Vec<Id>>>,
+    /// Layers being dragged, and where they would land now.
+    layer_drag: RefCell<Option<(Vec<Id>, Option<Drop>)>>,
+    /// The page picture marked as the drop place (blue frame), if any.
+    drop_marked: RefCell<Option<gtk::Widget>>,
+    /// Drawn over the list while dragging layers: a straight blue line
+    /// (between rows, indented to the level it drops to) or a blue box
+    /// (into a group or frame). They sit on `overlay`, above the list.
+    overlay: gtk::Overlay,
+    drop_line: gtk::Box,
+    drop_box: gtk::Box,
+    /// Holding dragged layers over a closed page's picture opens its layers
+    /// after a moment: which page, and the timer.
+    spring: RefCell<Option<(Id, glib::SourceId)>>,
+    /// This list itself (for timers).
+    me: RefCell<std::rc::Weak<PageList>>,
     /// Per open page: the layer rows shown (without the selection marks) and
     /// their widgets. Rebuilt when the rows change; a new selection only
     /// recolors them (a rebuild between the two clicks of a double-click
@@ -111,6 +128,24 @@ type ShownLayers = (Vec<LayerRow>, Vec<(Id, gtk::Box)>);
 
 /// How far each level of the layers list is indented, in window pixels.
 const LAYER_INDENT_PX: i32 = 12;
+/// How far each level of the blue drop line is indented (more than the rows,
+/// so a line inside a group or frame is clearly shorter).
+const DROP_INDENT_PX: f64 = 18.0;
+/// Below the last row of a page's layers, this strip (window pixels) still
+/// counts as the place right below it (to drop out of a group at the end).
+const BELOW_LAST_PX: f64 = 20.0;
+/// Holding dragged layers over a closed page this long opens its layers (ms).
+const SPRING_MS: u64 = 500;
+
+/// Where to draw the drop mark, in the list's own positions.
+enum Mark {
+    /// A line from (x, y) to the right edge.
+    Line { x: f64, y: f64 },
+    /// A box around a group or frame row.
+    Box { x: f64, y: f64, h: f64 },
+    /// A page picture (dropping onto the page).
+    Page(gtk::Widget),
+}
 
 /// Holding a page this close to the top or bottom of the list (window
 /// pixels) scrolls the list: slowly at the start of the zone, faster deeper
@@ -150,8 +185,21 @@ impl PageList {
         let filler = gtk::Box::new(gtk::Orientation::Vertical, 0);
         filler.set_vexpand(true);
         column.append(&filler);
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&column));
+        let drop_line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        drop_line.add_css_class("drop-line");
+        let drop_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        drop_box.add_css_class("drop-box");
+        for mark in [&drop_line, &drop_box] {
+            mark.set_halign(gtk::Align::Start);
+            mark.set_valign(gtk::Align::Start);
+            mark.set_can_target(false); // never in the way of the mouse
+            mark.set_visible(false);
+            overlay.add_overlay(mark);
+        }
         let scroller = gtk::ScrolledWindow::builder()
-            .child(&column)
+            .child(&overlay)
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
@@ -171,12 +219,20 @@ impl PageList {
             glide_number: Rc::new(Cell::new(0)),
             open_pages: Rc::new(RefCell::new(HashSet::new())),
             open_groups: Rc::new(RefCell::new(HashSet::new())),
-            last_selection: RefCell::new(Vec::new()),
+            last_selection: Rc::new(RefCell::new(Vec::new())),
+            layer_drag: RefCell::new(None),
+            drop_marked: RefCell::new(None),
+            overlay,
+            drop_line,
+            drop_box,
+            spring: RefCell::new(None),
+            me: RefCell::new(std::rc::Weak::new()),
             layers_shown: RefCell::new(HashMap::new()),
             layers_current: Cell::new(None),
             renaming: Rc::new(RefCell::new(None)),
             force_layers: Rc::new(Cell::new(false)),
         });
+        *list.me.borrow_mut() = Rc::downgrade(&list);
         list.watch_drags();
         list
     }
@@ -217,6 +273,7 @@ impl PageList {
                 start_y.set(y);
                 if let Some(list) = list.upgrade() {
                     list.dragging.set(None);
+                    list.layer_drag.replace(None);
                 }
             });
         }
@@ -225,21 +282,27 @@ impl PageList {
             drag.connect_drag_update(move |gesture, dx, dy| {
                 let Some(list) = list.upgrade() else { return };
                 let y = start_y.get();
-                let from = match list.dragging.get() {
-                    Some((from, _)) => from,
-                    None if dx.hypot(dy) >= DRAG_START_PX => {
-                        // Only a page's own row starts a page drag (not its layers).
-                        let Some(from) = list.page_exactly_at(y) else { return };
-                        // From now on it is a drag, not a click.
-                        gesture.set_state(gtk::EventSequenceState::Claimed);
-                        from
+                let started = list.dragging.get().is_some() || list.layer_drag.borrow().is_some();
+                if !started {
+                    if dx.hypot(dy) < DRAG_START_PX {
+                        return;
                     }
-                    None => return,
-                };
-                let gap = list.gap_at(y + dy);
-                list.dragging.set(Some((from, gap)));
-                list.mark_gap(Some((from, gap)));
+                    if let Some(from) = list.page_exactly_at(y) {
+                        // A page's own row: move the page.
+                        list.dragging.set(Some((from, from)));
+                    } else if let Some((id, _, _)) = list.layer_at(y) {
+                        // A layer: move it, or all selected layers if it is selected.
+                        let selection = list.last_selection.borrow().clone();
+                        let ids = if selection.contains(&id) { selection } else { vec![id] };
+                        list.layer_drag.replace(Some((ids, None)));
+                    } else {
+                        return;
+                    }
+                    // From now on it is a drag, not a click.
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                }
                 list.pointer_view_y.set(y + dy);
+                list.update_drag(y + dy);
                 list.edge_scroll(&list.scroller.clone());
             });
         }
@@ -248,6 +311,11 @@ impl PageList {
             drag.connect_drag_end(move |_, _, _| {
                 let Some(list) = list.upgrade() else { return };
                 list.mark_gap(None);
+                list.mark_drop(None);
+                list.cancel_spring();
+                if let Some((ids, Some(drop))) = list.layer_drag.take() {
+                    (list.on_event)(PageEvent::MoveLayers { ids, drop });
+                }
                 if let Some((from, gap)) = list.dragging.take() {
                     // Taking the page out first moves the later gaps up by one.
                     let to = if gap > from { gap - 1 } else { gap };
@@ -380,10 +448,10 @@ impl PageList {
         scroller.add_tick_callback(move |_, clock| {
             let now = clock.frame_time(); // microseconds
             let Some(list) = list.upgrade() else { return glib::ControlFlow::Break };
-            let Some((from, _)) = list.dragging.get() else {
+            if list.dragging.get().is_none() && list.layer_drag.borrow().is_none() {
                 list.edge_scrolling.set(false);
                 return glib::ControlFlow::Break;
-            };
+            }
             let view_y = list.pointer_view_y.get();
             let speed = list.edge_speed(&scroller_ref, view_y);
             if speed == 0.0 {
@@ -393,11 +461,222 @@ impl PageList {
             let dt = last.replace(Some(now)).map_or(0.0, |t| ((now - t) as f64 / 1e6).min(0.05));
             let adj = scroller_ref.vadjustment();
             adj.set_value(adj.value() + speed * dt);
-            let gap = list.gap_at(view_y);
-            list.dragging.set(Some((from, gap)));
-            list.mark_gap(Some((from, gap)));
+            list.update_drag(view_y);
             glib::ControlFlow::Continue
         });
+    }
+
+    /// While dragging, the mouse is at height `view_y`: show where the page
+    /// or the layers would land.
+    fn update_drag(&self, view_y: f64) {
+        if let Some((from, _)) = self.dragging.get() {
+            let gap = self.gap_at(view_y);
+            self.dragging.set(Some((from, gap)));
+            self.mark_gap(Some((from, gap)));
+            return;
+        }
+        let ids = match self.layer_drag.borrow().as_ref() {
+            Some((ids, _)) => ids.clone(),
+            None => return,
+        };
+        let target = self.drop_at(view_y, &ids);
+        // Held over a closed page's picture: open its layers in a moment.
+        match &target {
+            Some((Drop::OntoPage(page), _)) if !self.open_pages.borrow().contains(page) => self.spring_open(*page),
+            _ => self.cancel_spring(),
+        }
+        let (drop, mark) = match target {
+            Some((d, m)) => (Some(d), Some(m)),
+            None => (None, None),
+        };
+        self.mark_drop(mark);
+        self.layer_drag.replace(Some((ids, drop)));
+    }
+
+    /// Open a page's layers after the dragged layers were held over it for
+    /// a moment (so they can be dropped at an exact place there).
+    fn spring_open(&self, page: Id) {
+        if self.spring.borrow().as_ref().is_some_and(|(p, _)| *p == page) {
+            return;
+        }
+        self.cancel_spring();
+        let me = self.me.borrow().clone();
+        let timer = glib::timeout_add_local_once(std::time::Duration::from_millis(SPRING_MS), move || {
+            let Some(list) = me.upgrade() else { return };
+            list.spring.replace(None);
+            if list.layer_drag.borrow().is_none() {
+                return;
+            }
+            list.open_pages.borrow_mut().insert(page);
+            (list.on_event)(PageEvent::Refresh);
+            // Once the opened rows have their places, show the drop place again.
+            let me = Rc::downgrade(&list);
+            glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
+                if let Some(list) = me.upgrade() {
+                    list.update_drag(list.pointer_view_y.get());
+                }
+            });
+        });
+        self.spring.replace(Some((page, timer)));
+    }
+
+    fn cancel_spring(&self) {
+        if let Some((_, timer)) = self.spring.borrow_mut().take() {
+            timer.remove();
+        }
+    }
+
+    /// The layer row at height `view_y`: its object, the row as shown, and
+    /// its widget.
+    fn layer_at(&self, view_y: f64) -> Option<(Id, LayerRow, gtk::Box)> {
+        let shown = self.layers_shown.borrow();
+        for (rows, lines) in shown.values() {
+            for (row, (id, line)) in rows.iter().zip(lines) {
+                let Some(b) = line.compute_bounds(&self.scroller) else { continue };
+                if view_y >= b.y() as f64 && view_y < (b.y() + b.height()) as f64 {
+                    return Some((*id, row.clone(), line.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Where dragged layers would land with the mouse at height `view_y`,
+    /// and the mark to show. Figma's rule: the middle half of a group or
+    /// frame row = into it (a box); otherwise a line between two rows (above
+    /// a row in its top part, below it in its bottom half). Below the last
+    /// object in a group the line stays inside the group; dragging further
+    /// down, into the top of the next row (or the strip below a page's last
+    /// row), steps out one level at a time (the line gets longer). Right
+    /// below an open group's row = into it, in front. A page picture = onto
+    /// that page, in front. None over a dragged layer itself or empty space.
+    fn drop_at(&self, view_y: f64, ids: &[Id]) -> Option<(Drop, Mark)> {
+        let shown = self.layers_shown.borrow();
+        for (rows, lines) in shown.values() {
+            let n = rows.len();
+            for (k, (row, (id, line))) in rows.iter().zip(lines).enumerate() {
+                let Some(b) = line.compute_bounds(&self.scroller) else { continue };
+                let (top, height) = (b.y() as f64, (b.height() as f64).max(1.0));
+                // The strip below the last row counts as the top of a row below it.
+                if k + 1 == n && view_y >= top + height && view_y < top + height + BELOW_LAST_PX {
+                    let t = (view_y - top - height) / BELOW_LAST_PX;
+                    return self.gap_drop(rows, lines, n, Some(t), ids);
+                }
+                if view_y < top || view_y >= top + height {
+                    continue;
+                }
+                let f = (view_y - top) / height;
+                if row.holder && (0.25..=0.75).contains(&f) {
+                    if ids.contains(id) {
+                        return None;
+                    }
+                    let o = line.compute_bounds(&self.overlay)?;
+                    let mark = Mark::Box { x: o.x() as f64, y: o.y() as f64, h: o.height() as f64 };
+                    return Some((Drop::Into(*id), mark));
+                }
+                if f >= 0.5 {
+                    // The bottom half: right below this row, at its own level.
+                    return self.gap_drop(rows, lines, k + 1, None, ids);
+                }
+                // The top part: right above this row; how far into it picks
+                // how many levels out from the row above.
+                let top_part = if row.holder { 0.25 } else { 0.5 };
+                return self.gap_drop(rows, lines, k, Some(f / top_part), ids);
+            }
+        }
+        let index = self.page_exactly_at(view_y)?;
+        let thumbs = self.thumbs.borrow();
+        let thumb = &thumbs[index];
+        Some((Drop::OntoPage(thumb.id), Mark::Page(thumb.button.clone().upcast())))
+    }
+
+    /// The drop place for the line between row `gap - 1` and row `gap` of a
+    /// page's layers (0 = above the first row, len = below the last).
+    /// `out`: None = at the level of the row above (inside its group);
+    /// Some(t), t from 0 to 1 = coming down into the row below: stepping out
+    /// of the groups the row above is in, one level at a time as t grows, to
+    /// the level of the row below (or the page) at the end.
+    fn gap_drop(&self, rows: &[LayerRow], lines: &[(Id, gtk::Box)], gap: usize, out: Option<f64>, ids: &[Id]) -> Option<(Drop, Mark)> {
+        let n = rows.len();
+        if n == 0 {
+            return None;
+        }
+        let above = gap.checked_sub(1).map(|i| &rows[i]);
+        let below = rows.get(gap);
+        let (drop, depth) = match (above, below) {
+            (Some(a), _) if a.open => (Drop::Into(a.id), a.depth + 1),
+            (Some(a), b) => {
+                let deepest = a.depth;
+                let shallowest = b.map_or(0, |b| b.depth).min(deepest);
+                let d = match out {
+                    None => deepest,
+                    Some(t) => {
+                        // Levels deepest-1 down to shallowest, in equal bands.
+                        let steps = deepest - shallowest;
+                        if steps == 0 {
+                            deepest
+                        } else {
+                            let band = ((t.clamp(0.0, 0.999)) * steps as f64).floor() as usize;
+                            deepest - 1 - band
+                        }
+                    }
+                };
+                // The object at that level just above the line.
+                let anchor = rows[..gap].iter().rev().find(|r| r.depth == d)?;
+                (Drop::Behind(anchor.id), d)
+            }
+            (None, Some(b)) => (Drop::InFront(b.id), b.depth),
+            (None, None) => return None,
+        };
+        let target = match drop {
+            Drop::InFront(t) | Drop::Behind(t) | Drop::Into(t) => t,
+            Drop::OntoPage(_) => return None,
+        };
+        if ids.contains(&target) {
+            return None;
+        }
+        // The line's height: the top of row `gap`, or the bottom of the last row.
+        let y = if gap < n {
+            lines[gap].1.compute_bounds(&self.overlay)?.y() as f64
+        } else {
+            let last = lines[n - 1].1.compute_bounds(&self.overlay)?;
+            (last.y() + last.height()) as f64
+        };
+        // Where level 0 starts (rows are indented by their level).
+        let first = lines[0].1.compute_bounds(&self.overlay)?;
+        let base = first.x() as f64 - LAYER_INDENT_PX as f64 * rows[0].depth as f64;
+        Some((drop, Mark::Line { x: base + DROP_INDENT_PX * depth as f64, y }))
+    }
+
+    /// Show (or clear) where dragged layers would land: a straight blue line
+    /// with square ends, a blue box around a group or frame row, or a blue
+    /// frame around a page picture.
+    fn mark_drop(&self, mark: Option<Mark>) {
+        if let Some(widget) = self.drop_marked.borrow_mut().take() {
+            widget.remove_css_class("page-drop-into");
+        }
+        self.drop_line.set_visible(false);
+        self.drop_box.set_visible(false);
+        let right = self.overlay.width() as f64 - 4.0;
+        match mark {
+            None => {}
+            Some(Mark::Line { x, y }) => {
+                self.drop_line.set_margin_start(x.round() as i32);
+                self.drop_line.set_margin_top((y - 1.0).round().max(0.0) as i32);
+                self.drop_line.set_size_request((right - x).max(8.0) as i32, 2);
+                self.drop_line.set_visible(true);
+            }
+            Some(Mark::Box { x, y, h }) => {
+                self.drop_box.set_margin_start(x.round() as i32);
+                self.drop_box.set_margin_top(y.round() as i32);
+                self.drop_box.set_size_request((right - x).max(8.0) as i32, h.round() as i32);
+                self.drop_box.set_visible(true);
+            }
+            Some(Mark::Page(widget)) => {
+                widget.add_css_class("page-drop-into");
+                self.drop_marked.replace(Some(widget));
+            }
+        }
     }
 
     /// The page whose own row (picture and number) holds height `y` exactly.
@@ -606,12 +885,26 @@ impl PageList {
                 self.renaming.clone(),
             );
             let current_name = row.name.clone();
+            let selection = self.last_selection.clone();
             clicks.connect_pressed(move |gesture, n_press, _, _| {
                 if n_press == 1 {
                     let shift = gesture.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
-                    on_event(PageEvent::SelectObject { page, id, shift });
+                    // An already selected row is selected alone on release
+                    // instead, so several selected rows can be dragged together.
+                    if shift || !selection.borrow().contains(&id) {
+                        on_event(PageEvent::SelectObject { page, id, shift });
+                    }
                 } else if n_press == 2 {
                     start_rename(&line_ref, &name_ref, id, &current_name, on_event.clone(), force.clone(), renaming.clone());
+                }
+            });
+        }
+        {
+            let (on_event, selection) = (self.on_event.clone(), self.last_selection.clone());
+            clicks.connect_released(move |gesture, n_press, _, _| {
+                let shift = gesture.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
+                if n_press == 1 && !shift && selection.borrow().contains(&id) && selection.borrow().len() > 1 {
+                    on_event(PageEvent::SelectObject { page, id, shift: false });
                 }
             });
         }
@@ -856,7 +1149,10 @@ fn install_css() {
          .layer-row { padding: 1px 4px; border-radius: 3px; }\n\
          .layer-row:hover { background-color: rgba(13,153,255,0.12); }\n\
          .layer-selected { background-color: rgba(13,153,255,0.30); }\n\
-         .layer-expander { padding: 0 2px; min-height: 0; min-width: 14px; }\n",
+         .layer-expander { padding: 0 2px; min-height: 0; min-width: 14px; }\n\
+         .drop-line { background-color: #0d99ff; min-height: 2px; }\n\
+         .drop-box { border: 2px solid #0d99ff; border-radius: 0; }\n\
+         .page-drop-into picture { outline: 3px solid #0d99ff; }\n",
     );
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);

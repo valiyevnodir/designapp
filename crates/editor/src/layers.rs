@@ -3,7 +3,7 @@
 //! contents. Only what to show and the rename command; no UI code.
 
 use document::edit::{locate, Command, Parent};
-use document::model::{Document, Id, Object, ObjectKind, Page, Segment};
+use document::model::{for_each_object, Document, Id, Object, ObjectKind, Page, Segment};
 use std::collections::HashSet;
 
 /// One row of the layers list.
@@ -17,6 +17,8 @@ pub struct LayerRow {
     pub name: String,
     /// A group or frame with contents (it can open up).
     pub has_children: bool,
+    /// A group or frame (things can be dropped into it, also when empty).
+    pub holder: bool,
     /// Its contents are shown below it.
     pub open: bool,
     pub selected: bool,
@@ -66,6 +68,7 @@ fn add_rows(objects: &[Object], depth: usize, open: &HashSet<Id>, selected: &[Id
             icon: icon(&object.kind),
             name: object.name.clone().unwrap_or_else(|| type_name(&object.kind).to_string()),
             has_children: !children.is_empty(),
+            holder: matches!(object.kind, ObjectKind::Group(_) | ObjectKind::Frame(_)),
             open: is_open,
             selected: selected.contains(&object.id),
         });
@@ -102,6 +105,79 @@ pub fn rename(doc: &Document, id: Id, name: &str) -> Option<Command> {
     let mut changed = object.clone();
     changed.name = new;
     Some(Command::Replace { object: changed })
+}
+
+/// Where dragged layers are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drop {
+    /// Right in front of this object (above its row), at its level.
+    InFront(Id),
+    /// Right behind this object (below its row), at its level.
+    Behind(Id),
+    /// Into this group or frame, in front of its contents.
+    Into(Id),
+    /// Onto this page, in front of everything on it.
+    OntoPage(Id),
+}
+
+/// Move objects to the drop place, as one undo step. They keep their order
+/// (front to back) and their x/y on the page, also on another page; into an
+/// auto layout frame, the frame places them. None if not possible: dropping
+/// something into itself or its own contents, or onto itself.
+pub fn move_layers(doc: &Document, ids: &[Id], drop: Drop) -> Option<Command> {
+    // Only the outermost of the dragged objects move (contents go along).
+    let mut moving: Vec<Id> = Vec::new();
+    for page in &doc.pages {
+        for_each_object(&page.objects, &mut |o| {
+            if ids.contains(&o.id) && !ancestors(doc, o.id).iter().any(|a| ids.contains(a)) {
+                moving.push(o.id); // back to front, as drawn
+            }
+        });
+    }
+    if moving.is_empty() {
+        return None;
+    }
+    // The target must not be one of them or inside one of them.
+    let target = match drop {
+        Drop::InFront(t) | Drop::Behind(t) | Drop::Into(t) => Some(t),
+        Drop::OntoPage(_) => None,
+    };
+    if let Some(t) = target {
+        if moving.contains(&t) || ancestors(doc, t).iter().any(|a| moving.contains(a)) {
+            return None;
+        }
+    }
+    // Only groups and frames hold other objects.
+    if let Drop::Into(t) = drop {
+        if !matches!(doc.find_object(t)?.kind, ObjectKind::Group(_) | ObjectKind::Frame(_)) {
+            return None;
+        }
+    }
+    let objects: Vec<Object> = moving.iter().filter_map(|id| doc.find_object(*id).cloned()).collect();
+    let mut commands: Vec<Command> = moving.iter().map(|id| Command::Delete { id: *id }).collect();
+    // Where they go, measured after taking them out.
+    let mut after = doc.clone();
+    Command::Batch(commands.clone()).apply(&mut after).ok()?;
+    let (parent, index) = match drop {
+        Drop::InFront(t) => {
+            let (parent, i) = locate(&after, t)?;
+            (parent, i + 1)
+        }
+        Drop::Behind(t) => locate(&after, t)?,
+        Drop::Into(t) => (Parent::Group(t), after.find_object(t)?.children().len()),
+        Drop::OntoPage(page) => {
+            let i = after.page_index(page)?;
+            (Parent::Page(page), after.pages[i].objects.len())
+        }
+    };
+    for (k, object) in objects.into_iter().enumerate() {
+        commands.push(Command::Insert { parent, index: index + k, object });
+    }
+    let command = Command::Batch(commands);
+    // Only offer what really applies.
+    let mut test = doc.clone();
+    command.clone().apply(&mut test).ok()?;
+    (test != *doc).then_some(command)
 }
 
 #[cfg(test)]
@@ -153,5 +229,82 @@ mod tests {
         undo.apply(&mut doc).unwrap();
         assert_eq!(doc, sample());
         assert!(rename(&doc, rect, "Rectangle").is_none());
+    }
+
+    /// Page objects back to front: rectangle, group "Shapes" (ellipse,
+    /// triangle), line. Names front to back as the list shows them.
+    fn order(doc: &Document, page: usize) -> Vec<String> {
+        rows(&doc.pages[page], &doc.pages[page].objects.iter().map(|o| o.id).collect(), &[])
+            .into_iter()
+            .map(|r| r.name)
+            .collect()
+    }
+
+    fn ids(doc: &Document) -> (Id, Id, Id, Id, Id) {
+        let o = &doc.pages[0].objects;
+        (o[0].id, o[1].id, o[1].children()[0].id, o[1].children()[1].id, o[2].id)
+    }
+
+    #[test]
+    fn dropping_in_front_and_behind_changes_the_stacking_order() {
+        let doc = sample();
+        let (rect, _, _, _, line) = ids(&doc);
+        let mut d = doc.clone();
+        move_layers(&d, &[rect], Drop::InFront(line)).unwrap().apply(&mut d).unwrap();
+        assert_eq!(order(&d, 0), ["Rectangle", "Line", "Shapes", "Shape", "Ellipse"]);
+        let mut d = doc.clone();
+        move_layers(&d, &[line], Drop::Behind(rect)).unwrap().apply(&mut d).unwrap();
+        assert_eq!(order(&d, 0), ["Shapes", "Shape", "Ellipse", "Rectangle", "Line"]);
+        // Already there: nothing to do.
+        assert!(move_layers(&doc, &[line], Drop::InFront(doc.pages[0].objects[1].id)).is_none());
+    }
+
+    #[test]
+    fn objects_go_into_and_out_of_groups() {
+        let doc = sample();
+        let (rect, group, ellipse, _, _) = ids(&doc);
+        let mut d = doc.clone();
+        let undo = move_layers(&d, &[rect], Drop::Into(group)).unwrap().apply(&mut d).unwrap();
+        assert_eq!(order(&d, 0), ["Line", "Shapes", "Rectangle", "Shape", "Ellipse"]);
+        let r = d.find_object(rect).unwrap().clone();
+        assert_eq!(r, doc.find_object(rect).unwrap().clone(), "same place on the page");
+        undo.apply(&mut d).unwrap();
+        assert_eq!(d, doc, "one undo step");
+        // Out of the group: in front of the group itself.
+        let mut d = doc.clone();
+        move_layers(&d, &[ellipse], Drop::InFront(group)).unwrap().apply(&mut d).unwrap();
+        assert_eq!(order(&d, 0), ["Line", "Ellipse", "Shapes", "Shape", "Rectangle"]);
+    }
+
+    #[test]
+    fn a_group_cannot_go_into_itself_or_a_shape() {
+        let doc = sample();
+        let (rect, group, ellipse, _, _) = ids(&doc);
+        assert!(move_layers(&doc, &[group], Drop::Into(group)).is_none());
+        assert!(move_layers(&doc, &[group], Drop::InFront(ellipse)).is_none());
+        assert!(move_layers(&doc, &[ellipse], Drop::Into(rect)).is_none(), "a rectangle holds nothing");
+    }
+
+    #[test]
+    fn several_objects_keep_their_order() {
+        let doc = sample();
+        let (rect, _, _, _, line) = ids(&doc);
+        let group = doc.pages[0].objects[1].id;
+        let mut d = doc.clone();
+        // The rectangle (at the back) and the line (in front) go into the
+        // group together: the line stays in front of the rectangle.
+        move_layers(&d, &[line, rect], Drop::Into(group)).unwrap().apply(&mut d).unwrap();
+        assert_eq!(order(&d, 0), ["Shapes", "Line", "Rectangle", "Shape", "Ellipse"]);
+    }
+
+    #[test]
+    fn dropping_on_another_page_keeps_the_place_on_the_page() {
+        let mut doc = Document::sample_pages(2);
+        let id = doc.pages[0].objects[0].id;
+        let before = doc.find_object(id).unwrap().clone();
+        let page2 = doc.pages[1].id;
+        move_layers(&doc, &[id], Drop::OntoPage(page2)).unwrap().apply(&mut doc).unwrap();
+        assert!(doc.pages[0].objects.is_empty());
+        assert_eq!(doc.pages[1].objects.last().unwrap(), &before);
     }
 }

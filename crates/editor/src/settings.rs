@@ -22,6 +22,16 @@ pub struct Settings {
     /// print (View > Clip content to pages). Screen only.
     #[serde(default)]
     pub clip_content: bool,
+    /// Show margins (with columns and rows), bleed and guides (View menu).
+    #[serde(default = "yes")]
+    pub show_margins: bool,
+    #[serde(default = "yes")]
+    pub show_bleed: bool,
+    #[serde(default = "yes")]
+    pub show_guides: bool,
+    /// Guides cannot be moved or deleted (View > Lock guides).
+    #[serde(default)]
+    pub lock_guides: bool,
 }
 
 fn yes() -> bool {
@@ -35,6 +45,10 @@ impl Default for Settings {
             snapping: true,
             reference_point: RefPoint::default(),
             clip_content: false,
+            show_margins: true,
+            show_bleed: true,
+            show_guides: true,
+            lock_guides: false,
         }
     }
 }
@@ -101,6 +115,10 @@ mod tests {
             snapping: false,
             reference_point: RefPoint::Center,
             clip_content: true,
+            show_margins: false,
+            show_bleed: true,
+            show_guides: false,
+            lock_guides: true,
         };
         settings.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), settings);

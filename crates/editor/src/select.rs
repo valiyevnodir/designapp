@@ -191,6 +191,8 @@ pub struct SelectTool {
     /// How far the last drag or arrow key moved the selection (for Ctrl+D,
     /// which repeats the move of a duplicate).
     pub last_move: Option<(Length, Length)>,
+    /// Which layout aids (margins, bleed, guides) it snaps to: the shown ones.
+    pub aids: snap::AidSnap,
 }
 
 impl Default for SelectTool {
@@ -202,6 +204,7 @@ impl Default for SelectTool {
             snapping: true,
             step: Length::from_units(Length::UNITS_PER_MM),
             last_move: None,
+            aids: snap::AidSnap::default(),
         }
     }
 }
@@ -312,7 +315,7 @@ impl SelectTool {
                     start: at,
                     start_bounds: b,
                     originals: self.selected(doc).into_iter().cloned().collect(),
-                    targets: snap::targets(doc, page, &self.selection.ids),
+                    targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                     changed: false,
                     guides: Vec::new(),
                 };
@@ -439,7 +442,7 @@ impl SelectTool {
                     self.gesture = Gesture::Moving {
                         start,
                         start_bounds: b,
-                        targets: snap::targets(doc, page, &self.selection.ids),
+                        targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                         moved: (Length::default(), Length::default()),
                         guides: Vec::new(),
                     };
@@ -496,7 +499,7 @@ impl SelectTool {
                     Some(b) => Gesture::Moving {
                         start,
                         start_bounds: b,
-                        targets: snap::targets(doc, page, &self.selection.ids),
+                        targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                         moved: (Length::from_units(0), Length::from_units(0)),
                         guides: Vec::new(),
                     },

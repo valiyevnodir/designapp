@@ -128,10 +128,32 @@ impl Targets {
     }
 }
 
+/// Which layout aids things snap to (only the ones shown: View menu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AidSnap {
+    pub margins: bool,
+    pub bleed: bool,
+    pub guides: bool,
+}
+
+impl Default for AidSnap {
+    fn default() -> Self {
+        AidSnap { margins: true, bleed: true, guides: true }
+    }
+}
+
+/// `targets_with` with all layout aids.
+pub fn targets(doc: &Document, index: usize, moving: &[Id]) -> Targets {
+    targets_with(doc, index, moving, AidSnap::default())
+}
+
 /// The page's edges and center lines, and the edges and centers of every object
 /// on the page (with facing pages: also on the other page of the spread) except the moving ones, their contents, and the groups that
 /// contain them (those move along).
-pub fn targets(doc: &Document, index: usize, moving: &[Id]) -> Targets {
+/// Also the layout aids that are shown: the margins, the columns' and rows'
+/// edges, the bleed's edges and the guides (also the other page's spread
+/// guides).
+pub fn targets_with(doc: &Document, index: usize, moving: &[Id], aids: AidSnap) -> Targets {
     let mut t = Targets::default();
     let Some(page) = doc.pages.get(index) else {
         return t;
@@ -143,6 +165,7 @@ pub fn targets(doc: &Document, index: usize, moving: &[Id]) -> Targets {
         right: page.width,
         bottom: page.height,
     });
+    add_aids(doc, index, aids, &mut t);
     let moving_set: HashSet<Id> = moving.iter().copied().collect();
     collect(&page.objects, &moving_set, &mut t);
     // Facing pages: the other page of the spread too (its edges, so also the
@@ -173,6 +196,54 @@ pub fn targets(doc: &Document, index: usize, moving: &[Id]) -> Targets {
             .collect();
     }
     t
+}
+
+/// The layout aids of the page at `index` as snap lines.
+fn add_aids(doc: &Document, index: usize, aids: AidSnap, t: &mut Targets) {
+    use document::aids;
+    let page = &doc.pages[index];
+    let zero = Length::from_units(0);
+    if aids.margins {
+        let m = aids::margin_box(doc, index);
+        t.add_box(&m);
+        for (a, b) in aids::columns(doc, index) {
+            for at in [a, b] {
+                t.xs.push(Line { at, from: m.top, to: m.bottom });
+            }
+        }
+        for (a, b) in aids::rows(doc, index) {
+            for at in [a, b] {
+                t.ys.push(Line { at, from: m.left, to: m.right });
+            }
+        }
+    }
+    if aids.bleed {
+        let b = aids::bleed_box(doc, index);
+        for at in [b.left, b.right] {
+            t.xs.push(Line { at, from: b.top, to: b.bottom });
+        }
+        for at in [b.top, b.bottom] {
+            t.ys.push(Line { at, from: b.left, to: b.right });
+        }
+    }
+    if aids.guides {
+        let mut add = |g: &document::model::Guide, dx: Length| {
+            if g.vertical {
+                t.xs.push(Line { at: g.at + dx, from: zero, to: page.height });
+            } else {
+                t.ys.push(Line { at: g.at, from: zero, to: page.width });
+            }
+        };
+        for g in &page.guides {
+            add(g, zero);
+        }
+        // The other page's spread guides run across this page too.
+        if let Some((other, dx)) = document::pages::partner(doc, index) {
+            for g in doc.pages[other].guides.iter().filter(|g| g.spread) {
+                add(g, dx);
+            }
+        }
+    }
 }
 
 /// Positions for the moving box's low edge (left, or top when `horizontal` is
@@ -534,9 +605,30 @@ mod tests {
         assert!(t.xs.iter().any(|l| l.at == mm(20.0 - 210.0)));
         assert!(t.xs.iter().any(|l| l.at == mm(-210.0)));
         // Page 2's own targets stay; page 1 is not in its spread.
-        let alone = targets(&doc, 0, &[]);
+        // (Without layout aids: the bleed lies left of the page.)
+        let no_aids = AidSnap { margins: false, bleed: false, guides: false };
+        let alone = targets_with(&doc, 0, &[], no_aids);
         assert!(alone.xs.iter().all(|l| l.at >= mm(0.0)));
         doc.facing_pages = false;
-        assert!(targets(&doc, 2, &[]).xs.iter().all(|l| l.at >= mm(0.0)));
+        assert!(targets_with(&doc, 2, &[], no_aids).xs.iter().all(|l| l.at >= mm(0.0)));
+    }
+
+    #[test]
+    fn layout_aids_are_snap_targets_when_shown() {
+        use document::model::{Guide, LayoutGrid};
+        let mut doc = Document::sample_pages(3);
+        doc.grid = LayoutGrid { columns: 3, ..LayoutGrid::default() };
+        doc.pages[0].guides = vec![Guide { vertical: true, at: mm(42.0), spread: false }];
+        let all = targets(&doc, 0, &[]);
+        assert!(all.xs.iter().any(|l| l.at == mm(10.0)), "left margin");
+        assert!(all.xs.iter().any(|l| l.at == mm(75.0)), "second column's left edge");
+        assert!(all.xs.iter().any(|l| l.at == mm(-3.0)), "bleed");
+        assert!(all.xs.iter().any(|l| l.at == mm(42.0)), "guide");
+        let none = targets_with(&doc, 0, &[], AidSnap { margins: false, bleed: false, guides: false });
+        assert!(!none.xs.iter().any(|l| l.at == mm(42.0) || l.at == mm(-3.0) || l.at == mm(75.0)));
+        // A spread guide on page 2 also counts on page 3 (210 mm further left).
+        doc.facing_pages = true;
+        doc.pages[1].guides = vec![Guide { vertical: true, at: mm(200.0), spread: true }];
+        assert!(targets(&doc, 2, &[]).xs.iter().any(|l| l.at == mm(-10.0)));
     }
 }

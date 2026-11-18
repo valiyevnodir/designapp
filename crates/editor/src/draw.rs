@@ -65,6 +65,8 @@ pub struct DrawTool {
     /// Without a snap, points land on whole steps of this size (from the
     /// document's unit: 1 mm, 1 pt or 1/16 in).
     pub step: Length,
+    /// Which layout aids (margins, bleed, guides) it snaps to: the shown ones.
+    pub aids: snap::AidSnap,
 }
 
 fn pt(v: f64) -> Length {
@@ -77,6 +79,7 @@ impl DrawTool {
             shape,
             drawing: None,
             step: Length::from_units(Length::UNITS_PER_MM),
+            aids: snap::AidSnap::default(),
         }
     }
 
@@ -93,7 +96,7 @@ impl DrawTool {
         snap_distance: Length,
         keys: Keys,
     ) {
-        let targets = snap::targets(doc, page, &[]);
+        let targets = snap::targets_with(doc, page, &[], self.aids);
         let (start, guides) = snap::snap_point((pt(at.0), pt(at.1)), &targets, snap_distance, keys.ctrl, self.step);
         self.drawing = Some(Drawing {
             page,

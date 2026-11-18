@@ -16,6 +16,12 @@ const PAPER: AlphaColor<Srgb> = AlphaColor::from_rgb8(255, 255, 255);
 /// The thin line just outside every page edge, over all objects (screen only),
 /// so the page edge shows even under an object that sticks out.
 const PAGE_EDGE: AlphaColor<Srgb> = AlphaColor::from_rgb8(48, 48, 48);
+/// Layout aids (screen only): margins, columns and rows magenta, bleed
+/// orange, guides cyan (close to InDesign; none clash with the selection
+/// blue or the red snap lines).
+const MARGIN_COLOR: AlphaColor<Srgb> = AlphaColor::from_rgb8(214, 0, 214);
+const BLEED_COLOR: AlphaColor<Srgb> = AlphaColor::from_rgb8(255, 140, 0);
+const GUIDE_COLOR: AlphaColor<Srgb> = AlphaColor::from_rgb8(0, 190, 230);
 /// PDF's default for sharp corners, so outlines look the same on screen and on paper.
 const PDF_MITER_LIMIT: f64 = 10.0;
 /// Selection marks.
@@ -51,6 +57,19 @@ pub struct Overlay {
     pub dragging: bool,
     /// Hide the parts of objects outside their page or spread (how they print).
     pub clip_content: bool,
+    /// Which layout aids to show (none by default).
+    pub aids: AidsShown,
+}
+
+/// Which layout aids are shown (View menu). They never print.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AidsShown {
+    /// Margins with their columns and rows (magenta).
+    pub margins: bool,
+    /// The bleed (orange).
+    pub bleed: bool,
+    /// Guides (cyan).
+    pub guides: bool,
 }
 
 /// Resize handles: squares of this many window pixels.
@@ -265,6 +284,7 @@ impl Renderer {
             .get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
         draw_pages(context, doc, current, overlay, &view);
         draw_page_edges(context, doc, current, &view, pixel_factor);
+        draw_aids(context, doc, overlay.aids, &view, pixel_factor);
         let positions = document::pages::canvas_positions(doc);
         let page_view = positions
             .get(current)
@@ -474,6 +494,84 @@ fn draw_page_edges(ctx: &mut RenderContext, doc: &Document, current: usize, view
         ctx.fill_path(&band);
         ctx.set_aliasing_threshold(None);
         ctx.pop_layer();
+    }
+}
+
+/// Margins (with columns and rows), bleed and guides of every visible page,
+/// as crisp lines one window pixel wide, over the objects (screen only).
+fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, view: &View, pixel_factor: f64) {
+    if shown == AidsShown::default() {
+        return;
+    }
+    let width = pixel_factor.round().max(1.0);
+    let offset = if width as i64 % 2 == 1 { 0.5 } else { 0.0 };
+    let snap = |v: f64| (v - offset).round() + offset;
+    let (w, h) = (ctx.width() as f64, ctx.height() as f64);
+    ctx.set_stroke(kurbo::Stroke::new(width));
+    let positions = document::pages::canvas_positions(doc);
+    // A line between two page points (x0, y0) - (x1, y1) of the page at (px, py).
+    let line = |ctx: &mut RenderContext, px: f64, py: f64, a: (Length, Length), b: (Length, Length)| {
+        let to = |p: (Length, Length)| {
+            (snap(view.left + (px + p.0.to_pt()) * view.scale), snap(view.top + (py + p.1.to_pt()) * view.scale))
+        };
+        let (a, b) = (to(a), to(b));
+        let mut path = BezPath::new();
+        path.move_to(a);
+        path.line_to(b);
+        ctx.stroke_path(&path);
+    };
+    for (i, (x, y)) in positions.iter().enumerate() {
+        let page = &doc.pages[i];
+        let (px, py) = (x.to_pt(), y.to_pt());
+        // Skip pages far off screen (with room for the bleed).
+        let r = window_rect(view, [px - 30.0, py - 30.0, px + page.width.to_pt() + 30.0, py + page.height.to_pt() + 30.0]);
+        if r.x1 < 0.0 || r.y1 < 0.0 || r.x0 > w || r.y0 > h {
+            continue;
+        }
+        if shown.bleed {
+            ctx.set_paint(BLEED_COLOR);
+            let b = document::aids::bleed_box(doc, i);
+            let sides = document::aids::bleed_sides(doc, i);
+            line(ctx, px, py, (b.left, b.top), (b.right, b.top));
+            line(ctx, px, py, (b.left, b.bottom), (b.right, b.bottom));
+            // No line at the spine (no bleed there).
+            if sides.left.units() > 0 {
+                line(ctx, px, py, (b.left, b.top), (b.left, b.bottom));
+            }
+            if sides.right.units() > 0 {
+                line(ctx, px, py, (b.right, b.top), (b.right, b.bottom));
+            }
+        }
+        if shown.margins {
+            ctx.set_paint(MARGIN_COLOR);
+            let m = document::aids::margin_box(doc, i);
+            for (a, b) in document::aids::columns(doc, i) {
+                for at in [a, b] {
+                    line(ctx, px, py, (at, m.top), (at, m.bottom));
+                }
+            }
+            for (a, b) in document::aids::rows(doc, i) {
+                for at in [a, b] {
+                    line(ctx, px, py, (m.left, at), (m.right, at));
+                }
+            }
+        }
+        if shown.guides {
+            ctx.set_paint(GUIDE_COLOR);
+            // A spread guide runs across the whole spread.
+            let spread = document::pages::spreads(doc).into_iter().find(|s| s.contains(&i)).unwrap_or_default();
+            let left_edge = spread.iter().map(|&j| positions[j].0).min().unwrap_or(*x) - *x;
+            let right_edge = spread.iter().map(|&j| positions[j].0 + doc.pages[j].width).max().unwrap_or(*x + page.width) - *x;
+            let zero = Length::from_units(0);
+            for g in &page.guides {
+                let (from, to) = if g.spread { (left_edge, right_edge) } else { (zero, page.width) };
+                if g.vertical {
+                    line(ctx, px, py, (g.at, zero), (g.at, page.height));
+                } else {
+                    line(ctx, px, py, (from, g.at), (to, g.at));
+                }
+            }
+        }
     }
 }
 
@@ -842,6 +940,7 @@ mod tests {
             slides: Vec::new(),
             dragging: false,
             clip_content: false,
+            aids: AidsShown::default(),
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");
@@ -1026,5 +1125,24 @@ mod tests {
         assert_eq!(pixel_in(&px, 220, 9, 60), blue, "left side of the spread");
         assert_eq!(pixel_in(&px, 220, 210, 60), blue, "right side of the spread");
         assert_eq!(pixel_in(&px, 220, 110, 60), WHITE, "nothing at the spine");
+    }
+
+    #[test]
+    fn margins_bleed_and_guides_are_drawn_when_shown() {
+        let mut doc = Document::new();
+        doc.page_size = document::model::Size { width: Length::from_pt(100.0), height: Length::from_pt(100.0) };
+        doc.add_page(Length::from_pt(100.0), Length::from_pt(100.0));
+        doc.margins = document::model::Margins::all(Length::from_pt(10.0));
+        doc.bleed = document::model::Margins::all(Length::from_pt(5.0));
+        doc.pages[0].guides = vec![document::model::Guide { vertical: true, at: Length::from_pt(30.0), spread: false }];
+        // Page at window (10, 10) to (110, 110).
+        let view = View { scale: 1.0, left: 60.0, top: 10.0 };
+        let shown = Overlay { aids: AidsShown { margins: true, bleed: true, guides: true }, ..Overlay::default() };
+        let px = Renderer::new().render_document(&doc, 99, &shown, view, 1.0, 120, 120).to_vec();
+        assert_eq!(pixel(&px, 20, 60), [214, 0, 214, 255], "left margin at x 20");
+        assert_eq!(pixel(&px, 5, 60), [255, 140, 0, 255], "bleed at x 5");
+        assert_eq!(pixel(&px, 40, 60), [0, 190, 230, 255], "guide at x 40");
+        let hidden = Renderer::new().render_document(&doc, 99, &Overlay::default(), view, 1.0, 120, 120).to_vec();
+        assert_eq!(pixel(&hidden, 40, 60), WHITE, "nothing when hidden");
     }
 }

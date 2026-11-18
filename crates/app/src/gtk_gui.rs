@@ -1204,6 +1204,10 @@ impl App {
             slides: self.current_slides(),
             dragging: tool.is_moving(),
             clip_content: self.settings.borrow().clip_content,
+            aids: {
+                let st = self.settings.borrow();
+                render::AidsShown { margins: st.show_margins, bleed: st.show_bleed, guides: st.show_guides }
+            },
         };
         let mut overlay = overlay;
         // Dragging an item of an auto layout frame: it floats under the mouse,
@@ -1620,6 +1624,16 @@ impl App {
         }
     }
 
+    /// Things snap only to the layout aids that are shown.
+    fn apply_aid_settings(&self) {
+        let st = self.settings.borrow();
+        let aids = editor::snap::AidSnap { margins: st.show_margins, bleed: st.show_bleed, guides: st.show_guides };
+        self.tool.borrow_mut().aids = aids;
+        if let Some(draw) = self.draw.borrow_mut().as_mut() {
+            draw.aids = aids;
+        }
+    }
+
     /// Remember the snapping and reference point choices for next time.
     fn save_view_settings(&self) {
         let mut settings = self.settings.borrow().clone();
@@ -1640,6 +1654,7 @@ impl App {
             return; // not in the middle of drawing
         }
         *self.draw.borrow_mut() = shape.map(DrawTool::new);
+        self.apply_aid_settings();
         self.canvas
             .set_cursor_from_name(Some(if shape.is_some() { "crosshair" } else { "default" }));
         for (button, s) in self.tool_buttons.borrow().iter() {
@@ -2414,10 +2429,16 @@ fn build_menu_bar() -> gio::Menu {
     let view_snap = gio::Menu::new();
     view_snap.append(Some("_Snapping  (hold Ctrl to move freely)"), Some("app.snapping"));
     view_snap.append(Some("_Clip content to pages"), Some("app.clip-content"));
+    let view_aids = gio::Menu::new();
+    view_aids.append(Some("Show _margins"), Some("app.show-margins"));
+    view_aids.append(Some("Show _bleed"), Some("app.show-bleed"));
+    view_aids.append(Some("Show _guides  (Ctrl+;)"), Some("app.show-guides"));
+    view_aids.append(Some("_Lock guides"), Some("app.lock-guides"));
     let view_menu = gio::Menu::new();
     view_menu.append_section(None, &view_pages);
     view_menu.append_section(None, &view_zoom);
     view_menu.append_section(None, &view_snap);
+    view_menu.append_section(None, &view_aids);
     menubar.append_submenu(Some("_View"), &view_menu);
     let page_menu = gio::Menu::new();
     let page_actions = gio::Menu::new();
@@ -2614,6 +2635,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         tool.snapping = settings.snapping;
         tool.reference = settings.reference_point;
     }
+    app.apply_aid_settings();
 
     // View > Snapping: a check box in the menu.
     {
@@ -2627,6 +2649,30 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             a.save_view_settings();
         });
         gtk_app.add_action(&action);
+    }
+    // Show margins / bleed / guides, lock guides: switches, remembered.
+    for (name, accel, get, set) in [
+        ("show-margins", "", (|s: &Settings| s.show_margins) as fn(&Settings) -> bool, (|s: &mut Settings, on| s.show_margins = on) as fn(&mut Settings, bool)),
+        ("show-bleed", "", |s: &Settings| s.show_bleed, |s: &mut Settings, on| s.show_bleed = on),
+        ("show-guides", "<Control>semicolon", |s: &Settings| s.show_guides, |s: &mut Settings, on| s.show_guides = on),
+        ("lock-guides", "", |s: &Settings| s.lock_guides, |s: &mut Settings, on| s.lock_guides = on),
+    ] {
+        let initial = get(&app.settings.borrow());
+        let action = gio::SimpleAction::new_stateful(name, None, &initial.to_variant());
+        let a = app.clone();
+        action.connect_activate(move |action, _| {
+            let on = !action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+            action.set_state(&on.to_variant());
+            set(&mut a.settings.borrow_mut(), on);
+            a.save_view_settings();
+            a.apply_aid_settings();
+            a.update_selection();
+            a.canvas.queue_draw();
+        });
+        gtk_app.add_action(&action);
+        if !accel.is_empty() {
+            gtk_app.set_accels_for_action(&format!("app.{name}"), &[accel]);
+        }
     }
     {
         let initial = app.settings.borrow().clip_content;

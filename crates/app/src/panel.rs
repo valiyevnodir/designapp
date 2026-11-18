@@ -43,6 +43,13 @@ pub enum Field {
     DocH,
     PageW,
     PageH,
+    /// A margin side (0 top, 1 bottom, 2 inside/left, 3 outside/right) of the
+    /// document (`page` false) or this page.
+    Margin { page: bool, side: u8 },
+    /// Columns/rows: 0 columns, 1 column gap, 2 rows, 3 row gap.
+    Grid { page: bool, which: u8 },
+    /// A bleed side (as for margins).
+    Bleed(u8),
 }
 
 /// Something the user typed or picked.
@@ -71,6 +78,16 @@ pub enum Edit {
     /// This page follows the document size again.
     PageReset,
     FacingPages(bool),
+    /// This page has its own margins, columns and rows (or follows the document).
+    OwnAids(bool),
+}
+
+/// Margins (4 sides with a 🔗 link) and, optionally, columns and rows.
+struct AidBlock {
+    /// The labels of sides 2 and 3 (Inside/Outside or Left/Right).
+    side_labels: [gtk::Label; 2],
+    link: gtk::ToggleButton,
+    unit: gtk::Label,
 }
 
 /// One row of page size settings: preset list, W, H, upright/sideways.
@@ -117,6 +134,12 @@ pub struct Panel {
     own_size: gtk::Label,
     reset: gtk::Button,
     facing: gtk::CheckButton,
+    doc_margins: AidBlock,
+    page_margins: AidBlock,
+    /// This page's own margins and columns: the check box, and its fields.
+    own_aids: gtk::CheckButton,
+    page_aids_box: gtk::Box,
+    bleed: AidBlock,
     /// The unit the preset lists are written in.
     preset_unit: Cell<Option<Unit>>,
     /// True while the panel itself sets values (so that is not reported as an edit).
@@ -438,6 +461,66 @@ impl Panel {
         own_row.append(&own_size);
         own_row.append(&reset);
         page_box.append(&own_row);
+
+        // Margins with columns and rows (all pages), this page's own, bleed.
+        let aid_block = |target: &gtk::Box, margin: &dyn Fn(u8) -> Field, grid: Option<&dyn Fn(u8) -> Field>, entries: &mut Vec<(Field, gtk::Entry)>| {
+            let g = gtk::Grid::builder().row_spacing(4).column_spacing(6).build();
+            let names = ["Top", "Bottom", "Inside", "Outside"];
+            let mut side_labels = Vec::new();
+            for (i, name) in names.iter().enumerate() {
+                let entry = make_entry(margin(i as u8));
+                let label = small_label(name);
+                let (col, row) = ((i % 2) as i32 * 2, (i / 2) as i32);
+                g.attach(&label, col, row, 1, 1);
+                g.attach(&entry, col + 1, row, 1, 1);
+                entries.push((margin(i as u8), entry));
+                if i >= 2 {
+                    side_labels.push(label);
+                }
+            }
+            let link = gtk::ToggleButton::with_label("\u{1F517}");
+            link.add_css_class("flat");
+            link.set_tooltip_text(Some("All four sides the same"));
+            g.attach(&link, 4, 0, 1, 1);
+            let unit = small_label("mm");
+            g.attach(&unit, 4, 1, 1, 1);
+            target.append(&g);
+            if let Some(grid) = grid {
+                let cg = gtk::Grid::builder().row_spacing(4).column_spacing(6).build();
+                for (i, name) in ["Columns", "Gap", "Rows", "Gap"].iter().enumerate() {
+                    let entry = make_entry(grid(i as u8));
+                    let (col, row) = ((i % 2) as i32 * 2, (i / 2) as i32);
+                    cg.attach(&small_label(name), col, row, 1, 1);
+                    cg.attach(&entry, col + 1, row, 1, 1);
+                    entries.push((grid(i as u8), entry));
+                }
+                cg.set_tooltip_text(Some("Columns and rows inside the margins, with the gap between them (for text frames later)"));
+                target.append(&cg);
+            }
+            let [a, b]: [gtk::Label; 2] = side_labels.try_into().expect("two side labels");
+            AidBlock { side_labels: [a, b], link, unit }
+        };
+        page_box.append(&section("Margins, columns, rows (all pages)"));
+        let doc_margins = aid_block(
+            &page_box,
+            &|side| Field::Margin { page: false, side },
+            Some(&|which| Field::Grid { page: false, which }),
+            &mut entries,
+        );
+        let own_aids = gtk::CheckButton::with_label("This page: own margins, columns, rows");
+        own_aids.set_tooltip_text(Some("Off: this page follows the document's margins, columns and rows"));
+        own_aids.set_margin_top(6);
+        page_box.append(&own_aids);
+        let page_aids_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let page_margins = aid_block(
+            &page_aids_box,
+            &|side| Field::Margin { page: true, side },
+            Some(&|which| Field::Grid { page: true, which }),
+            &mut entries,
+        );
+        page_box.append(&page_aids_box);
+        page_box.append(&section("Bleed (all pages)"));
+        let bleed = aid_block(&page_box, &|side| Field::Bleed(side), None, &mut entries);
         page_box.append(&section("Pages"));
         let facing = gtk::CheckButton::with_label("Facing pages");
         facing.set_tooltip_text(Some("Show and print pages in pairs, like a book: page 1 alone on the right, then 2-3, 4-5, ..."));
@@ -537,6 +620,11 @@ impl Panel {
             }
         }
         {
+            let (on_edit, b) = (on_edit.clone(), own_aids.clone());
+            let f = guarded(Box::new(move || on_edit(Edit::OwnAids(b.is_active()))));
+            own_aids.connect_toggled(move |_| f());
+        }
+        {
             let (on_edit, b) = (on_edit.clone(), facing.clone());
             let f = guarded(Box::new(move || on_edit(Edit::FacingPages(b.is_active()))));
             facing.connect_toggled(move |_| f());
@@ -576,9 +664,24 @@ impl Panel {
             own_size,
             reset,
             facing,
+            doc_margins,
+            page_margins,
+            own_aids,
+            page_aids_box,
+            bleed,
             preset_unit: Cell::new(None),
             updating,
             shown,
+        }
+    }
+
+    /// Are all four sides linked (🔗) for a margin or bleed field?
+    pub fn sides_linked(&self, field: Field) -> bool {
+        match field {
+            Field::Margin { page: false, .. } => self.doc_margins.link.is_active(),
+            Field::Margin { page: true, .. } => self.page_margins.link.is_active(),
+            Field::Bleed(_) => self.bleed.link.is_active(),
+            _ => false,
         }
     }
 
@@ -816,13 +919,40 @@ impl Panel {
         self.own_size.set_text(if info.own_size { "Own size" } else { "Follows the document size" });
         self.reset.set_visible(info.own_size);
         self.facing.set_active(info.facing);
+        // Inside/Outside with facing pages (book style), else Left/Right.
+        let (inside, outside) = if info.facing { ("Inside", "Outside") } else { ("Left", "Right") };
+        for block in [&self.doc_margins, &self.page_margins, &self.bleed] {
+            block.side_labels[0].set_text(inside);
+            block.side_labels[1].set_text(outside);
+            block.unit.set_text(unit.name());
+        }
+        let own = info.page_margins.is_some() || info.page_grid.is_some();
+        self.own_aids.set_active(own);
+        self.page_aids_box.set_visible(own);
         let fmt = |l: Length| unit.format(l);
-        let values = [
+        let sides = |m: document::model::Margins| [fmt(m.top), fmt(m.bottom), fmt(m.inside), fmt(m.outside)];
+        let grid = |g: document::model::LayoutGrid| {
+            [g.columns.to_string(), fmt(g.column_gap), g.rows.to_string(), fmt(g.row_gap)]
+        };
+        let mut values = vec![
             (Field::DocW, fmt(info.document.width)),
             (Field::DocH, fmt(info.document.height)),
             (Field::PageW, fmt(info.page.width)),
             (Field::PageH, fmt(info.page.height)),
         ];
+        let page_m = info.page_margins.unwrap_or(info.margins);
+        let page_g = info.page_grid.unwrap_or(info.grid);
+        for (i, (d, p)) in sides(info.margins).into_iter().zip(sides(page_m)).enumerate() {
+            values.push((Field::Margin { page: false, side: i as u8 }, d));
+            values.push((Field::Margin { page: true, side: i as u8 }, p));
+        }
+        for (i, (d, p)) in grid(info.grid).into_iter().zip(grid(page_g)).enumerate() {
+            values.push((Field::Grid { page: false, which: i as u8 }, d));
+            values.push((Field::Grid { page: true, which: i as u8 }, p));
+        }
+        for (i, b) in sides(info.bleed).into_iter().enumerate() {
+            values.push((Field::Bleed(i as u8), b));
+        }
         let mut shown = self.shown.borrow_mut();
         shown.retain(|(f, _)| !values.iter().any(|(v, _)| v == f));
         for (field, text) in values {

@@ -5,7 +5,7 @@
 use crate::hit::Bounds;
 use crate::snap::RefPoint;
 use document::edit::Command;
-use document::model::{Document, Size};
+use document::model::{Document, LayoutGrid, Margins, Size};
 use document::units::{Length, Unit};
 
 /// Common page sizes, upright. The A and B sizes are exact halvings (owner's
@@ -89,6 +89,12 @@ pub struct PageInfo {
     pub page: Size,
     pub own_size: bool,
     pub facing: bool,
+    /// The document's margins and columns/rows, and the page's own (if any).
+    pub margins: Margins,
+    pub grid: LayoutGrid,
+    pub page_margins: Option<Margins>,
+    pub page_grid: Option<LayoutGrid>,
+    pub bleed: Margins,
 }
 
 pub fn info(doc: &Document, index: usize) -> Option<PageInfo> {
@@ -99,7 +105,99 @@ pub fn info(doc: &Document, index: usize) -> Option<PageInfo> {
         page: page.size(),
         own_size: page.own_size,
         facing: doc.facing_pages,
+        margins: doc.margins,
+        grid: doc.grid,
+        page_margins: page.margins,
+        page_grid: page.grid,
+        bleed: doc.bleed,
     })
+}
+
+/// One side of margins or bleed: 0 top, 1 bottom, 2 inside (left without
+/// facing pages), 3 outside (right).
+fn with_side(m: Margins, side: u8, value: Length, linked: bool) -> Margins {
+    if linked {
+        return Margins::all(value);
+    }
+    let mut m = m;
+    match side {
+        0 => m.top = value,
+        1 => m.bottom = value,
+        2 => m.inside = value,
+        _ => m.outside = value,
+    }
+    m
+}
+
+/// A typed margin: the document's (`page` None) or a page's own (it then
+/// gets its own margins if it had none). `linked`: all four sides. None if
+/// unchanged or negative.
+pub fn margin_command(doc: &Document, page: Option<usize>, side: u8, value: Length, linked: bool) -> Option<Command> {
+    match page {
+        None => {
+            let new = with_side(doc.margins, side, value, linked);
+            (new.is_valid() && new != doc.margins).then_some(Command::SetMargins { page: None, margins: Some(new) })
+        }
+        Some(i) => {
+            let p = doc.pages.get(i)?;
+            let old = p.margins.unwrap_or(doc.margins);
+            let new = with_side(old, side, value, linked);
+            (new.is_valid() && Some(new) != p.margins).then_some(Command::SetMargins { page: Some(p.id), margins: Some(new) })
+        }
+    }
+}
+
+/// A typed column or row setting: `which` 0 columns, 1 column gap, 2 rows,
+/// 3 row gap; `count` for 0 and 2, `gap` for 1 and 3. The document's or a
+/// page's own. None if unchanged or not allowed (1 to 1000, no negative gaps).
+pub fn grid_command(doc: &Document, page: Option<usize>, which: u8, count: Option<u32>, gap: Option<Length>) -> Option<Command> {
+    let old = match page {
+        None => doc.grid,
+        Some(i) => doc.pages.get(i)?.grid.unwrap_or(doc.grid),
+    };
+    let mut new = old;
+    match which {
+        0 => new.columns = count?,
+        1 => new.column_gap = gap?,
+        2 => new.rows = count?,
+        _ => new.row_gap = gap?,
+    }
+    if !new.is_valid() {
+        return None;
+    }
+    match page {
+        None => (new != doc.grid).then_some(Command::SetGrid { page: None, grid: Some(new) }),
+        Some(i) => {
+            let p = &doc.pages[i];
+            (Some(new) != p.grid).then_some(Command::SetGrid { page: Some(p.id), grid: Some(new) })
+        }
+    }
+}
+
+/// A typed bleed side (`linked`: all four). None if unchanged or negative.
+pub fn bleed_command(doc: &Document, side: u8, value: Length, linked: bool) -> Option<Command> {
+    let new = with_side(doc.bleed, side, value, linked);
+    (new.is_valid() && new != doc.bleed).then_some(Command::SetBleed { bleed: new })
+}
+
+/// "Own margins, columns and rows" for a page: on = it gets a copy of the
+/// document's (to change on its own); off = it follows the document again.
+/// One undo step. None if nothing changes.
+pub fn own_aids(doc: &Document, page: usize, on: bool) -> Option<Command> {
+    let p = doc.pages.get(page)?;
+    let has = p.margins.is_some() || p.grid.is_some();
+    if on == has {
+        return None;
+    }
+    let (margins, grid) = if on {
+        (Some(p.margins.unwrap_or(doc.margins)), Some(p.grid.unwrap_or(doc.grid)))
+    } else {
+        (None, None)
+    };
+    Some(Command::Batch(vec![
+        Command::SetMargins { page: Some(p.id), margins },
+        Command::SetGrid { page: Some(p.id), grid },
+    ]))
 }
 
 /// A change in the page panel.
@@ -278,5 +376,41 @@ mod tests {
         let mut doc = Document::sample_pages(1);
         command(&doc, None, SizeChange::Preset(2), RefPoint::TopLeft).unwrap().apply(&mut doc).unwrap();
         assert_eq!(x(&doc), Length::from_mm(20.0));
+    }
+
+    #[test]
+    fn margins_columns_and_bleed_from_the_panel() {
+        let mut doc = Document::sample_pages(2);
+        let mm = Length::from_mm;
+        margin_command(&doc, None, 0, mm(15.0), false).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(doc.margins.top, mm(15.0));
+        assert_eq!(doc.margins.bottom, mm(10.0));
+        margin_command(&doc, None, 2, mm(12.0), true).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(doc.margins, Margins::all(mm(12.0)), "linked: all four");
+        assert!(margin_command(&doc, None, 0, mm(-1.0), false).is_none(), "negative");
+        assert!(margin_command(&doc, None, 0, mm(12.0), false).is_none(), "unchanged");
+        grid_command(&doc, None, 0, Some(3), None).unwrap().apply(&mut doc).unwrap();
+        grid_command(&doc, None, 3, None, Some(mm(4.0))).unwrap().apply(&mut doc).unwrap();
+        assert_eq!((doc.grid.columns, doc.grid.row_gap), (3, mm(4.0)));
+        assert!(grid_command(&doc, None, 0, Some(0), None).is_none(), "at least one column");
+        bleed_command(&doc, 1, mm(5.0), false).unwrap().apply(&mut doc).unwrap();
+        assert_eq!((doc.bleed.bottom, doc.bleed.top), (mm(5.0), mm(3.0)));
+    }
+
+    #[test]
+    fn a_page_gets_its_own_margins_and_can_follow_again() {
+        let mut doc = Document::sample_pages(2);
+        let mm = Length::from_mm;
+        own_aids(&doc, 1, true).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(doc.pages[1].margins, Some(doc.margins));
+        margin_command(&doc, Some(1), 0, mm(30.0), false).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(doc.pages[1].margins.unwrap().top, mm(30.0));
+        assert_eq!(doc.margins.top, mm(10.0), "the document is unchanged");
+        // Typing into a page without own margins also gives it its own.
+        margin_command(&doc, Some(0), 1, mm(25.0), false).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(doc.pages[0].margins.unwrap().bottom, mm(25.0));
+        own_aids(&doc, 1, false).unwrap().apply(&mut doc).unwrap();
+        assert_eq!((doc.pages[1].margins, doc.pages[1].grid), (None, None));
+        assert!(own_aids(&doc, 1, false).is_none());
     }
 }

@@ -1413,6 +1413,23 @@ impl App {
                     (pagesize::command(doc, target(*document), SizeChange::Sideways(*sideways), anchor), None)
                 }
                 Edit::PageReset => (pagesize::reset(doc, current, anchor), None),
+                Edit::OwnAids(on) => (pagesize::own_aids(doc, current, *on), None),
+                Edit::Text(field @ (Field::Margin { .. } | Field::Bleed(_)), text) => {
+                    let linked = panel.sides_linked(*field);
+                    let command = parse_length(text, unit).ok().and_then(|l| match *field {
+                        Field::Margin { page, side } => {
+                            pagesize::margin_command(doc, page.then_some(current), side, l, linked)
+                        }
+                        Field::Bleed(side) => pagesize::bleed_command(doc, side, l, linked),
+                        _ => None,
+                    });
+                    (command, Some(*field))
+                }
+                Edit::Text(field @ Field::Grid { page, which }, text) => {
+                    let count = text.trim().parse::<u32>().ok();
+                    let gap = parse_length(text, unit).ok();
+                    (pagesize::grid_command(doc, page.then_some(current), *which, count, gap), Some(*field))
+                }
                 Edit::FacingPages(on) => (
                     (*on != doc.facing_pages).then_some(document::edit::Command::SetFacingPages { on: *on }),
                     None,
@@ -1497,6 +1514,7 @@ impl App {
                     Field::PadBottom => length().map(|l| Change::Layout(LayoutChange::Padding(2, l))),
                     Field::PadLeft => length().map(|l| Change::Layout(LayoutChange::Padding(3, l))),
                     Field::DocW | Field::DocH | Field::PageW | Field::PageH => None, // see edit_page
+                    Field::Margin { .. } | Field::Grid { .. } | Field::Bleed(_) => None, // see edit_page
                     Field::GapH | Field::GapV => {
                         // A column's main gap is the vertical one.
                         let column = self.selected_layout().is_some_and(|l| l.direction == document::model::Direction::Column);
@@ -1534,7 +1552,7 @@ impl App {
                 Change::Layout(LayoutChange::Align(a(k % 3), a(k / 3)))
             }
             Edit::AutoGap(on) => Change::Layout(LayoutChange::AutoGap(on)),
-            Edit::PagePreset { .. } | Edit::PageSideways { .. } | Edit::PageReset | Edit::FacingPages(_) => {
+            Edit::PagePreset { .. } | Edit::PageSideways { .. } | Edit::PageReset | Edit::FacingPages(_) | Edit::OwnAids(_) => {
                 return; // see edit_page
             }
             Edit::WidthSizing(k) | Edit::HeightSizing(k) => {

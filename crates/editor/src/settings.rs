@@ -32,6 +32,9 @@ pub struct Settings {
     /// Guides cannot be moved or deleted (View > Lock guides).
     #[serde(default)]
     pub lock_guides: bool,
+    /// Rulers along the top and left (View > Show rulers).
+    #[serde(default = "yes")]
+    pub show_rulers: bool,
 }
 
 fn yes() -> bool {
@@ -49,6 +52,7 @@ impl Default for Settings {
             show_bleed: true,
             show_guides: true,
             lock_guides: false,
+            show_rulers: true,
         }
     }
 }
@@ -119,6 +123,7 @@ mod tests {
             show_bleed: true,
             show_guides: false,
             lock_guides: true,
+            show_rulers: false,
         };
         settings.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), settings);

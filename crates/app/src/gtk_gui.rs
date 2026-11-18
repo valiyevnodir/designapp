@@ -14,6 +14,20 @@ use editor::props::{self, Change, LayoutChange};
 /// An item sliding to its new place: how far it started from it (points), and when.
 type Slide = ((f64, f64), std::time::Instant);
 
+/// A guide being placed from a ruler or moved.
+struct GuideDrag {
+    /// The guide being moved (its page and place in the list); None = a new one.
+    existing: Option<(usize, usize)>,
+    vertical: bool,
+    /// Across the whole spread (Ctrl while placing a new guide).
+    spread: bool,
+    /// The page it goes on, and where (page position).
+    page: usize,
+    at: Length,
+    /// Over a ruler: letting go deletes it (or places nothing).
+    over_ruler: bool,
+}
+
 /// Which sizing list was changed in the panel.
 enum EditKind {
     Width,
@@ -184,6 +198,17 @@ mod canvas {
             if *self.imp().overlay.borrow() != overlay {
                 self.imp().overlay.replace(overlay);
                 self.queue_draw();
+            }
+        }
+
+        /// The mouse moved: its place on the rulers (only redraws if it changed).
+        pub(crate) fn set_pointer(&self, pointer: Option<(f64, f64)>) {
+            let mut overlay = self.imp().overlay.borrow_mut();
+            if overlay.pointer != pointer {
+                overlay.pointer = pointer;
+                if overlay.rulers {
+                    self.queue_draw();
+                }
             }
         }
 
@@ -481,6 +506,8 @@ struct App {
     /// While something is held: where the mouse is (window pixels) and the
     /// keys, for scrolling the view when the mouse is at the canvas edge.
     edge_pointer: Cell<Option<(f64, f64, Keys)>>,
+    /// A guide being placed (from a ruler) or moved.
+    guide_drag: RefCell<Option<GuideDrag>>,
     /// The edge scrolling is running (one frame callback at a time).
     edge_scrolling: Cell<bool>,
     /// Where the mouse is over the page (window pixels), if it is.
@@ -1208,6 +1235,10 @@ impl App {
                 let st = self.settings.borrow();
                 render::AidsShown { margins: st.show_margins, bleed: st.show_bleed, guides: st.show_guides }
             },
+            rulers: self.settings.borrow().show_rulers,
+            guide_preview: self.guide_preview(&session.doc),
+            pointer: self.pointer_at.get(),
+            moving_guide: self.guide_drag.borrow().as_ref().and_then(|d| d.existing),
         };
         let mut overlay = overlay;
         // Dragging an item of an auto layout frame: it floats under the mouse,
@@ -1624,6 +1655,226 @@ impl App {
         }
     }
 
+    // --- Rulers and guides -------------------------------------------------
+
+    /// Over a ruler? Some(true) = the left ruler (it makes vertical guides),
+    /// Some(false) = the top ruler (horizontal guides); None elsewhere (also
+    /// the corner where they meet).
+    fn ruler_at(&self, wx: f64, wy: f64) -> Option<bool> {
+        if !self.settings.borrow().show_rulers {
+            return None;
+        }
+        let r = render::RULER_PX;
+        match (wx < r, wy < r) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The window point as a position on page `page`.
+    fn point_on_page(&self, wx: f64, wy: f64, page: usize) -> Option<(Length, Length)> {
+        let (cx, cy) = self.canvas.canvas_point(wx, wy)?;
+        let session = self.session.borrow();
+        let (px, py) = *document::pages::canvas_positions(&session.doc).get(page)?;
+        Some((cx - px, cy - py))
+    }
+
+    /// The guide under the mouse (if guides are shown), as (page, index, guide).
+    fn guide_under(&self, wx: f64, wy: f64) -> Option<editor::guides::FoundGuide> {
+        if !self.settings.borrow().show_guides || self.ruler_at(wx, wy).is_some() {
+            return None;
+        }
+        let session = self.session.borrow();
+        let (cx, cy) = self.canvas.canvas_point(wx, wy)?;
+        let page = document::pages::nearest_page(&session.doc, cx, cy)?;
+        let (px, py) = document::pages::canvas_positions(&session.doc)[page];
+        let at = ((cx - px).to_pt(), (cy - py).to_pt());
+        editor::guides::guide_at(&session.doc, page, at, self.canvas.px_to_pt(3.0))
+    }
+
+    /// A press on a ruler starts a new guide; a press on a guide (not
+    /// locked) starts moving it. Returns true if so (nothing else happens).
+    fn guide_press(&self, wx: f64, wy: f64) -> bool {
+        if let Some(vertical) = self.ruler_at(wx, wy) {
+            let page = self.canvas.current_page();
+            *self.guide_drag.borrow_mut() = Some(GuideDrag {
+                existing: None,
+                vertical,
+                spread: false,
+                page,
+                at: Length::from_units(0),
+                over_ruler: true,
+            });
+            return true;
+        }
+        if self.settings.borrow().lock_guides || self.draw.borrow().is_some() {
+            return false;
+        }
+        let Some(found) = self.guide_under(wx, wy) else { return false };
+        *self.guide_drag.borrow_mut() = Some(GuideDrag {
+            existing: Some((found.page, found.index)),
+            vertical: found.guide.vertical,
+            spread: found.guide.spread,
+            page: found.page,
+            at: found.guide.at,
+            over_ruler: false,
+        });
+        true
+    }
+
+    fn guide_dragging(&self) -> bool {
+        self.guide_drag.borrow().is_some()
+    }
+
+    /// The guide follows the mouse: snapped to edges, margins, other guides
+    /// and objects nearby, otherwise whole steps of the unit. It goes on the
+    /// page nearest to the mouse (also a moved guide: dropped over another
+    /// page it becomes that page's guide); Ctrl makes a new one a spread guide.
+    fn guide_drag_to(&self, wx: f64, wy: f64, ctrl: bool) {
+        let over_ruler = self.ruler_at(wx, wy).is_some();
+        let Some(mut drag) = self.guide_drag.borrow_mut().take() else { return };
+        {
+            let session = self.session.borrow();
+            if let Some((cx, cy)) = self.canvas.canvas_point(wx, wy) {
+                drag.page = document::pages::nearest_page(&session.doc, cx, cy).unwrap_or(drag.page);
+            }
+        }
+        if drag.existing.is_none() {
+            drag.spread = ctrl;
+        }
+        if let Some((x, y)) = self.point_on_page(wx, wy, drag.page) {
+            let raw = if drag.vertical { x } else { y };
+            let aids = self.tool.borrow().aids;
+            let session = self.session.borrow();
+            drag.at = editor::guides::place(
+                &session.doc,
+                drag.page,
+                drag.vertical,
+                raw,
+                self.snap_distance(),
+                self.canvas.unit().step(),
+                aids,
+                drag.existing,
+            );
+        }
+        drag.over_ruler = over_ruler;
+        *self.guide_drag.borrow_mut() = Some(drag);
+        self.update_selection();
+    }
+
+    /// Let go: a new guide is placed (not over a ruler), a moved guide goes
+    /// to its new place, or is deleted when dropped on a ruler. One undo step.
+    fn guide_release(self: &Rc<Self>) {
+        let Some(drag) = self.guide_drag.borrow_mut().take() else { return };
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            let doc = &session.doc;
+            let command = match (drag.existing, drag.over_ruler) {
+                (None, true) => None,
+                (None, false) => editor::guides::add(
+                    doc,
+                    drag.page,
+                    document::model::Guide { vertical: drag.vertical, at: drag.at, spread: drag.spread },
+                ),
+                (Some((page, index)), true) => editor::guides::removed(doc, page, index),
+                (Some((page, index)), false) => editor::guides::moved_to_page(doc, page, index, drag.page, drag.at),
+            };
+            command.is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok())
+        };
+        if done {
+            self.changed();
+        }
+        self.update_selection();
+    }
+
+    /// Esc while placing or moving a guide: nothing changes.
+    fn guide_cancel(&self) -> bool {
+        let had = self.guide_drag.borrow_mut().take().is_some();
+        if had {
+            self.update_selection();
+        }
+        had
+    }
+
+    /// The guide being dragged, for drawing: in the current page's points.
+    fn guide_preview(&self, doc: &Document) -> Option<(bool, f64, bool)> {
+        let drag = self.guide_drag.borrow();
+        let drag = drag.as_ref()?;
+        if drag.over_ruler {
+            return None;
+        }
+        let (dx, dy) = document::pages::offset_between(doc, drag.page, self.canvas.current_page().min(doc.pages.len() - 1));
+        let shift = if drag.vertical { dx } else { dy };
+        Some((drag.vertical, (drag.at + shift).to_pt(), drag.spread))
+    }
+
+    /// Double-click on a guide: type its exact position (in the unit, from
+    /// its page's top-left). The field opens once the click is over (a press
+    /// on the canvas would take its keyboard away), with the value selected,
+    /// ready for typing; Enter applies, Esc closes. Returns true if there was
+    /// a guide.
+    fn guide_edit(self: &Rc<Self>, wx: f64, wy: f64) -> bool {
+        if self.settings.borrow().lock_guides {
+            return false;
+        }
+        let Some(found) = self.guide_under(wx, wy) else { return false };
+        let app = self.clone();
+        glib::idle_add_local_once(move || app.open_guide_field(found, wx, wy));
+        true
+    }
+
+    fn open_guide_field(self: &Rc<Self>, found: editor::guides::FoundGuide, wx: f64, wy: f64) {
+        let unit = self.canvas.unit();
+        let entry = gtk::Entry::builder().text(unit.format(found.guide.at)).width_chars(10).build();
+        let popover = gtk::Popover::builder().child(&entry).build();
+        popover.set_parent(&self.canvas);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(wx as i32, wy as i32, 1, 1)));
+        let apply = {
+            let (app, popover) = (self.clone(), popover.clone());
+            Rc::new(move |text: String| {
+                if let Ok(at) = parse_length(&text, unit) {
+                    let done = {
+                        let session = &mut *app.session.borrow_mut();
+                        editor::guides::set_position(&session.doc, found.page, found.index, at)
+                            .is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok())
+                    };
+                    if done {
+                        app.changed();
+                        app.update_selection();
+                    }
+                }
+                popover.popdown();
+            })
+        };
+        {
+            let apply = apply.clone();
+            entry.connect_activate(move |e| apply(e.text().to_string()));
+        }
+        // Enter is also caught directly, before anything else can take it.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let (apply, entry_ref, popover) = (apply.clone(), entry.clone(), popover.clone());
+            keys.connect_key_pressed(move |_, key, _, _| match key {
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    apply(entry_ref.text().to_string());
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Escape => {
+                    popover.popdown();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            });
+        }
+        entry.add_controller(keys);
+        popover.connect_closed(|p| p.unparent());
+        popover.popup();
+        entry.grab_focus();
+        entry.select_region(0, -1);
+    }
+
     /// Things snap only to the layout aids that are shown.
     fn apply_aid_settings(&self) {
         let st = self.settings.borrow();
@@ -1730,6 +1981,7 @@ impl App {
     /// The mouse moved (no button down): highlight what a click would select.
     fn hover(&self, wx: f64, wy: f64) {
         self.pointer_at.set(Some((wx, wy)));
+        self.canvas.set_pointer(Some((wx, wy)));
         if self.draw.borrow().is_some() {
             return;
         }
@@ -1740,8 +1992,13 @@ impl App {
                 .borrow()
                 .handle_at(&session.doc, at, self.tolerance() * 1.5)
         });
+        let guide = if handle.is_none() && !self.settings.borrow().lock_guides {
+            self.guide_under(wx, wy).map(|f| if f.guide.vertical { "col-resize" } else { "row-resize" })
+        } else {
+            None
+        };
         self.canvas
-            .set_cursor_from_name(Some(handle.map_or("default", |h| h.cursor())));
+            .set_cursor_from_name(Some(guide.unwrap_or(handle.map_or("default", |h| h.cursor()))));
         let page = self.page_for_press(wx, wy, true);
         let found = self.canvas.page_point(wx, wy).zip(page).and_then(|(at, page)| {
             let session = self.session.borrow();
@@ -1763,6 +2020,7 @@ impl App {
 
     fn unhover(&self) {
         self.pointer_at.set(None);
+        self.canvas.set_pointer(None);
         if self.hovered.replace(None).is_some() || self.alt_down.get() || self.measure_locked.get() {
             self.update_selection();
         }
@@ -2236,7 +2494,10 @@ impl App {
         }
     }
 
-    fn double_click(&self, wx: f64, wy: f64) {
+    fn double_click(self: &Rc<Self>, wx: f64, wy: f64) {
+        if self.draw.borrow().is_none() && self.guide_edit(wx, wy) {
+            return;
+        }
         let Some(at) = self.canvas.page_point(wx, wy) else {
             return;
         };
@@ -2249,6 +2510,9 @@ impl App {
     }
 
     fn escape(self: &Rc<Self>) {
+        if self.guide_cancel() {
+            return;
+        }
         // Drawing: stop drawing; a drawing tool without drawing: back to Select.
         let drawing = self.draw.borrow().as_ref().map(|d| d.is_drawing());
         match drawing {
@@ -2430,6 +2694,7 @@ fn build_menu_bar() -> gio::Menu {
     view_snap.append(Some("_Snapping  (hold Ctrl to move freely)"), Some("app.snapping"));
     view_snap.append(Some("_Clip content to pages"), Some("app.clip-content"));
     let view_aids = gio::Menu::new();
+    view_aids.append(Some("Show _rulers  (Ctrl+R)"), Some("app.show-rulers"));
     view_aids.append(Some("Show _margins"), Some("app.show-margins"));
     view_aids.append(Some("Show _bleed"), Some("app.show-bleed"));
     view_aids.append(Some("Show _guides  (Ctrl+;)"), Some("app.show-guides"));
@@ -2615,6 +2880,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         layout_positions: RefCell::new(Default::default()),
         animating: Cell::new(false),
         edge_pointer: Cell::new(None),
+        guide_drag: RefCell::new(None),
         edge_scrolling: Cell::new(false),
         pointer_at: Cell::new(None),
     });
@@ -2656,6 +2922,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         ("show-bleed", "", |s: &Settings| s.show_bleed, |s: &mut Settings, on| s.show_bleed = on),
         ("show-guides", "<Control>semicolon", |s: &Settings| s.show_guides, |s: &mut Settings, on| s.show_guides = on),
         ("lock-guides", "", |s: &Settings| s.lock_guides, |s: &mut Settings, on| s.lock_guides = on),
+        ("show-rulers", "<Control>r", |s: &Settings| s.show_rulers, |s: &mut Settings, on| s.show_rulers = on),
     ] {
         let initial = get(&app.settings.borrow());
         let action = gio::SimpleAction::new_stateful(name, None, &initial.to_variant());
@@ -2932,6 +3199,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             selecting.set(select);
             if select {
                 let state = gesture.current_event_state();
+                // A ruler or a guide: place or move a guide.
+                if a.guide_press(x, y) {
+                    return;
+                }
                 if !a.draw_press(x, y, keys_of(state)) {
                     a.press(
                         x,
@@ -2954,6 +3225,12 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             if selecting.get() {
                 let (sx, sy) = start.get();
                 let state = gesture.current_event_state();
+                a.canvas.set_pointer(Some((sx + dx, sy + dy)));
+                if a.guide_dragging() {
+                    a.pointer_at.set(Some((sx + dx, sy + dy)));
+                    a.guide_drag_to(sx + dx, sy + dy, state.contains(gdk::ModifierType::CONTROL_MASK));
+                    return;
+                }
                 if a.draw.borrow().is_some() {
                     a.draw_drag(sx + dx, sy + dy, keys_of(state));
                 } else {
@@ -2976,7 +3253,9 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         drag.connect_drag_end(move |gesture, _, _| {
             a.edge_pointer.set(None);
             if selecting.replace(false) {
-                if a.draw.borrow().is_some() {
+                if a.guide_dragging() {
+                    a.guide_release();
+                } else if a.draw.borrow().is_some() {
                     let shift = gesture
                         .current_event_state()
                         .contains(gdk::ModifierType::SHIFT_MASK);

@@ -7,6 +7,7 @@ pub mod autolayout;
 pub mod clipboard;
 pub mod draw;
 pub mod group;
+pub mod guides;
 pub mod hit;
 pub mod input;
 pub mod layers;

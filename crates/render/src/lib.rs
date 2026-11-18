@@ -59,6 +59,61 @@ pub struct Overlay {
     pub clip_content: bool,
     /// Which layout aids to show (none by default).
     pub aids: AidsShown,
+    /// Rulers along the top and left (0 at the current page's top-left).
+    pub rulers: bool,
+    /// A guide being placed or moved: vertical?, its position in the current
+    /// page's points, and whether it runs across the spread.
+    pub guide_preview: Option<(bool, f64, bool)>,
+    /// Where the mouse is (window pixels), marked on the rulers.
+    pub pointer: Option<(f64, f64)>,
+    /// A guide being moved (page index, place in its list): not drawn at its
+    /// old place (the preview shows it where it goes).
+    pub moving_guide: Option<(usize, usize)>,
+}
+
+/// How strong a 1-pixel screen line is drawn so it never looks heavier than
+/// 0.35 mm on the paper (`scale`: real pixels per point; `width`: the line
+/// in real pixels). 1 = full strength.
+fn line_strength(scale: f64, width: f64) -> f32 {
+    let max = Length::from_mm(PAGE_EDGE_MAX_MM).to_pt() * scale;
+    (max / width).clamp(0.0, 1.0) as f32
+}
+
+/// The rulers' thickness, in window pixels.
+pub const RULER_PX: f64 = 20.0;
+/// Dark rulers, like the dark canvas around the pages.
+const RULER_BACK: AlphaColor<Srgb> = AlphaColor::from_rgb8(34, 34, 34);
+const RULER_INK: AlphaColor<Srgb> = AlphaColor::from_rgb8(190, 190, 190);
+
+/// The ticks of a ruler: positions in pixels from `from` to `to`, for a ruler
+/// whose 0 is at pixel `origin`, with `per_unit` pixels per unit of length.
+/// Big ticks (with their value) are at least `min_gap` pixels apart, on
+/// 1, 2 or 5 times a power of ten units; small ticks divide them.
+/// Returns (pixel, is big, value).
+pub fn ruler_ticks(origin: f64, per_unit: f64, from: f64, to: f64, min_gap: f64) -> Vec<(f64, bool, f64)> {
+    if per_unit <= 0.0 || !per_unit.is_finite() {
+        return Vec::new();
+    }
+    // The smallest 1-2-5 step whose ticks are min_gap apart.
+    let mut step = 10f64.powf((min_gap / per_unit).log10().floor());
+    for k in [1.0, 2.0, 5.0, 10.0] {
+        if step * k * per_unit >= min_gap {
+            step *= k;
+            break;
+        }
+    }
+    // Small ticks: tenths, fifths or halves, at least 4 pixels apart.
+    let subdivisions = [10.0, 5.0, 2.0, 1.0].into_iter().find(|n| step / n * per_unit >= 4.0).unwrap_or(1.0);
+    let small = step / subdivisions;
+    let first = ((from - origin) / per_unit / small).floor() as i64;
+    let last = ((to - origin) / per_unit / small).ceil() as i64;
+    (first..=last)
+        .map(|k| {
+            let value = k as f64 * small;
+            let big = k.rem_euclid(subdivisions as i64) == 0;
+            (origin + value * per_unit, big, value)
+        })
+        .collect()
 }
 
 /// Which layout aids are shown (View menu). They never print.
@@ -284,7 +339,7 @@ impl Renderer {
             .get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
         draw_pages(context, doc, current, overlay, &view);
         draw_page_edges(context, doc, current, &view, pixel_factor);
-        draw_aids(context, doc, overlay.aids, &view, pixel_factor);
+        draw_aids(context, doc, overlay.aids, overlay.moving_guide, &view, pixel_factor);
         let positions = document::pages::canvas_positions(doc);
         let page_view = positions
             .get(current)
@@ -292,7 +347,13 @@ impl Renderer {
         if let Some(kind) = &overlay.preview {
             draw_kind(context, kind, &page_view);
         }
+        if let Some((vertical, at, spread)) = overlay.guide_preview {
+            draw_guide_preview(context, doc, current, vertical, at, spread, &page_view, pixel_factor);
+        }
         draw_overlay(context, overlay, &page_view, pixel_factor);
+        if overlay.rulers {
+            draw_rulers(context, doc, &page_view, overlay.pointer, pixel_factor);
+        }
         context.flush();
 
         let pixmap = self.pixmap.get_or_insert_with(|| Pixmap::new(width, height));
@@ -453,8 +514,7 @@ const PAGE_EDGE_MAX_MM: f64 = 0.35;
 /// full strength, like the selection box.
 fn draw_page_edges(ctx: &mut RenderContext, doc: &Document, current: usize, view: &View, pixel_factor: f64) {
     let width = pixel_factor;
-    let max = Length::from_mm(PAGE_EDGE_MAX_MM).to_pt() * view.scale;
-    let strength = (max / width).clamp(0.0, 1.0) as f32;
+    let strength = line_strength(view.scale, width);
     let screen = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     let positions = document::pages::canvas_positions(doc);
     for spread in document::pages::spreads(doc) {
@@ -499,11 +559,14 @@ fn draw_page_edges(ctx: &mut RenderContext, doc: &Document, current: usize, view
 
 /// Margins (with columns and rows), bleed and guides of every visible page,
 /// as crisp lines one window pixel wide, over the objects (screen only).
-fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, view: &View, pixel_factor: f64) {
+/// Like the page edge, a line is one crisp pixel but made lighter when a pixel
+/// is more than 0.35 mm on the paper. `moving`: a guide being moved (hidden).
+fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, moving: Option<(usize, usize)>, view: &View, pixel_factor: f64) {
     if shown == AidsShown::default() {
         return;
     }
     let width = pixel_factor.round().max(1.0);
+    let strength = line_strength(view.scale, width);
     let offset = if width as i64 % 2 == 1 { 0.5 } else { 0.0 };
     let snap = |v: f64| (v - offset).round() + offset;
     let (w, h) = (ctx.width() as f64, ctx.height() as f64);
@@ -529,7 +592,7 @@ fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, view: &V
             continue;
         }
         if shown.bleed {
-            ctx.set_paint(BLEED_COLOR);
+            ctx.set_paint(BLEED_COLOR.multiply_alpha(strength));
             let b = document::aids::bleed_box(doc, i);
             let sides = document::aids::bleed_sides(doc, i);
             line(ctx, px, py, (b.left, b.top), (b.right, b.top));
@@ -543,7 +606,7 @@ fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, view: &V
             }
         }
         if shown.margins {
-            ctx.set_paint(MARGIN_COLOR);
+            ctx.set_paint(MARGIN_COLOR.multiply_alpha(strength));
             let m = document::aids::margin_box(doc, i);
             for (a, b) in document::aids::columns(doc, i) {
                 for at in [a, b] {
@@ -557,13 +620,16 @@ fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, view: &V
             }
         }
         if shown.guides {
-            ctx.set_paint(GUIDE_COLOR);
+            ctx.set_paint(GUIDE_COLOR.multiply_alpha(strength));
             // A spread guide runs across the whole spread.
             let spread = document::pages::spreads(doc).into_iter().find(|s| s.contains(&i)).unwrap_or_default();
             let left_edge = spread.iter().map(|&j| positions[j].0).min().unwrap_or(*x) - *x;
             let right_edge = spread.iter().map(|&j| positions[j].0 + doc.pages[j].width).max().unwrap_or(*x + page.width) - *x;
             let zero = Length::from_units(0);
-            for g in &page.guides {
+            for (k, g) in page.guides.iter().enumerate() {
+                if moving == Some((i, k)) {
+                    continue;
+                }
                 let (from, to) = if g.spread { (left_edge, right_edge) } else { (zero, page.width) };
                 if g.vertical {
                     line(ctx, px, py, (g.at, zero), (g.at, page.height));
@@ -572,6 +638,138 @@ fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, view: &V
                 }
             }
         }
+    }
+}
+
+/// A guide being placed or moved: cyan, across the page (or the spread).
+#[allow(clippy::too_many_arguments)]
+fn draw_guide_preview(
+    ctx: &mut RenderContext,
+    doc: &Document,
+    current: usize,
+    vertical: bool,
+    at: f64,
+    spread: bool,
+    view: &View,
+    pixel_factor: f64,
+) {
+    let Some(page) = doc.pages.get(current) else { return };
+    let width = pixel_factor.round().max(1.0);
+    let offset = if width as i64 % 2 == 1 { 0.5 } else { 0.0 };
+    let snap = |v: f64| (v - offset).round() + offset;
+    let (w, h) = (ctx.width() as f64, ctx.height() as f64);
+    let (mut from, mut to) = (0.0, if vertical { page.height.to_pt() } else { page.width.to_pt() });
+    // A horizontal spread guide also runs across the other page of the spread.
+    if spread && !vertical {
+        if let Some((other, dx)) = document::pages::partner(doc, current) {
+            let width = doc.pages[other].width.to_pt();
+            if dx.units() > 0 { to += width } else { from -= width }
+        }
+    }
+    ctx.set_paint(GUIDE_COLOR.multiply_alpha(line_strength(view.scale, width)));
+    ctx.set_stroke(kurbo::Stroke::new(width));
+    let mut path = BezPath::new();
+    if vertical {
+        let x = snap(view.left + at * view.scale);
+        path.move_to((x, (view.top + from * view.scale).max(0.0)));
+        path.line_to((x, (view.top + to * view.scale).min(h)));
+    } else {
+        let y = snap(view.top + at * view.scale);
+        path.move_to(((view.left + from * view.scale).max(0.0), y));
+        path.line_to(((view.left + to * view.scale).min(w), y));
+    }
+    ctx.stroke_path(&path);
+}
+
+/// Text in the tiny built-in number font, `height` pixels high, starting at
+/// (x, y) (top-left); `upright` turns it to read from bottom to top.
+fn draw_digits(ctx: &mut RenderContext, x: f64, y: f64, text: &str, height: f64, upright: bool, pixel_factor: f64) {
+    let unit = height / 5.0;
+    ctx.set_stroke(kurbo::Stroke::new(1.0 * pixel_factor).with_caps(Cap::Round).with_join(Join::Round));
+    let mut along = 0.0;
+    for c in text.chars() {
+        for stroke in glyph(c) {
+            let mut path = BezPath::new();
+            for (i, (gx, gy)) in stroke.iter().enumerate() {
+                let (gx, gy) = (along + gx * unit, gy * unit);
+                let p = if upright { kurbo::Point::new(x + gy, y - gx) } else { kurbo::Point::new(x + gx, y + gy) };
+                if i == 0 { path.move_to(p) } else { path.line_to(p) }
+            }
+            ctx.stroke_path(&path);
+        }
+        along += advance(c) * unit;
+    }
+}
+
+/// Rulers along the top and left, in the document's unit, with 0 at the
+/// current page's top-left (`view` is the current page's view), and the
+/// mouse's place marked on both.
+fn draw_rulers(ctx: &mut RenderContext, doc: &Document, view: &View, pointer: Option<(f64, f64)>, pixel_factor: f64) {
+    let (w, h) = (ctx.width() as f64, ctx.height() as f64);
+    let size = RULER_PX * pixel_factor;
+    ctx.set_paint(RULER_BACK);
+    ctx.fill_rect(&Rect::new(0.0, 0.0, w, size));
+    ctx.fill_rect(&Rect::new(0.0, 0.0, size, h));
+    let unit = doc.display_unit;
+    let per_unit = Length::from_units(unit.units()).to_pt() * view.scale;
+    let line_w = pixel_factor.round().max(1.0);
+    let crisp = |v: f64| v.round() + if line_w as i64 % 2 == 1 { 0.5 } else { 0.0 };
+    let digit_h = 6.0 * pixel_factor;
+    let label = |v: f64| {
+        let t = format!("{:.3}", v);
+        let t = t.trim_end_matches('0').trim_end_matches('.').to_string();
+        if t == "-0" { "0".to_string() } else { t }
+    };
+    ctx.set_paint(RULER_INK);
+    for (x, big, value) in ruler_ticks(view.left, per_unit, size, w, 60.0 * pixel_factor) {
+        let x = crisp(x);
+        ctx.set_stroke(kurbo::Stroke::new(line_w));
+        let len = if big { size } else { size * 0.3 };
+        let mut path = BezPath::new();
+        path.move_to((x, size - len));
+        path.line_to((x, size));
+        ctx.stroke_path(&path);
+        if big {
+            draw_digits(ctx, x + 3.0 * pixel_factor, 3.0 * pixel_factor, &label(value), digit_h, false, pixel_factor);
+        }
+    }
+    for (y, big, value) in ruler_ticks(view.top, per_unit, size, h, 60.0 * pixel_factor) {
+        let y = crisp(y);
+        ctx.set_stroke(kurbo::Stroke::new(line_w));
+        let len = if big { size } else { size * 0.3 };
+        let mut path = BezPath::new();
+        path.move_to((size - len, y));
+        path.line_to((size, y));
+        ctx.stroke_path(&path);
+        if big {
+            draw_digits(ctx, 3.0 * pixel_factor, y - 3.0 * pixel_factor, &label(value), digit_h, true, pixel_factor);
+        }
+    }
+    // The corner, and the rulers' inner edges.
+    ctx.set_paint(RULER_BACK);
+    ctx.fill_rect(&Rect::new(0.0, 0.0, size, size));
+    ctx.set_paint(RULER_INK);
+    ctx.set_stroke(kurbo::Stroke::new(line_w));
+    let mut edges = BezPath::new();
+    edges.move_to((crisp(size), crisp(size)));
+    edges.line_to((w, crisp(size)));
+    edges.move_to((crisp(size), crisp(size)));
+    edges.line_to((crisp(size), h));
+    ctx.stroke_path(&edges);
+    // The mouse's place.
+    if let Some((px, py)) = pointer {
+        ctx.set_paint(SELECTION_BLUE);
+        let (px, py) = (crisp(px * pixel_factor), crisp(py * pixel_factor));
+        let mut marks = BezPath::new();
+        if px > size {
+            marks.move_to((px, 0.0));
+            marks.line_to((px, size));
+        }
+        if py > size {
+            marks.move_to((0.0, py));
+            marks.line_to((size, py));
+        }
+        ctx.stroke_path(&marks);
     }
 }
 
@@ -941,6 +1139,10 @@ mod tests {
             dragging: false,
             clip_content: false,
             aids: AidsShown::default(),
+            rulers: false,
+            guide_preview: None,
+            pointer: None,
+            moving_guide: None,
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");
@@ -1139,10 +1341,27 @@ mod tests {
         let view = View { scale: 1.0, left: 60.0, top: 10.0 };
         let shown = Overlay { aids: AidsShown { margins: true, bleed: true, guides: true }, ..Overlay::default() };
         let px = Renderer::new().render_document(&doc, 99, &shown, view, 1.0, 120, 120).to_vec();
-        assert_eq!(pixel(&px, 20, 60), [214, 0, 214, 255], "left margin at x 20");
-        assert_eq!(pixel(&px, 5, 60), [255, 140, 0, 255], "bleed at x 5");
-        assert_eq!(pixel(&px, 40, 60), [0, 190, 230, 255], "guide at x 40");
+        // At this zoom 0.35 mm is 0.99 pixel: the lines are a hair lighter.
+        let near = |p: [u8; 4], q: [u8; 4]| p.iter().zip(q).all(|(a, b)| (*a as i32 - b as i32).abs() <= 4);
+        assert!(near(pixel(&px, 20, 60), [214, 0, 214, 255]), "left margin at x 20");
+        assert!(near(pixel(&px, 5, 60), [255, 140, 0, 255]), "bleed at x 5");
+        assert!(near(pixel(&px, 40, 60), [0, 190, 230, 255]), "guide at x 40");
         let hidden = Renderer::new().render_document(&doc, 99, &Overlay::default(), view, 1.0, 120, 120).to_vec();
         assert_eq!(pixel(&hidden, 40, 60), WHITE, "nothing when hidden");
+    }
+
+    #[test]
+    fn ruler_ticks_use_round_steps_for_the_zoom() {
+        // 2 pixels per mm, big ticks at least 60 px apart: every 50 mm, with
+        // small ticks every 5 mm (10 px).
+        let ticks = ruler_ticks(100.0, 2.0, 0.0, 400.0, 60.0);
+        let big: Vec<f64> = ticks.iter().filter(|t| t.1).map(|t| t.2).collect();
+        assert_eq!(big, vec![-50.0, 0.0, 50.0, 100.0, 150.0]);
+        let first_small = ticks.iter().find(|t| !t.1 && t.2 > 0.0).unwrap();
+        assert_eq!(first_small.2, 5.0);
+        assert_eq!(first_small.0, 110.0);
+        // Zoomed in (20 px per mm): every 5 mm.
+        let big: Vec<f64> = ruler_ticks(0.0, 20.0, 0.0, 300.0, 60.0).iter().filter(|t| t.1).map(|t| t.2).collect();
+        assert_eq!(big, vec![0.0, 5.0, 10.0, 15.0]);
     }
 }

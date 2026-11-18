@@ -448,4 +448,32 @@ mod tests {
         assert_eq!(loaded.document, doc);
         assert_eq!(loaded.status, ContentStatus::Unchanged);
     }
+
+    #[test]
+    fn margins_bleed_and_guides_survive_save_and_load() {
+        use crate::model::{Guide, LayoutGrid, Margins};
+        use crate::units::Length;
+        let mut doc = Document::sample_pages(2);
+        doc.margins = Margins { top: Length::from_mm(12.5), ..Margins::standard() };
+        doc.grid = LayoutGrid { columns: 4, rows: 2, ..LayoutGrid::default() };
+        doc.bleed = Margins::all(Length::from_mm(5.0));
+        doc.pages[1].margins = Some(Margins::all(Length::from_mm(20.0)));
+        doc.pages[1].guides = vec![Guide { vertical: false, at: Length::from_mm(33.3), spread: true }];
+        let loaded = from_pdf_bytes(&to_pdf_bytes(&doc).unwrap()).unwrap();
+        assert_eq!(loaded, doc);
+    }
+
+    #[test]
+    fn older_files_get_standard_margins_and_bleed() {
+        let bytes = bytes_with_edited_json(|doc| {
+            let d = doc.as_object_mut().unwrap();
+            d.remove("margins");
+            d.remove("grid");
+            d.remove("bleed");
+        });
+        let doc = from_pdf_bytes(&bytes).unwrap();
+        assert_eq!(doc.margins, crate::model::Margins::standard());
+        assert_eq!(doc.bleed, crate::model::Margins::standard_bleed());
+        assert_eq!(doc.grid.columns, 1);
+    }
 }

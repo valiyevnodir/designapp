@@ -39,7 +39,87 @@ pub struct Document {
     /// Show and print pages as spreads (two pages side by side, like a book).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub facing_pages: bool,
+    /// The document's margins; a page can have its own (`Page::margins`).
+    #[serde(default = "Margins::standard")]
+    pub margins: Margins,
+    /// Columns and rows inside the margins (for text frames later).
+    #[serde(default)]
+    pub grid: LayoutGrid,
+    /// The extra area outside the page edge that is cut off after printing.
+    #[serde(default = "Margins::standard_bleed")]
+    pub bleed: Margins,
     pub pages: Vec<Page>,
+}
+
+/// Four distances from the page edges. With facing pages, `inside` is the
+/// side at the spine and `outside` the other one; otherwise inside = left
+/// and outside = right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Margins {
+    pub top: Length,
+    pub bottom: Length,
+    pub inside: Length,
+    pub outside: Length,
+}
+
+impl Margins {
+    pub fn all(l: Length) -> Self {
+        Margins { top: l, bottom: l, inside: l, outside: l }
+    }
+
+    /// New documents: 10 mm margins.
+    pub fn standard() -> Self {
+        Margins::all(Length::from_mm(10.0))
+    }
+
+    /// New documents: 3 mm bleed (the usual European print standard).
+    pub fn standard_bleed() -> Self {
+        Margins::all(Length::from_mm(3.0))
+    }
+
+    pub fn is_valid(&self) -> bool {
+        [self.top, self.bottom, self.inside, self.outside].iter().all(|l| l.units() >= 0)
+    }
+}
+
+/// Columns and rows inside the margins, with the gaps between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutGrid {
+    pub columns: u32,
+    pub column_gap: Length,
+    pub rows: u32,
+    pub row_gap: Length,
+}
+
+impl Default for LayoutGrid {
+    /// One column and one row (no divisions), 5 mm gaps ready for more.
+    fn default() -> Self {
+        LayoutGrid {
+            columns: 1,
+            column_gap: Length::from_mm(5.0),
+            rows: 1,
+            row_gap: Length::from_mm(5.0),
+        }
+    }
+}
+
+impl LayoutGrid {
+    pub fn is_valid(&self) -> bool {
+        (1..=1000).contains(&self.columns)
+            && (1..=1000).contains(&self.rows)
+            && self.column_gap.units() >= 0
+            && self.row_gap.units() >= 0
+    }
+}
+
+/// A guide line on a page: vertical at x = `at`, or horizontal at y = `at`
+/// (page positions). A spread guide runs across all pages of the spread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guide {
+    pub vertical: bool,
+    pub at: Length,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spread: bool,
 }
 
 /// A width and a height.
@@ -71,6 +151,15 @@ pub struct Page {
     /// This page has a size of its own; otherwise it follows `Document::page_size`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_size: bool,
+    /// This page's own margins (None: the document's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margins: Option<Margins>,
+    /// This page's own columns and rows (None: the document's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<LayoutGrid>,
+    /// Guide lines placed on this page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<Guide>,
     /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
 }
@@ -386,6 +475,9 @@ impl Document {
             next_id: 1,
             page_size: Size::a4(),
             facing_pages: false,
+            margins: Margins::standard(),
+            grid: LayoutGrid::default(),
+            bleed: Margins::standard_bleed(),
             pages: Vec::new(),
         }
     }
@@ -417,6 +509,9 @@ impl Document {
             width,
             height,
             own_size,
+            margins: None,
+            grid: None,
+            guides: Vec::new(),
             objects: Vec::new(),
         });
         self.pages.last_mut().expect("a page was just added")

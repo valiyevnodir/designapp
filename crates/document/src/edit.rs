@@ -2,7 +2,7 @@
 //! command that reverses it exactly, so undo and redo are the same operation.
 //! A command that cannot be applied returns an error and leaves the document untouched.
 
-use crate::model::{for_each_object, Document, Id, Object, ObjectKind, Page, Point, Segment, Size};
+use crate::model::{for_each_object, Document, Guide, Id, LayoutGrid, Margins, Object, ObjectKind, Page, Point, Segment, Size};
 use crate::units::Length;
 use std::collections::HashSet;
 use std::fmt;
@@ -49,6 +49,15 @@ pub enum Command {
     SetDocumentPageSize { size: Size },
     /// Show and print pages as spreads, or each on its own.
     SetFacingPages { on: bool },
+    /// Margins: the document's (`page` None; `margins` must be Some), or a
+    /// page's own (Some) / back to the document's (None).
+    SetMargins { page: Option<Id>, margins: Option<Margins> },
+    /// Columns and rows, the same way as the margins.
+    SetGrid { page: Option<Id>, grid: Option<LayoutGrid> },
+    /// The document's bleed.
+    SetBleed { bleed: Margins },
+    /// All guides of a page (adding, moving and deleting guides).
+    SetGuides { page: Id, guides: Vec<Guide> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +76,8 @@ pub enum EditError {
     PageSizeDiffers(Id),
     /// Pages must be at least 1 length unit wide and high.
     BadPageSize,
+    /// Negative margins or bleed, or columns/rows outside 1 to 1000.
+    BadSetting,
 }
 
 impl fmt::Display for EditError {
@@ -99,6 +110,7 @@ impl fmt::Display for EditError {
                 id.get()
             ),
             EditError::BadPageSize => write!(f, "a page must be wider and higher than zero"),
+            EditError::BadSetting => write!(f, "margins and bleed cannot be negative; columns and rows go from 1 to 1000"),
         }
     }
 }
@@ -238,6 +250,48 @@ impl Command {
             Command::SetFacingPages { on } => {
                 let old = std::mem::replace(&mut doc.facing_pages, on);
                 Ok(Command::SetFacingPages { on: old })
+            }
+            Command::SetMargins { page, margins } => match page {
+                None => {
+                    let new = margins.filter(Margins::is_valid).ok_or(EditError::BadSetting)?;
+                    let old = std::mem::replace(&mut doc.margins, new);
+                    Ok(Command::SetMargins { page: None, margins: Some(old) })
+                }
+                Some(id) => {
+                    if margins.is_some_and(|m| !m.is_valid()) {
+                        return Err(EditError::BadSetting);
+                    }
+                    let index = doc.page_index(id).ok_or(EditError::NoSuchPage(id))?;
+                    let old = std::mem::replace(&mut doc.pages[index].margins, margins);
+                    Ok(Command::SetMargins { page: Some(id), margins: old })
+                }
+            },
+            Command::SetGrid { page, grid } => match page {
+                None => {
+                    let new = grid.filter(LayoutGrid::is_valid).ok_or(EditError::BadSetting)?;
+                    let old = std::mem::replace(&mut doc.grid, new);
+                    Ok(Command::SetGrid { page: None, grid: Some(old) })
+                }
+                Some(id) => {
+                    if grid.is_some_and(|g| !g.is_valid()) {
+                        return Err(EditError::BadSetting);
+                    }
+                    let index = doc.page_index(id).ok_or(EditError::NoSuchPage(id))?;
+                    let old = std::mem::replace(&mut doc.pages[index].grid, grid);
+                    Ok(Command::SetGrid { page: Some(id), grid: old })
+                }
+            },
+            Command::SetBleed { bleed } => {
+                if !bleed.is_valid() {
+                    return Err(EditError::BadSetting);
+                }
+                let old = std::mem::replace(&mut doc.bleed, bleed);
+                Ok(Command::SetBleed { bleed: old })
+            }
+            Command::SetGuides { page, guides } => {
+                let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
+                let old = std::mem::replace(&mut doc.pages[index].guides, guides);
+                Ok(Command::SetGuides { page, guides: old })
             }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.
@@ -798,5 +852,31 @@ pub(crate) mod tests {
     #[test]
     fn switching_facing_pages_is_reversible() {
         assert_reversible(&three_pages(), Command::SetFacingPages { on: true });
+    }
+
+    #[test]
+    fn margins_grid_bleed_and_guides_are_reversible() {
+        let doc = three_pages();
+        let id = doc.pages[1].id;
+        let m = Margins::all(Length::from_mm(15.0));
+        assert_reversible(&doc, Command::SetMargins { page: None, margins: Some(m) });
+        assert_reversible(&doc, Command::SetMargins { page: Some(id), margins: Some(m) });
+        let g = LayoutGrid { columns: 3, ..LayoutGrid::default() };
+        assert_reversible(&doc, Command::SetGrid { page: None, grid: Some(g) });
+        assert_reversible(&doc, Command::SetGrid { page: Some(id), grid: Some(g) });
+        assert_reversible(&doc, Command::SetBleed { bleed: Margins::all(Length::from_mm(5.0)) });
+        let guides = vec![Guide { vertical: true, at: Length::from_mm(50.0), spread: false }];
+        assert_reversible(&doc, Command::SetGuides { page: id, guides });
+    }
+
+    #[test]
+    fn bad_settings_are_refused() {
+        let mut doc = three_pages();
+        let negative = Margins::all(Length::from_mm(-1.0));
+        assert_eq!(Command::SetMargins { page: None, margins: Some(negative) }.apply(&mut doc), Err(EditError::BadSetting));
+        assert_eq!(Command::SetMargins { page: None, margins: None }.apply(&mut doc), Err(EditError::BadSetting));
+        assert_eq!(Command::SetBleed { bleed: negative }.apply(&mut doc), Err(EditError::BadSetting));
+        let zero = LayoutGrid { columns: 0, ..LayoutGrid::default() };
+        assert_eq!(Command::SetGrid { page: None, grid: Some(zero) }.apply(&mut doc), Err(EditError::BadSetting));
     }
 }

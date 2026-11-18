@@ -389,6 +389,9 @@ mod tests {
             width: Length::from_pt(100.0),
             height: Length::from_pt(200.0),
             own_size: true,
+            margins: None,
+            grid: None,
+            guides: Vec::new(),
             objects: Vec::new(),
         };
         for kind in kinds {

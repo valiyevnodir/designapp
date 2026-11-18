@@ -100,16 +100,20 @@ pub fn move_to_page(doc: &Document, from: usize, ids: &[Id]) -> Option<(Command,
     Some((Command::Batch(commands), to))
 }
 
-/// A new empty page with the same size as the page at `index` (its own size,
-/// or following the document size), ready for `Command::InsertPage`.
+/// A new empty page with the same size, margins and columns as the page at
+/// `index` (its own, or following the document's), without its guides and
+/// objects, ready for `Command::InsertPage`.
 pub fn blank_like(doc: &mut Document, index: usize) -> Page {
     let model = &doc.pages[index];
-    let (width, height, own_size) = (model.width, model.height, model.own_size);
+    let (width, height, own_size, margins, grid) = (model.width, model.height, model.own_size, model.margins, model.grid);
     Page {
         id: doc.new_id(),
         width,
         height,
         own_size,
+        margins,
+        grid,
+        guides: Vec::new(),
         objects: Vec::new(),
     }
 }

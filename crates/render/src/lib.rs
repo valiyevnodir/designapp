@@ -69,6 +69,8 @@ pub struct Overlay {
     /// A guide being moved (page index, place in its list): not drawn at its
     /// old place (the preview shows it where it goes).
     pub moving_guide: Option<(usize, usize)>,
+    /// Diagonal snap lines (red), from point to point in the current page's points.
+    pub slant_marks: Vec<((f64, f64), (f64, f64))>,
 }
 
 /// How strong a 1-pixel screen line is drawn so it never looks heavier than
@@ -795,6 +797,10 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         ctx.stroke_rect(&to_window(b));
     }
     ctx.set_paint(SNAP_RED);
+    for &seg in &overlay.slant_marks {
+        stroke_guide(ctx, view, seg, pixel_factor);
+    }
+    ctx.set_stroke(kurbo::Stroke::new(width));
     for &(vertical, at, from, to) in &overlay.guides {
         let line = if vertical {
             let x = snap(view.left + at * view.scale);
@@ -1136,6 +1142,7 @@ mod tests {
             guide_preview: None,
             pointer: None,
             moving_guide: None,
+            slant_marks: Vec::new(),
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");

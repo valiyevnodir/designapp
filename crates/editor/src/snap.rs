@@ -113,6 +113,8 @@ pub struct Targets {
     /// The boxes of the other objects at the same level as the moving ones
     /// (their siblings), for equal spacing.
     pub siblings: Vec<Bounds>,
+    /// Diagonal guides (page positions), for snapping onto them.
+    pub slants: Vec<document::model::Slant>,
 }
 
 impl Targets {
@@ -243,7 +245,11 @@ fn add_aids(doc: &Document, index: usize, aids: AidSnap, t: &mut Targets) {
             for g in doc.pages[other].guides.iter().filter(|g| g.spread && g.slant.is_none()) {
                 add(g, dx);
             }
+            for s in doc.pages[other].guides.iter().filter(|g| g.spread).filter_map(|g| g.slant) {
+                t.slants.push(document::model::Slant { x: s.x + dx, ..s });
+            }
         }
+        t.slants.extend(page.guides.iter().filter_map(|g| g.slant));
     }
 }
 
@@ -404,6 +410,52 @@ pub fn move_along(
     crate::select::round_to_step(axis.reference + raw, axis.step) - axis.reference
 }
 
+/// A point snapping onto a diagonal guide within `distance`: if neither of
+/// its coordinates is already caught by a straight line, straight onto the
+/// nearest guide (the nearest point of its line); if `x_caught` (on a
+/// vertical line), only up or down, to where the guide crosses that line; if
+/// `y_caught`, only sideways. Both caught: nothing. Returns the new point
+/// and the guide.
+pub fn onto_slant(
+    p: (Length, Length),
+    x_caught: bool,
+    y_caught: bool,
+    slants: &[document::model::Slant],
+    distance: Length,
+) -> Option<((Length, Length), document::model::Slant)> {
+    if x_caught && y_caught {
+        return None;
+    }
+    let (px, py) = (p.0.to_pt(), p.1.to_pt());
+    let limit = distance.to_pt();
+    let mut best: Option<(f64, (f64, f64), document::model::Slant)> = None;
+    for s in slants {
+        let (ox, oy) = (s.x.to_pt(), s.y.to_pt());
+        let (dx, dy) = s.direction();
+        let target = if x_caught {
+            // Along the vertical line x = px.
+            if dx.abs() < 1e-9 {
+                continue;
+            }
+            let t = (px - ox) / dx;
+            (px, oy + t * dy)
+        } else if y_caught {
+            if dy.abs() < 1e-9 {
+                continue;
+            }
+            let t = (py - oy) / dy;
+            (ox + t * dx, py)
+        } else {
+            document::aids::slant_nearest(s, (px, py))
+        };
+        let d = (target.0 - px).hypot(target.1 - py);
+        if d <= limit && best.as_ref().is_none_or(|(b, _, _)| d < *b) {
+            best = Some((d, target, *s));
+        }
+    }
+    best.map(|(_, (x, y), s)| ((Length::from_pt(x), Length::from_pt(y)), s))
+}
+
 /// Snap one coordinate (an edge being dragged): to the closest target line
 /// within `distance`, otherwise to a whole step. `snapping` off: only the step.
 pub fn snap_value(v: Length, lines: &[Line], distance: Length, snapping: bool, step: Length) -> Length {
@@ -416,7 +468,8 @@ pub fn snap_value(v: Length, lines: &[Line], distance: Length, snapping: bool, s
 }
 
 /// Snap a single point (where drawing starts or ends): each coordinate goes to
-/// the closest target line within `distance`, otherwise to a whole millimetre.
+/// the closest target line within `distance`, or the point onto a diagonal
+/// guide nearby, otherwise to a whole millimetre.
 /// `free` (Ctrl): unchanged. Also returns the red lines for the snapped
 /// coordinates, spanning the point and the objects on those lines.
 pub fn snap_point(
@@ -436,8 +489,17 @@ pub fn snap_point(
             .filter(|at| (*at - v).units().abs() <= distance.units())
             .min_by_key(|at| (*at - v).units().abs())
     };
-    let x = closest(p.0, &targets.xs).unwrap_or_else(|| crate::select::round_to_step(p.0, step));
-    let y = closest(p.1, &targets.ys).unwrap_or_else(|| crate::select::round_to_step(p.1, step));
+    let (cx, cy) = (closest(p.0, &targets.xs), closest(p.1, &targets.ys));
+    // A diagonal guide nearby: onto it (along a straight line that already
+    // caught the point, if one did); otherwise whole steps.
+    let base = (cx.unwrap_or(p.0), cy.unwrap_or(p.1));
+    let (x, y) = match onto_slant(base, cx.is_some(), cy.is_some(), &targets.slants, distance) {
+        Some((q, _)) => q,
+        None => (
+            cx.unwrap_or_else(|| crate::select::round_to_step(p.0, step)),
+            cy.unwrap_or_else(|| crate::select::round_to_step(p.1, step)),
+        ),
+    };
     let point = Bounds {
         left: x,
         top: y,
@@ -631,5 +693,27 @@ mod tests {
         doc.facing_pages = true;
         doc.pages[1].guides = vec![Guide { vertical: true, at: mm(200.0), spread: true, slant: None }];
         assert!(targets(&doc, 2, &[]).xs.iter().any(|l| l.at == mm(-10.0)));
+    }
+
+    #[test]
+    fn points_snap_onto_diagonal_guides() {
+        use document::model::Guide;
+        // 45 degrees through (100, 100) mm: the line x + y = 200 (y down).
+        let s = Guide::at_angle(mm(100.0), mm(100.0), 45.0, false).slant.unwrap();
+        let near = |a: Length, b: Length| (a - b).units().abs() <= 2;
+        // Free: straight onto the line, from 0.5 mm off.
+        let ((x, y), _) = onto_slant((mm(100.5), mm(100.5)), false, false, &[s], mm(1.0)).unwrap();
+        assert!(near(x, mm(100.0)) && near(y, mm(100.0)), "{} {}", x.to_mm(), y.to_mm());
+        // x already on a vertical line at 120: only up/down, to y = 80.
+        let ((x, y), _) = onto_slant((mm(120.0), mm(80.6)), true, false, &[s], mm(1.0)).unwrap();
+        assert_eq!(x, mm(120.0));
+        assert!(near(y, mm(80.0)), "{}", y.to_mm());
+        // Too far, or both caught: nothing.
+        assert!(onto_slant((mm(110.0), mm(110.0)), false, false, &[s], mm(1.0)).is_none());
+        assert!(onto_slant((mm(100.0), mm(100.0)), true, true, &[s], mm(1.0)).is_none());
+        // Diagonal guides are snap targets.
+        let mut doc = Document::sample_pages(1);
+        doc.pages[0].guides = vec![Guide::at_angle(mm(100.0), mm(100.0), 45.0, false)];
+        assert_eq!(targets(&doc, 0, &[]).slants, vec![s]);
     }
 }

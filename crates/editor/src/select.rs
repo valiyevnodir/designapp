@@ -47,6 +47,8 @@ enum Gesture {
         moved: (Length, Length),
         /// The lines it is snapped to right now.
         guides: Vec<Guide>,
+        /// The diagonal guide it is snapped onto right now, if any.
+        slant: Option<document::model::Slant>,
     },
     SelectionBox {
         start: (f64, f64),
@@ -66,6 +68,8 @@ enum Gesture {
         targets: Targets,
         changed: bool,
         guides: Vec<Guide>,
+        /// The diagonal guide the dragged handle is snapped onto, if any.
+        slant: Option<document::model::Slant>,
     },
 }
 
@@ -318,6 +322,7 @@ impl SelectTool {
                     targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                     changed: false,
                     guides: Vec::new(),
+                    slant: None,
                 };
                 return;
             }
@@ -445,6 +450,7 @@ impl SelectTool {
                         targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                         moved: (Length::default(), Length::default()),
                         guides: Vec::new(),
+                        slant: None,
                     };
                 }
             }
@@ -502,6 +508,7 @@ impl SelectTool {
                         targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                         moved: (Length::from_units(0), Length::from_units(0)),
                         guides: Vec::new(),
+                        slant: None,
                     },
                     None => Gesture::Idle,
                 }
@@ -528,6 +535,7 @@ impl SelectTool {
                 targets,
                 moved,
                 guides,
+                slant,
             } => {
                 let (ref_x, ref_y) = reference.of(b);
                 let mid = |lo: Length, hi: Length| {
@@ -558,8 +566,34 @@ impl SelectTool {
                     step,
                     low_edges: &spaced_y,
                 };
-                let dx = snap::move_along(x, raw_x, free, snapping, snap_distance);
-                let dy = snap::move_along(y, raw_y, free, snapping, snap_distance);
+                let mut dx = snap::move_along(x, raw_x, free, snapping, snap_distance);
+                let mut dy = snap::move_along(y, raw_y, free, snapping, snap_distance);
+                // Diagonal guides: the corner, edge middle or center nearest
+                // to one moves onto it (along a straight line that already
+                // caught it, if one did).
+                *slant = None;
+                if snapping && !free && !targets.slants.is_empty() {
+                    let caught = |d: Length, reference: Length, raw: Length| {
+                        d != round_to_step(reference + raw, step) - reference
+                    };
+                    let (x_caught, y_caught) = (caught(dx, ref_x, raw_x), caught(dy, ref_y, raw_y));
+                    let moved_box = shifted(dx, dy);
+                    let xs = [moved_box.left, mid(moved_box.left, moved_box.right), moved_box.right];
+                    let ys = [moved_box.top, mid(moved_box.top, moved_box.bottom), moved_box.bottom];
+                    let best = xs
+                        .iter()
+                        .flat_map(|x| ys.iter().map(move |y| (*x, *y)))
+                        .filter_map(|p| {
+                            let (q, s) = snap::onto_slant(p, x_caught, y_caught, &targets.slants, snap_distance)?;
+                            Some(((q.0 - p.0, q.1 - p.1), s))
+                        })
+                        .min_by_key(|((ax, ay), _)| (ax.units() as i128).pow(2) + (ay.units() as i128).pow(2));
+                    if let Some(((ax, ay), s)) = best {
+                        dx = dx + ax;
+                        dy = dy + ay;
+                        *slant = Some(s);
+                    }
+                }
                 let now = Bounds {
                     left: b.left + dx,
                     top: b.top + dy,
@@ -619,7 +653,7 @@ impl SelectTool {
     /// A handle is being dragged to `at`: resize the selection as one.
     fn resize_to(&mut self, doc: &mut Document, at: (f64, f64), distance: Length, keys: Keys) -> bool {
         let (snapping, step) = (self.snapping, self.step);
-        let Gesture::Resizing { handle, start, start_bounds: b, originals, targets, changed, guides } =
+        let Gesture::Resizing { handle, start, start_bounds: b, originals, targets, changed, guides, slant } =
             &mut self.gesture
         else {
             return false;
@@ -630,6 +664,30 @@ impl SelectTool {
         let y = EdgeSnap { lines: &targets.ys, distance, keys, snapping, step };
         let (mut left, mut right) = resize_axis(b.left, b.right, mx, raw.0, &x);
         let (mut top, mut bottom) = resize_axis(b.top, b.bottom, my, raw.1, &y);
+
+        // Diagonal guides win over the whole-step rounding too: a dragged
+        // corner moves onto one nearby; a dragged edge slides along its own
+        // direction to where its middle meets one. Not with Ctrl, Alt or Shift.
+        *slant = None;
+        if snapping && !keys.ctrl && !keys.alt && !keys.shift && !targets.slants.is_empty() {
+            let mid = |a: Length, b: Length| Length::from_units((a.units() + b.units()).div_euclid(2));
+            let hx = match mx { -1 => left, 1 => right, _ => mid(left, right) };
+            let hy = match my { -1 => top, 1 => bottom, _ => mid(top, bottom) };
+            let on = |v: Length, lines: &[snap::Line]| lines.iter().any(|l| l.at == v);
+            // An axis that does not move, or is caught by a straight line, stays.
+            let x_fixed = mx == 0 || on(hx, &targets.xs);
+            let y_fixed = my == 0 || on(hy, &targets.ys);
+            if let Some(((nx, ny), s)) = snap::onto_slant((hx, hy), x_fixed, y_fixed, &targets.slants, distance) {
+                let (mut l, mut r, mut t, mut bt) = (left, right, top, bottom);
+                match mx { -1 => l = nx, 1 => r = nx, _ => {} }
+                match my { -1 => t = ny, 1 => bt = ny, _ => {} }
+                let min = Length::from_mm(0.1);
+                if r - l >= min && bt - t >= min {
+                    (left, right, top, bottom) = (l, r, t, bt);
+                    *slant = Some(s);
+                }
+            }
+        }
 
         // Shift: keep the proportion. A corner follows whichever side the mouse
         // is further out on (the larger of the two sizes, like Figma), so the
@@ -818,6 +876,14 @@ impl SelectTool {
         })?;
         let id = item_in_frame(object, at, tol).unwrap_or(object.id);
         (!self.selection.ids.contains(&id)).then_some(id)
+    }
+
+    /// The diagonal guide the moving selection is snapped onto, if any.
+    pub fn slant_guide(&self) -> Option<document::model::Slant> {
+        match &self.gesture {
+            Gesture::Moving { slant, .. } | Gesture::Resizing { slant, .. } => *slant,
+            _ => None,
+        }
     }
 
     /// The snap lines to show right now.
@@ -1291,5 +1357,18 @@ mod tests {
             assert!((w - last).units().abs() <= Length::from_mm(2.1).units(), "jump at step {i}");
             last = w;
         }
+    }
+
+    #[test]
+    fn a_dragged_edge_slides_onto_a_diagonal_guide() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        // A diagonal guide crossing the right handle's height (y 242 mm) at x 150.5.
+        doc.pages[0].guides = vec![document::model::Guide::at_angle(Length::from_mm(150.5), Length::from_mm(242.0), 60.0, false)];
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        // Dragged to 150.3: whole millimetres would give 150; the guide wins.
+        resize(&mut tool, &mut doc, p(120.0, 242.0), p(150.3, 242.0), Keys::default());
+        let b = outer(&doc, ids[0]);
+        assert!((b.right - Length::from_mm(150.5)).units().abs() <= 2, "{}", b.right.to_mm());
+        assert!(tool.slant_guide().is_some(), "shown in red");
     }
 }

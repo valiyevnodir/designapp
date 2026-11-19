@@ -1251,6 +1251,15 @@ impl App {
             guide_preview: self.guide_preview(&session.doc),
             pointer: self.pointer_at.get(),
             moving_guide: self.guide_drag.borrow().as_ref().and_then(|d| d.existing),
+            // The diagonal guide a moving selection snapped onto, in red.
+            slant_marks: tool
+                .slant_guide()
+                .and_then(|s| {
+                    let page = session.doc.pages.get(self.canvas.current_page())?;
+                    document::aids::clip_slant(&s, [0.0, 0.0, page.width.to_pt(), page.height.to_pt()])
+                })
+                .into_iter()
+                .collect(),
         };
         let mut overlay = overlay;
         // Dragging an item of an auto layout frame: it floats under the mouse,
@@ -1945,7 +1954,8 @@ impl App {
         let apply = {
             let (app, popover, first, second, angle) = (self.clone(), popover.clone(), first.clone(), second.clone(), angle.clone());
             Rc::new(move || {
-                let new_angle = angle.text().trim().parse::<f64>().ok();
+                // Sums work like in the size fields (90+45, 360/7, ...).
+                let new_angle = parse_length(&angle.text(), document::units::Unit::Mm).ok().map(|l| l.to_mm());
                 let command = {
                     let session = app.session.borrow();
                     let doc = &session.doc;

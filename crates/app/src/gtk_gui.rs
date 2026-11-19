@@ -26,6 +26,18 @@ struct GuideDrag {
     at: Length,
     /// Over a ruler: letting go deletes it (or places nothing).
     over_ruler: bool,
+    /// A diagonal guide: its line now (through the held point).
+    slant: Option<document::model::Slant>,
+    /// From the mouse to the point of the line it holds (points), so the
+    /// line does not jump to the mouse when grabbed.
+    grab: (f64, f64),
+}
+
+impl GuideDrag {
+    /// The guide as it is now.
+    fn guide(&self) -> document::model::Guide {
+        document::model::Guide { vertical: self.vertical, at: self.at, spread: self.spread, slant: self.slant }
+    }
 }
 
 /// Which sizing list was changed in the panel.
@@ -1723,6 +1735,8 @@ impl App {
                 page,
                 at: Length::from_units(0),
                 over_ruler: true,
+                slant: None,
+                grab: (0.0, 0.0),
             });
             return true;
         }
@@ -1730,6 +1744,15 @@ impl App {
             return false;
         }
         let Some(found) = self.guide_under(wx, wy) else { return false };
+        // A diagonal guide is held at the point of its line under the mouse.
+        let grab = match (found.guide.slant, self.point_on_page(wx, wy, found.page)) {
+            (Some(s), Some((x, y))) => {
+                let m = (x.to_pt(), y.to_pt());
+                let held = document::aids::slant_nearest(&s, m);
+                (held.0 - m.0, held.1 - m.1)
+            }
+            _ => (0.0, 0.0),
+        };
         *self.guide_drag.borrow_mut() = Some(GuideDrag {
             existing: Some((found.page, found.index)),
             vertical: found.guide.vertical,
@@ -1737,6 +1760,8 @@ impl App {
             page: found.page,
             at: found.guide.at,
             over_ruler: false,
+            slant: found.guide.slant,
+            grab,
         });
         true
     }
@@ -1761,7 +1786,25 @@ impl App {
         if drag.existing.is_none() {
             drag.spread = ctrl;
         }
-        if let Some((x, y)) = self.point_on_page(wx, wy, drag.page) {
+        if let (Some((x, y)), Some(slant)) = (self.point_on_page(wx, wy, drag.page), drag.slant) {
+            // A diagonal guide moves parallel, through the held point, which
+            // snaps like a point (also onto crossings).
+            let held_x = Length::from_pt(x.to_pt() + drag.grab.0);
+            let held_y = Length::from_pt(y.to_pt() + drag.grab.1);
+            let aids = self.tool.borrow().aids;
+            let session = self.session.borrow();
+            let (hx, hy) = editor::guides::place_point(
+                &session.doc,
+                drag.page,
+                held_x,
+                held_y,
+                self.snap_distance(),
+                self.canvas.unit().step(),
+                aids,
+                drag.existing,
+            );
+            drag.slant = Some(document::model::Slant { x: hx, y: hy, ..slant });
+        } else if let Some((x, y)) = self.point_on_page(wx, wy, drag.page) {
             let raw = if drag.vertical { x } else { y };
             let aids = self.tool.borrow().aids;
             let session = self.session.borrow();
@@ -1790,13 +1833,9 @@ impl App {
             let doc = &session.doc;
             let command = match (drag.existing, drag.over_ruler) {
                 (None, true) => None,
-                (None, false) => editor::guides::add(
-                    doc,
-                    drag.page,
-                    document::model::Guide { vertical: drag.vertical, at: drag.at, spread: drag.spread },
-                ),
+                (None, false) => editor::guides::add(doc, drag.page, drag.guide()),
                 (Some((page, index)), true) => editor::guides::removed(doc, page, index),
-                (Some((page, index)), false) => editor::guides::moved_to_page(doc, page, index, drag.page, drag.at),
+                (Some((page, index)), false) => editor::guides::replace(doc, page, index, drag.page, drag.guide()),
             };
             command.is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok())
         };
@@ -1815,16 +1854,23 @@ impl App {
         had
     }
 
-    /// The guide being dragged, for drawing: in the current page's points.
-    fn guide_preview(&self, doc: &Document) -> Option<(bool, f64, bool)> {
+    /// The guide being dragged, for drawing: in the current page's positions.
+    fn guide_preview(&self, doc: &Document) -> Option<document::model::Guide> {
         let drag = self.guide_drag.borrow();
         let drag = drag.as_ref()?;
         if drag.over_ruler {
             return None;
         }
         let (dx, dy) = document::pages::offset_between(doc, drag.page, self.canvas.current_page().min(doc.pages.len() - 1));
-        let shift = if drag.vertical { dx } else { dy };
-        Some((drag.vertical, (drag.at + shift).to_pt(), drag.spread))
+        let mut g = drag.guide();
+        match g.slant.as_mut() {
+            Some(s) => {
+                s.x = s.x + dx;
+                s.y = s.y + dy;
+            }
+            None => g.at = g.at + if g.vertical { dx } else { dy },
+        }
+        Some(g)
     }
 
     /// Double-click on a guide: type its exact position (in the unit, from
@@ -1843,40 +1889,117 @@ impl App {
     }
 
     fn open_guide_field(self: &Rc<Self>, found: editor::guides::FoundGuide, wx: f64, wy: f64) {
+        use document::model::Guide;
         let unit = self.canvas.unit();
-        let entry = gtk::Entry::builder().text(unit.format(found.guide.at)).width_chars(10).build();
-        let popover = gtk::Popover::builder().child(&entry).build();
+        let g = found.guide;
+        // Where the guide was double-clicked (on its page): the point a new
+        // angle turns it around.
+        let click = self.point_on_page(wx, wy, found.page).unwrap_or_default();
+        let pivot = match g.slant {
+            Some(s) => {
+                let p = document::aids::slant_nearest(&s, (click.0.to_pt(), click.1.to_pt()));
+                (Length::from_pt(p.0), Length::from_pt(p.1))
+            }
+            None if g.vertical => (g.at, click.1),
+            None => (click.0, g.at),
+        };
+        let degrees = match g.slant {
+            Some(s) => s.degrees(),
+            None if g.vertical => 90.0,
+            None => 0.0,
+        };
+        let angle_text = {
+            let t = format!("{degrees:.3}");
+            t.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        let grid = gtk::Grid::builder().row_spacing(4).column_spacing(6).build();
+        let label = |t: &str| gtk::Label::builder().label(t).xalign(0.0).build();
+        let field = |t: String| gtk::Entry::builder().text(t).width_chars(9).build();
+        // Straight: its position; diagonal: the point it runs through.
+        let (first, second) = match g.slant {
+            Some(s) => (field(unit.format(s.x)), Some(field(unit.format(s.y)))),
+            None => (field(unit.format(g.at)), None),
+        };
+        let angle = field(angle_text.clone());
+        let mut row = 0;
+        grid.attach(&label(if second.is_some() { "X" } else { "Position" }), 0, row, 1, 1);
+        grid.attach(&first, 1, row, 1, 1);
+        grid.attach(&label(unit.name()), 2, row, 1, 1);
+        if let Some(second) = &second {
+            row += 1;
+            grid.attach(&label("Y"), 0, row, 1, 1);
+            grid.attach(second, 1, row, 1, 1);
+            grid.attach(&label(unit.name()), 2, row, 1, 1);
+        }
+        row += 1;
+        grid.attach(&label("Angle"), 0, row, 1, 1);
+        grid.attach(&angle, 1, row, 1, 1);
+        grid.attach(&label("\u{00B0}"), 2, row, 1, 1);
+        grid.set_margin_top(4);
+        grid.set_margin_bottom(4);
+        grid.set_margin_start(4);
+        grid.set_margin_end(4);
+        let popover = gtk::Popover::builder().child(&grid).build();
         popover.set_parent(&self.canvas);
         popover.set_pointing_to(Some(&gdk::Rectangle::new(wx as i32, wy as i32, 1, 1)));
         let apply = {
-            let (app, popover) = (self.clone(), popover.clone());
-            Rc::new(move |text: String| {
-                if let Ok(at) = parse_length(&text, unit) {
-                    let done = {
-                        let session = &mut *app.session.borrow_mut();
-                        editor::guides::set_position(&session.doc, found.page, found.index, at)
-                            .is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok())
-                    };
-                    if done {
-                        app.changed();
-                        app.update_selection();
+            let (app, popover, first, second, angle) = (self.clone(), popover.clone(), first.clone(), second.clone(), angle.clone());
+            Rc::new(move || {
+                let new_angle = angle.text().trim().parse::<f64>().ok();
+                let command = {
+                    let session = app.session.borrow();
+                    let doc = &session.doc;
+                    match (g.slant, &second) {
+                        // Diagonal: the point and the angle.
+                        (Some(_), Some(second)) => {
+                            let x = parse_length(&first.text(), unit).ok();
+                            let y = parse_length(&second.text(), unit).ok();
+                            match (x, y, new_angle) {
+                                (Some(x), Some(y), Some(a)) => editor::guides::replace(
+                                    doc, found.page, found.index, found.page, Guide::at_angle(x, y, a, g.spread),
+                                ),
+                                _ => None,
+                            }
+                        }
+                        // Straight: a new angle turns it around the double-clicked
+                        // point; otherwise the position (also onto another page).
+                        _ => {
+                            let at = parse_length(&first.text(), unit).ok();
+                            let changed_angle = new_angle.filter(|a| (a - degrees).abs() > 1e-9);
+                            match (at, changed_angle) {
+                                (Some(at), Some(a)) => {
+                                    let p = if g.vertical { (at, pivot.1) } else { (pivot.0, at) };
+                                    editor::guides::replace(doc, found.page, found.index, found.page, Guide::at_angle(p.0, p.1, a, g.spread))
+                                }
+                                (Some(at), None) => editor::guides::set_position(doc, found.page, found.index, at),
+                                _ => None,
+                            }
+                        }
                     }
+                };
+                let done = command.is_some_and(|c| {
+                    let session = &mut *app.session.borrow_mut();
+                    session.history.execute(&mut session.doc, c).is_ok()
+                });
+                if done {
+                    app.changed();
+                    app.update_selection();
                 }
                 popover.popdown();
             })
         };
-        {
-            let apply = apply.clone();
-            entry.connect_activate(move |e| apply(e.text().to_string()));
+        let mut fields = vec![first.clone(), angle.clone()];
+        if let Some(second) = &second {
+            fields.push(second.clone());
         }
-        // Enter is also caught directly, before anything else can take it.
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        {
-            let (apply, entry_ref, popover) = (apply.clone(), entry.clone(), popover.clone());
+        for entry in &fields {
+            // Enter is caught directly, before anything else can take it.
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let (apply, popover) = (apply.clone(), popover.clone());
             keys.connect_key_pressed(move |_, key, _, _| match key {
                 gdk::Key::Return | gdk::Key::KP_Enter => {
-                    apply(entry_ref.text().to_string());
+                    apply();
                     glib::Propagation::Stop
                 }
                 gdk::Key::Escape => {
@@ -1885,12 +2008,12 @@ impl App {
                 }
                 _ => glib::Propagation::Proceed,
             });
+            entry.add_controller(keys);
         }
-        entry.add_controller(keys);
         popover.connect_closed(|p| p.unparent());
         popover.popup();
-        entry.grab_focus();
-        entry.select_region(0, -1);
+        first.grab_focus();
+        first.select_region(0, -1);
     }
 
     /// Give the current page a guide grid (replacing its previous grid), or
@@ -2135,7 +2258,11 @@ impl App {
                 .handle_at(&session.doc, at, self.tolerance() * 1.5)
         });
         let guide = if handle.is_none() && !self.settings.borrow().lock_guides {
-            self.guide_under(wx, wy).map(|f| if f.guide.vertical { "col-resize" } else { "row-resize" })
+            self.guide_under(wx, wy).map(|f| match (f.guide.slant, f.guide.vertical) {
+                (Some(_), _) => "move",
+                (None, true) => "col-resize",
+                (None, false) => "row-resize",
+            })
         } else {
             None
         };

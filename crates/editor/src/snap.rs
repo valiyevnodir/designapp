@@ -234,12 +234,13 @@ fn add_aids(doc: &Document, index: usize, aids: AidSnap, t: &mut Targets) {
                 t.ys.push(Line { at: g.at, from: zero, to: page.width });
             }
         };
-        for g in page.guides.iter().chain(document::aids::grid_guides(doc, index).iter()) {
+        // Straight guides only (snapping onto diagonal ones is its own kind).
+        for g in page.guides.iter().chain(document::aids::grid_guides(doc, index).iter()).filter(|g| g.slant.is_none()) {
             add(g, zero);
         }
         // The other page's spread guides run across this page too.
         if let Some((other, dx)) = document::pages::partner(doc, index) {
-            for g in doc.pages[other].guides.iter().filter(|g| g.spread) {
+            for g in doc.pages[other].guides.iter().filter(|g| g.spread && g.slant.is_none()) {
                 add(g, dx);
             }
         }
@@ -618,7 +619,7 @@ mod tests {
         use document::model::{Guide, LayoutGrid};
         let mut doc = Document::sample_pages(3);
         doc.grid = LayoutGrid { columns: 3, ..LayoutGrid::default() };
-        doc.pages[0].guides = vec![Guide { vertical: true, at: mm(42.0), spread: false }];
+        doc.pages[0].guides = vec![Guide { vertical: true, at: mm(42.0), spread: false, slant: None }];
         let all = targets(&doc, 0, &[]);
         assert!(all.xs.iter().any(|l| l.at == mm(10.0)), "left margin");
         assert!(all.xs.iter().any(|l| l.at == mm(75.0)), "second column's left edge");
@@ -628,7 +629,7 @@ mod tests {
         assert!(!none.xs.iter().any(|l| l.at == mm(42.0) || l.at == mm(-3.0) || l.at == mm(75.0)));
         // A spread guide on page 2 also counts on page 3 (210 mm further left).
         doc.facing_pages = true;
-        doc.pages[1].guides = vec![Guide { vertical: true, at: mm(200.0), spread: true }];
+        doc.pages[1].guides = vec![Guide { vertical: true, at: mm(200.0), spread: true, slant: None }];
         assert!(targets(&doc, 2, &[]).xs.iter().any(|l| l.at == mm(-10.0)));
     }
 }

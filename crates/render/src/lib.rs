@@ -63,7 +63,7 @@ pub struct Overlay {
     pub rulers: bool,
     /// A guide being placed or moved: vertical?, its position in the current
     /// page's points, and whether it runs across the spread.
-    pub guide_preview: Option<(bool, f64, bool)>,
+    pub guide_preview: Option<document::model::Guide>,
     /// Where the mouse is (window pixels), marked on the rulers.
     pub pointer: Option<(f64, f64)>,
     /// A guide being moved (page index, place in its list): not drawn at its
@@ -347,8 +347,8 @@ impl Renderer {
         if let Some(kind) = &overlay.preview {
             draw_kind(context, kind, &page_view);
         }
-        if let Some((vertical, at, spread)) = overlay.guide_preview {
-            draw_guide_preview(context, doc, current, vertical, at, spread, &page_view, pixel_factor);
+        if let Some(guide) = overlay.guide_preview {
+            draw_guide_preview(context, doc, current, &guide, &page_view, pixel_factor);
         }
         draw_overlay(context, overlay, &page_view, pixel_factor);
         if overlay.rulers {
@@ -621,10 +621,6 @@ fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, moving: 
         }
         if shown.guides {
             ctx.set_paint(GUIDE_COLOR.multiply_alpha(strength));
-            // A spread guide runs across the whole spread.
-            let spread = document::pages::spreads(doc).into_iter().find(|s| s.contains(&i)).unwrap_or_default();
-            let left_edge = spread.iter().map(|&j| positions[j].0).min().unwrap_or(*x) - *x;
-            let right_edge = spread.iter().map(|&j| positions[j].0 + doc.pages[j].width).max().unwrap_or(*x + page.width) - *x;
             let zero = Length::from_units(0);
             // The guide grid's lines (worked out for the page now).
             for g in document::aids::grid_guides(doc, i) {
@@ -634,59 +630,48 @@ fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, moving: 
                     line(ctx, px, py, (zero, g.at), (page.width, g.at));
                 }
             }
+            let page_view = view.shifted(px, py);
             for (k, g) in page.guides.iter().enumerate() {
                 if moving == Some((i, k)) {
                     continue;
                 }
-                let (from, to) = if g.spread { (left_edge, right_edge) } else { (zero, page.width) };
-                if g.vertical {
-                    line(ctx, px, py, (g.at, zero), (g.at, page.height));
-                } else {
-                    line(ctx, px, py, (from, g.at), (to, g.at));
+                if let Some(seg) = document::aids::guide_segment(doc, i, g) {
+                    stroke_guide(ctx, &page_view, seg, pixel_factor);
                 }
             }
         }
     }
 }
 
-/// A guide being placed or moved: cyan, across the page (or the spread).
-#[allow(clippy::too_many_arguments)]
-fn draw_guide_preview(
-    ctx: &mut RenderContext,
-    doc: &Document,
-    current: usize,
-    vertical: bool,
-    at: f64,
-    spread: bool,
-    view: &View,
-    pixel_factor: f64,
-) {
-    let Some(page) = doc.pages.get(current) else { return };
+/// A guide line between two page points (in `view`'s page): straight
+/// ones on whole pixels (crisp), diagonal ones smooth.
+fn stroke_guide(ctx: &mut RenderContext, view: &View, seg: ((f64, f64), (f64, f64)), pixel_factor: f64) {
     let width = pixel_factor.round().max(1.0);
     let offset = if width as i64 % 2 == 1 { 0.5 } else { 0.0 };
-    let snap = |v: f64| (v - offset).round() + offset;
-    let (w, h) = (ctx.width() as f64, ctx.height() as f64);
-    let (mut from, mut to) = (0.0, if vertical { page.height.to_pt() } else { page.width.to_pt() });
-    // A horizontal spread guide also runs across the other page of the spread.
-    if spread && !vertical {
-        if let Some((other, dx)) = document::pages::partner(doc, current) {
-            let width = doc.pages[other].width.to_pt();
-            if dx.units() > 0 { to += width } else { from -= width }
-        }
+    let crisp = |v: f64| (v - offset).round() + offset;
+    let to = |p: (f64, f64)| (view.left + p.0 * view.scale, view.top + p.1 * view.scale);
+    let (mut a, mut b) = (to(seg.0), to(seg.1));
+    if (a.0 - b.0).abs() < 1e-6 {
+        a.0 = crisp(a.0);
+        b.0 = a.0;
+    } else if (a.1 - b.1).abs() < 1e-6 {
+        a.1 = crisp(a.1);
+        b.1 = a.1;
     }
-    ctx.set_paint(GUIDE_COLOR.multiply_alpha(line_strength(view.scale, width)));
     ctx.set_stroke(kurbo::Stroke::new(width));
     let mut path = BezPath::new();
-    if vertical {
-        let x = snap(view.left + at * view.scale);
-        path.move_to((x, (view.top + from * view.scale).max(0.0)));
-        path.line_to((x, (view.top + to * view.scale).min(h)));
-    } else {
-        let y = snap(view.top + at * view.scale);
-        path.move_to(((view.left + from * view.scale).max(0.0), y));
-        path.line_to(((view.left + to * view.scale).min(w), y));
-    }
+    path.move_to(a);
+    path.line_to(b);
     ctx.stroke_path(&path);
+}
+
+/// A guide being placed or moved (`guide` in the current page's positions):
+/// cyan, across the page or spread, like the guides.
+fn draw_guide_preview(ctx: &mut RenderContext, doc: &Document, current: usize, guide: &document::model::Guide, view: &View, pixel_factor: f64) {
+    let Some(seg) = document::aids::guide_segment(doc, current, guide) else { return };
+    let width = pixel_factor.round().max(1.0);
+    ctx.set_paint(GUIDE_COLOR.multiply_alpha(line_strength(view.scale, width)));
+    stroke_guide(ctx, view, seg, pixel_factor);
 }
 
 /// Text in the tiny built-in number font, `height` pixels high, starting at
@@ -1344,7 +1329,7 @@ mod tests {
         doc.add_page(Length::from_pt(100.0), Length::from_pt(100.0));
         doc.margins = document::model::Margins::all(Length::from_pt(10.0));
         doc.bleed = document::model::Margins::all(Length::from_pt(5.0));
-        doc.pages[0].guides = vec![document::model::Guide { vertical: true, at: Length::from_pt(30.0), spread: false }];
+        doc.pages[0].guides = vec![document::model::Guide { vertical: true, at: Length::from_pt(30.0), spread: false, slant: None }];
         // Page at window (10, 10) to (110, 110).
         let view = View { scale: 1.0, left: 60.0, top: 10.0 };
         let shown = Overlay { aids: AidsShown { margins: true, bleed: true, guides: true }, ..Overlay::default() };

@@ -458,7 +458,7 @@ mod tests {
         doc.grid = LayoutGrid { columns: 4, rows: 2, ..LayoutGrid::default() };
         doc.bleed = Margins::all(Length::from_mm(5.0));
         doc.pages[1].margins = Some(Margins::all(Length::from_mm(20.0)));
-        doc.pages[1].guides = vec![Guide { vertical: false, at: Length::from_mm(33.3), spread: true }];
+        doc.pages[1].guides = vec![Guide { vertical: false, at: Length::from_mm(33.3), spread: true, slant: None }];
         let loaded = from_pdf_bytes(&to_pdf_bytes(&doc).unwrap()).unwrap();
         assert_eq!(loaded, doc);
     }

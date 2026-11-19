@@ -3,7 +3,7 @@
 //! Positions are page positions (top-left origin), exact to the length unit.
 
 use crate::bounds::Bounds;
-use crate::model::{Document, GridFit, GridPattern, Guide, LayoutGrid, Margins};
+use crate::model::{Document, GridFit, GridPattern, Guide, LayoutGrid, Margins, Slant};
 use crate::pages::{self, Side};
 use crate::units::Length;
 
@@ -129,7 +129,7 @@ pub fn grid_guides(doc: &Document, index: usize) -> Vec<Guide> {
     };
     let mut out: Vec<Guide> = Vec::new();
     let mut push = |vertical: bool, at: Length| {
-        let g = Guide { vertical, at, spread: false };
+        let g = Guide { vertical, at, spread: false, slant: None };
         if !out.contains(&g) {
             out.push(g);
         }
@@ -170,6 +170,61 @@ pub fn grid_guides(doc: &Document, index: usize) -> Vec<Guide> {
         }
     }
     out
+}
+
+/// Where a guide of the page at `index` is drawn: its two end points in that
+/// page's points. Straight guides cross the page (a horizontal spread guide
+/// the whole spread); diagonal ones are cut at the page (spread) edges.
+pub fn guide_segment(doc: &Document, index: usize, g: &Guide) -> Option<((f64, f64), (f64, f64))> {
+    let page = doc.pages.get(index)?;
+    let (w, h) = (page.width.to_pt(), page.height.to_pt());
+    let (mut left, mut right) = (0.0, w);
+    if g.spread {
+        if let Some((other, dx)) = pages::partner(doc, index) {
+            let ow = doc.pages[other].width.to_pt();
+            if dx.units() > 0 { right += ow } else { left -= ow }
+        }
+    }
+    if let Some(s) = g.slant {
+        return clip_slant(&s, [left, 0.0, right, h]);
+    }
+    let at = g.at.to_pt();
+    Some(if g.vertical { ((at, 0.0), (at, h)) } else { ((left, at), (right, at)) })
+}
+
+/// The part of a diagonal guide inside a box (points: left, top, right,
+/// bottom): its two end points, or None if the line misses the box.
+pub fn clip_slant(s: &Slant, b: [f64; 4]) -> Option<((f64, f64), (f64, f64))> {
+    let (px, py) = (s.x.to_pt(), s.y.to_pt());
+    let (dx, dy) = s.direction();
+    // The line is p + t * d; keep the t where it is inside the box.
+    let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (p, d, lo, hi) in [(px, dx, b[0], b[2]), (py, dy, b[1], b[3])] {
+        if d.abs() < 1e-12 {
+            if p < lo || p > hi {
+                return None;
+            }
+        } else {
+            let (a, c) = ((lo - p) / d, (hi - p) / d);
+            t0 = t0.max(a.min(c));
+            t1 = t1.min(a.max(c));
+        }
+    }
+    (t0 <= t1).then_some(((px + t0 * dx, py + t0 * dy), (px + t1 * dx, py + t1 * dy)))
+}
+
+/// The point of a diagonal guide's line nearest to `p` (points).
+pub fn slant_nearest(s: &Slant, p: (f64, f64)) -> (f64, f64) {
+    let (px, py) = (s.x.to_pt(), s.y.to_pt());
+    let (dx, dy) = s.direction();
+    let t = (p.0 - px) * dx + (p.1 - py) * dy;
+    (px + t * dx, py + t * dy)
+}
+
+/// How far `p` is from a diagonal guide's line (points).
+pub fn slant_distance(s: &Slant, p: (f64, f64)) -> f64 {
+    let q = slant_nearest(s, p);
+    (p.0 - q.0).hypot(p.1 - q.1)
 }
 
 #[cfg(test)]
@@ -253,5 +308,22 @@ mod tests {
         let g = grid_guides(&doc, 0);
         assert!((g[0].at.to_mm() - 80.21286).abs() < 0.0001);
         assert_eq!(g.len(), 4);
+    }
+
+    #[test]
+    fn diagonal_guides_are_cut_at_the_page_and_measured() {
+        // 45 degrees counter-clockwise through the middle of a 100 x 100 pt box.
+        let g = Guide::at_angle(Length::from_pt(50.0), Length::from_pt(50.0), 45.0, false);
+        let s = g.slant.unwrap();
+        let ((x0, y0), (x1, y1)) = clip_slant(&s, [0.0, 0.0, 100.0, 100.0]).unwrap();
+        // Counter-clockwise on a page with y downward: from bottom-left to top-right.
+        assert!((x0 - 0.0).abs() < 1e-9 && (y0 - 100.0).abs() < 1e-9, "{x0} {y0}");
+        assert!((x1 - 100.0).abs() < 1e-9 && (y1 - 0.0).abs() < 1e-9, "{x1} {y1}");
+        assert!(clip_slant(&s, [200.0, 0.0, 300.0, 10.0]).is_none(), "misses");
+        assert!((slant_distance(&s, (0.0, 0.0)) - 50.0 * 2f64.sqrt()).abs() < 1e-9);
+        // Straight angles give straight guides; angles wrap at 180.
+        assert_eq!(Guide::at_angle(Length::from_pt(5.0), Length::from_pt(7.0), 90.0, false), Guide::straight(true, Length::from_pt(5.0)));
+        assert_eq!(Guide::at_angle(Length::from_pt(5.0), Length::from_pt(7.0), 180.0, false), Guide::straight(false, Length::from_pt(7.0)));
+        assert_eq!(Guide::at_angle(Length::from_pt(5.0), Length::from_pt(7.0), -30.0, false).slant.unwrap().angle, 150_000);
     }
 }

@@ -30,7 +30,10 @@ fn main() {
         doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
     }
     doc.facing_pages = true;
-    doc.pages[1].guides = vec![document::model::Guide { vertical: false, at: Length::from_mm(100.0), spread: true }];
+    doc.pages[1].guides = vec![
+        document::model::Guide { vertical: false, at: Length::from_mm(100.0), spread: true, slant: None },
+        document::model::Guide::at_angle(Length::from_mm(105.0), Length::from_mm(148.5), 30.0, true),
+    ];
     rect(&mut doc, 1, 150.0, 50.0, 120.0, 80.0, Color { r: 40, g: 90, b: 200 });
     rect(&mut doc, 0, 20.0, 250.0, 40.0, 200.0, Color { r: 240, g: 140, b: 30 });
     let (w, h) = (600u16, 900u16);

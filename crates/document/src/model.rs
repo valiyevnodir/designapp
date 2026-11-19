@@ -148,6 +148,56 @@ pub struct Guide {
     pub at: Length,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spread: bool,
+    /// A diagonal guide: through this point at this angle (then `vertical`
+    /// and `at` are not used). None: a straight guide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slant: Option<Slant>,
+}
+
+/// A diagonal guide's line: through (x, y) (page position) at `angle`
+/// thousandths of a degree, 0 = horizontal, counter-clockwise (0 to 179,999:
+/// a line looks the same turned half way round).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slant {
+    pub x: Length,
+    pub y: Length,
+    pub angle: i64,
+}
+
+impl Slant {
+    /// One whole degree in `angle` units.
+    pub const DEGREE: i64 = 1000;
+
+    /// The angle in degrees.
+    pub fn degrees(&self) -> f64 {
+        self.angle as f64 / Self::DEGREE as f64
+    }
+
+    /// The line's direction on the page (y downward), length 1.
+    pub fn direction(&self) -> (f64, f64) {
+        let r = self.degrees().to_radians();
+        (r.cos(), -r.sin())
+    }
+}
+
+impl Guide {
+    /// A straight guide.
+    pub fn straight(vertical: bool, at: Length) -> Guide {
+        Guide { vertical, at, spread: false, slant: None }
+    }
+
+    /// A guide through (x, y) at `degrees` (counter-clockwise from
+    /// horizontal, rounded to 1/1000 degree). Straight angles (0, 90, ...)
+    /// give a straight guide through that point.
+    pub fn at_angle(x: Length, y: Length, degrees: f64, spread: bool) -> Guide {
+        let full = 180 * Slant::DEGREE;
+        let angle = ((degrees * Slant::DEGREE as f64).round() as i64).rem_euclid(full);
+        match angle {
+            0 => Guide { vertical: false, at: y, spread, slant: None },
+            a if a == 90 * Slant::DEGREE => Guide { vertical: true, at: x, spread, slant: None },
+            _ => Guide { vertical: false, at: y, spread, slant: Some(Slant { x, y, angle }) },
+        }
+    }
 }
 
 /// A width and a height.

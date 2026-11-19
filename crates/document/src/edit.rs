@@ -880,7 +880,7 @@ pub(crate) mod tests {
         assert_reversible(&doc, Command::SetGrid { page: None, grid: Some(g) });
         assert_reversible(&doc, Command::SetGrid { page: Some(id), grid: Some(g) });
         assert_reversible(&doc, Command::SetBleed { bleed: Margins::all(Length::from_mm(5.0)) });
-        let guides = vec![Guide { vertical: true, at: Length::from_mm(50.0), spread: false }];
+        let guides = vec![Guide { vertical: true, at: Length::from_mm(50.0), spread: false, slant: None }];
         assert_reversible(&doc, Command::SetGuides { page: id, guides });
     }
 

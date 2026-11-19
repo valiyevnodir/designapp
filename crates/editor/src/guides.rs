@@ -38,7 +38,14 @@ pub fn guide_at(doc: &Document, page: usize, at: (f64, f64), tol: f64) -> Option
     let inside_y = at.1 >= -tol && at.1 <= p.height.to_pt() + tol;
     let mut best: Option<(f64, FoundGuide)> = None;
     let mut consider = |owner: usize, index: usize, g: Guide, dx: Length| {
-        let d = if g.vertical {
+        let d = if let Some(s) = g.slant {
+            // A diagonal guide: the distance to its line, on its page (or spread).
+            if !(inside_y && (inside_x || g.spread)) {
+                return;
+            }
+            let moved = document::model::Slant { x: s.x + dx, ..s };
+            document::aids::slant_distance(&moved, at)
+        } else if g.vertical {
             if !inside_y {
                 return;
             }
@@ -90,6 +97,58 @@ pub fn place(
     snap::snap_value(raw, lines, distance, true, step)
 }
 
+/// Where the point of a guide held by the mouse lands (point 6): its x on a
+/// vertical line and its y on a horizontal line nearby (page edges, margins,
+/// grids, other guides, object edges and centers), each on its own, so at a
+/// crossing it lands exactly on the crossing; otherwise whole `step`s.
+#[allow(clippy::too_many_arguments)]
+pub fn place_point(
+    doc: &Document,
+    page: usize,
+    x: Length,
+    y: Length,
+    distance: Length,
+    step: Length,
+    aids: AidSnap,
+    except: Option<(usize, usize)>,
+) -> (Length, Length) {
+    let mut d = doc.clone();
+    if let Some((p, i)) = except {
+        if p < d.pages.len() && i < d.pages[p].guides.len() {
+            d.pages[p].guides.remove(i);
+        }
+    }
+    let targets = snap::targets_with(&d, page, &[], aids);
+    (
+        snap::snap_value(x, &targets.xs, distance, true, step),
+        snap::snap_value(y, &targets.ys, distance, true, step),
+    )
+}
+
+/// A guide replaced by `new` on page `to` (the same page or another one,
+/// where it becomes that page's guide). One undo step; None if unchanged.
+pub fn replace(doc: &Document, from: usize, index: usize, to: usize, new: Guide) -> Option<Command> {
+    let source = doc.pages.get(from)?;
+    let old = *source.guides.get(index)?;
+    if from == to {
+        if old == new {
+            return None;
+        }
+        let mut guides = source.guides.clone();
+        guides[index] = new;
+        return Some(Command::SetGuides { page: source.id, guides });
+    }
+    let target = doc.pages.get(to)?;
+    let mut left = source.guides.clone();
+    left.remove(index);
+    let mut there = target.guides.clone();
+    there.push(new);
+    Some(Command::Batch(vec![
+        Command::SetGuides { page: source.id, guides: left },
+        Command::SetGuides { page: target.id, guides: there },
+    ]))
+}
+
 /// A new guide on a page (one undo step).
 pub fn add(doc: &Document, page: usize, guide: Guide) -> Option<Command> {
     let p = doc.pages.get(page)?;
@@ -113,20 +172,8 @@ pub fn moved(doc: &Document, page: usize, index: usize, at: Length) -> Option<Co
 /// A guide moved onto another page (it becomes that page's guide), at `at`
 /// on that page. One undo step. On the same page this is `moved`.
 pub fn moved_to_page(doc: &Document, from: usize, index: usize, to: usize, at: Length) -> Option<Command> {
-    if from == to {
-        return moved(doc, from, index, at);
-    }
-    let source = doc.pages.get(from)?;
-    let target = doc.pages.get(to)?;
-    let mut old = source.guides.clone();
-    let mut guide = (index < old.len()).then(|| old.remove(index))?;
-    guide.at = at;
-    let mut new = target.guides.clone();
-    new.push(guide);
-    Some(Command::Batch(vec![
-        Command::SetGuides { page: source.id, guides: old },
-        Command::SetGuides { page: target.id, guides: new },
-    ]))
+    let guide = Guide { at, ..*doc.pages.get(from)?.guides.get(index)? };
+    replace(doc, from, index, to, guide)
 }
 
 /// A guide set to `at` on its page (for example a typed position): if that
@@ -163,7 +210,7 @@ mod tests {
 
     fn doc_with_guide() -> Document {
         let mut doc = Document::sample_pages(3);
-        doc.pages[0].guides = vec![Guide { vertical: true, at: mm(50.0), spread: false }];
+        doc.pages[0].guides = vec![Guide { vertical: true, at: mm(50.0), spread: false, slant: None }];
         doc
     }
 
@@ -181,7 +228,7 @@ mod tests {
     fn spread_guides_are_found_on_the_other_page() {
         let mut doc = Document::sample_pages(3);
         doc.facing_pages = true;
-        doc.pages[1].guides = vec![Guide { vertical: false, at: mm(80.0), spread: true }];
+        doc.pages[1].guides = vec![Guide { vertical: false, at: mm(80.0), spread: true, slant: None }];
         let found = guide_at(&doc, 2, (100.0, mm(80.0).to_pt()), 3.0).unwrap();
         assert_eq!((found.page, found.index), (1, 0));
     }
@@ -204,7 +251,7 @@ mod tests {
     fn adding_moving_and_deleting_are_undo_steps() {
         let doc = doc_with_guide();
         let mut d = doc.clone();
-        let undo = add(&d, 0, Guide { vertical: false, at: mm(20.0), spread: false }).unwrap().apply(&mut d).unwrap();
+        let undo = add(&d, 0, Guide { vertical: false, at: mm(20.0), spread: false, slant: None }).unwrap().apply(&mut d).unwrap();
         assert_eq!(d.pages[0].guides.len(), 2);
         undo.apply(&mut d).unwrap();
         assert_eq!(d, doc);
@@ -222,7 +269,7 @@ mod tests {
         let mut d = doc.clone();
         let undo = moved_to_page(&d, 0, 0, 2, mm(70.0)).unwrap().apply(&mut d).unwrap();
         assert!(d.pages[0].guides.is_empty());
-        assert_eq!(d.pages[2].guides, vec![Guide { vertical: true, at: mm(70.0), spread: false }]);
+        assert_eq!(d.pages[2].guides, vec![Guide { vertical: true, at: mm(70.0), spread: false, slant: None }]);
         undo.apply(&mut d).unwrap();
         assert_eq!(d, doc, "one undo step");
     }
@@ -230,7 +277,7 @@ mod tests {
     #[test]
     fn a_typed_position_over_another_page_moves_the_guide_there() {
         let mut doc = Document::sample_pages(3);
-        doc.pages[0].guides = vec![Guide { vertical: false, at: mm(50.0), spread: false }];
+        doc.pages[0].guides = vec![Guide { vertical: false, at: mm(50.0), spread: false, slant: None }];
         // 500 mm down from page 1's top: page 2 starts at 297 + 50 = 347 mm.
         set_position(&doc, 0, 0, mm(500.0)).unwrap().apply(&mut doc).unwrap();
         assert!(doc.pages[0].guides.is_empty());
@@ -260,5 +307,28 @@ mod tests {
         clear(&doc, 0).unwrap().apply(&mut doc).unwrap();
         assert!(doc.pages[0].guides.is_empty());
         assert_eq!(doc.pages[0].guide_grid, Some(golden), "clearing hand-made guides keeps the grid");
+    }
+
+    #[test]
+    fn diagonal_guides_are_found_and_the_held_point_snaps_to_crossings() {
+        use document::model::{GridFit, GridPattern, GuideGrid};
+        let mut doc = Document::sample_pages(1);
+        let diagonal = Guide::at_angle(mm(105.0), mm(148.5), 30.0, false);
+        doc.pages[0].guides = vec![diagonal];
+        let on_line = |d: f64| (mm(105.0).to_pt() + d * 30f64.to_radians().cos(), mm(148.5).to_pt() - d * 30f64.to_radians().sin());
+        assert!(guide_at(&doc, 0, on_line(100.0), 3.0).is_some());
+        let off = on_line(100.0);
+        assert!(guide_at(&doc, 0, (off.0, off.1 + 10.0), 3.0).is_none());
+        // A halves grid in the margins crosses at (105, 148.5): the held point
+        // lands exactly there from nearby.
+        doc.pages[0].guide_grid = Some(GuideGrid { pattern: GridPattern::Halves, fit: GridFit::Margins });
+        let (x, y) = place_point(&doc, 0, mm(105.4), mm(148.9), mm(1.0), mm(1.0), AidSnap::default(), Some((0, 0)));
+        assert_eq!((x, y), (mm(105.0), mm(148.5)));
+        // Replacing it on the same page keeps one guide.
+        let moved = Guide::at_angle(x, y, 30.0, false);
+        let mut d = doc.clone();
+        replace(&d, 0, 0, 0, Guide::at_angle(mm(50.0), mm(50.0), 30.0, false)).unwrap().apply(&mut d).unwrap();
+        assert_eq!(d.pages[0].guides.len(), 1);
+        assert!(replace(&doc, 0, 0, 0, moved).is_none(), "unchanged");
     }
 }

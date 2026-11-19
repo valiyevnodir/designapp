@@ -392,6 +392,7 @@ mod tests {
             margins: None,
             grid: None,
             guides: Vec::new(),
+            guide_grid: None,
             objects: Vec::new(),
         };
         for kind in kinds {

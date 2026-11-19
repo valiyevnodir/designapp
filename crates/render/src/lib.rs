@@ -626,6 +626,14 @@ fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, moving: 
             let left_edge = spread.iter().map(|&j| positions[j].0).min().unwrap_or(*x) - *x;
             let right_edge = spread.iter().map(|&j| positions[j].0 + doc.pages[j].width).max().unwrap_or(*x + page.width) - *x;
             let zero = Length::from_units(0);
+            // The guide grid's lines (worked out for the page now).
+            for g in document::aids::grid_guides(doc, i) {
+                if g.vertical {
+                    line(ctx, px, py, (g.at, zero), (g.at, page.height));
+                } else {
+                    line(ctx, px, py, (zero, g.at), (page.width, g.at));
+                }
+            }
             for (k, g) in page.guides.iter().enumerate() {
                 if moving == Some((i, k)) {
                     continue;

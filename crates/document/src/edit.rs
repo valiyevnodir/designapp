@@ -2,7 +2,7 @@
 //! command that reverses it exactly, so undo and redo are the same operation.
 //! A command that cannot be applied returns an error and leaves the document untouched.
 
-use crate::model::{for_each_object, Document, Guide, Id, LayoutGrid, Margins, Object, ObjectKind, Page, Point, Segment, Size};
+use crate::model::{for_each_object, Document, Guide, GuideGrid, Id, LayoutGrid, Margins, Object, ObjectKind, Page, Point, Segment, Size};
 use crate::units::Length;
 use std::collections::HashSet;
 use std::fmt;
@@ -58,6 +58,8 @@ pub enum Command {
     SetBleed { bleed: Margins },
     /// All guides of a page (adding, moving and deleting guides).
     SetGuides { page: Id, guides: Vec<Guide> },
+    /// A page's guide grid (None: no grid).
+    SetGuideGrid { page: Id, grid: Option<GuideGrid> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +294,19 @@ impl Command {
                 let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
                 let old = std::mem::replace(&mut doc.pages[index].guides, guides);
                 Ok(Command::SetGuides { page, guides: old })
+            }
+            Command::SetGuideGrid { page, grid } => {
+                if grid.is_some_and(|g| match g.pattern {
+                    crate::model::GridPattern::Divide { columns, column_gap, rows, row_gap } => {
+                        !(1..=1000).contains(&columns) || !(1..=1000).contains(&rows) || column_gap.units() < 0 || row_gap.units() < 0
+                    }
+                    _ => false,
+                }) {
+                    return Err(EditError::BadSetting);
+                }
+                let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
+                let old = std::mem::replace(&mut doc.pages[index].guide_grid, grid);
+                Ok(Command::SetGuideGrid { page, grid: old })
             }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.
@@ -878,5 +893,13 @@ pub(crate) mod tests {
         assert_eq!(Command::SetBleed { bleed: negative }.apply(&mut doc), Err(EditError::BadSetting));
         let zero = LayoutGrid { columns: 0, ..LayoutGrid::default() };
         assert_eq!(Command::SetGrid { page: None, grid: Some(zero) }.apply(&mut doc), Err(EditError::BadSetting));
+    }
+
+    #[test]
+    fn guide_grids_are_reversible() {
+        use crate::model::{GridFit, GridPattern};
+        let doc = three_pages();
+        let grid = GuideGrid { pattern: GridPattern::Thirds, fit: GridFit::Page };
+        assert_reversible(&doc, Command::SetGuideGrid { page: doc.pages[0].id, grid: Some(grid) });
     }
 }

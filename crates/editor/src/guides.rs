@@ -4,8 +4,21 @@
 
 use crate::snap::{self, AidSnap};
 use document::edit::Command;
-use document::model::{Document, Guide};
+use document::model::{Document, Guide, GuideGrid};
 use document::units::Length;
+
+/// Give a page a guide grid (replacing its previous grid; hand-made guides
+/// stay), or remove it (None). One undo step; None if nothing changes.
+pub fn set_grid(doc: &Document, page: usize, grid: Option<GuideGrid>) -> Option<Command> {
+    let p = doc.pages.get(page)?;
+    (p.guide_grid != grid).then_some(Command::SetGuideGrid { page: p.id, grid })
+}
+
+/// Remove a page's hand-made guides (one undo step); None if it has none.
+pub fn clear(doc: &Document, page: usize) -> Option<Command> {
+    let p = doc.pages.get(page)?;
+    (!p.guides.is_empty()).then_some(Command::SetGuides { page: p.id, guides: Vec::new() })
+}
 
 /// A guide found under the mouse: the page it belongs to (its index), its
 /// place in that page's list, and the guide itself.
@@ -225,5 +238,27 @@ mod tests {
         // Within its own page it simply moves.
         set_position(&doc, 1, 0, mm(20.0)).unwrap().apply(&mut doc).unwrap();
         assert_eq!(doc.pages[1].guides[0].at, mm(20.0));
+    }
+
+
+
+
+
+
+
+    #[test]
+    fn a_new_grid_replaces_the_old_one_and_hand_made_guides_stay() {
+        use document::model::{GridFit, GridPattern};
+        let mut doc = doc_with_guide();
+        let thirds = GuideGrid { pattern: GridPattern::Thirds, fit: GridFit::Margins };
+        set_grid(&doc, 0, Some(thirds)).unwrap().apply(&mut doc).unwrap();
+        let golden = GuideGrid { pattern: GridPattern::Golden, fit: GridFit::Page };
+        set_grid(&doc, 0, Some(golden)).unwrap().apply(&mut doc).unwrap();
+        assert_eq!(doc.pages[0].guide_grid, Some(golden));
+        assert_eq!(doc.pages[0].guides.len(), 1, "the hand-made guide stays");
+        assert!(set_grid(&doc, 0, Some(golden)).is_none());
+        clear(&doc, 0).unwrap().apply(&mut doc).unwrap();
+        assert!(doc.pages[0].guides.is_empty());
+        assert_eq!(doc.pages[0].guide_grid, Some(golden), "clearing hand-made guides keeps the grid");
     }
 }

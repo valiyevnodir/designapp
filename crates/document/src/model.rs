@@ -112,6 +112,34 @@ impl LayoutGrid {
     }
 }
 
+/// A guide grid on a page: a pattern, fitted to the margins or the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideGrid {
+    pub pattern: GridPattern,
+    pub fit: GridFit,
+}
+
+/// What a guide grid divides its area into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum GridPattern {
+    /// Columns and rows with gaps (their sizes follow the area).
+    Divide { columns: u32, column_gap: Length, rows: u32, row_gap: Length },
+    /// The middle, both ways.
+    Halves,
+    /// Thirds, both ways.
+    Thirds,
+    /// The golden section (about 0.382 and 0.618 of the way), both ways.
+    Golden,
+}
+
+/// The area a guide grid fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GridFit {
+    Margins,
+    Page,
+}
+
 /// A guide line on a page: vertical at x = `at`, or horizontal at y = `at`
 /// (page positions). A spread guide runs across all pages of the spread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +188,10 @@ pub struct Page {
     /// Guide lines placed on this page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guides: Vec<Guide>,
+    /// A guide grid (Create guides, ready-made sets): its lines are worked
+    /// out from these settings, so they adapt to the page size and margins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide_grid: Option<GuideGrid>,
     /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
 }
@@ -512,6 +544,7 @@ impl Document {
             margins: None,
             grid: None,
             guides: Vec::new(),
+            guide_grid: None,
             objects: Vec::new(),
         });
         self.pages.last_mut().expect("a page was just added")

@@ -3,7 +3,7 @@
 //! Positions are page positions (top-left origin), exact to the length unit.
 
 use crate::bounds::Bounds;
-use crate::model::{Document, LayoutGrid, Margins};
+use crate::model::{Document, GridFit, GridPattern, Guide, LayoutGrid, Margins};
 use crate::pages::{self, Side};
 use crate::units::Length;
 
@@ -112,6 +112,66 @@ pub fn bleed_box(doc: &Document, index: usize) -> Bounds {
     }
 }
 
+/// The golden ratio's small part: 1 - 1/phi = (3 - sqrt 5) / 2.
+const GOLDEN_SMALL: f64 = 0.381_966_011_250_105_1;
+
+/// The lines of the page's guide grid, worked out for its size and margins
+/// now (so they adapt when those change). Exact to the length unit.
+pub fn grid_guides(doc: &Document, index: usize) -> Vec<Guide> {
+    let Some(grid) = doc.pages.get(index).and_then(|p| p.guide_grid) else {
+        return Vec::new();
+    };
+    let page = &doc.pages[index];
+    let zero = Length::from_units(0);
+    let area = match grid.fit {
+        GridFit::Margins => margin_box(doc, index),
+        GridFit::Page => Bounds { left: zero, top: zero, right: page.width, bottom: page.height },
+    };
+    let mut out: Vec<Guide> = Vec::new();
+    let mut push = |vertical: bool, at: Length| {
+        let g = Guide { vertical, at, spread: false };
+        if !out.contains(&g) {
+            out.push(g);
+        }
+    };
+    // n/d of the way, in whole numbers.
+    let frac = |a: Length, b: Length, n: i128, d: i128| Length::from_units(a.units() + ((b - a).units() as i128 * n / d) as i64);
+    let golden = |a: Length, b: Length, f: f64| Length::from_units(a.units() + ((b - a).units() as f64 * f).round() as i64);
+    match grid.pattern {
+        GridPattern::Divide { columns, column_gap, rows, row_gap } => {
+            for (a, b) in split(area.left, area.right, columns, column_gap) {
+                push(true, a);
+                push(true, b);
+            }
+            for (a, b) in split(area.top, area.bottom, rows, row_gap) {
+                push(false, a);
+                push(false, b);
+            }
+        }
+        GridPattern::Halves => {
+            push(true, frac(area.left, area.right, 1, 2));
+            push(false, frac(area.top, area.bottom, 1, 2));
+        }
+        GridPattern::Thirds => {
+            for n in [1, 2] {
+                push(true, frac(area.left, area.right, n, 3));
+            }
+            for n in [1, 2] {
+                push(false, frac(area.top, area.bottom, n, 3));
+            }
+        }
+        GridPattern::Golden => {
+            for f in [GOLDEN_SMALL, 1.0 - GOLDEN_SMALL] {
+                push(true, golden(area.left, area.right, f));
+            }
+            for f in [GOLDEN_SMALL, 1.0 - GOLDEN_SMALL] {
+                push(false, golden(area.top, area.bottom, f));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +229,29 @@ mod tests {
         // Page 1 stands alone: bleed all round.
         assert_eq!(bleed_sides(&doc, 0).left, mm(3.0));
         assert_eq!(bleed_box(&doc, 0).left, mm(-3.0));
+    }
+
+    #[test]
+    fn guide_grids_adapt_to_the_page() {
+        use crate::model::{GuideGrid, Size};
+        let mut doc = Document::sample_pages(1);
+        let pattern = GridPattern::Divide { columns: 3, column_gap: mm(5.0), rows: 1, row_gap: mm(0.0) };
+        doc.pages[0].guide_grid = Some(GuideGrid { pattern, fit: GridFit::Margins });
+        let xs = |doc: &Document| -> Vec<Length> { grid_guides(doc, 0).iter().filter(|g| g.vertical).map(|g| g.at).collect() };
+        // A4 margins 10..200: 60 mm columns.
+        assert_eq!(xs(&doc), vec![mm(10.0), mm(70.0), mm(75.0), mm(135.0), mm(140.0), mm(200.0)]);
+        // Wider page (310 mm): still 3 columns and 5 mm gaps, now 93.33 mm wide.
+        doc.pages[0].width = mm(310.0);
+        doc.pages[0].own_size = true;
+        let wide = xs(&doc);
+        assert_eq!(wide.len(), 6);
+        assert_eq!((wide[0], wide[5]), (mm(10.0), mm(300.0)));
+        assert_eq!(wide[2] - wide[1], mm(5.0), "the gap stays");
+        // Golden ratio of the whole page.
+        doc.pages[0].guide_grid = Some(GuideGrid { pattern: GridPattern::Golden, fit: GridFit::Page });
+        doc.pages[0].width = Size::a4().width;
+        let g = grid_guides(&doc, 0);
+        assert!((g[0].at.to_mm() - 80.21286).abs() < 0.0001);
+        assert_eq!(g.len(), 4);
     }
 }

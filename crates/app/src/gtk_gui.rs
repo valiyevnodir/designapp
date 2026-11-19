@@ -1893,6 +1893,130 @@ impl App {
         entry.select_region(0, -1);
     }
 
+    /// Give the current page a guide grid (replacing its previous grid), or
+    /// remove it (None). One undo step.
+    fn set_guide_grid(self: &Rc<Self>, grid: Option<document::model::GuideGrid>) {
+        let page = self.canvas.current_page();
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            editor::guides::set_grid(&session.doc, page, grid)
+                .is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok())
+        };
+        if done {
+            self.changed();
+            self.update_selection();
+        }
+    }
+
+    /// Remove the current page's hand-made guides (one undo step).
+    fn clear_guides(self: &Rc<Self>) {
+        let page = self.canvas.current_page();
+        let done = {
+            let session = &mut *self.session.borrow_mut();
+            editor::guides::clear(&session.doc, page)
+                .is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok())
+        };
+        if done {
+            self.changed();
+            self.update_selection();
+        }
+    }
+
+    /// A ready-made guide grid in the current page's margins: halves,
+    /// thirds, golden ratio (`pattern`), or `columns` columns with the page's
+    /// column gap. It adapts to the page and replaces the previous grid.
+    fn preset_guides(self: &Rc<Self>, pattern: Option<document::model::GridPattern>, columns: u32) {
+        use document::model::{GridFit, GridPattern, GuideGrid};
+        let pattern = pattern.unwrap_or_else(|| {
+            let session = self.session.borrow();
+            let page = self.canvas.current_page().min(session.doc.pages.len().saturating_sub(1));
+            let gap = document::aids::grid_of(&session.doc, page).column_gap;
+            GridPattern::Divide { columns, column_gap: gap, rows: 1, row_gap: Length::from_units(0) }
+        });
+        self.set_guide_grid(Some(GuideGrid { pattern, fit: GridFit::Margins }));
+    }
+
+    /// Page > Create guides: a guide grid of columns and rows (with gaps) in
+    /// the margins or the page; it adapts and replaces the previous grid.
+    fn create_guides_dialog(self: &Rc<Self>) {
+        let unit = self.canvas.unit();
+        let dialog = gtk::Window::builder()
+            .title("Create guides")
+            .transient_for(&self.window)
+            .modal(true)
+            .resizable(false)
+            .build();
+        let grid = gtk::Grid::builder()
+            .row_spacing(6)
+            .column_spacing(8)
+            .margin_top(12)
+            .margin_bottom(12)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        let field = |text: &str| gtk::Entry::builder().text(text).width_chars(8).build();
+        // Filled in with the page's grid (if it divides into columns/rows).
+        let current = {
+            let session = self.session.borrow();
+            session.doc.pages.get(self.canvas.current_page()).and_then(|p| p.guide_grid)
+        };
+        let five = unit.format(document::units::Length::from_mm(5.0));
+        let (c0, cg0, r0, rg0, fit0) = match current {
+            Some(document::model::GuideGrid {
+                pattern: document::model::GridPattern::Divide { columns, column_gap, rows, row_gap },
+                fit,
+            }) => (columns.to_string(), unit.format(column_gap), rows.to_string(), unit.format(row_gap), fit),
+            _ => ("2".to_string(), five.clone(), "1".to_string(), five, document::model::GridFit::Margins),
+        };
+        let (cols, col_gap, rows, row_gap) = (field(&c0), field(&cg0), field(&r0), field(&rg0));
+        let label = |t: &str| gtk::Label::builder().label(t).xalign(0.0).build();
+        grid.attach(&label("Columns"), 0, 0, 1, 1);
+        grid.attach(&cols, 1, 0, 1, 1);
+        grid.attach(&label(&format!("Gap ({})", unit.name())), 2, 0, 1, 1);
+        grid.attach(&col_gap, 3, 0, 1, 1);
+        grid.attach(&label("Rows"), 0, 1, 1, 1);
+        grid.attach(&rows, 1, 1, 1, 1);
+        grid.attach(&label(&format!("Gap ({})", unit.name())), 2, 1, 1, 1);
+        grid.attach(&row_gap, 3, 1, 1, 1);
+        let fit = gtk::DropDown::from_strings(&["Margins", "Page"]);
+        fit.set_selected(if fit0 == document::model::GridFit::Page { 1 } else { 0 });
+        grid.attach(&label("Fit to"), 0, 2, 1, 1);
+        grid.attach(&fit, 1, 2, 3, 1);
+        let note = label("The grid adapts when the page size or margins change,\nand replaces this page's previous grid.");
+        note.add_css_class("dim-label");
+        grid.attach(&note, 0, 3, 4, 1);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        buttons.set_halign(gtk::Align::End);
+        let cancel = gtk::Button::with_label("Cancel");
+        let create = gtk::Button::with_label("Create");
+        create.add_css_class("suggested-action");
+        buttons.append(&cancel);
+        buttons.append(&create);
+        grid.attach(&buttons, 0, 4, 4, 1);
+        dialog.set_child(Some(&grid));
+        {
+            let d = dialog.clone();
+            cancel.connect_clicked(move |_| d.close());
+        }
+        {
+            let (app, d) = (self.clone(), dialog.clone());
+            create.connect_clicked(move |_| {
+                let window = app.window.clone();
+                let count = |e: &gtk::Entry| e.text().trim().parse::<u32>().ok().filter(|n| (1..=1000).contains(n));
+                let gap = |e: &gtk::Entry| parse_length(&e.text(), unit).ok().filter(|l| l.units() >= 0);
+                let (Some(c), Some(cg), Some(r), Some(rg)) = (count(&cols), gap(&col_gap), count(&rows), gap(&row_gap)) else {
+                    show_error(&window, "Could not create guides", "Columns and rows go from 1 to 1000; gaps cannot be negative.");
+                    return;
+                };
+                let fit = if fit.selected() == 1 { document::model::GridFit::Page } else { document::model::GridFit::Margins };
+                let pattern = document::model::GridPattern::Divide { columns: c, column_gap: cg, rows: r, row_gap: rg };
+                app.set_guide_grid(Some(document::model::GuideGrid { pattern, fit }));
+                d.close();
+            });
+        }
+        dialog.present();
+    }
+
     /// Things snap only to the layout aids that are shown.
     fn apply_aid_settings(&self) {
         let st = self.settings.borrow();
@@ -2732,6 +2856,18 @@ fn build_menu_bar() -> gio::Menu {
     let page_view = gio::Menu::new();
     page_view.append(Some("_Facing pages on/off"), Some("app.facing-pages"));
     page_menu.append_section(None, &page_view);
+    let page_guides = gio::Menu::new();
+    page_guides.append(Some("_Create guides\u{2026}"), Some("app.guides-create"));
+    let presets = gio::Menu::new();
+    presets.append(Some("Halves"), Some("app.guides-halves"));
+    presets.append(Some("Thirds"), Some("app.guides-thirds"));
+    presets.append(Some("Golden ratio"), Some("app.guides-golden"));
+    presets.append(Some("6 columns"), Some("app.guides-6"));
+    presets.append(Some("12 columns"), Some("app.guides-12"));
+    page_guides.append_submenu(Some("Ready-made _guides (in the margins)"), &presets);
+    page_guides.append(Some("Remove the guide grid"), Some("app.guides-clear-grid"));
+    page_guides.append(Some("Clear hand-made guides on this page"), Some("app.guides-clear"));
+    page_menu.append_section(None, &page_guides);
     menubar.append_submenu(Some("_Page"), &page_menu);
     menubar
 }
@@ -3419,6 +3555,30 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let a = app.clone();
         add_action(gtk_app, "page-add", "<Control><Shift>n", move || a.add_page(false));
     }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "guides-create", "", move || a.create_guides_dialog());
+    }
+    for (name, preset) in [
+        ("guides-halves", Some(document::model::GridPattern::Halves)),
+        ("guides-thirds", Some(document::model::GridPattern::Thirds)),
+        ("guides-golden", Some(document::model::GridPattern::Golden)),
+        ("guides-6", None),
+        ("guides-12", None),
+    ] {
+        let a = app.clone();
+        let columns = if name == "guides-6" { 6 } else { 12 };
+        add_action(gtk_app, name, "", move || a.preset_guides(preset, columns));
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "guides-clear-grid", "", move || a.set_guide_grid(None));
+    }
+    {
+        let a = app.clone();
+        add_action(gtk_app, "guides-clear", "", move || a.clear_guides());
+    }
+
     {
         let a = app.clone();
         add_action(gtk_app, "page-duplicate", "<Control><Shift>d", move || a.add_page(true));

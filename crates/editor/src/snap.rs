@@ -234,7 +234,7 @@ fn add_aids(doc: &Document, index: usize, aids: AidSnap, t: &mut Targets) {
                 t.ys.push(Line { at: g.at, from: zero, to: page.width });
             }
         };
-        for g in &page.guides {
+        for g in page.guides.iter().chain(document::aids::grid_guides(doc, index).iter()) {
             add(g, zero);
         }
         // The other page's spread guides run across this page too.

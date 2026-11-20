@@ -88,6 +88,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [cmd] if cmd.as_str() == "fonts" => {
+            list_fonts();
+            ExitCode::SUCCESS
+        }
         [cmd] if cmd.as_str() == "window" => run_window(None),
         [cmd, path] if cmd.as_str() == "window" => run_window(Some(PathBuf::from(path))),
         _ => {
@@ -96,6 +100,7 @@ fn main() -> ExitCode {
             println!("  designapp sample <file.pdf> [pages]   write a sample document");
             println!("  designapp info <file.pdf>      open a file and show a summary");
             println!("  designapp extract <file.pdf>   print the embedded editable data (JSON)");
+            println!("  designapp fonts                list the fonts the app can use");
             println!("  designapp window [file.pdf]    open a window (a new document if no file;");
             println!("                                 a file from outside the library is copied into it)");
             ExitCode::SUCCESS
@@ -106,4 +111,40 @@ fn main() -> ExitCode {
 fn run_window(path: Option<PathBuf>) -> ExitCode {
     gtk_gui::run(path);
     ExitCode::SUCCESS
+}
+
+/// `designapp fonts`: every font family the app finds (built in and
+/// installed), with its styles, and a note where embedding is limited.
+fn list_fonts() {
+    use document::fonts::Embedding;
+    use editor::font_library::{system_font_dirs, FontLibrary};
+    let started = std::time::Instant::now();
+    let library = FontLibrary::scan(&system_font_dirs());
+    let families = library.families();
+    for family in &families {
+        let mut styles: Vec<String> = library
+            .faces_of(family)
+            .map(|f| {
+                let mut s = f.info.style.clone();
+                if f.info.variable {
+                    s.push_str(&format!(" (variable {:.0}-{:.0})", f.info.weight.0, f.info.weight.1));
+                }
+                match f.info.embedding {
+                    Embedding::Restricted => s.push_str(" [may NOT be embedded]"),
+                    Embedding::PreviewAndPrint => s.push_str(" [embed for viewing/printing only]"),
+                    _ => {}
+                }
+                s
+            })
+            .collect();
+        styles.sort();
+        styles.dedup();
+        println!("{family}: {}", styles.join(", "));
+    }
+    println!(
+        "{} families, {} faces, found in {:.2} s",
+        families.len(),
+        library.faces.len(),
+        started.elapsed().as_secs_f64()
+    );
 }

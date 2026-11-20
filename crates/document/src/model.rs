@@ -49,6 +49,29 @@ pub struct Document {
     #[serde(default = "Margins::standard_bleed")]
     pub bleed: Margins,
     pub pages: Vec<Page>,
+    /// Fonts stored in the document (so it shows and edits the same on any
+    /// computer). Their bytes are in `font_data`, saved as separate embedded
+    /// files of the PDF, not in this JSON.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fonts: Vec<DocFont>,
+    /// The stored fonts' bytes, by key (`fonts::font_key`).
+    #[serde(skip)]
+    pub font_data: std::collections::BTreeMap<String, crate::fonts::FontBytes>,
+}
+
+/// A font stored in a document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocFont {
+    /// Names the exact font file (`fonts::font_key`).
+    pub key: String,
+    pub family: String,
+    pub style: String,
+    /// The file's original name (for exporting it again).
+    pub file_name: String,
+    /// The user's choice to store the whole font even when it is large
+    /// (otherwise: whole up to `Document::WHOLE_FONT_LIMIT`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub store_whole: bool,
 }
 
 /// Four distances from the page edges. With facing pages, `inside` is the
@@ -561,6 +584,8 @@ impl Document {
             grid: LayoutGrid::default(),
             bleed: Margins::standard_bleed(),
             pages: Vec::new(),
+            fonts: Vec::new(),
+            font_data: Default::default(),
         }
     }
 
@@ -569,6 +594,28 @@ impl Document {
         let id = Id(self.next_id);
         self.next_id += 1;
         id
+    }
+
+    /// Fonts up to this size are stored whole; bigger ones keep only the
+    /// letters used, unless the user asks for the whole font (owner's rule C).
+    pub const WHOLE_FONT_LIMIT: usize = 5 * 1024 * 1024;
+
+    /// Store a font file in the document (once: the same bytes are stored
+    /// once) and return its key. None if it is not a font file.
+    pub fn add_font(&mut self, file_name: &str, data: Vec<u8>) -> Option<String> {
+        let info = crate::fonts::face_info(&data, 0)?;
+        let key = crate::fonts::font_key(&data);
+        if !self.fonts.iter().any(|f| f.key == key) {
+            self.fonts.push(DocFont {
+                key: key.clone(),
+                family: info.family,
+                style: info.style,
+                file_name: file_name.to_string(),
+                store_whole: false,
+            });
+        }
+        self.font_data.entry(key.clone()).or_insert_with(|| std::sync::Arc::new(data));
+        Some(key)
     }
 
     /// Give an object (and everything inside it) new IDs.

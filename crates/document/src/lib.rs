@@ -5,6 +5,7 @@ pub mod aids;
 pub mod bounds;
 pub mod edit;
 pub mod file;
+pub mod fonts;
 pub mod geometry;
 pub mod history;
 pub mod layout;

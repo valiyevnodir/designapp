@@ -122,6 +122,33 @@ fn find_embedded(pdf: &PdfDoc) -> Option<Vec<u8>> {
     None
 }
 
+/// All embedded files of the PDF's name tree, by name (the stored fonts are
+/// among them).
+fn embedded_files(pdf: &PdfDoc) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let Some(list) = (|| {
+        let catalog = pdf.catalog().ok()?;
+        let names = dict(pdf, catalog.get(b"Names").ok()?)?;
+        let embedded = dict(pdf, names.get(b"EmbeddedFiles").ok()?)?;
+        let (_, list) = pdf.dereference(embedded.get(b"Names").ok()?).ok()?;
+        list.as_array().ok().cloned()
+    })() else {
+        return out;
+    };
+    for pair in list.chunks(2) {
+        let [name, spec] = pair else { continue };
+        let Ok(name) = name.as_str() else { continue };
+        let Some(spec) = dict(pdf, spec) else { continue };
+        let Some(ef) = spec.get(b"EF").ok().and_then(|o| dict(pdf, o)) else { continue };
+        let Some(file_ref) = ef.get(b"F").ok().or_else(|| ef.get(b"UF").ok()) else { continue };
+        let Ok((_, file_obj)) = pdf.dereference(file_ref) else { continue };
+        let Ok(stream) = file_obj.as_stream() else { continue };
+        let bytes = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
+        out.push((String::from_utf8_lossy(name).into_owned(), bytes));
+    }
+    out
+}
+
 /// Look up a page attribute, following /Parent links (page attributes can be inherited).
 fn inherited<'a>(pdf: &'a PdfDoc, start: ObjectId, key: &[u8]) -> Option<&'a Object> {
     let mut id = start;
@@ -233,6 +260,15 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
         serde_json::from_value(doc_value).map_err(|e| LoadError::BadData(e.to_string()))?;
     document.check_ids().map_err(LoadError::BadData)?;
     document.fix_page_sizes();
+    // The stored fonts' bytes; each must match its key (else it is left out
+    // and the font counts as missing).
+    for (name, bytes) in embedded_files(&pdf) {
+        let Some(rest) = name.strip_prefix(crate::pdf::FONT_FILE_PREFIX) else { continue };
+        let key = rest.rsplit_once('.').map_or(rest, |(k, _)| k);
+        if document.fonts.iter().any(|f| f.key == key) && crate::fonts::font_key(&bytes) == key {
+            document.font_data.insert(key.to_string(), std::sync::Arc::new(bytes));
+        }
+    }
     let status = if content_unchanged(&pdf, &document, stored_fingerprint.as_deref()) {
         ContentStatus::Unchanged
     } else {
@@ -475,5 +511,19 @@ mod tests {
         assert_eq!(doc.margins, crate::model::Margins::standard());
         assert_eq!(doc.bleed, crate::model::Margins::standard_bleed());
         assert_eq!(doc.grid.columns, 1);
+    }
+
+    #[test]
+    fn stored_fonts_survive_save_and_load() {
+        let mut doc = Document::sample();
+        let [(name, bytes), _] = crate::fonts::builtin_fonts();
+        let key = doc.add_font(name, bytes.to_vec()).unwrap();
+        assert_eq!(doc.add_font(name, bytes.to_vec()).unwrap(), key, "stored once");
+        assert_eq!(doc.fonts.len(), 1);
+        let pdf = to_pdf_bytes(&doc).unwrap();
+        let loaded = from_pdf_bytes_checked(&pdf).unwrap();
+        assert_eq!(loaded.document, doc);
+        assert_eq!(loaded.document.font_data[&key].as_slice(), bytes);
+        assert_eq!(loaded.status, ContentStatus::Unchanged);
     }
 }

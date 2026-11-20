@@ -11,6 +11,22 @@ use lopdf::{dictionary, Document as PdfDoc, Object, Stream};
 /// Name of the embedded file that holds our editable data.
 pub const EMBEDDED_NAME: &str = "designapp-document.json";
 
+/// Stored fonts are embedded files named this, then their key and extension.
+pub const FONT_FILE_PREFIX: &str = "designapp-font-";
+
+/// TrueType (glyf) or OpenType with CFF outlines, for the file's name and type.
+fn font_extension(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"OTTO") { "otf" } else if bytes.starts_with(b"ttcf") { "ttc" } else { "ttf" }
+}
+
+fn font_mime(bytes: &[u8]) -> &'static str {
+    match font_extension(bytes) {
+        "otf" => "font/otf",
+        "ttc" => "font/collection",
+        _ => "font/ttf",
+    }
+}
+
 /// Simple error type for now: any underlying error, boxed.
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -324,16 +340,43 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
         "EF" => dictionary! { "F" => data_id, "UF" => data_id },
     });
 
+    // The document's stored fonts: each its own embedded file, a Supplement
+    // to the source data (any PDF reader can list and save them).
+    let mut files: Vec<(String, lopdf::ObjectId)> = vec![(EMBEDDED_NAME.to_string(), filespec_id)];
+    for font in &doc.fonts {
+        let Some(bytes) = doc.font_data.get(&font.key) else { continue };
+        let mut stream = Stream::new(
+            dictionary! { "Type" => "EmbeddedFile", "Subtype" => font_mime(bytes) },
+            bytes.as_ref().clone(),
+        );
+        let _ = stream.compress();
+        let stream_id = pdf.add_object(stream);
+        let name = format!("{FONT_FILE_PREFIX}{}.{}", font.key, font_extension(bytes));
+        let spec = pdf.add_object(dictionary! {
+            "Type" => "Filespec",
+            "F" => Object::string_literal(name.as_str()),
+            "UF" => Object::string_literal(name.as_str()),
+            "Desc" => Object::string_literal(format!("Font {} {} ({})", font.family, font.style, font.file_name)),
+            "AFRelationship" => "Supplement",
+            "EF" => dictionary! { "F" => stream_id, "UF" => stream_id },
+        });
+        files.push((name, spec));
+    }
+    // A name tree's names must be in order.
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let names: Vec<Object> = files
+        .iter()
+        .flat_map(|(n, id)| [Object::string_literal(n.as_str()), Object::Reference(*id)])
+        .collect();
+    let af: Vec<Object> = files.iter().map(|(_, id)| Object::Reference(*id)).collect();
+
     let catalog_id = pdf.add_object(dictionary! {
         "Type" => "Catalog",
         "Pages" => pages_id,
-        "AF" => vec![Object::Reference(filespec_id)],
+        "AF" => af,
         "Names" => dictionary! {
             "EmbeddedFiles" => dictionary! {
-                "Names" => vec![
-                    Object::string_literal(EMBEDDED_NAME),
-                    Object::Reference(filespec_id),
-                ],
+                "Names" => names,
             },
         },
     });

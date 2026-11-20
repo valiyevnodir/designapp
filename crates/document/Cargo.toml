@@ -10,3 +10,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # 2D geometry (exact curve and outline extents). Also used by the renderer.
 kurbo = "0.13.1"
+# Reading font files (names, styles, embedding rights; later outlines). The
+# same version parley uses. Linebender/Google Fonts, MIT OR Apache-2.0.
+skrifa = "0.49.0"

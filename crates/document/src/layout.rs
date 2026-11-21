@@ -22,6 +22,7 @@ use crate::units::Length;
 
 /// Lay out every auto layout frame in the document.
 pub fn relayout(doc: &mut Document) {
+    size_text_frames(doc);
     for page in &mut doc.pages {
         let area = Bounds {
             left: Length::default(),
@@ -30,6 +31,31 @@ pub fn relayout(doc: &mut Document) {
             bottom: page.height,
         };
         relayout_list(&mut page.objects, area);
+    }
+}
+
+/// Text frames with an automatic size take the size of their text (before
+/// auto layout, which places them by their size): auto width = as wide and
+/// high as the text; auto height = as high as the text at its width.
+fn size_text_frames(doc: &mut Document) {
+    use crate::text::TextSizing;
+    let mut sizes = Vec::new();
+    for page in &doc.pages {
+        crate::model::for_each_object(&page.objects, &mut |o| {
+            if let ObjectKind::Text(t) = &o.kind {
+                if t.sizing != TextSizing::Fixed {
+                    let l = crate::text::layout(doc, t);
+                    let width = if t.sizing == TextSizing::AutoWidth { Length::from_pt(l.width as f64) } else { t.width };
+                    sizes.push((o.id, width, Length::from_pt(l.height as f64)));
+                }
+            }
+        });
+    }
+    for (id, width, height) in sizes {
+        if let Some(Object { kind: ObjectKind::Text(t), .. }) = doc.find_object_mut(id) {
+            t.width = width;
+            t.height = height;
+        }
     }
 }
 
@@ -366,5 +392,26 @@ mod tests {
         let doc = page_with(l, &[(10.0, 10.0), (10.0, 6.0)]);
         // 46 x 46 inside: the 25 mm run ends at the right, centered up/down.
         assert_eq!(boxes(&doc), vec![(mm(33.0), mm(30.0)), (mm(48.0), mm(32.0))]);
+    }
+
+    #[test]
+    fn auto_sized_text_frames_take_the_size_of_their_text() {
+        use crate::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing};
+        let mut doc = Document::sample_pages(1);
+        let id = doc.new_id();
+        let frame = TextFrame {
+            x: mm(10.0),
+            y: mm(10.0),
+            width: mm(1.0),
+            height: mm(1.0),
+            sizing: TextSizing::AutoWidth,
+            story: Story::plain("Hello\nworld", CharStyle::standard(), ParagraphStyle::standard()),
+        };
+        doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));
+        relayout(&mut doc);
+        let Some(Object { kind: ObjectKind::Text(t), .. }) = doc.find_object(id) else { panic!() };
+        // Two lines at 120% of 12 pt = 28.8 pt.
+        assert_eq!(t.height, Length::from_pt(28.8));
+        assert!(t.width.to_pt() > 20.0 && t.width.to_pt() < 40.0, "{}", t.width.to_pt());
     }
 }

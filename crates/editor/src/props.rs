@@ -153,7 +153,8 @@ fn style_of(o: &Object) -> Option<&Style> {
         ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => Some(&b.style),
         ObjectKind::Path(p) => Some(&p.style),
         ObjectKind::Frame(f) => Some(&f.style),
-        ObjectKind::Group(_) => None,
+        // Text has character styles instead (Step 12e).
+        ObjectKind::Group(_) | ObjectKind::Text(_) => None,
     }
 }
 
@@ -162,7 +163,7 @@ fn style_of_mut(o: &mut Object) -> Option<&mut Style> {
         ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => Some(&mut b.style),
         ObjectKind::Path(p) => Some(&mut p.style),
         ObjectKind::Frame(f) => Some(&mut f.style),
-        ObjectKind::Group(_) => None,
+        ObjectKind::Group(_) | ObjectKind::Text(_) => None,
     }
 }
 
@@ -591,6 +592,22 @@ fn scale(o: &mut Object, horizontal: bool, origin: Length, factor: f64) {
         }
         ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => scale_box(b, horizontal, origin, factor),
         ObjectKind::Path(p) => each_point(&mut p.segments, point),
+        // A text frame gets the new box; its text keeps its size (Figma's
+        // way): a new width makes it wrap (fixed width, auto height), a new
+        // height makes it a fixed box.
+        ObjectKind::Text(t) => {
+            use document::text::TextSizing;
+            let (pos, len) = if horizontal { (&mut t.x, &mut t.width) } else { (&mut t.y, &mut t.height) };
+            let start = scaled(*pos, origin, factor);
+            let end = scaled(*pos + *len, origin, factor);
+            *pos = start;
+            *len = end - start;
+            t.sizing = match (horizontal, t.sizing) {
+                (true, TextSizing::AutoWidth) => TextSizing::AutoHeight,
+                (false, _) => TextSizing::Fixed,
+                (_, s) => s,
+            };
+        }
     }
 }
 
@@ -624,6 +641,9 @@ fn translate(o: &mut Object, horizontal: bool, by: Length) {
         }
         ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => {
             if horizontal { shift(&mut b.x) } else { shift(&mut b.y) }
+        }
+        ObjectKind::Text(t) => {
+            if horizontal { shift(&mut t.x) } else { shift(&mut t.y) }
         }
         ObjectKind::Path(p) => each_point(&mut p.segments, |pt| {
             if horizontal { shift(&mut pt.x) } else { shift(&mut pt.y) }

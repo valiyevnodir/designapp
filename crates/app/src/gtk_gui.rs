@@ -1384,6 +1384,7 @@ impl App {
                 Some(document::model::ObjectKind::Rect(_)) => "Rectangle".to_string(),
                 Some(document::model::ObjectKind::Ellipse(_)) => "Ellipse".to_string(),
                 Some(document::model::ObjectKind::Group(_)) => "Group".to_string(),
+                Some(document::model::ObjectKind::Text(_)) => "Text".to_string(),
                 Some(document::model::ObjectKind::Frame(f)) => {
                     if f.layout.is_some() { "Auto layout frame" } else { "Frame" }.to_string()
                 }

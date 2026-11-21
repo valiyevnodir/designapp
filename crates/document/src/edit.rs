@@ -467,6 +467,10 @@ pub(crate) fn translate(object: &mut Object, dx: Length, dy: Length) {
             b.x = b.x + dx;
             b.y = b.y + dy;
         }
+        ObjectKind::Text(t) => {
+            t.x = t.x + dx;
+            t.y = t.y + dy;
+        }
         ObjectKind::Path(p) => {
             for segment in &mut p.segments {
                 match segment {

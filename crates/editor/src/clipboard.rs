@@ -205,6 +205,8 @@ fn svg_path(segments: &[Segment], origin: &Bounds) -> String {
 
 fn svg_object(o: &Object, origin: &Bounds, out: &mut String) {
     match &o.kind {
+        // Text joins the clipboard's SVG with the text steps.
+        ObjectKind::Text(_) => {}
         ObjectKind::Group(g) => {
             out.push_str("<g>\n");
             for child in &g.children {

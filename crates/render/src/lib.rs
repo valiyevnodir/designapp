@@ -8,6 +8,8 @@ use document::units::Length;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{self, BezPath, Cap, Join, Rect};
 use vello_cpu::peniko::Fill;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use vello_cpu::{Pixmap, RenderContext, RenderSettings, Resources};
 
 /// The gray around the page.
@@ -347,7 +349,7 @@ impl Renderer {
             .get(current)
             .map_or(view, |(x, y)| view.shifted(x.to_pt(), y.to_pt()));
         if let Some(kind) = &overlay.preview {
-            draw_kind(context, kind, &page_view);
+            draw_kind(context, doc, kind, &page_view);
         }
         if let Some(guide) = overlay.guide_preview {
             draw_guide_preview(context, doc, current, &guide, &page_view, pixel_factor);
@@ -774,9 +776,9 @@ fn draw_page_objects(ctx: &mut RenderContext, doc: &Document, i: usize, current:
         // Draw a copy with the sliding objects shifted.
         let mut shifted = doc.pages[i].objects.clone();
         shift_objects(&mut shifted, &overlay.slides);
-        draw_objects(ctx, &shifted, view);
+        draw_objects(ctx, doc, &shifted, view);
     } else {
-        draw_objects(ctx, &doc.pages[i].objects, view);
+        draw_objects(ctx, doc, &doc.pages[i].objects, view);
     }
 }
 
@@ -848,24 +850,118 @@ fn shift_objects(objects: &mut [Object], slides: &[(document::model::Id, f64, f6
     }
 }
 
-fn draw_objects(ctx: &mut RenderContext, objects: &[Object], view: &View) {
+fn draw_objects(ctx: &mut RenderContext, doc: &Document, objects: &[Object], view: &View) {
     for object in objects {
-        draw_kind(ctx, &object.kind, view);
+        draw_kind(ctx, doc, &object.kind, view);
     }
 }
 
-fn draw_kind(ctx: &mut RenderContext, kind: &ObjectKind, view: &View) {
+fn draw_kind(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, view: &View) {
     match kind {
-        ObjectKind::Group(g) => draw_objects(ctx, &g.children, view),
+        ObjectKind::Group(g) => draw_objects(ctx, doc, &g.children, view),
         // A frame: its box, then its contents on top.
         ObjectKind::Frame(f) => {
             let b = f.as_box();
             draw_shape(ctx, &rect_segments(&b), &b.style, view);
-            draw_objects(ctx, &f.children, view);
+            draw_objects(ctx, doc, &f.children, view);
         }
         ObjectKind::Rect(r) => draw_shape(ctx, &rect_segments(r), &r.style, view),
         ObjectKind::Ellipse(e) => draw_shape(ctx, &ellipse_segments(e), &e.style, view),
         ObjectKind::Path(p) => draw_shape(ctx, &p.segments, &p.style, view),
+        ObjectKind::Text(t) => draw_text(ctx, doc, t, view),
+    }
+}
+
+/// The bytes of a font file by key: stored in the document, or built in.
+fn font_bytes(doc: &Document, key: &str) -> Option<document::fonts::FontBytes> {
+    if let Some(bytes) = doc.font_data.get(key) {
+        return Some(bytes.clone());
+    }
+    thread_local! {
+        static BUILTIN: Vec<(String, document::fonts::FontBytes)> = document::fonts::builtin_fonts()
+            .iter()
+            .map(|(_, b)| (document::fonts::font_key(b), std::sync::Arc::new(b.to_vec())))
+            .collect();
+    }
+    BUILTIN.with(|list| list.iter().find(|(k, _)| k == key).map(|(_, b)| b.clone()))
+}
+
+/// Glyph outlines already read, in points with the baseline at y = 0 (y down):
+/// (font key, face, variable settings, glyph, size bits) -> outline.
+type OutlineKey = (String, u32, Vec<i16>, u32, u32);
+
+thread_local! {
+    static OUTLINES: RefCell<HashMap<OutlineKey, Option<BezPath>>> = RefCell::new(HashMap::new());
+}
+
+/// Builds a glyph outline (font coordinates: y up) as a path in points (y down).
+struct Pen(BezPath);
+
+impl skrifa::outline::OutlinePen for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to((x as f64, -y as f64));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to((x as f64, -y as f64));
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.0.quad_to((cx0 as f64, -cy0 as f64), (x as f64, -y as f64));
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.0.curve_to((cx0 as f64, -cy0 as f64), (cx1 as f64, -cy1 as f64), (x as f64, -y as f64));
+    }
+    fn close(&mut self) {
+        self.0.close_path();
+    }
+}
+
+/// A glyph's outline in points (baseline at y = 0, y down), from the font's
+/// true outline: no hinting, so the screen matches the print exactly.
+fn glyph_outline(bytes: &[u8], run: &document::text::GlyphRun, glyph: u32) -> Option<BezPath> {
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::DrawSettings;
+    use skrifa::MetadataProvider;
+    let key: OutlineKey = (run.font_key.clone(), run.font_index, run.coords.clone(), glyph, run.size.to_bits());
+    OUTLINES.with(|cache| {
+        if let Some(found) = cache.borrow().get(&key) {
+            return found.clone();
+        }
+        let path = (|| {
+            let font = skrifa::FontRef::from_index(bytes, run.font_index).ok()?;
+            let outline = font.outline_glyphs().get(skrifa::GlyphId::new(glyph))?;
+            let coords: Vec<skrifa::raw::types::F2Dot14> =
+                run.coords.iter().map(|c| skrifa::raw::types::F2Dot14::from_bits(*c)).collect();
+            let mut pen = Pen(BezPath::new());
+            let settings = DrawSettings::unhinted(Size::new(run.size), LocationRef::new(&coords));
+            outline.draw(settings, &mut pen).ok()?;
+            Some(pen.0)
+        })();
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 50_000 {
+            cache.clear();
+        }
+        cache.insert(key, path.clone());
+        path
+    })
+}
+
+/// A text frame: every glyph of its laid-out story, filled from its outline.
+fn draw_text(ctx: &mut RenderContext, doc: &Document, frame: &document::text::TextFrame, view: &View) {
+    let layout = document::text::layout(doc, frame);
+    let (fx, fy) = (frame.x.to_pt(), frame.y.to_pt());
+    for run in &layout.runs {
+        let Some(bytes) = font_bytes(doc, &run.font_key) else { continue };
+        let mut path = BezPath::new();
+        for &(glyph, gx, gy) in &run.glyphs {
+            let Some(outline) = glyph_outline(&bytes, run, glyph) else { continue };
+            let place = kurbo::Affine::translate((view.left, view.top))
+                * kurbo::Affine::scale(view.scale)
+                * kurbo::Affine::translate((fx + gx as f64, fy + gy as f64));
+            path.extend(place * outline);
+        }
+        ctx.set_fill_rule(Fill::NonZero);
+        ctx.set_paint(color(run.color));
+        ctx.fill_path(&path);
     }
 }
 

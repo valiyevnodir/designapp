@@ -298,6 +298,8 @@ pub enum ObjectKind {
     Rect(BoxShape),
     Ellipse(BoxShape),
     Path(PathShape),
+    /// A text frame with its story.
+    Text(crate::text::TextFrame),
 }
 
 /// A frame: a box (like a rectangle, with corners, fill and outline) that

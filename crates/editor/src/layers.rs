@@ -34,7 +34,27 @@ pub fn type_name(kind: &ObjectKind) -> &'static str {
         ObjectKind::Group(_) => "Group",
         ObjectKind::Frame(f) if f.layout.is_some() => "Auto layout",
         ObjectKind::Frame(_) => "Frame",
+        ObjectKind::Text(_) => "Text",
     }
+}
+
+/// The name shown for an object: its own name; for text without one, the
+/// start of its text (like Figma); otherwise its type.
+pub fn shown_name(object: &Object) -> String {
+    if let Some(name) = &object.name {
+        return name.clone();
+    }
+    if let ObjectKind::Text(t) = &object.kind {
+        let line = t.story.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        if !line.is_empty() {
+            let mut short: String = line.chars().take(40).collect();
+            if line.chars().count() > 40 {
+                short.push('\u{2026}');
+            }
+            return short;
+        }
+    }
+    type_name(&object.kind).to_string()
 }
 
 /// A small sign for the object's type.
@@ -47,6 +67,7 @@ pub fn icon(kind: &ObjectKind) -> &'static str {
         ObjectKind::Group(_) => "\u{25A3}",                                                       // ▣
         ObjectKind::Frame(f) if f.layout.is_some() => "\u{25A5}",                                 // ▥
         ObjectKind::Frame(_) => "\u{25A4}",                                                       // ▤
+        ObjectKind::Text(_) => "T",
     }
 }
 
@@ -66,7 +87,7 @@ fn add_rows(objects: &[Object], depth: usize, open: &HashSet<Id>, selected: &[Id
             id: object.id,
             depth,
             icon: icon(&object.kind),
-            name: object.name.clone().unwrap_or_else(|| type_name(&object.kind).to_string()),
+            name: shown_name(object),
             has_children: !children.is_empty(),
             holder: matches!(object.kind, ObjectKind::Group(_) | ObjectKind::Frame(_)),
             open: is_open,

@@ -11,6 +11,18 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, path] if cmd.as_str() == "sample-text" => {
+            match save_to_path(&document::text::sample_document(), Path::new(path)) {
+                Ok(()) => {
+                    println!("Saved {path}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         [cmd, path] if cmd.as_str() == "sample" => {
             match save_to_path(&Document::sample(), Path::new(path)) {
                 Ok(()) => {
@@ -98,6 +110,7 @@ fn main() -> ExitCode {
             println!("DesignApp (early development)");
             println!("Usage:");
             println!("  designapp sample <file.pdf> [pages]   write a sample document");
+            println!("  designapp sample-text <file.pdf>      write a sample poster with text");
             println!("  designapp info <file.pdf>      open a file and show a summary");
             println!("  designapp extract <file.pdf>   print the embedded editable data (JSON)");
             println!("  designapp fonts                list the fonts the app can use");

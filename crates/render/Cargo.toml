@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Glyph outlines for drawing text exactly as printed (same as `document`).
+skrifa = "0.49.0"
 document = { version = "0.1.0", path = "../document" }
 # Pure-Rust 2D renderer (still alpha: expect API changes on updates).
 # Text and PNG features are left out until we need them.

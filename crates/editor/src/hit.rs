@@ -39,6 +39,15 @@ pub fn hits(object: &Object, x: f64, y: f64, tolerance: f64) -> bool {
         let own = Object::new(object.id, ObjectKind::Rect(f.as_box()));
         return hits(&own, x, y, tolerance) || f.children.iter().any(|c| hits(c, x, y, tolerance));
     }
+    // A text frame: anywhere in its box, like a rectangle.
+    if matches!(object.kind, ObjectKind::Text(_)) {
+        return bounds(object).is_some_and(|b| {
+            x >= b.left.to_pt() - tolerance
+                && x <= b.right.to_pt() + tolerance
+                && y >= b.top.to_pt() - tolerance
+                && y <= b.bottom.to_pt() + tolerance
+        });
+    }
     let Some((segments, style)) = outline(object) else {
         return object.children().iter().any(|c| hits(c, x, y, tolerance));
     };

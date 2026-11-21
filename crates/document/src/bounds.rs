@@ -60,7 +60,7 @@ pub fn outline(object: &Object) -> Option<(Vec<Segment>, &Style)> {
 
 pub fn outline_of(kind: &ObjectKind) -> Option<(Vec<Segment>, &Style)> {
     match kind {
-        ObjectKind::Group(_) | ObjectKind::Frame(_) => None,
+        ObjectKind::Group(_) | ObjectKind::Frame(_) | ObjectKind::Text(_) => None,
         ObjectKind::Rect(r) => Some((rect_segments(r).to_vec(), &r.style)),
         ObjectKind::Ellipse(e) => Some((ellipse_segments(e).to_vec(), &e.style)),
         ObjectKind::Path(p) => Some((p.segments.clone(), &p.style)),
@@ -91,6 +91,8 @@ pub fn kind_bounds(kind: &ObjectKind) -> Option<Bounds> {
         // A frame: its own box (outline included), even when its contents
         // stick out of it.
         (None, ObjectKind::Frame(f)) => kind_bounds(&ObjectKind::Rect(f.as_box())),
+        // A text frame: its box (text spilling out of a fixed box is not part of it).
+        (None, ObjectKind::Text(t)) => Some(Bounds { left: t.x, top: t.y, right: t.x + t.width, bottom: t.y + t.height }),
         (None, _) => None,
     }
 }

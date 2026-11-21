@@ -135,6 +135,8 @@ impl PageWriter<'_> {
                     self.painted(&e.style, |w| w.segments(&ellipse_segments(e)))
                 }
                 ObjectKind::Path(p) => self.painted(&p.style, |w| w.segments(&p.segments)),
+                // Text arrives in the PDF in Step 12c (fonts embedded).
+                ObjectKind::Text(_) => {}
             }
         }
     }

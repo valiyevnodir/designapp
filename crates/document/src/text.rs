@@ -273,6 +273,116 @@ pub fn sample_document() -> crate::model::Document {
     doc
 }
 
+// --- Fonts and outlines (shared by the screen and the PDF) -----------------
+
+/// The built-in font files: (file name, key), worked out once.
+fn builtin_keys() -> &'static [(&'static str, String)] {
+    static KEYS: std::sync::OnceLock<Vec<(&'static str, String)>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| crate::fonts::builtin_fonts().iter().map(|(name, b)| (*name, crate::fonts::font_key(b))).collect())
+}
+
+/// Keeps the document's font list (`Document::fonts`) in step with its text:
+/// every font file the text uses is listed, together with the other files of
+/// its family that belong with it (a variable font's italic file, a static
+/// weight's italic; for the built-in Source Sans 3 both files). Families no
+/// longer used leave the list. Runs after every change (`layout::relayout`).
+pub fn sync_fonts(doc: &mut Document) {
+    let mut used: Vec<String> = Vec::new();
+    for page in &doc.pages {
+        crate::model::for_each_object(&page.objects, &mut |o| {
+            if let crate::model::ObjectKind::Text(t) = &o.kind {
+                for run in &layout(doc, t).runs {
+                    if !used.contains(&run.font_key) {
+                        used.push(run.font_key.clone());
+                    }
+                }
+            }
+        });
+    }
+    let builtin = builtin_keys();
+    let mut wanted: Vec<(String, String)> = Vec::new(); // (key, file name)
+    for key in &used {
+        if builtin.iter().any(|(_, k)| k == key) {
+            // The built-in family: all its files.
+            for (name, k) in builtin {
+                if !wanted.iter().any(|(w, _)| w == k) {
+                    wanted.push((k.clone(), name.to_string()));
+                }
+            }
+        } else if !wanted.iter().any(|(w, _)| w == key) {
+            let name = doc.fonts.iter().find(|f| &f.key == key).map_or_else(|| key.clone(), |f| f.file_name.clone());
+            wanted.push((key.clone(), name));
+        }
+    }
+    // Families in use; their other files already listed stay with them.
+    let mut families: Vec<String> = Vec::new();
+    for (key, name) in &wanted {
+        if let Some(f) = doc.fonts.iter().find(|f| &f.key == key) {
+            families.push(f.family.clone());
+        } else if let Some(bytes) = font_bytes(doc, key) {
+            if let Some(record) = crate::model::DocFont::of(name, &bytes) {
+                families.push(record.family.clone());
+                doc.fonts.push(record);
+            }
+        }
+    }
+    let keep = |f: &crate::model::DocFont| families.contains(&f.family) || wanted.iter().any(|(k, _)| *k == f.key);
+    if !doc.fonts.iter().all(keep) {
+        doc.fonts.retain(keep);
+    }
+}
+
+/// The bytes of a font file by key: stored in the document, or built in.
+pub fn font_bytes(doc: &Document, key: &str) -> Option<FontBytes> {
+    if let Some(bytes) = doc.font_data.get(key) {
+        return Some(bytes.clone());
+    }
+    thread_local! {
+        static BUILTIN: Vec<(String, FontBytes)> = crate::fonts::builtin_fonts()
+            .iter()
+            .map(|(_, b)| (crate::fonts::font_key(b), Arc::new(b.to_vec())))
+            .collect();
+    }
+    BUILTIN.with(|list| list.iter().find(|(k, _)| k == key).map(|(_, b)| b.clone()))
+}
+
+/// Builds a glyph outline (font coordinates: y up) as a path with y down.
+struct Pen(kurbo::BezPath);
+
+impl skrifa::outline::OutlinePen for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to((x as f64, -y as f64));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to((x as f64, -y as f64));
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.0.quad_to((cx0 as f64, -cy0 as f64), (x as f64, -y as f64));
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.0.curve_to((cx0 as f64, -cy0 as f64), (cx1 as f64, -cy1 as f64), (x as f64, -y as f64));
+    }
+    fn close(&mut self) {
+        self.0.close_path();
+    }
+}
+
+/// A glyph's true outline in points at the run's size and variable
+/// settings (baseline at y = 0, y down), without hinting: the screen and the
+/// PDF draw exactly this.
+pub fn glyph_outline(bytes: &[u8], run: &GlyphRun, glyph: u32) -> Option<kurbo::BezPath> {
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::DrawSettings;
+    use skrifa::MetadataProvider;
+    let font = skrifa::FontRef::from_index(bytes, run.font_index).ok()?;
+    let outline = font.outline_glyphs().get(skrifa::GlyphId::new(glyph))?;
+    let coords: Vec<skrifa::raw::types::F2Dot14> =
+        run.coords.iter().map(|c| skrifa::raw::types::F2Dot14::from_bits(*c)).collect();
+    let mut pen = Pen(kurbo::BezPath::new());
+    outline.draw(DrawSettings::unhinted(Size::new(run.size), LocationRef::new(&coords)), &mut pen).ok()?;
+    Some(pen.0)
+}
+
 // --- Layout -----------------------------------------------------------------
 
 /// One run of glyphs in one font, size and color, positioned in points
@@ -284,11 +394,17 @@ pub struct GlyphRun {
     pub font_index: u32,
     /// Variable font settings (normalized, as the font file counts them).
     pub coords: Vec<i16>,
+    /// The same settings as axis values (e.g. weight 700), for fixing a
+    /// variable font at this setting in the PDF.
+    pub variations: Vec<([u8; 4], f32)>,
     /// Type size in points.
     pub size: f32,
     pub color: Color,
     /// (glyph number in the font, x, baseline y) in points.
     pub glyphs: Vec<(u32, f32, f32)>,
+    /// The characters each glyph stands for (for copying text out of the
+    /// PDF): a ligature "fi" is one glyph with two characters.
+    pub texts: Vec<(u32, String)>,
 }
 
 /// A laid-out story: its glyphs and the size it needs (points).
@@ -403,7 +519,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
     // A hair wider than the widest line, so the line never breaks again.
     let container = width.unwrap_or_else(|| laid.iter().map(|l| l.width()).fold(0.0, f32::max) + 0.001);
     let mut y = 0.0f32;
-    for (mut layout, (_, _, style)) in laid.into_iter().zip(paragraphs) {
+    for (mut layout, (_, para_text, style)) in laid.into_iter().zip(paragraphs) {
         let alignment = match style.align {
             TextAlign::Left => Alignment::Left,
             TextAlign::Center => Alignment::Center,
@@ -417,6 +533,27 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
                 let run = glyph_run.run();
+                // The first glyph of each cluster stands for the cluster's text.
+                let mut texts = Vec::new();
+                for cluster in run.visual_clusters() {
+                    let range = cluster.text_range();
+                    let chars = para_text.get(range).unwrap_or("").to_string();
+                    // The rest of a ligature ("t" of "ft") has no glyph of its
+                    // own: it belongs to the ligature glyph before it.
+                    if cluster.is_ligature_continuation() {
+                        if let Some(last) = texts.iter_mut().rev().find(|(_, t): &&mut (u32, String)| !t.is_empty()) {
+                            last.1.push_str(&chars);
+                        }
+                        continue;
+                    }
+                    let mut glyphs = cluster.glyphs();
+                    if let Some(first) = glyphs.next() {
+                        texts.push((first.id, chars));
+                    }
+                    for other in glyphs {
+                        texts.push((other.id, String::new()));
+                    }
+                }
                 let font = run.font();
                 let Some(font_key) = engine.keys.get(&font.data.id()).cloned() else { continue };
                 let Ink(r, g, b) = glyph_run.style().brush;
@@ -424,9 +561,11 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                     font_key,
                     font_index: font.index,
                     coords: run.normalized_coords().iter().map(|c| c.to_bits()).collect(),
+                    variations: run.synthesis().variation_settings().iter().map(|(t, v)| (t.to_be_bytes(), *v)).collect(),
                     size: run.font_size(),
                     color: Color { r, g, b },
                     glyphs: glyph_run.positioned_glyphs().map(|g| (g.id, g.x, g.y + y)).collect(),
+                    texts,
                 });
             }
         }

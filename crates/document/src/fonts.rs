@@ -102,6 +102,101 @@ pub fn face_info(data: &[u8], index: u32) -> Option<FaceInfo> {
     })
 }
 
+/// May the whole font file be shared (stored in a document, so others get
+/// it)? Read from the license text and link inside the font (OpenType name
+/// table: license description, license URL) and its embedding rule.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Sharing {
+    /// An open license that allows sharing (its short name).
+    Open(String),
+    /// The license (or the font's embedding rule) does not allow it (why).
+    NotAllowed(String),
+    /// No license we recognize: treated as not allowed.
+    Unknown,
+}
+
+impl Sharing {
+    pub fn allowed(&self) -> bool {
+        matches!(self, Sharing::Open(_))
+    }
+}
+
+/// Why a font that forbids embedding is not shared.
+pub const FORBIDS_EMBEDDING: &str = "the font forbids embedding";
+
+/// Licenses that rule sharing out, looked for first (some name an open
+/// license only to restrict it, e.g. "free for personal use").
+const NOT_ALLOWED: &[(&str, &str)] = &[
+    ("fontshare.com/terms", "ITF Free Font License (Fontshare)"),
+    ("free font license", "ITF Free Font License"),
+    ("personal use", "personal use only"),
+    ("non-commercial", "non-commercial use only"),
+    ("noncommercial", "non-commercial use only"),
+    ("creativecommons.org/licenses/by-nc", "Creative Commons non-commercial"),
+    ("creativecommons.org/licenses/by-nd", "Creative Commons no-derivatives"),
+    ("end user license", "commercial license (EULA)"),
+    ("eula", "commercial license (EULA)"),
+    ("commercial license", "commercial license"),
+    ("monotype.com", "commercial license (Monotype)"),
+    ("myfonts.com", "commercial license (MyFonts)"),
+    ("linotype.com", "commercial license (Linotype)"),
+    ("fonts.com", "commercial license"),
+    ("typography.com", "commercial license (Hoefler&Co)"),
+    ("adobe.com/type/legal", "commercial license (Adobe)"),
+    ("microsoft.com/typography/fonts", "commercial license (Microsoft)"),
+    ("apple.com", "commercial license (Apple)"),
+];
+
+/// Open licenses that allow sharing the font with documents.
+const OPEN: &[(&str, &str)] = &[
+    ("open font license", "SIL Open Font License"),
+    ("scripts.sil.org/ofl", "SIL Open Font License"),
+    ("openfontlicense.org", "SIL Open Font License"),
+    ("apache license", "Apache License"),
+    ("apache.org/licenses", "Apache License"),
+    ("mit license", "MIT License"),
+    ("opensource.org/licenses/mit", "MIT License"),
+    ("ubuntu font licence", "Ubuntu Font Licence"),
+    ("font.ubuntu.com/ufl", "Ubuntu Font Licence"),
+    ("bitstream vera", "Bitstream Vera License"),
+    ("dejavu-fonts.org/wiki/license", "Bitstream Vera License (DejaVu)"),
+    ("dejavu.sourceforge.net/wiki/index.php/license", "Bitstream Vera License (DejaVu)"),
+    ("liberation fonts license", "Liberation Fonts License"),
+    ("liberationfontlicense", "Liberation Fonts License"),
+    ("gust font license", "GUST Font License"),
+    ("gust.org.pl/projects/e-foundry/licenses", "GUST Font License"),
+    ("ipa font license", "IPA Font License"),
+    ("arphic public license", "Arphic Public License"),
+    ("creativecommons.org/publicdomain", "public domain (CC0)"),
+    ("public domain", "public domain"),
+    ("creativecommons.org/licenses/by", "Creative Commons Attribution"),
+    ("font exception", "GPL with font exception"),
+];
+
+/// What a face's license allows (see `Sharing`).
+pub fn sharing(data: &[u8], index: u32) -> Sharing {
+    let Ok(font) = FontRef::from_index(data, index) else { return Sharing::Unknown };
+    let fs_type = font.os2().map(|t| t.fs_type()).unwrap_or(0);
+    if Embedding::from_fs_type(fs_type) == Embedding::Restricted {
+        return Sharing::NotAllowed(FORBIDS_EMBEDDING.into());
+    }
+    let text = |id| font.localized_strings(id).english_or_first().map(|s| s.to_string()).unwrap_or_default();
+    let license = format!("{} {}", text(StringId::LICENSE_DESCRIPTION), text(StringId::LICENSE_URL));
+    classify_license(&license)
+}
+
+/// The license text and link, judged: restrictions first, then open licenses.
+pub fn classify_license(license: &str) -> Sharing {
+    let lower: String = license.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((_, why)) = NOT_ALLOWED.iter().find(|(p, _)| lower.contains(p)) {
+        return Sharing::NotAllowed(why.to_string());
+    }
+    if let Some((_, name)) = OPEN.iter().find(|(p, _)| lower.contains(p)) {
+        return Sharing::Open(name.to_string());
+    }
+    Sharing::Unknown
+}
+
 /// A short, stable name for a font file's exact bytes (FNV-1a 64 and the
 /// length), used to store it in a document once and find it again.
 pub fn font_key(data: &[u8]) -> String {
@@ -155,5 +250,26 @@ mod tests {
         assert_eq!(Embedding::from_fs_type(0x0004), Embedding::PreviewAndPrint);
         assert_eq!(Embedding::from_fs_type(0x0008), Embedding::Editable);
         assert_eq!(Embedding::from_fs_type(0x000C), Embedding::Editable, "the most permissive counts");
+    }
+
+    #[test]
+    fn licenses_are_recognized() {
+        let open = |t: &str| classify_license(t);
+        assert_eq!(open("This Font Software is licensed under the SIL Open Font License, Version 1.1. http://scripts.sil.org/OFL"), Sharing::Open("SIL Open Font License".into()));
+        assert_eq!(open("Licensed under the Apache License, Version 2.0 http://www.apache.org/licenses/LICENSE-2.0"), Sharing::Open("Apache License".into()));
+        assert!(open("Public Domain").allowed());
+        assert!(open("The Ubuntu Font Family are libre fonts http://font.ubuntu.com/ufl/ubuntu-font-licence-1.0.txt").allowed());
+        // Fontshare (ITF Free Font License) mentions nothing open but must not be shared.
+        assert_eq!(open("This Font Software is protected under domestic and international trademark and copyright law. https://fontshare.com/terms"), Sharing::NotAllowed("ITF Free Font License (Fontshare)".into()));
+        assert!(!open("Free for personal use. Licensed under the SIL Open Font License").allowed());
+        assert_eq!(open(""), Sharing::Unknown);
+        assert_eq!(open("Copyright 2020 Some Foundry. All rights reserved."), Sharing::Unknown);
+    }
+
+    #[test]
+    fn source_sans_3_may_be_shared() {
+        for (_, bytes) in builtin_fonts() {
+            assert_eq!(sharing(bytes, 0), Sharing::Open("SIL Open Font License".into()));
+        }
     }
 }

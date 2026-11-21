@@ -124,7 +124,7 @@ fn find_embedded(pdf: &PdfDoc) -> Option<Vec<u8>> {
 
 /// All embedded files of the PDF's name tree, by name (the stored fonts are
 /// among them).
-fn embedded_files(pdf: &PdfDoc) -> Vec<(String, Vec<u8>)> {
+pub(crate) fn embedded_files(pdf: &PdfDoc) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let Some(list) = (|| {
         let catalog = pdf.catalog().ok()?;
@@ -260,13 +260,15 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
         serde_json::from_value(doc_value).map_err(|e| LoadError::BadData(e.to_string()))?;
     document.check_ids().map_err(LoadError::BadData)?;
     document.fix_page_sizes();
-    // The stored fonts' bytes; each must match its key (else it is left out
-    // and the font counts as missing).
+    // The stored fonts: any attached file whose bytes are exactly a font the
+    // data lists (found by content, whatever the file is called).
     for (name, bytes) in embedded_files(&pdf) {
-        let Some(rest) = name.strip_prefix(crate::pdf::FONT_FILE_PREFIX) else { continue };
-        let key = rest.rsplit_once('.').map_or(rest, |(k, _)| k);
-        if document.fonts.iter().any(|f| f.key == key) && crate::fonts::font_key(&bytes) == key {
-            document.font_data.insert(key.to_string(), std::sync::Arc::new(bytes));
+        if name == crate::pdf::EMBEDDED_NAME {
+            continue;
+        }
+        let key = crate::fonts::font_key(&bytes);
+        if document.fonts.iter().any(|f| f.key == key) {
+            document.font_data.insert(key, std::sync::Arc::new(bytes));
         }
     }
     let status = if content_unchanged(&pdf, &document, stored_fingerprint.as_deref()) {

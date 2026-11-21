@@ -6,13 +6,14 @@ use crate::geometry::{ellipse_segments, rect_segments};
 use crate::pages;
 use crate::model::{Color, Document, Join, Object as DocObject, ObjectKind, Page, Point, Segment, Style};
 use crate::units::Length;
+use crate::pdf_text::{FaceUse, FontSet};
+use crate::text::TextFrame;
 use lopdf::{dictionary, Document as PdfDoc, Object, Stream};
+use std::collections::HashMap;
 
 /// Name of the embedded file that holds our editable data.
 pub const EMBEDDED_NAME: &str = "designapp-document.json";
 
-/// Stored fonts are embedded files named this, then their key and extension.
-pub const FONT_FILE_PREFIX: &str = "designapp-font-";
 
 /// TrueType (glyf) or OpenType with CFF outlines, for the file's name and type.
 fn font_extension(bytes: &[u8]) -> &'static str {
@@ -25,6 +26,117 @@ fn font_mime(bytes: &[u8]) -> &'static str {
         "ttc" => "font/collection",
         _ => "font/ttf",
     }
+}
+
+/// A type size in points (up to 4 decimals, trailing zeros dropped).
+fn fmt_size(size: f32) -> String {
+    let s = format!("{:.4}", size);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Rounded to 3 decimals (a TJ correction in 1/1000 of the type size).
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// A TJ correction with up to 3 decimals, trailing zeros dropped.
+fn fmt_adjust(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".to_string() } else { s.to_string() }
+}
+
+/// A stored font file as a compressed embedded-file stream. Compressing a
+/// font takes long (about 0.1 s per MB) and auto-save writes the file often,
+/// so each font is compressed once and the result reused.
+fn compressed_font_stream(key: &str, bytes: &[u8]) -> Stream {
+    use std::sync::{Mutex, OnceLock};
+    static DONE: OnceLock<Mutex<HashMap<String, Stream>>> = OnceLock::new();
+    let done = DONE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(stream) = done.lock().ok().and_then(|d| d.get(key).cloned()) {
+        return stream;
+    }
+    let mut stream = Stream::new(
+        dictionary! { "Type" => "EmbeddedFile", "Subtype" => font_mime(bytes) },
+        bytes.to_vec(),
+    );
+    let _ = stream.compress();
+    if let Ok(mut d) = done.lock() {
+        if d.len() > 64 {
+            d.clear();
+        }
+        d.insert(key.to_string(), stream.clone());
+    }
+    stream
+}
+
+/// The file name a stored font is attached under: its original name
+/// (without folders), with the right ending.
+fn font_file_name(font: &crate::model::DocFont, bytes: &[u8]) -> String {
+    let base = font.file_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let ending = font_extension(bytes);
+    if base.is_empty() {
+        format!("{}.{ending}", font.family)
+    } else if base.contains('.') {
+        base.to_string()
+    } else {
+        format!("{base}.{ending}")
+    }
+}
+
+/// A name not used by another attached file ("name (2).ttf", ...).
+fn unique_name(files: &[(String, lopdf::ObjectId)], name: &str) -> String {
+    let taken = |n: &str| files.iter().any(|(f, _)| f == n);
+    if !taken(name) {
+        return name.to_string();
+    }
+    let (stem, ending) = name.rsplit_once('.').map_or((name, ""), |(s, e)| (s, e));
+    (2..)
+        .map(|i| if ending.is_empty() { format!("{stem} ({i})") } else { format!("{stem} ({i}).{ending}") })
+        .find(|n| !taken(n))
+        .unwrap_or_default()
+}
+
+/// What a stored font is, for the attachment list: "Source Sans 3 —
+/// variable font, upright, weight 200–900 — SIL Open Font License".
+fn describe_font(font: &crate::model::DocFont, bytes: &[u8]) -> String {
+    let info = crate::fonts::face_info(bytes, 0);
+    let family = if font.family == crate::text::BUILTIN_FILE_FAMILY { crate::fonts::BUILTIN_FAMILY } else { font.family.as_str() };
+    let kind = match &info {
+        Some(i) if i.variable => {
+            let (low, high) = (i.weight.0.round() as i64, i.weight.1.round() as i64);
+            let slant = if i.italic { "italic" } else { "upright" };
+            if low == high {
+                format!("variable font, {slant}")
+            } else {
+                format!("variable font, {slant}, weight {low}–{high}")
+            }
+        }
+        _ => font.style.clone(),
+    };
+    let license = match &font.sharing {
+        crate::fonts::Sharing::Open(license) => license.as_str(),
+        _ => "stored at the user's request",
+    };
+    format!("{family} — {kind} — {license}")
+}
+
+/// Plain ASCII for the old-style file name field (other characters → _).
+fn ascii_only(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '_' }).collect()
+}
+
+/// A PDF text string: plain when ASCII, otherwise UTF-16 with a byte order
+/// mark (the PDF way for any language).
+fn text_string(s: &str) -> Object {
+    if s.is_ascii() {
+        return Object::string_literal(s);
+    }
+    let mut bytes = vec![0xFE, 0xFF];
+    for unit in s.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_be_bytes());
+    }
+    Object::String(bytes, lopdf::StringFormat::Hexadecimal)
 }
 
 /// Simple error type for now: any underlying error, boxed.
@@ -57,8 +169,13 @@ fn fmt_pt(l: Length) -> String {
 /// Writes one page's drawing instructions. The model measures y from the top;
 /// PDF measures from the bottom. The flip happens here, in one place (`y`).
 struct PageWriter<'a> {
+    doc: &'a Document,
     page: &'a Page,
+    fonts: &'a mut FontSet,
     out: String,
+    /// Inside a text block: where the last line started (PDF x, y), so the
+    /// next line is a step from it (`Td`), as importers expect for one text.
+    line_start: Option<(Length, Length)>,
 }
 
 impl PageWriter<'_> {
@@ -135,8 +252,145 @@ impl PageWriter<'_> {
                     self.painted(&e.style, |w| w.segments(&ellipse_segments(e)))
                 }
                 ObjectKind::Path(p) => self.painted(&p.style, |w| w.segments(&p.segments)),
-                // Text arrives in the PDF in Step 12c (fonts embedded).
-                ObjectKind::Text(_) => {}
+                ObjectKind::Text(t) => self.text(t),
+            }
+        }
+    }
+
+    /// A text frame: every glyph at its exact place, as text in an embedded
+    /// font (or as filled shapes when the font may not be embedded).
+    fn text(&mut self, frame: &TextFrame) {
+        let layout = crate::text::layout(self.doc, frame);
+        // The whole frame is one PDF text block (BT ... ET), with the font,
+        // size and color switched inside it, so importers see one piece of
+        // text. Shapes (fonts that may not be embedded) close it for a moment.
+        let mut open = false;
+        let mut current: Option<(usize, u32, Color)> = None; // font, size bits, color
+        for run in &layout.runs {
+            if run.glyphs.is_empty() {
+                continue;
+            }
+            let texts: HashMap<u32, &str> = run.texts.iter().map(|(g, t)| (*g, t.as_str())).collect();
+            let at = |gx: f32, gy: f32| {
+                (frame.x + Length::from_pt(gx as f64), frame.y + Length::from_pt(gy as f64))
+            };
+            match self.fonts.face(self.doc, run) {
+                FaceUse::Missing => {}
+                FaceUse::Text(font) => {
+                    if !open {
+                        self.out.push_str("q\nBT\n");
+                        open = true;
+                        current = None;
+                        self.line_start = None;
+                    }
+                    let (old_font, old_size, old_color) = match current {
+                        Some((f, s, c)) => (Some(f), Some(s), Some(c)),
+                        None => (None, None, None),
+                    };
+                    if old_color != Some(run.color) {
+                        self.color(run.color, "rg");
+                    }
+                    if old_font != Some(font) || old_size != Some(run.size.to_bits()) {
+                        self.out.push_str(&format!("/{} {} Tf\n", self.fonts.name(font), fmt_size(run.size)));
+                    }
+                    current = Some((font, run.size.to_bits(), run.color));
+                    self.glyph_lines(run, font, &texts, &at);
+                }
+                FaceUse::Shapes(bytes) => {
+                    if open {
+                        self.out.push_str("ET\nQ\n");
+                        open = false;
+                    }
+                    self.out.push_str("q\n");
+                    self.color(run.color, "rg");
+                    for &(glyph, gx, gy) in &run.glyphs {
+                        let Some(outline) = crate::text::glyph_outline(&bytes, run, glyph) else { continue };
+                        let (x, y) = at(gx, gy);
+                        self.bez_path(&outline, x, y);
+                    }
+                    self.out.push_str("f\nQ\n");
+                }
+            }
+        }
+        if open {
+            self.out.push_str("ET\nQ\n");
+        }
+    }
+
+    /// One run's glyphs: one TJ per line (a new one where a glyph sits higher
+    /// or lower, e.g. an accent placed by the font). `pen` is where the viewer
+    /// will put the next glyph: the last glyph plus its listed width plus our
+    /// correction, so rounding never adds up.
+    fn glyph_lines(
+        &mut self,
+        run: &crate::text::GlyphRun,
+        font: usize,
+        texts: &HashMap<u32, &str>,
+        at: &dyn Fn(f32, f32) -> (Length, Length),
+    ) {
+        let size = run.size as f64;
+        let mut line: Option<(f32, f64)> = None; // (baseline, pen x in pt)
+        for &(glyph, gx, gy) in &run.glyphs {
+            let cid = self.fonts.cid(font, glyph, texts.get(&glyph).copied());
+            let (x, y) = at(gx, gy);
+            let x_pt = x.to_pt();
+            let width = self.fonts.width(font, cid) as f64 * size / 1000.0;
+            match line {
+                Some((baseline, pen)) if baseline == gy => {
+                    // A TJ number moves LEFT by 1/1000 of the size.
+                    let adjust = round3((pen - x_pt) * 1000.0 / size);
+                    if adjust != 0.0 {
+                        self.out.push_str(&format!(" {}", fmt_adjust(adjust)));
+                    }
+                    let placed = pen - adjust * size / 1000.0;
+                    self.out.push_str(&format!(" <{cid:04X}>"));
+                    line = Some((gy, placed + width));
+                }
+                _ => {
+                    if line.is_some() {
+                        self.out.push_str("] TJ\n");
+                    }
+                    let y = self.y(y);
+                    match self.line_start {
+                        // A step from the last line's start (exact: whole units).
+                        Some((lx, ly)) => self.out.push_str(&format!("{} {} Td [<{cid:04X}>", fmt_pt(x - lx), fmt_pt(y - ly))),
+                        None => self.out.push_str(&format!("1 0 0 1 {} {} Tm [<{cid:04X}>", fmt_pt(x), fmt_pt(y))),
+                    }
+                    self.line_start = Some((x, y));
+                    line = Some((gy, x_pt + width));
+                }
+            }
+        }
+        if line.is_some() {
+            self.out.push_str("] TJ\n");
+        }
+    }
+
+    /// A glyph outline (points, y down, from its origin) placed at (x, y).
+    fn bez_path(&mut self, path: &kurbo::BezPath, x: Length, y: Length) {
+        use kurbo::PathEl;
+        let p = |q: kurbo::Point| Point { x: x + Length::from_pt(q.x), y: y + Length::from_pt(q.y) };
+        let mut last = kurbo::Point::ZERO;
+        for el in path.elements() {
+            match *el {
+                PathEl::MoveTo(a) => {
+                    self.point(p(a), "m");
+                    last = a;
+                }
+                PathEl::LineTo(a) => {
+                    self.point(p(a), "l");
+                    last = a;
+                }
+                PathEl::QuadTo(c, a) => {
+                    let cubic = kurbo::QuadBez::new(last, c, a).raise();
+                    self.curve(p(cubic.p1), p(cubic.p2), p(a));
+                    last = a;
+                }
+                PathEl::CurveTo(c1, c2, a) => {
+                    self.curve(p(c1), p(c2), p(a));
+                    last = a;
+                }
+                PathEl::ClosePath => self.out.push_str("h\n"),
             }
         }
     }
@@ -168,10 +422,13 @@ impl PageWriter<'_> {
 
 /// The drawing instructions of one page's own objects.
 /// Objects are written back to front; groups are written as their children.
-fn objects_content(page: &Page) -> String {
+fn objects_content(doc: &Document, page: &Page, fonts: &mut FontSet) -> String {
     let mut writer = PageWriter {
+        doc,
         page,
+        fonts,
         out: String::new(),
+        line_start: None,
     };
     writer.objects(&page.objects);
     writer.out
@@ -201,9 +458,9 @@ fn overlaps(a: &Bounds, b: &Bounds) -> bool {
 /// that reach onto this page are printed too (moved by the page offset;
 /// the page edge cuts them off). The left page's objects lie below the right
 /// page's, as on screen.
-pub(crate) fn page_content(doc: &Document, index: usize) -> String {
+pub(crate) fn page_content(doc: &Document, index: usize, fonts: &mut FontSet) -> String {
     let page = &doc.pages[index];
-    let own = objects_content(page);
+    let own = objects_content(doc, page, fonts);
     let Some((other, dx)) = pages::partner(doc, index) else {
         return own;
     };
@@ -228,7 +485,7 @@ pub(crate) fn page_content(doc: &Document, index: usize) -> String {
         objects: reaching,
         ..page.clone()
     };
-    let shifted = format!("q\n1 0 0 1 {} 0 cm\n{}Q\n", fmt_pt(dx), objects_content(&borrowed));
+    let shifted = format!("q\n1 0 0 1 {} 0 cm\n{}Q\n", fmt_pt(dx), objects_content(doc, &borrowed, fonts));
     if pages::side(doc, index) == pages::Side::Left {
         own + &shifted
     } else {
@@ -282,13 +539,22 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
     let mut pdf = PdfDoc::with_version("1.7");
     let pages_id = pdf.new_object_id();
 
-    // One PDF page per document page; rectangles are drawn so any viewer shows them.
+    // The pages' drawing instructions first: they collect the fonts used.
+    let mut fonts = FontSet::default();
+    let contents: Vec<Vec<u8>> =
+        (0..doc.pages.len()).map(|index| page_content(doc, index, &mut fonts).into_bytes()).collect();
+    let font_list = fonts.write(&mut pdf)?;
+    let resources = if font_list.is_empty() {
+        dictionary! {}
+    } else {
+        dictionary! { "Font" => font_list }
+    };
+    let resources_id = pdf.add_object(resources);
+
+    // One PDF page per document page, all sharing one resource list.
     let mut kids: Vec<Object> = Vec::new();
-    let mut contents: Vec<Vec<u8>> = Vec::new();
-    for (index, page) in doc.pages.iter().enumerate() {
-        let content = page_content(doc, index).into_bytes();
-        contents.push(content.clone());
-        let content_id = pdf.add_object(Stream::new(dictionary! {}, content));
+    for (page, content) in doc.pages.iter().zip(&contents) {
+        let content_id = pdf.add_object(Stream::new(dictionary! {}, content.clone()));
         let page_id = pdf.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
@@ -299,7 +565,7 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
                 real(page.height.to_pt()),
             ],
             "Contents" => content_id,
-            "Resources" => dictionary! {},
+            "Resources" => resources_id,
         });
         kids.push(Object::Reference(page_id));
     }
@@ -342,23 +608,22 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
         "EF" => dictionary! { "F" => data_id, "UF" => data_id },
     });
 
-    // The document's stored fonts: each its own embedded file, a Supplement
-    // to the source data (any PDF reader can list and save them).
+    // The whole font files whose license allows sharing: each its own
+    // embedded file under its original file name, a Supplement to the source
+    // data (any PDF reader can list and save them; the bytes are the original
+    // file, so it installs exactly as downloaded). Other fonts are only
+    // described in the data. Opening finds them by their bytes, not by name.
     let mut files: Vec<(String, lopdf::ObjectId)> = vec![(EMBEDDED_NAME.to_string(), filespec_id)];
-    for font in &doc.fonts {
-        let Some(bytes) = doc.font_data.get(&font.key) else { continue };
-        let mut stream = Stream::new(
-            dictionary! { "Type" => "EmbeddedFile", "Subtype" => font_mime(bytes) },
-            bytes.as_ref().clone(),
-        );
-        let _ = stream.compress();
+    for font in doc.fonts.iter().filter(|f| f.stored()) {
+        let Some(bytes) = crate::text::font_bytes(doc, &font.key) else { continue };
+        let stream = compressed_font_stream(&font.key, &bytes);
         let stream_id = pdf.add_object(stream);
-        let name = format!("{FONT_FILE_PREFIX}{}.{}", font.key, font_extension(bytes));
+        let name = unique_name(&files, &font_file_name(font, &bytes));
         let spec = pdf.add_object(dictionary! {
             "Type" => "Filespec",
-            "F" => Object::string_literal(name.as_str()),
-            "UF" => Object::string_literal(name.as_str()),
-            "Desc" => Object::string_literal(format!("Font {} {} ({})", font.family, font.style, font.file_name)),
+            "F" => Object::string_literal(ascii_only(&name)),
+            "UF" => text_string(&name),
+            "Desc" => text_string(&describe_font(font, &bytes)),
             "AFRelationship" => "Supplement",
             "EF" => dictionary! { "F" => stream_id, "UF" => stream_id },
         });
@@ -392,6 +657,15 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page's drawing instructions (no text, so no fonts needed).
+    fn page_text(page: &Page) -> String {
+        objects_content(&Document::new(), page, &mut FontSet::default())
+    }
+
+    fn content(doc: &Document, index: usize) -> String {
+        page_content(doc, index, &mut FontSet::default())
+    }
 
     #[test]
     fn output_is_a_pdf_with_one_page() {
@@ -474,7 +748,7 @@ mod tests {
                 rect(3.0, RED),
             ],
         );
-        let text = objects_content(&page);
+        let text = page_text(&page);
         let a = text.find("\n1 190 10 10 re").unwrap();
         let b = text.find("\n2 190 10 10 re").unwrap();
         let c = text.find("\n3 190 10 10 re").unwrap();
@@ -495,7 +769,7 @@ mod tests {
                 style: Style::fill(RED),
             })],
         );
-        let text = objects_content(&page);
+        let text = page_text(&page);
         // Box: x 10..50, model y 20..40, so PDF y 160..180; centre (30, 170).
         assert!(text.contains("50 170 m\n"), "page content was: {text}");
         assert_eq!(text.matches(" c\n").count(), 4, "page content was: {text}");
@@ -524,7 +798,7 @@ mod tests {
                 },
             })],
         );
-        let text = objects_content(&page);
+        let text = page_text(&page);
         let expected = "q\n1.0000 0.0000 0.0000 rg\n0.0000 0.0000 1.0000 RG\n0.5 w\n\
             0 200 m\n10 200 l\n\
             10 195 5 190 0 190 c\nh\nB\nQ\n";
@@ -545,7 +819,7 @@ mod tests {
                 style: Style { fill: None, stroke: None },
             })],
         );
-        assert_eq!(objects_content(&page), "");
+        assert_eq!(page_text(&page), "");
     }
 
     #[test]
@@ -576,7 +850,7 @@ mod tests {
             style,
         });
         let page = page_with(&mut doc, vec![rect(stroke(Join::Sharp)), rect(stroke(Join::Round)), rect(stroke(Join::Cut))]);
-        let text = objects_content(&page);
+        let text = page_text(&page);
         assert_eq!(text.matches(" j\n").count(), 2, "page content was: {text}");
         assert!(text.contains("1 j\n") && text.contains("2 j\n"));
     }
@@ -607,25 +881,25 @@ mod tests {
     #[test]
     fn an_object_across_the_spine_prints_on_both_pages() {
         let doc = spread_doc(200.0); // 10 mm on page 2, 10 mm on page 3
-        assert!(page_content(&doc, 1).contains(" re\n"));
-        let right = page_content(&doc, 2);
+        assert!(content(&doc, 1).contains(" re\n"));
+        let right = content(&doc, 2);
         // Moved left by page 2's width (210 mm = 595.27559 pt).
         assert!(right.starts_with("q\n1 0 0 1 -595.27559 0 cm\n"), "{right}");
         assert!(right.contains(" re\n"));
-        assert_eq!(page_content(&doc, 0), "");
+        assert_eq!(content(&doc, 0), "");
     }
 
     #[test]
     fn objects_inside_their_page_print_only_there() {
         let doc = spread_doc(190.0); // ends exactly at the spine
-        assert_eq!(page_content(&doc, 2), "");
+        assert_eq!(content(&doc, 2), "");
     }
 
     #[test]
     fn without_facing_pages_nothing_prints_on_the_neighbour() {
         let mut doc = spread_doc(200.0);
         doc.facing_pages = false;
-        assert_eq!(page_content(&doc, 2), "");
+        assert_eq!(content(&doc, 2), "");
     }
 
     #[test]
@@ -634,10 +908,131 @@ mod tests {
         let id = doc.new_id();
         doc.pages[2].objects.push(DocObject::new(id, rect(-5.0, Color { r: 0, g: 0, b: 255 }))); // crosses the spine
         // On page 2 (left) the borrowed blue rectangle comes after its own red one.
-        let left = page_content(&doc, 1);
+        let left = content(&doc, 1);
         assert!(left.find("1.0000 0.0000 0.0000 rg").unwrap() < left.find("0.0000 0.0000 1.0000 rg").unwrap());
         // On page 3 (right) the borrowed red one comes first.
-        let right = page_content(&doc, 2);
+        let right = content(&doc, 2);
         assert!(right.find("1.0000 0.0000 0.0000 rg").unwrap() < right.find("0.0000 0.0000 1.0000 rg").unwrap());
+    }
+
+    #[test]
+    fn text_is_written_as_real_text_with_embedded_fonts() {
+        let doc = crate::text::sample_document();
+        let bytes = to_pdf_bytes(&doc).unwrap();
+        // Opens again unchanged (the fingerprint of the pages matches).
+        let loaded = crate::load::from_pdf_bytes_checked(&bytes).unwrap();
+        assert_eq!(loaded.status, crate::load::ContentStatus::Unchanged);
+        assert_eq!(loaded.document.pages[0].objects.len(), doc.pages[0].objects.len());
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let page_id = *pdf.get_pages().values().next().unwrap();
+        let content = String::from_utf8(pdf.get_page_content(page_id)).unwrap();
+        assert!(content.contains("BT\n0.0000 0.0000 0.0000 rg\n/F1 48 Tf\n"));
+        assert!(content.contains(" Tm [<"));
+        assert!(content.contains("] TJ\n"));
+        // Five faces (bold, light italic, regular, italic, semibold), each a
+        // Type 0 font with its program embedded and a ToUnicode table.
+        let page = pdf.get_dictionary(page_id).unwrap();
+        let resources = pdf.dereference(page.get(b"Resources").unwrap()).unwrap().1.as_dict().unwrap();
+        let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
+        assert_eq!(fonts.len(), 5);
+        for (_, font) in fonts.iter() {
+            let font = pdf.dereference(font).unwrap().1.as_dict().unwrap();
+            assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
+            assert!(font.get(b"ToUnicode").is_ok());
+            let name = font.get(b"BaseFont").unwrap().as_name().unwrap();
+            assert_eq!(name[6], b'+', "subset tag");
+            let descendants = font.get(b"DescendantFonts").unwrap().as_array().unwrap();
+            let cid = pdf.dereference(&descendants[0]).unwrap().1.as_dict().unwrap();
+            let descriptor = pdf.dereference(cid.get(b"FontDescriptor").unwrap()).unwrap().1.as_dict().unwrap();
+            assert!(descriptor.get(b"FontFile2").is_ok());
+        }
+        // Saving twice gives the same file.
+        assert_eq!(bytes, to_pdf_bytes(&doc).unwrap());
+    }
+
+    #[test]
+    fn glyphs_are_placed_exactly() {
+        // 1 pt type, a glyph at x = 0 of a frame at 10 mm: Tm x = 28.34646 pt.
+        assert_eq!(fmt_pt(Length::from_mm(10.0)), "28.34646");
+        assert_eq!(fmt_size(12.0), "12");
+        assert_eq!(fmt_size(10.5), "10.5");
+    }
+
+    #[test]
+    fn every_glyph_lands_where_the_layout_puts_it() {
+        // Replay the page the way a PDF viewer does (Tm sets the start, each
+        // glyph moves on by its listed width, TJ numbers move back) and check
+        // every glyph's x against the layout.
+        let doc = crate::text::sample_document();
+        let mut fonts = FontSet::default();
+        let content = page_content(&doc, 0, &mut fonts);
+        let mut placed: Vec<f64> = Vec::new();
+        let (mut font, mut size, mut pen, mut line_x) = (0usize, 0.0f64, 0.0f64, 0.0f64);
+        let tokens: Vec<&str> = content
+            .split(|c: char| c.is_whitespace() || c == '[' || c == ']')
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (i, t) in tokens.iter().enumerate() {
+            if *t == "Tf" {
+                font = tokens[i - 2][2..].parse::<usize>().unwrap() - 1;
+                size = tokens[i - 1].parse().unwrap();
+            } else if *t == "Tm" {
+                pen = tokens[i - 2].parse().unwrap();
+                line_x = pen;
+            } else if *t == "Td" {
+                line_x += tokens[i - 2].parse::<f64>().unwrap();
+                pen = line_x;
+            } else if t.starts_with('<') && t.ends_with('>') {
+                let cid = u16::from_str_radix(&t[1..t.len() - 1], 16).unwrap();
+                placed.push(pen);
+                pen += fonts.width(font, cid) as f64 * size / 1000.0;
+            } else if let Ok(n) = t.parse::<f64>() {
+                if tokens.get(i + 1).is_some_and(|n| n.starts_with('<')) && i > 0 && tokens[i - 1] != "Tf" && !tokens.get(i + 1).is_some_and(|n| *n == "Td") {
+                    pen -= n * size / 1000.0;
+                }
+            }
+        }
+        let mut expected: Vec<f64> = Vec::new();
+        for o in &doc.pages[0].objects {
+            if let ObjectKind::Text(t) = &o.kind {
+                for run in &crate::text::layout(&doc, t).runs {
+                    for &(_, gx, _) in &run.glyphs {
+                        expected.push((t.x + Length::from_pt(gx as f64)).to_pt());
+                    }
+                }
+            }
+        }
+        assert_eq!(placed.len(), expected.len());
+        let worst = placed.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        // Under 0.0002 pt (0.00007 mm), far below the 0.01 mm rule.
+        assert!(worst < 0.0002, "worst {worst} pt");
+    }
+
+    #[test]
+    fn saving_again_is_quick() {
+        let doc = crate::text::sample_document();
+        let first = to_pdf_bytes(&doc).unwrap();
+        let start = std::time::Instant::now();
+        let second = to_pdf_bytes(&doc).unwrap();
+        assert_eq!(first, second);
+        println!("second save: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn stored_fonts_keep_their_names() {
+        let id = (1, 0);
+        let files = vec![("A.ttf".to_string(), id), ("A (2).ttf".to_string(), id)];
+        assert_eq!(unique_name(&files, "B.ttf"), "B.ttf");
+        assert_eq!(unique_name(&files, "A.ttf"), "A (3).ttf");
+        assert_eq!(text_string("Ab"), Object::string_literal("Ab"));
+        assert_eq!(text_string("ё"), Object::String(vec![0xFE, 0xFF, 0x04, 0x51], lopdf::StringFormat::Hexadecimal));
+        let doc = crate::text::sample_document();
+        let bytes = to_pdf_bytes(&doc).unwrap();
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let names: Vec<String> = crate::load::embedded_files(&pdf).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["SourceSans3VF-Italic.ttf", "SourceSans3VF-Upright.ttf", EMBEDDED_NAME]);
+        // Opening finds them by their bytes.
+        let loaded = crate::load::from_pdf_bytes(&bytes).unwrap();
+        assert_eq!(loaded.font_data.len(), 2);
     }
 }

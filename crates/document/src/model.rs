@@ -59,19 +59,65 @@ pub struct Document {
     pub font_data: std::collections::BTreeMap<String, crate::fonts::FontBytes>,
 }
 
-/// A font stored in a document.
+/// A font used in a document. Its details are always kept (so the document
+/// can find it again on a computer that has it installed); the whole font
+/// file is stored in the document only when its license allows sharing (or
+/// the user asks for it). See `DocFont::stored`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocFont {
     /// Names the exact font file (`fonts::font_key`).
     pub key: String,
     pub family: String,
     pub style: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postscript_name: Option<String>,
     /// The file's original name (for exporting it again).
     pub file_name: String,
-    /// The user's choice to store the whole font even when it is large
-    /// (otherwise: whole up to `Document::WHOLE_FONT_LIMIT`).
+    /// What the font's license allows (read from the font).
+    #[serde(default = "unknown_sharing")]
+    pub sharing: crate::fonts::Sharing,
+    /// The user's choice to store the whole font although its license was
+    /// not recognized as open (the user's responsibility). Never for fonts
+    /// that forbid embedding.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub store_whole: bool,
+}
+
+fn unknown_sharing() -> crate::fonts::Sharing {
+    crate::fonts::Sharing::Unknown
+}
+
+impl DocFont {
+    /// The record of a font file (None if it is not a font file).
+    pub fn of(file_name: &str, data: &[u8]) -> Option<DocFont> {
+        let info = crate::fonts::face_info(data, 0)?;
+        // A variable font's own style name is that of its default setting
+        // ("ExtraLight"); it holds all weights.
+        let style = match (info.variable, info.italic) {
+            (true, false) => "Variable".to_string(),
+            (true, true) => "Variable Italic".to_string(),
+            _ => info.style,
+        };
+        Some(DocFont {
+            key: crate::fonts::font_key(data),
+            family: info.family,
+            style,
+            postscript_name: info.postscript_name,
+            file_name: file_name.to_string(),
+            sharing: crate::fonts::sharing(data, 0),
+            store_whole: false,
+        })
+    }
+
+    /// Is the whole font file stored in the document?
+    pub fn stored(&self) -> bool {
+        use crate::fonts::Sharing;
+        match &self.sharing {
+            Sharing::Open(_) => true,
+            Sharing::NotAllowed(why) if why == crate::fonts::FORBIDS_EMBEDDING => false,
+            _ => self.store_whole,
+        }
+    }
 }
 
 /// Four distances from the page edges. With facing pages, `inside` is the
@@ -598,23 +644,13 @@ impl Document {
         id
     }
 
-    /// Fonts up to this size are stored whole; bigger ones keep only the
-    /// letters used, unless the user asks for the whole font (owner's rule C).
-    pub const WHOLE_FONT_LIMIT: usize = 5 * 1024 * 1024;
-
-    /// Store a font file in the document (once: the same bytes are stored
-    /// once) and return its key. None if it is not a font file.
+    /// Record a font file in the document (once: the same bytes count once),
+    /// keep its bytes, and return its key. None if it is not a font file.
     pub fn add_font(&mut self, file_name: &str, data: Vec<u8>) -> Option<String> {
-        let info = crate::fonts::face_info(&data, 0)?;
-        let key = crate::fonts::font_key(&data);
+        let record = DocFont::of(file_name, &data)?;
+        let key = record.key.clone();
         if !self.fonts.iter().any(|f| f.key == key) {
-            self.fonts.push(DocFont {
-                key: key.clone(),
-                family: info.family,
-                style: info.style,
-                file_name: file_name.to_string(),
-                store_whole: false,
-            });
+            self.fonts.push(record);
         }
         self.font_data.entry(key.clone()).or_insert_with(|| std::sync::Arc::new(data));
         Some(key)

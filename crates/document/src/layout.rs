@@ -23,6 +23,7 @@ use crate::units::Length;
 /// Lay out every auto layout frame in the document.
 pub fn relayout(doc: &mut Document) {
     size_text_frames(doc);
+    crate::text::sync_fonts(doc);
     for page in &mut doc.pages {
         let area = Bounds {
             left: Length::default(),

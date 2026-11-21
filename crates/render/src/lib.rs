@@ -872,19 +872,7 @@ fn draw_kind(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, view: &
     }
 }
 
-/// The bytes of a font file by key: stored in the document, or built in.
-fn font_bytes(doc: &Document, key: &str) -> Option<document::fonts::FontBytes> {
-    if let Some(bytes) = doc.font_data.get(key) {
-        return Some(bytes.clone());
-    }
-    thread_local! {
-        static BUILTIN: Vec<(String, document::fonts::FontBytes)> = document::fonts::builtin_fonts()
-            .iter()
-            .map(|(_, b)| (document::fonts::font_key(b), std::sync::Arc::new(b.to_vec())))
-            .collect();
-    }
-    BUILTIN.with(|list| list.iter().find(|(k, _)| k == key).map(|(_, b)| b.clone()))
-}
+use document::text::font_bytes;
 
 /// Glyph outlines already read, in points with the baseline at y = 0 (y down):
 /// (font key, face, variable settings, glyph, size bits) -> outline.
@@ -894,48 +882,15 @@ thread_local! {
     static OUTLINES: RefCell<HashMap<OutlineKey, Option<BezPath>>> = RefCell::new(HashMap::new());
 }
 
-/// Builds a glyph outline (font coordinates: y up) as a path in points (y down).
-struct Pen(BezPath);
-
-impl skrifa::outline::OutlinePen for Pen {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.0.move_to((x as f64, -y as f64));
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to((x as f64, -y as f64));
-    }
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.0.quad_to((cx0 as f64, -cy0 as f64), (x as f64, -y as f64));
-    }
-    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.0.curve_to((cx0 as f64, -cy0 as f64), (cx1 as f64, -cy1 as f64), (x as f64, -y as f64));
-    }
-    fn close(&mut self) {
-        self.0.close_path();
-    }
-}
-
 /// A glyph's outline in points (baseline at y = 0, y down), from the font's
 /// true outline: no hinting, so the screen matches the print exactly.
 fn glyph_outline(bytes: &[u8], run: &document::text::GlyphRun, glyph: u32) -> Option<BezPath> {
-    use skrifa::instance::{LocationRef, Size};
-    use skrifa::outline::DrawSettings;
-    use skrifa::MetadataProvider;
     let key: OutlineKey = (run.font_key.clone(), run.font_index, run.coords.clone(), glyph, run.size.to_bits());
     OUTLINES.with(|cache| {
         if let Some(found) = cache.borrow().get(&key) {
             return found.clone();
         }
-        let path = (|| {
-            let font = skrifa::FontRef::from_index(bytes, run.font_index).ok()?;
-            let outline = font.outline_glyphs().get(skrifa::GlyphId::new(glyph))?;
-            let coords: Vec<skrifa::raw::types::F2Dot14> =
-                run.coords.iter().map(|c| skrifa::raw::types::F2Dot14::from_bits(*c)).collect();
-            let mut pen = Pen(BezPath::new());
-            let settings = DrawSettings::unhinted(Size::new(run.size), LocationRef::new(&coords));
-            outline.draw(settings, &mut pen).ok()?;
-            Some(pen.0)
-        })();
+        let path = document::text::glyph_outline(bytes, run, glyph);
         let mut cache = cache.borrow_mut();
         if cache.len() > 50_000 {
             cache.clear();

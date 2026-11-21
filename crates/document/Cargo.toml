@@ -17,3 +17,6 @@ skrifa = "0.49.0"
 # Apache-2.0, pure Rust). Its system font search ("system") is OFF: it uses the
 # C library fontconfig on Linux; we find fonts ourselves.
 parley = { version = "0.13.0", default-features = false, features = ["std", "complex-scripts"] }
+# Cuts fonts down to the letters used and fixes variable fonts at one
+# setting, for the PDF pages (Typst project, MIT OR Apache-2.0).
+subsetter = "0.2.6"

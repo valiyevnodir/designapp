@@ -34,8 +34,14 @@ pub struct TextEdit {
     pub caret: Caret,
     /// The column kept while moving up and down.
     goal_x: Option<f32>,
-    /// The last change can be joined by the next one of the same kind.
+    /// A style chosen with nothing selected: the next typed text gets it
+    /// (forgotten when the cursor moves).
+    pub pending: Option<CharStyle>,
+    /// The last change can be joined by the next one of the same kind...
     burst: Option<Burst>,
+    /// ...if that change is still the latest undo step (nothing else, like a
+    /// style change, was recorded since).
+    last_step: Option<u64>,
 }
 
 /// What to draw while editing, in points on the frame's page.
@@ -114,11 +120,18 @@ impl TextEdit {
             caret: Caret::at(if select_all { len } else { index }),
             goal_x: None,
             burst: None,
+            last_step: None,
+            pending: None,
         })
     }
 
     pub fn frame<'a>(&self, doc: &'a Document) -> Option<&'a TextFrame> {
         frame_of(doc, self.id)
+    }
+
+    /// The next typing starts a new undo step (after a style change).
+    pub fn break_burst(&mut self) {
+        self.burst = None;
     }
 
     /// The selected bytes (empty: just the cursor).
@@ -133,6 +146,9 @@ impl TextEdit {
     /// The style new text gets: that of the first selected character, or of
     /// the character before the cursor (at the very start: the first one).
     pub fn typing_style(&self, doc: &Document) -> CharStyle {
+        if let (Some(style), false) = (&self.pending, self.has_selection()) {
+            return style.clone();
+        }
         let Some(frame) = self.frame(doc) else { return CharStyle::standard() };
         let story = &frame.story;
         let range = self.selection();
@@ -148,6 +164,7 @@ impl TextEdit {
         self.anchor = text::floor_boundary(text, self.anchor);
         self.caret.index = text::floor_boundary(text, self.caret.index);
         self.burst = None;
+        self.pending = None;
         true
     }
 
@@ -162,15 +179,17 @@ impl TextEdit {
         }
         frame.story = story;
         let command = Command::Replace { object };
-        let joined = burst.is_some() && burst == self.burst;
+        let joined = burst.is_some() && burst == self.burst && history.latest_step() == self.last_step;
         let done = if joined { history.execute_joined(doc, command) } else { history.execute(doc, command) };
         if done.is_err() {
             return false;
         }
+        self.last_step = history.latest_step();
         self.burst = burst;
         self.anchor = caret;
         self.caret = Caret::at(caret);
         self.goal_x = None;
+        self.pending = None;
         true
     }
 
@@ -243,6 +262,7 @@ impl TextEdit {
     pub fn move_caret(&mut self, doc: &Document, how: CaretMove, extend: bool) {
         let Some(frame) = self.frame(doc) else { return };
         self.burst = None;
+        self.pending = None;
         // Left/Right with a selection (no Shift): to its start/end.
         if !extend && self.has_selection() && matches!(how, CaretMove::Left | CaretMove::Right) {
             let r = self.selection();
@@ -287,6 +307,7 @@ impl TextEdit {
             }
             self.goal_x = None;
             self.burst = None;
+            self.pending = None;
         }
     }
 
@@ -383,6 +404,7 @@ mod tests {
             width: Length::from_mm(80.0),
             height: Length::from_mm(10.0),
             sizing: TextSizing::AutoHeight,
+            valign: document::text::VerticalAlign::Top,
             story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
         };
         doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));
@@ -409,6 +431,20 @@ mod tests {
         assert_eq!(text_of(&doc, &e), "Hi there");
         h.undo(&mut doc).unwrap();
         assert_eq!(text_of(&doc, &e), "Hi");
+    }
+
+    #[test]
+    fn other_actions_split_the_typing_into_steps() {
+        let (mut doc, mut h, mut e) = setup("");
+        e.insert(&mut doc, &mut h, "a");
+        e.insert(&mut doc, &mut h, "b");
+        // Something else is recorded in between (a style change).
+        let other = Command::Replace { object: doc.find_object(e.id).unwrap().clone() };
+        h.execute(&mut doc, other).unwrap();
+        e.insert(&mut doc, &mut h, "c");
+        e.insert(&mut doc, &mut h, "d");
+        h.undo(&mut doc).unwrap();
+        assert_eq!(text_of(&doc, &e), "ab", "only the last typing is undone");
     }
 
     #[test]

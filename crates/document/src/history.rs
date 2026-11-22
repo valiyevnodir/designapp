@@ -60,6 +60,12 @@ impl History {
         Ok(())
     }
 
+    /// The number of the latest step (to tell whether anything else was
+    /// recorded since), or None with nothing to undo.
+    pub fn latest_step(&self) -> Option<u64> {
+        self.undo.last().map(|s| s.serial)
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

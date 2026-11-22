@@ -26,7 +26,25 @@ pub struct TextFrame {
     pub height: Length,
     /// How the box follows its text.
     pub sizing: TextSizing,
+    /// Where the text sits in a fixed box that is taller than the text.
+    #[serde(default, skip_serializing_if = "VerticalAlign::is_top")]
+    pub valign: VerticalAlign,
     pub story: Story,
+}
+
+/// Where the text sits in a fixed box taller than the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VerticalAlign {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
+impl VerticalAlign {
+    fn is_top(&self) -> bool {
+        *self == VerticalAlign::Top
+    }
 }
 
 /// How a text frame's size follows its text (Figma's three kinds).
@@ -94,6 +112,9 @@ pub enum TextAlign {
     Right,
     /// Both edges straight (the last line left).
     Justify,
+    /// Every line stretched to both edges, also the last one and short lines
+    /// before a line break (InDesign's "justify all lines").
+    JustifyAll,
 }
 
 /// The distance from one line to the next.
@@ -258,7 +279,7 @@ pub fn sample_document() -> crate::model::Document {
             story.paragraphs[1].align = TextAlign::Center;
             story.paragraphs[2].align = TextAlign::Right;
         }
-        let frame = TextFrame { x, y, width, height: mm(15.0), sizing, story };
+        let frame = TextFrame { x, y, width, height: mm(15.0), sizing, valign: VerticalAlign::Top, story };
         let id = doc.new_id();
         doc.pages[page].objects.push(Object::new(id, ObjectKind::Text(frame)));
     }
@@ -279,6 +300,32 @@ pub fn sample_document() -> crate::model::Document {
 }
 
 // --- Fonts and outlines (shared by the screen and the PDF) -----------------
+
+/// The font families the document's text asks for that are neither stored
+/// in it nor built in (they are shown in Source Sans 3 until they are there).
+pub fn missing_families(doc: &Document) -> Vec<String> {
+    let mut wanted: Vec<String> = Vec::new();
+    for page in &doc.pages {
+        crate::model::for_each_object(&page.objects, &mut |o| {
+            if let crate::model::ObjectKind::Text(t) = &o.kind {
+                for run in &t.story.runs {
+                    if !wanted.contains(&run.style.family) {
+                        wanted.push(run.style.family.clone());
+                    }
+                }
+            }
+        });
+    }
+    ENGINE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let engine = slot.get_or_insert_with(Engine::new);
+        for (k, bytes) in &doc.font_data {
+            engine.register(k, bytes.clone());
+        }
+        wanted.retain(|f| engine.fonts.collection.family_id(f).is_none());
+    });
+    wanted
+}
 
 /// The built-in font files: (file name, key), worked out once.
 fn builtin_keys() -> &'static [(&'static str, String)] {
@@ -418,6 +465,9 @@ pub struct GlyphRun {
 pub struct TextLayout {
     pub width: f32,
     pub height: f32,
+    /// How far the text starts below the frame's top (middle/bottom
+    /// alignment in a fixed box; 0 otherwise).
+    pub top: f32,
     pub runs: Vec<GlyphRun>,
     paragraphs: Vec<ParagraphLayout>,
 }
@@ -474,6 +524,19 @@ pub enum CaretMove {
 pub type TextRect = (f32, f32, f32, f32);
 
 impl TextLayout {
+    /// Moves everything down (text placed lower in its box).
+    fn shift_down(&mut self, dy: f32) {
+        self.top += dy;
+        for run in &mut self.runs {
+            for g in &mut run.glyphs {
+                g.2 += dy;
+            }
+        }
+        for p in &mut self.paragraphs {
+            p.top += dy;
+        }
+    }
+
     /// The paragraph holding byte `index` (a paragraph break belongs to the
     /// paragraph before it).
     fn paragraph_of(&self, index: usize) -> Option<usize> {
@@ -630,6 +693,69 @@ pub fn paragraph_range(text: &str, index: usize) -> std::ops::Range<usize> {
 }
 
 impl Story {
+    /// Changes the character style of a byte range (`change` edits each
+    /// style there); neighbours that end up equal are joined. An empty range
+    /// in an empty story changes the style kept for typing.
+    pub fn restyle(&self, range: std::ops::Range<usize>, change: &dyn Fn(&mut CharStyle)) -> Story {
+        let mut out = self.clone();
+        if self.text.is_empty() {
+            for run in &mut out.runs {
+                change(&mut run.style);
+            }
+            return out;
+        }
+        let mut runs: Vec<Run> = Vec::new();
+        let mut push = |run: Run| {
+            if run.len == 0 {
+                return;
+            }
+            match runs.last_mut() {
+                Some(last) if last.style == run.style => last.len += run.len,
+                _ => runs.push(run),
+            }
+        };
+        let mut at = 0;
+        for run in &self.runs {
+            let end = at + run.len;
+            let (a, b) = (at.max(range.start), end.min(range.end));
+            if a < b {
+                push(Run { len: a - at, style: run.style.clone() });
+                let mut style = run.style.clone();
+                change(&mut style);
+                push(Run { len: b - a, style });
+                push(Run { len: end - b, style: run.style.clone() });
+            } else {
+                push(run.clone());
+            }
+            at = end;
+        }
+        out.runs = runs;
+        out
+    }
+
+    /// The character styles used in a byte range (at least the one at its
+    /// start, for an empty range).
+    pub fn styles_in(&self, range: std::ops::Range<usize>) -> Vec<&CharStyle> {
+        let mut out: Vec<&CharStyle> = Vec::new();
+        let mut at = 0;
+        for run in &self.runs {
+            let end = at + run.len;
+            if at.max(range.start) < end.min(range.end) && !out.contains(&&run.style) {
+                out.push(&run.style);
+            }
+            at = end;
+        }
+        if out.is_empty() {
+            out.extend(self.style_at(range.start));
+        }
+        out
+    }
+
+    /// The paragraph numbers a byte range touches.
+    pub fn paragraphs_in(&self, range: std::ops::Range<usize>) -> std::ops::RangeInclusive<usize> {
+        self.paragraph_index(range.start)..=self.paragraph_index(range.end)
+    }
+
     /// The paragraph number holding byte `index`.
     pub fn paragraph_index(&self, index: usize) -> usize {
         self.text[..index.min(self.text.len())].matches('\n').count()
@@ -734,6 +860,9 @@ struct Engine {
     registered: HashMap<String, ()>,
     keys: HashMap<u64, String>,
     cache: HashMap<String, Arc<TextLayout>>,
+    /// The latest layout per frame look (story, width, box), whatever the
+    /// document's fonts: for questions asked without the document.
+    latest: HashMap<String, Arc<TextLayout>>,
 }
 
 thread_local! {
@@ -751,6 +880,7 @@ impl Engine {
             registered: HashMap::new(),
             keys: HashMap::new(),
             cache: HashMap::new(),
+            latest: HashMap::new(),
         };
         for (_, bytes) in fonts::builtin_fonts() {
             e.register(&fonts::font_key(bytes), Arc::new(bytes.to_vec()));
@@ -769,6 +899,32 @@ impl Engine {
     }
 }
 
+fn look_key(frame: &TextFrame) -> String {
+    format!(
+        "{}|{:?}|{:?}|{:?}|{}",
+        serde_json::to_string(&frame.story).unwrap_or_default(),
+        frame.sizing,
+        frame.width.units(),
+        frame.valign,
+        frame.height.units()
+    )
+}
+
+/// The area a frame's text covers (points: left, top, right, bottom on the
+/// page): its box, and text spilling out of a fixed box below or beside it.
+/// Uses the layout already made (the frame was drawn before anyone clicks
+/// it); without one, just the box.
+pub fn text_area(frame: &TextFrame) -> (f64, f64, f64, f64) {
+    let (x, y) = (frame.x.to_pt(), frame.y.to_pt());
+    let (mut right, mut bottom) = (x + frame.width.to_pt(), y + frame.height.to_pt());
+    let laid = ENGINE.with(|cell| cell.borrow().as_ref().and_then(|e| e.latest.get(&look_key(frame)).cloned()));
+    if let Some(l) = laid {
+        right = right.max(x + l.width as f64);
+        bottom = bottom.max(y + (l.top + l.height) as f64);
+    }
+    (x, y, right, bottom)
+}
+
 /// Lay out a frame's story with the document's fonts. Cached: the same
 /// story at the same width is laid out once.
 pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
@@ -776,10 +932,14 @@ pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
         TextSizing::AutoWidth => None,
         _ => Some(frame.width.to_pt() as f32),
     };
+    // Text in a fixed box can sit lower (middle, bottom).
+    let lower = (frame.sizing == TextSizing::Fixed && frame.valign != VerticalAlign::Top)
+        .then(|| (frame.valign, frame.height.units()));
     let key = format!(
-        "{}|{:?}|{}",
+        "{}|{:?}|{:?}|{}",
         serde_json::to_string(&frame.story).unwrap_or_default(),
         width,
+        lower,
         doc.fonts.iter().map(|f| f.key.as_str()).collect::<Vec<_>>().join(",")
     );
     ENGINE.with(|cell| {
@@ -791,11 +951,27 @@ pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
         for (k, bytes) in &doc.font_data {
             engine.register(k, bytes.clone());
         }
-        let result = Arc::new(lay_out(engine, &frame.story, width));
+        let mut laid = lay_out(engine, &frame.story, width);
+        if let Some((valign, _)) = lower {
+            let spare = frame.height.to_pt() as f32 - laid.height;
+            let shift = match valign {
+                VerticalAlign::Middle => spare / 2.0,
+                _ => spare,
+            };
+            // Text taller than the box stays at the top (it spills out below).
+            if shift > 0.0 {
+                laid.shift_down(shift);
+            }
+        }
+        let result = Arc::new(laid);
         if engine.cache.len() >= CACHE_LIMIT {
             engine.cache.clear();
         }
         engine.cache.insert(key, result.clone());
+        if engine.latest.len() >= CACHE_LIMIT {
+            engine.latest.clear();
+        }
+        engine.latest.insert(look_key(frame), result.clone());
         result
     })
 }
@@ -830,9 +1006,13 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
             TextAlign::Left => Alignment::Left,
             TextAlign::Center => Alignment::Center,
             TextAlign::Right => Alignment::Right,
-            TextAlign::Justify => Alignment::Justify,
+            TextAlign::Justify | TextAlign::JustifyAll => Alignment::Justify,
         };
-        layout.set_alignment(alignment, AlignmentOptions::default());
+        let options = AlignmentOptions {
+            last_line_alignment: (style.align == TextAlign::JustifyAll).then_some(Alignment::Justify),
+            ..AlignmentOptions::default()
+        };
+        layout.set_alignment(alignment, options);
         layout.break_all_lines(Some(container));
         out.width = out.width.max(layout.width());
         for line in layout.lines() {
@@ -894,9 +1074,26 @@ fn lay_out_paragraph(
 ) -> parley::Layout<Ink> {
     // An empty paragraph still needs a line: lay out a space.
     let shown = if text.is_empty() { " " } else { text };
+    // Fonts not on this computer and not in the document: Source Sans 3
+    // stands in (the text keeps its own font's name; it comes back when the
+    // font is there).
+    let mut stand_in: HashMap<String, String> = HashMap::new();
+    for run in &story.runs {
+        if !stand_in.contains_key(&run.style.family) {
+            let there = engine.fonts.collection.family_id(&run.style.family).is_some();
+            let used = if there { run.style.family.clone() } else { BUILTIN_FILE_FAMILY.to_string() };
+            stand_in.insert(run.style.family.clone(), used);
+        }
+    }
+    let resolve = |style: &CharStyle| -> CharStyle {
+        match stand_in.get(&style.family) {
+            Some(f) if *f != style.family => CharStyle { family: f.clone(), ..style.clone() },
+            _ => style.clone(),
+        }
+    };
     let mut builder = engine.layout.ranged_builder(&mut engine.fonts, shown, 1.0, false);
     let base = story.style_at(start.saturating_sub(usize::from(text.is_empty() && start > 0))).cloned().unwrap_or_else(CharStyle::standard);
-    push_style(&mut builder, &base, None);
+    push_style(&mut builder, &resolve(&base), None);
     match style.spacing {
         LineSpacing::Percent(p) => builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(p as f32 / 1000.0))),
         LineSpacing::Exact(l) => builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(l.to_pt() as f32))),
@@ -910,7 +1107,7 @@ fn lay_out_paragraph(
             at = b;
             let (from, to) = (a.max(start), b.min(end));
             if from < to {
-                push_style(&mut builder, &run.style, Some((from - start)..(to - start)));
+                push_style(&mut builder, &resolve(&run.style), Some((from - start)..(to - start)));
             }
         }
     }
@@ -947,6 +1144,7 @@ mod tests {
             width: Length::from_mm(width_mm),
             height: Length::from_mm(10.0),
             sizing,
+            valign: crate::text::VerticalAlign::Top,
             story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
         }
     }
@@ -1087,6 +1285,7 @@ mod tests {
             width: Length::from_mm(30.0),
             height: Length::from_mm(10.0),
             sizing: TextSizing::AutoHeight,
+            valign: crate::text::VerticalAlign::Top,
             story: Story::plain("first paragraph wraps onto lines\nsecond", CharStyle::standard(), ParagraphStyle::standard()),
         };
         let l = layout(&doc, &frame);
@@ -1121,10 +1320,73 @@ mod tests {
             width: Length::from_mm(100.0),
             height: Length::from_mm(10.0),
             sizing: TextSizing::AutoWidth,
+            valign: crate::text::VerticalAlign::Top,
             story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
         };
         let one = layout(&doc, &frame("ab"));
         let two = layout(&doc, &frame("a\u{2028}b"));
         assert!((two.height - 2.0 * one.height).abs() < 0.01, "{} {}", one.height, two.height);
+    }
+
+    #[test]
+    fn restyling_part_of_the_text() {
+        let a = styled(10.0);
+        let story = Story::plain("Hello world", a.clone(), ParagraphStyle::standard());
+        let bold = story.restyle(6..11, &|s| s.weight = 700);
+        assert!(bold.is_valid());
+        assert_eq!(bold.runs.len(), 2);
+        assert_eq!(bold.style_at(7).unwrap().weight, 700);
+        assert_eq!(bold.styles_in(0..11).len(), 2);
+        // Back to normal: the runs join again.
+        let plain = bold.restyle(0..11, &|s| s.weight = 400);
+        assert_eq!(plain.runs.len(), 1);
+        // An empty story keeps the style for typing.
+        let empty = Story::plain("", a, ParagraphStyle::standard()).restyle(0..0, &|s| s.italic = true);
+        assert!(empty.style_at(0).unwrap().italic);
+    }
+
+    #[test]
+    fn justify_all_and_vertical_alignment() {
+        let doc = Document::new();
+        let mut f = frame("one two three four five six seven eight nine ten x", TextSizing::AutoHeight, 40.0);
+        f.story.paragraphs[0].align = TextAlign::Justify;
+        let normal = layout(&doc, &f);
+        f.story.paragraphs[0].align = TextAlign::JustifyAll;
+        let all = layout(&doc, &f);
+        // The last line is stretched to the right edge only with JustifyAll.
+        let last_x = |l: &TextLayout| l.runs.last().unwrap().glyphs.last().unwrap().1;
+        assert!(last_x(&all) > last_x(&normal) + 5.0);
+        // A fixed box taller than its text: the text can sit in the middle.
+        let mut fixed = frame("Hi", TextSizing::Fixed, 40.0);
+        fixed.height = Length::from_pt(100.0);
+        let top = layout(&doc, &fixed).runs[0].glyphs[0].2;
+        fixed.valign = VerticalAlign::Middle;
+        let middle = layout(&doc, &fixed).runs[0].glyphs[0].2;
+        let text_h = layout(&doc, &fixed).height;
+        assert!((middle - top - (100.0 - text_h) / 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_missing_font_is_shown_in_source_sans_3() {
+        let mut doc = Document::new();
+        doc.add_page(Length::from_mm(100.0), Length::from_mm(100.0));
+        let mut f = frame("Hi", TextSizing::AutoWidth, 0.0);
+        f.story.runs[0].style.family = "No Such Font".into();
+        let id = doc.new_id();
+        doc.pages[0].objects.push(crate::model::Object::new(id, crate::model::ObjectKind::Text(f.clone())));
+        assert_eq!(missing_families(&doc), vec!["No Such Font".to_string()]);
+        let l = layout(&doc, &f);
+        assert!(l.runs[0].glyphs.len() == 2 && l.runs[0].glyphs[0].0 != 0, "drawn with the stand-in");
+    }
+
+    #[test]
+    fn spilled_text_counts_as_part_of_the_frame() {
+        let doc = Document::new();
+        let mut f = frame("This is far too much text for a tiny fixed box", TextSizing::Fixed, 20.0);
+        f.height = Length::from_pt(10.0);
+        assert_eq!(text_area(&f).3, f.y.to_pt() + 10.0, "not laid out yet: the box");
+        let l = layout(&doc, &f);
+        assert!(l.height > 30.0);
+        assert!((text_area(&f).3 - (f.y.to_pt() + l.height as f64)).abs() < 0.01);
     }
 }

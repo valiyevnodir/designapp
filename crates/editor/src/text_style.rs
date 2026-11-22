@@ -1,0 +1,353 @@
+//! Text styles for the panel and the keys (Step 12e): read the styles of
+//! what is selected (equal values, or "mixed") and change them as one undo
+//! step.
+//!
+//! What a change applies to:
+//! - text frames selected (not typing): all their text;
+//! - typing with text selected: the selected text (paragraph settings: the
+//!   paragraphs it touches);
+//! - typing with nothing selected: the text typed next (paragraph settings:
+//!   the cursor's paragraph).
+
+use crate::text_edit::TextEdit;
+use document::edit::Command;
+use document::history::History;
+use document::model::{for_each_object, Color, Document, Id, Object, ObjectKind};
+use document::text::{CharStyle, LineSpacing, ParagraphStyle, TextAlign, TextFrame, TextSizing, VerticalAlign};
+use document::units::Length;
+
+/// One value of the selection: the same everywhere, or different ("Mixed").
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value<T> {
+    Same(T),
+    Mixed,
+}
+
+impl<T: PartialEq + Clone> Value<T> {
+    fn of<'a>(mut values: impl Iterator<Item = T> + 'a) -> Option<Value<T>> {
+        let first = values.next()?;
+        Some(if values.all(|v| v == first) { Value::Same(first) } else { Value::Mixed })
+    }
+
+    pub fn same(&self) -> Option<&T> {
+        match self {
+            Value::Same(v) => Some(v),
+            Value::Mixed => None,
+        }
+    }
+}
+
+/// The text settings of the selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextProps {
+    pub family: Value<String>,
+    pub weight: Value<u16>,
+    pub italic: Value<bool>,
+    pub size: Value<Length>,
+    pub color: Value<Color>,
+    /// Letter spacing in 1/1000 of the size (shown as %: 10 = 1%).
+    pub tracking: Value<i32>,
+    pub align: Value<TextAlign>,
+    pub spacing: Value<LineSpacing>,
+    pub valign: Value<VerticalAlign>,
+    pub sizing: Value<TextSizing>,
+}
+
+/// A change to the characters.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CharChange {
+    Family(String),
+    Weight(u16),
+    Italic(bool),
+    Size(Length),
+    /// Bigger or smaller by this much (each size on its own), at least 1 pt.
+    SizeBy(Length),
+    Color(Color),
+    Tracking(i32),
+}
+
+impl CharChange {
+    fn apply(&self, s: &mut CharStyle) {
+        match self {
+            CharChange::Family(f) => s.family = f.clone(),
+            CharChange::Weight(w) => s.weight = *w,
+            CharChange::Italic(i) => s.italic = *i,
+            CharChange::Size(l) => s.size = (*l).max(Length::from_pt(1.0)),
+            CharChange::SizeBy(d) => s.size = (s.size + *d).max(Length::from_pt(1.0)),
+            CharChange::Color(c) => s.color = *c,
+            CharChange::Tracking(t) => s.tracking = *t,
+        }
+    }
+}
+
+/// A change to paragraphs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ParagraphChange {
+    Align(TextAlign),
+    Spacing(LineSpacing),
+}
+
+impl ParagraphChange {
+    fn apply(&self, p: &mut ParagraphStyle) {
+        match self {
+            ParagraphChange::Align(a) => p.align = *a,
+            ParagraphChange::Spacing(s) => p.spacing = *s,
+        }
+    }
+}
+
+/// A change to the text frames themselves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FrameChange {
+    VAlign(VerticalAlign),
+    Sizing(TextSizing),
+}
+
+/// The text frames among the selected objects (also inside selected groups
+/// and frames).
+pub fn text_frames(doc: &Document, ids: &[Id]) -> Vec<Id> {
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(o) = doc.find_object(*id) {
+            for_each_object(std::slice::from_ref(o), &mut |x| {
+                if matches!(x.kind, ObjectKind::Text(_)) && !out.contains(&x.id) {
+                    out.push(x.id);
+                }
+            });
+        }
+    }
+    out
+}
+
+fn frame(doc: &Document, id: Id) -> Option<&TextFrame> {
+    match &doc.find_object(id)?.kind {
+        ObjectKind::Text(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// The text settings of the selection (None without text).
+pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextProps> {
+    let (chars, paragraphs, frames): (Vec<CharStyle>, Vec<ParagraphStyle>, Vec<&TextFrame>) = match edit {
+        Some(e) => {
+            let f = e.frame(doc)?;
+            let range = e.selection();
+            let chars = if range.is_empty() {
+                vec![e.typing_style(doc)]
+            } else {
+                f.story.styles_in(range.clone()).into_iter().cloned().collect()
+            };
+            let paragraphs = f.story.paragraphs_in(range).filter_map(|i| f.story.paragraphs.get(i).copied()).collect();
+            (chars, paragraphs, vec![f])
+        }
+        None => {
+            let frames: Vec<&TextFrame> = text_frames(doc, ids).into_iter().filter_map(|id| frame(doc, id)).collect();
+            let chars = frames.iter().flat_map(|f| f.story.runs.iter().map(|r| r.style.clone())).collect();
+            let paragraphs = frames.iter().flat_map(|f| f.story.paragraphs.iter().copied()).collect();
+            (chars, paragraphs, frames)
+        }
+    };
+    Some(TextProps {
+        family: Value::of(chars.iter().map(|c| c.family.clone()))?,
+        weight: Value::of(chars.iter().map(|c| c.weight))?,
+        italic: Value::of(chars.iter().map(|c| c.italic))?,
+        size: Value::of(chars.iter().map(|c| c.size))?,
+        color: Value::of(chars.iter().map(|c| c.color))?,
+        tracking: Value::of(chars.iter().map(|c| c.tracking))?,
+        align: Value::of(paragraphs.iter().map(|p| p.align))?,
+        spacing: Value::of(paragraphs.iter().map(|p| p.spacing))?,
+        valign: Value::of(frames.iter().map(|f| f.valign))?,
+        sizing: Value::of(frames.iter().map(|f| f.sizing))?,
+    })
+}
+
+/// Replace the given frames' contents as one undo step.
+fn replace_frames(doc: &mut Document, history: &mut History, changed: Vec<Object>) -> bool {
+    let commands: Vec<Command> = changed
+        .into_iter()
+        .filter(|o| doc.find_object(o.id) != Some(o))
+        .map(|object| Command::Replace { object })
+        .collect();
+    if commands.is_empty() {
+        return false;
+    }
+    history.execute(doc, Command::Batch(commands)).is_ok()
+}
+
+/// A changed copy of each text frame.
+fn changed_frames(doc: &Document, ids: &[Id], change: impl Fn(&mut TextFrame)) -> Vec<Object> {
+    ids.iter()
+        .filter_map(|id| doc.find_object(*id))
+        .filter_map(|o| {
+            let mut o = o.clone();
+            let ObjectKind::Text(t) = &mut o.kind else { return None };
+            change(t);
+            Some(o)
+        })
+        .collect()
+}
+
+/// Change the characters. Returns true if anything changed (also only the
+/// style for the next typed text).
+pub fn change_chars(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&mut TextEdit>, change: &CharChange) -> bool {
+    match edit {
+        Some(e) => {
+            let range = e.selection();
+            let Some(f) = e.frame(doc) else { return false };
+            if range.is_empty() && !f.story.text.is_empty() {
+                // Nothing selected: for the text typed next.
+                let mut style = e.typing_style(doc);
+                change.apply(&mut style);
+                e.pending = Some(style);
+                // What is typed next is a new undo step (as in Word).
+                e.break_burst();
+                return true;
+            }
+            let story = f.story.restyle(range, &|s| change.apply(s));
+            let (anchor, caret) = (e.anchor, e.caret);
+            let done = replace_frames(doc, history, changed_frames(doc, &[e.id], |t| t.story = story.clone()));
+            // The selection stays as it was.
+            e.anchor = anchor;
+            e.caret = caret;
+            done
+        }
+        None => {
+            let frames = text_frames(doc, ids);
+            let changed = changed_frames(doc, &frames, |t| {
+                let all = 0..t.story.text.len();
+                t.story = t.story.restyle(all, &|s| change.apply(s));
+            });
+            replace_frames(doc, history, changed)
+        }
+    }
+}
+
+/// Change the paragraphs (typing: those the selection or cursor touches).
+pub fn change_paragraphs(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&TextEdit>, change: ParagraphChange) -> bool {
+    let (frames, range) = match edit {
+        Some(e) => (vec![e.id], Some(e.selection())),
+        None => (text_frames(doc, ids), None),
+    };
+    let changed = changed_frames(doc, &frames, |t| {
+        let which = match &range {
+            Some(r) => t.story.paragraphs_in(r.clone()),
+            None => 0..=t.story.paragraphs.len().saturating_sub(1),
+        };
+        for i in which {
+            if let Some(p) = t.story.paragraphs.get_mut(i) {
+                change.apply(p);
+            }
+        }
+    });
+    replace_frames(doc, history, changed)
+}
+
+/// Change the frames (sizing, vertical alignment).
+pub fn change_frames(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&TextEdit>, change: FrameChange) -> bool {
+    let frames = match edit {
+        Some(e) => vec![e.id],
+        None => text_frames(doc, ids),
+    };
+    let changed = changed_frames(doc, &frames, |t| match change {
+        FrameChange::VAlign(v) => t.valign = v,
+        FrameChange::Sizing(s) => t.sizing = s,
+    });
+    replace_frames(doc, history, changed)
+}
+
+/// Ctrl+B: bold, or back to regular when everything is already bold.
+pub fn toggle_bold(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&mut TextEdit>) -> bool {
+    let bold = read(doc, ids, edit.as_deref()).is_some_and(|p| p.weight.same().is_some_and(|w| *w >= 600));
+    change_chars(doc, history, ids, edit, &CharChange::Weight(if bold { 400 } else { 700 }))
+}
+
+/// Ctrl+I: italic, or back to upright when everything is already italic.
+pub fn toggle_italic(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&mut TextEdit>) -> bool {
+    let italic = read(doc, ids, edit.as_deref()).is_some_and(|p| p.italic == Value::Same(true));
+    change_chars(doc, history, ids, edit, &CharChange::Italic(!italic))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use document::text::{Caret, Story};
+
+    fn setup(text: &str) -> (Document, History, Id) {
+        let mut doc = Document::sample_pages(1);
+        let id = doc.new_id();
+        let frame = TextFrame {
+            x: Length::from_mm(10.0),
+            y: Length::from_mm(10.0),
+            width: Length::from_mm(80.0),
+            height: Length::from_mm(10.0),
+            sizing: TextSizing::AutoHeight,
+            valign: VerticalAlign::Top,
+            story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
+        };
+        doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));
+        (doc, History::new(), id)
+    }
+
+    #[test]
+    fn a_selected_frame_changes_all_its_text_in_one_step() {
+        let (mut doc, mut h, id) = setup("Hello world");
+        assert!(change_chars(&mut doc, &mut h, &[id], None, &CharChange::Size(Length::from_pt(24.0))));
+        let p = read(&doc, &[id], None).unwrap();
+        assert_eq!(p.size, Value::Same(Length::from_pt(24.0)));
+        assert!(toggle_bold(&mut doc, &mut h, &[id], None));
+        assert_eq!(read(&doc, &[id], None).unwrap().weight, Value::Same(700));
+        h.undo(&mut doc).unwrap();
+        h.undo(&mut doc).unwrap();
+        assert_eq!(read(&doc, &[id], None).unwrap().size, Value::Same(Length::from_pt(12.0)));
+    }
+
+    #[test]
+    fn typing_changes_the_selection_or_the_next_text() {
+        let (mut doc, mut h, id) = setup("Hello world");
+        let mut e = TextEdit::new(&doc, id, 0, false).unwrap();
+        e.anchor = 6;
+        e.caret = Caret::at(11);
+        assert!(toggle_italic(&mut doc, &mut h, &[id], Some(&mut e)));
+        assert_eq!(e.selection(), 6..11, "the selection stays");
+        // The whole frame now has mixed styles.
+        assert_eq!(read(&doc, &[id], None).unwrap().italic, Value::Mixed);
+        // Nothing selected: the next typed text is bold, the rest stays.
+        e.anchor = 5;
+        e.caret = Caret::at(5);
+        toggle_bold(&mut doc, &mut h, &[id], Some(&mut e));
+        assert_eq!(read(&doc, &[id], Some(&e)).unwrap().weight, Value::Same(700));
+        e.insert(&mut doc, &mut h, "X");
+        let story = &e.frame(&doc).unwrap().story;
+        assert_eq!(story.style_at(5).unwrap().weight, 700);
+        assert_eq!(story.style_at(4).unwrap().weight, 400);
+        // Typing on after it keeps the new style.
+        e.insert(&mut doc, &mut h, "Y");
+        assert_eq!(e.frame(&doc).unwrap().story.style_at(6).unwrap().weight, 700);
+    }
+
+    #[test]
+    fn a_style_key_between_typing_makes_two_undo_steps() {
+        let (mut doc, mut h, id) = setup("");
+        let mut e = TextEdit::new(&doc, id, 0, false).unwrap();
+        e.insert(&mut doc, &mut h, "plain ");
+        toggle_bold(&mut doc, &mut h, &[id], Some(&mut e));
+        e.insert(&mut doc, &mut h, "bold");
+        h.undo(&mut doc).unwrap();
+        assert_eq!(e.frame(&doc).unwrap().story.text, "plain ");
+        h.undo(&mut doc).unwrap();
+        assert_eq!(e.frame(&doc).unwrap().story.text, "");
+    }
+
+    #[test]
+    fn paragraph_and_frame_settings() {
+        let (mut doc, mut h, id) = setup("one\ntwo");
+        let mut e = TextEdit::new(&doc, id, 5, false).unwrap();
+        change_paragraphs(&mut doc, &mut h, &[id], Some(&e), ParagraphChange::Align(TextAlign::JustifyAll));
+        let story = &e.frame(&doc).unwrap().story;
+        assert_eq!((story.paragraphs[0].align, story.paragraphs[1].align), (TextAlign::Left, TextAlign::JustifyAll));
+        e.select_all(&doc);
+        assert_eq!(read(&doc, &[id], Some(&e)).unwrap().align, Value::Mixed);
+        change_frames(&mut doc, &mut h, &[id], None, FrameChange::VAlign(VerticalAlign::Bottom));
+        assert_eq!(read(&doc, &[id], None).unwrap().valign, Value::Same(VerticalAlign::Bottom));
+    }
+}

@@ -22,6 +22,7 @@ pub mod session;
 pub mod settings;
 pub mod snap;
 pub mod text_edit;
+pub mod text_style;
 
 #[cfg(test)]
 pub(crate) mod test_dir {

@@ -2417,6 +2417,35 @@ impl App {
         });
     }
 
+    /// Ctrl+B bold, Ctrl+I italic, Ctrl+Shift+> / < size up / down by 1 pt:
+    /// on the text being typed (its selection, or what is typed next) or on
+    /// the selected text frames. False if there is no text to change.
+    fn text_style_key(self: &Rc<Self>, key: gdk::Key) -> bool {
+        use editor::text_style::{toggle_bold, toggle_italic, change_chars, CharChange};
+        let ids = self.tool.borrow().selection.ids.clone();
+        let changed = {
+            let session = &mut *self.session.borrow_mut();
+            let mut editing = self.editing.borrow_mut();
+            let edit = editing.as_mut();
+            if edit.is_none() && editor::text_style::text_frames(&session.doc, &ids).is_empty() {
+                return false;
+            }
+            let (doc, history) = (&mut session.doc, &mut session.history);
+            match key {
+                gdk::Key::b | gdk::Key::B => toggle_bold(doc, history, &ids, edit),
+                gdk::Key::i | gdk::Key::I => toggle_italic(doc, history, &ids, edit),
+                gdk::Key::greater | gdk::Key::period => change_chars(doc, history, &ids, edit, &CharChange::SizeBy(Length::from_pt(1.0))),
+                gdk::Key::less | gdk::Key::comma => change_chars(doc, history, &ids, edit, &CharChange::SizeBy(Length::from_pt(-1.0))),
+                _ => return false,
+            }
+        };
+        if changed {
+            self.changed();
+        }
+        self.update_selection();
+        true
+    }
+
     /// Keys while typing in a text frame. Returns false for keys it leaves
     /// alone (typed characters arrive through the input method instead).
     fn text_key(self: &Rc<Self>, key: gdk::Key, ctrl: bool, shift: bool, alt: bool) -> bool {
@@ -2425,6 +2454,11 @@ impl App {
             return false;
         }
         if ctrl {
+            if matches!(key, gdk::Key::b | gdk::Key::B | gdk::Key::i | gdk::Key::I)
+                || (shift && matches!(key, gdk::Key::greater | gdk::Key::period | gdk::Key::less | gdk::Key::comma))
+            {
+                return self.text_style_key(key);
+            }
             match key {
                 gdk::Key::a | gdk::Key::A => {
                     if let Some(e) = self.editing.borrow_mut().as_mut() {
@@ -4147,6 +4181,14 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             if ctrl && !alt && matches!(key, gdk::Key::g | gdk::Key::G) {
                 a.group(shift);
                 return glib::Propagation::Stop;
+            }
+            // Text styles on selected text frames: Ctrl+B, Ctrl+I, Ctrl+Shift+> / <.
+            if ctrl && !alt {
+                let style_key = (!shift && matches!(key, gdk::Key::b | gdk::Key::B | gdk::Key::i | gdk::Key::I))
+                    || (shift && matches!(key, gdk::Key::greater | gdk::Key::period | gdk::Key::less | gdk::Key::comma));
+                if style_key && a.text_style_key(key) {
+                    return glib::Propagation::Stop;
+                }
             }
             // Clipboard and duplicate (text fields keep their own copy and paste).
             if ctrl && !alt && !shift {

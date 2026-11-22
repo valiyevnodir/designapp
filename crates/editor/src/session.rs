@@ -238,8 +238,22 @@ fn confirm(path: &Path, doc: &Document) -> Result<(), SaveProblem> {
     if loaded.status != ContentStatus::Unchanged {
         return Err(SaveProblem::NotConfirmed("the pages differ".to_string()));
     }
-    if &loaded.document != doc {
+    // The data must be identical. The font files are checked on their own:
+    // the file holds every font that may be shared (also the built-in one,
+    // whose bytes the document in memory does not keep), and each is found
+    // by its bytes (its key), so finding it means it came back exactly.
+    let mut loaded_doc = loaded.document;
+    let loaded_fonts = std::mem::take(&mut loaded_doc.font_data);
+    let mut mine = doc.clone();
+    mine.font_data.clear();
+    if loaded_doc != mine {
         return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
+    }
+    for font in doc.fonts.iter().filter(|f| f.stored()) {
+        let expected = document::text::font_bytes(doc, &font.key).is_some();
+        if expected && !loaded_fonts.contains_key(&font.key) {
+            return Err(SaveProblem::NotConfirmed(format!("the font {} {} is missing", font.family, font.style)));
+        }
     }
     Ok(())
 }
@@ -346,6 +360,21 @@ mod tests {
         let mut doc = Document::new();
         doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
         doc
+    }
+
+    #[test]
+    fn documents_with_text_are_saved_and_confirmed() {
+        // The file read back carries the stored font files (here the
+        // built-in Source Sans 3, which the document in memory does not keep
+        // as bytes): that must still count as identical.
+        let lib = test_dir::fresh("with-text");
+        let mut s = Session::new(document::text::sample_document(), Some(&lib));
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        // And again after a change.
+        s.doc.pages[0].objects.pop();
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
     }
 
     #[test]

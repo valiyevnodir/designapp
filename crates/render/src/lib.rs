@@ -29,6 +29,9 @@ const PDF_MITER_LIMIT: f64 = 10.0;
 /// Selection marks.
 const SELECTION_BLUE: AlphaColor<Srgb> = AlphaColor::from_rgb8(13, 153, 255);
 const SELECTION_AREA: AlphaColor<Srgb> = AlphaColor::from_rgba8(13, 153, 255, 30);
+/// Selected text and the text cursor.
+const TEXT_SELECTION: AlphaColor<Srgb> = AlphaColor::from_rgba8(13, 153, 255, 80);
+const TEXT_CARET: AlphaColor<Srgb> = AlphaColor::from_rgb8(20, 20, 20);
 const SNAP_RED: AlphaColor<Srgb> = AlphaColor::from_rgb8(242, 72, 34);
 
 /// Editing marks drawn over the page; not part of the document and never printed.
@@ -73,6 +76,11 @@ pub struct Overlay {
     pub moving_guide: Option<(usize, usize)>,
     /// Diagonal snap lines (red), from point to point in the current page's points.
     pub slant_marks: Vec<((f64, f64), (f64, f64))>,
+    /// Typing in a text frame: the selected text's highlight boxes (left,
+    /// top, right, bottom) and the cursor (x, top, bottom), in the current
+    /// page's points.
+    pub text_selection: Vec<[f64; 4]>,
+    pub text_caret: Option<(f64, f64, f64)>,
 }
 
 /// How strong a 1-pixel screen line is drawn so it never looks heavier than
@@ -798,6 +806,20 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         ctx.set_paint(SELECTION_BLUE);
         ctx.stroke_rect(&to_window(b));
     }
+    // Selected text: light blue over the letters (not pixel-snapped: it
+    // follows the letters exactly).
+    ctx.set_paint(TEXT_SELECTION);
+    for b in &overlay.text_selection {
+        let (x0, y0) = (view.left + b[0] * view.scale, view.top + b[1] * view.scale);
+        let (x1, y1) = (view.left + b[2] * view.scale, view.top + b[3] * view.scale);
+        ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
+    }
+    // The text cursor: a dark line of whole pixels.
+    if let Some((x, top, bottom)) = overlay.text_caret {
+        let x = (view.left + x * view.scale).round();
+        ctx.set_paint(TEXT_CARET);
+        ctx.fill_rect(&Rect::new(x - (width / 2.0).floor(), (view.top + top * view.scale).round(), x - (width / 2.0).floor() + width, (view.top + bottom * view.scale).round()));
+    }
     ctx.set_paint(SNAP_RED);
     for &seg in &overlay.slant_marks {
         stroke_guide(ctx, view, seg, pixel_factor);
@@ -1194,6 +1216,8 @@ mod tests {
             pointer: None,
             moving_guide: None,
             slant_marks: Vec::new(),
+            text_selection: Vec::new(),
+            text_caret: None,
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");

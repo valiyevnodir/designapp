@@ -1,0 +1,479 @@
+//! Typing in a text frame (Step 12d): the cursor, the selected text, keys,
+//! and the clipboard. No GTK: the window only passes keys, clicks and typed
+//! text in, and draws what `view` returns.
+//!
+//! Every change is a `Command::Replace` of the frame (one undo step); a burst
+//! of typing (or of deleting) is joined into one step, so one Ctrl+Z takes
+//! back the word just typed, not one letter.
+
+use document::edit::Command;
+use document::history::History;
+use document::model::{Document, Id, Object, ObjectKind};
+use document::text::{self, Caret, CaretMove, CharStyle, Story, TextFrame};
+use std::ops::Range;
+
+/// The clipboard type for text with its styles (our own JSON: a `Story`).
+pub const TEXT_MIME: &str = "application/x-designapp-text+json";
+
+/// A line break inside a paragraph (Shift+Enter).
+pub const LINE_BREAK: char = '\u{2028}';
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Burst {
+    Typing,
+    Deleting,
+}
+
+/// Editing one text frame.
+#[derive(Debug, Clone)]
+pub struct TextEdit {
+    /// The text frame being edited.
+    pub id: Id,
+    /// Where the selection started (bytes); equal to the cursor = nothing selected.
+    pub anchor: usize,
+    pub caret: Caret,
+    /// The column kept while moving up and down.
+    goal_x: Option<f32>,
+    /// The last change can be joined by the next one of the same kind.
+    burst: Option<Burst>,
+}
+
+/// What to draw while editing, in points on the frame's page.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextEditView {
+    /// The cursor line: (x, top, bottom), when nothing is selected.
+    pub caret: Option<(f64, f64, f64)>,
+    /// Highlighted areas of the selected text: (left, top, right, bottom).
+    pub selection: Vec<(f64, f64, f64, f64)>,
+}
+
+fn frame_of(doc: &Document, id: Id) -> Option<&TextFrame> {
+    match &doc.find_object(id)?.kind {
+        ObjectKind::Text(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// The start of the character before byte `index`.
+fn previous_char(text: &str, index: usize) -> usize {
+    text[..index].char_indices().next_back().map_or(0, |(i, _)| i)
+}
+
+/// The end of the character after byte `index`.
+fn next_char(text: &str, index: usize) -> usize {
+    text[index..].chars().next().map_or(index, |c| index + c.len_utf8())
+}
+
+/// Ctrl+Backspace: back over spaces, then over one word (or one other sign).
+fn previous_word(text: &str, index: usize) -> usize {
+    let mut i = index;
+    while i > 0 && text[..i].chars().next_back().is_some_and(|c| c.is_whitespace() && c != '\n') {
+        i = previous_char(text, i);
+    }
+    let range = text::word_range(text, previous_char(text, i));
+    if range.start < i { range.start } else { previous_char(text, i) }
+}
+
+/// Ctrl+Delete: over one word (or one other sign), then over spaces.
+fn next_word(text: &str, index: usize) -> usize {
+    let range = text::word_range(text, index);
+    let mut i = if range.end > index { range.end } else { next_char(text, index) };
+    while i < text.len() && text[i..].chars().next().is_some_and(|c| c.is_whitespace() && c != '\n') {
+        i = next_char(text, i);
+    }
+    i
+}
+
+/// The text frame under a page point (points), if the object a click there
+/// reaches is one: the top-most object hit, looking into groups and frames.
+pub fn text_frame_at(doc: &Document, page: usize, at: (f64, f64), tolerance: f64) -> Option<Id> {
+    fn find(objects: &[Object], at: (f64, f64), tolerance: f64) -> Option<Id> {
+        let top = crate::hit::top_most(objects, at.0, at.1, tolerance)?;
+        match &top.kind {
+            ObjectKind::Text(_) => Some(top.id),
+            _ => find(top.children(), at, tolerance),
+        }
+    }
+    find(&doc.pages.get(page)?.objects, at, tolerance)
+}
+
+impl TextEdit {
+    /// Is a page point (points) inside the edited frame's box (or near it)?
+    pub fn contains(&self, doc: &Document, at: (f64, f64), tolerance: f64) -> bool {
+        doc.find_object(self.id).is_some_and(|o| crate::hit::hits(o, at.0, at.1, tolerance))
+    }
+
+    /// Start editing a text frame with the cursor at `index` (or everything selected).
+    pub fn new(doc: &Document, id: Id, index: usize, select_all: bool) -> Option<TextEdit> {
+        let frame = frame_of(doc, id)?;
+        let len = frame.story.text.len();
+        let index = text::floor_boundary(&frame.story.text, index);
+        Some(TextEdit {
+            id,
+            anchor: if select_all { 0 } else { index },
+            caret: Caret::at(if select_all { len } else { index }),
+            goal_x: None,
+            burst: None,
+        })
+    }
+
+    pub fn frame<'a>(&self, doc: &'a Document) -> Option<&'a TextFrame> {
+        frame_of(doc, self.id)
+    }
+
+    /// The selected bytes (empty: just the cursor).
+    pub fn selection(&self) -> Range<usize> {
+        self.anchor.min(self.caret.index)..self.anchor.max(self.caret.index)
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.anchor != self.caret.index
+    }
+
+    /// The style new text gets: that of the first selected character, or of
+    /// the character before the cursor (at the very start: the first one).
+    pub fn typing_style(&self, doc: &Document) -> CharStyle {
+        let Some(frame) = self.frame(doc) else { return CharStyle::standard() };
+        let story = &frame.story;
+        let range = self.selection();
+        let at = if !range.is_empty() || range.start == 0 { range.start } else { previous_char(&story.text, range.start) };
+        story.style_at(at).cloned().unwrap_or_else(CharStyle::standard)
+    }
+
+    /// After undo/redo or a change elsewhere: keep the cursor inside the text.
+    /// False if the frame is gone.
+    pub fn refresh(&mut self, doc: &Document) -> bool {
+        let Some(frame) = self.frame(doc) else { return false };
+        let text = &frame.story.text;
+        self.anchor = text::floor_boundary(text, self.anchor);
+        self.caret.index = text::floor_boundary(text, self.caret.index);
+        self.burst = None;
+        true
+    }
+
+    /// Replace the frame's story (one undo step, or joined to the last one
+    /// in a burst of typing/deleting), then put the cursor at `caret`.
+    fn change(&mut self, doc: &mut Document, history: &mut History, story: Story, caret: usize, burst: Option<Burst>) -> bool {
+        let Some(object) = doc.find_object(self.id) else { return false };
+        let mut object: Object = object.clone();
+        let ObjectKind::Text(frame) = &mut object.kind else { return false };
+        if frame.story == story {
+            return false;
+        }
+        frame.story = story;
+        let command = Command::Replace { object };
+        let joined = burst.is_some() && burst == self.burst;
+        let done = if joined { history.execute_joined(doc, command) } else { history.execute(doc, command) };
+        if done.is_err() {
+            return false;
+        }
+        self.burst = burst;
+        self.anchor = caret;
+        self.caret = Caret::at(caret);
+        self.goal_x = None;
+        true
+    }
+
+    /// Typed text replaces the selection (or goes in at the cursor).
+    pub fn insert(&mut self, doc: &mut Document, history: &mut History, typed: &str) -> bool {
+        let Some(frame) = self.frame(doc) else { return false };
+        let range = self.selection();
+        let style = self.typing_style(doc);
+        let story = frame.story.replace(range.clone(), typed, &style);
+        // Replacing a selection starts a new undo step.
+        let burst = if range.is_empty() { Some(Burst::Typing) } else { None };
+        if !range.is_empty() {
+            self.burst = None;
+        }
+        let caret = range.start + typed.len();
+        let changed = self.change(doc, history, story, caret, burst);
+        if changed && !range.is_empty() {
+            self.burst = Some(Burst::Typing);
+        }
+        changed
+    }
+
+    /// Enter: a new paragraph.
+    pub fn new_paragraph(&mut self, doc: &mut Document, history: &mut History) -> bool {
+        self.insert(doc, history, "\n")
+    }
+
+    /// Shift+Enter: a new line in the same paragraph.
+    pub fn line_break(&mut self, doc: &mut Document, history: &mut History) -> bool {
+        self.insert(doc, history, &LINE_BREAK.to_string())
+    }
+
+    /// Backspace (Ctrl: a whole word): the selection, or what is before the cursor.
+    pub fn backspace(&mut self, doc: &mut Document, history: &mut History, word: bool) -> bool {
+        let Some(frame) = self.frame(doc) else { return false };
+        let text = &frame.story.text;
+        let mut range = self.selection();
+        if range.is_empty() {
+            if range.start == 0 {
+                return false;
+            }
+            range.start = if word { previous_word(text, range.start) } else { previous_char(text, range.start) };
+        }
+        self.delete_range(doc, history, range)
+    }
+
+    /// Delete (Ctrl: a whole word): the selection, or what is after the cursor.
+    pub fn delete(&mut self, doc: &mut Document, history: &mut History, word: bool) -> bool {
+        let Some(frame) = self.frame(doc) else { return false };
+        let text = &frame.story.text;
+        let mut range = self.selection();
+        if range.is_empty() {
+            if range.end >= text.len() {
+                return false;
+            }
+            range.end = if word { next_word(text, range.end) } else { next_char(text, range.end) };
+        }
+        self.delete_range(doc, history, range)
+    }
+
+    fn delete_range(&mut self, doc: &mut Document, history: &mut History, range: Range<usize>) -> bool {
+        let Some(frame) = self.frame(doc) else { return false };
+        let style = self.typing_style(doc);
+        let story = frame.story.replace(range.clone(), "", &style);
+        let burst = if self.has_selection() { None } else { Some(Burst::Deleting) };
+        self.change(doc, history, story, range.start, burst)
+    }
+
+    /// Arrow keys, Home/End and their Ctrl forms; Shift extends the selection.
+    pub fn move_caret(&mut self, doc: &Document, how: CaretMove, extend: bool) {
+        let Some(frame) = self.frame(doc) else { return };
+        self.burst = None;
+        // Left/Right with a selection (no Shift): to its start/end.
+        if !extend && self.has_selection() && matches!(how, CaretMove::Left | CaretMove::Right) {
+            let r = self.selection();
+            let to = if how == CaretMove::Left { r.start } else { r.end };
+            self.anchor = to;
+            self.caret = Caret::at(to);
+            self.goal_x = None;
+            return;
+        }
+        let layout = text::layout(doc, frame);
+        let (caret, goal) = layout.move_caret(frame.story.text.len(), self.caret, how, self.goal_x);
+        self.caret = caret;
+        self.goal_x = goal;
+        if !extend {
+            self.anchor = caret.index;
+        }
+    }
+
+    /// Ctrl+A: all the text of the frame.
+    pub fn select_all(&mut self, doc: &Document) {
+        if let Some(frame) = self.frame(doc) {
+            self.anchor = 0;
+            self.caret = Caret::at(frame.story.text.len());
+            self.burst = None;
+        }
+    }
+
+    /// The cursor position under a page point (points).
+    pub fn index_at(&self, doc: &Document, at: (f64, f64)) -> Option<Caret> {
+        let frame = self.frame(doc)?;
+        let layout = text::layout(doc, frame);
+        Some(layout.caret_at((at.0 - frame.x.to_pt()) as f32, (at.1 - frame.y.to_pt()) as f32))
+    }
+
+    /// A click (Shift: extend the selection) or a drag with the button down
+    /// (always extends from where it started).
+    pub fn click(&mut self, doc: &Document, at: (f64, f64), extend: bool) {
+        if let Some(caret) = self.index_at(doc, at) {
+            self.caret = caret;
+            if !extend {
+                self.anchor = caret.index;
+            }
+            self.goal_x = None;
+            self.burst = None;
+        }
+    }
+
+    /// Double-click: the word; triple-click: the paragraph.
+    pub fn select_around(&mut self, doc: &Document, at: (f64, f64), paragraph: bool) {
+        let Some(caret) = self.index_at(doc, at) else { return };
+        let Some(frame) = self.frame(doc) else { return };
+        let text = &frame.story.text;
+        let range = if paragraph { text::paragraph_range(text, caret.index) } else { text::word_range(text, caret.index) };
+        self.anchor = range.start;
+        self.caret = Caret::at(range.end);
+        self.burst = None;
+    }
+
+    /// The selection for the clipboard: plain text (a line break inside a
+    /// paragraph becomes a line feed) and our JSON with the styles.
+    pub fn copy(&self, doc: &Document) -> Option<(String, String)> {
+        let frame = self.frame(doc)?;
+        let range = self.selection();
+        if range.is_empty() {
+            return None;
+        }
+        let piece = frame.story.slice(range);
+        let plain = piece.text.replace(LINE_BREAK, "\n");
+        let json = serde_json::to_string(&piece).ok()?;
+        Some((plain, json))
+    }
+
+    /// Paste text with its styles (from our own copy).
+    pub fn paste_story(&mut self, doc: &mut Document, history: &mut History, json: &str) -> bool {
+        let Ok(piece) = serde_json::from_str::<Story>(json) else { return false };
+        if !piece.is_valid() {
+            return false;
+        }
+        let Some(frame) = self.frame(doc) else { return false };
+        let range = self.selection();
+        let story = frame.story.replace_with(range.clone(), &piece);
+        self.burst = None;
+        self.change(doc, history, story, range.start + piece.text.len(), None)
+    }
+
+    /// Paste plain text from another program, in the style at the cursor.
+    pub fn paste_text(&mut self, doc: &mut Document, history: &mut History, pasted: &str) -> bool {
+        let clean = pasted.replace("\r\n", "\n").replace('\r', "\n");
+        let clean: String = clean.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+        if clean.is_empty() {
+            return false;
+        }
+        self.burst = None;
+        let changed = self.insert(doc, history, &clean);
+        self.burst = None;
+        changed
+    }
+
+    /// Editing ends (Esc, a click elsewhere, another tool). A frame left
+    /// without text is deleted (joined to the last step, so creating an
+    /// empty frame and leaving it leaves nothing behind). True if deleted.
+    pub fn finish(&self, doc: &mut Document, history: &mut History) -> bool {
+        let empty = self.frame(doc).is_some_and(|f| f.story.text.is_empty());
+        empty && history.execute_joined(doc, Command::Delete { id: self.id }).is_ok()
+    }
+
+    /// What to draw: the cursor or the highlighted selection, in page points.
+    pub fn view(&self, doc: &Document) -> Option<TextEditView> {
+        let frame = self.frame(doc)?;
+        let layout = text::layout(doc, frame);
+        let (fx, fy) = (frame.x.to_pt(), frame.y.to_pt());
+        let range = self.selection();
+        if range.is_empty() {
+            let (x, top, bottom) = layout.caret_line(self.caret)?;
+            return Some(TextEditView { caret: Some((fx + x as f64, fy + top as f64, fy + bottom as f64)), selection: Vec::new() });
+        }
+        let selection = layout
+            .selection_rects(range)
+            .into_iter()
+            .map(|(l, t, r, b)| (fx + l as f64, fy + t as f64, fx + r as f64, fy + b as f64))
+            .collect();
+        Some(TextEditView { caret: None, selection })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use document::text::{ParagraphStyle, TextSizing};
+    use document::units::Length;
+
+    fn setup(text: &str) -> (Document, History, TextEdit) {
+        let mut doc = Document::sample_pages(1);
+        let id = doc.new_id();
+        let frame = TextFrame {
+            x: Length::from_mm(10.0),
+            y: Length::from_mm(10.0),
+            width: Length::from_mm(80.0),
+            height: Length::from_mm(10.0),
+            sizing: TextSizing::AutoHeight,
+            story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
+        };
+        doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));
+        let edit = TextEdit::new(&doc, id, text.len(), false).unwrap();
+        (doc, History::new(), edit)
+    }
+
+    fn text_of(doc: &Document, e: &TextEdit) -> String {
+        e.frame(doc).unwrap().story.text.clone()
+    }
+
+    #[test]
+    fn typing_is_one_undo_step_per_burst() {
+        let (mut doc, mut h, mut e) = setup("Hi");
+        for c in [" ", "t", "h", "e", "r", "e"] {
+            e.insert(&mut doc, &mut h, c);
+        }
+        assert_eq!(text_of(&doc, &e), "Hi there");
+        e.backspace(&mut doc, &mut h, false);
+        e.backspace(&mut doc, &mut h, false);
+        assert_eq!(text_of(&doc, &e), "Hi the");
+        // One undo brings the deleted letters back, the next the typing.
+        h.undo(&mut doc).unwrap();
+        assert_eq!(text_of(&doc, &e), "Hi there");
+        h.undo(&mut doc).unwrap();
+        assert_eq!(text_of(&doc, &e), "Hi");
+    }
+
+    #[test]
+    fn enter_and_shift_enter() {
+        let (mut doc, mut h, mut e) = setup("ab");
+        e.caret = Caret::at(1);
+        e.anchor = 1;
+        e.new_paragraph(&mut doc, &mut h);
+        e.line_break(&mut doc, &mut h);
+        assert_eq!(text_of(&doc, &e), "a\n\u{2028}b");
+        assert_eq!(e.frame(&doc).unwrap().story.paragraphs.len(), 2);
+        assert_eq!(e.caret.index, 1 + 1 + LINE_BREAK.len_utf8());
+    }
+
+    #[test]
+    fn selections_are_replaced_and_moved_over() {
+        let (mut doc, mut h, mut e) = setup("one two three");
+        e.select_around(&doc, (Length::from_mm(10.0).to_pt() + 1.0, Length::from_mm(10.0).to_pt() + 5.0), false);
+        assert_eq!(e.selection(), 0..3);
+        e.insert(&mut doc, &mut h, "1");
+        assert_eq!(text_of(&doc, &e), "1 two three");
+        e.move_caret(&doc, CaretMove::TextEnd, false);
+        e.move_caret(&doc, CaretMove::WordLeft, true);
+        assert_eq!(e.selection(), 6..11);
+        e.move_caret(&doc, CaretMove::Left, false);
+        assert_eq!(e.caret.index, 6);
+        e.backspace(&mut doc, &mut h, true);
+        assert_eq!(text_of(&doc, &e), "1 three");
+        e.select_all(&doc);
+        assert_eq!(e.selection(), 0..7);
+    }
+
+    #[test]
+    fn copy_and_paste_keep_styles_inside_the_app() {
+        let (mut doc, mut h, mut e) = setup("Hello world");
+        e.anchor = 0;
+        e.caret = Caret::at(5);
+        let (plain, json) = e.copy(&doc).unwrap();
+        assert_eq!(plain, "Hello");
+        e.move_caret(&doc, CaretMove::TextEnd, false);
+        assert!(e.paste_story(&mut doc, &mut h, &json));
+        assert_eq!(text_of(&doc, &e), "Hello worldHello");
+        assert!(e.paste_text(&mut doc, &mut h, "\r\nX\u{7}"));
+        assert_eq!(text_of(&doc, &e), "Hello worldHello\nX");
+    }
+
+    #[test]
+    fn an_empty_frame_is_removed_when_editing_ends() {
+        let (mut doc, mut h, mut e) = setup("x");
+        e.backspace(&mut doc, &mut h, false);
+        assert!(e.finish(&mut doc, &mut h));
+        assert!(doc.find_object(e.id).is_none());
+        // One undo: the letter and the frame are back.
+        h.undo(&mut doc).unwrap();
+        assert_eq!(text_of(&doc, &e), "x");
+    }
+
+    #[test]
+    fn the_view_shows_a_cursor_or_a_selection() {
+        let (doc, _, mut e) = setup("Hello");
+        let v = e.view(&doc).unwrap();
+        let (x, top, bottom) = v.caret.unwrap();
+        assert!(x > Length::from_mm(10.0).to_pt() && bottom > top);
+        e.anchor = 0;
+        let v = e.view(&doc).unwrap();
+        assert!(v.caret.is_none() && v.selection.len() == 1);
+    }
+}

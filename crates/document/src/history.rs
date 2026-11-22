@@ -50,6 +50,10 @@ impl History {
     pub fn execute_joined(&mut self, doc: &mut Document, command: Command) -> Result<(), EditError> {
         let undo = command.apply(doc)?;
         match self.undo.pop() {
+            // Replacing the same object again (typing letter by letter): the
+            // older reverse alone already brings back the state before the
+            // step, so the newer one is not kept (no copy per letter).
+            Some(last) if replaces_same(&undo, &last.command) => self.record_done(last.command),
             Some(last) => self.record_done(Command::Batch(vec![undo, last.command])),
             None => self.record_done(undo),
         }
@@ -114,6 +118,11 @@ impl History {
     pub fn is_at_saved_point(&self) -> bool {
         self.current() == self.saved
     }
+}
+
+/// Both put back an earlier version of the same one object.
+fn replaces_same(a: &Command, b: &Command) -> bool {
+    matches!((a, b), (Command::Replace { object: x }, Command::Replace { object: y }) if x.id == y.id)
 }
 
 #[cfg(test)]

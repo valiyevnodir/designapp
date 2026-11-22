@@ -21,6 +21,25 @@ pub enum Shape {
     Rectangle,
     Ellipse,
     Line,
+    /// A text frame: a click makes one that grows with the text (auto
+    /// width); a drag sets its width and it grows downward (auto height).
+    Text,
+}
+
+/// One line of new text (12 pt at 120%), in points.
+const ONE_LINE_PT: f64 = 14.4;
+
+/// A new, empty text frame (Source Sans 3 Regular 12 pt, black, left).
+fn text_frame(x: Length, y: Length, width: Length, sizing: document::text::TextSizing) -> ObjectKind {
+    use document::text::{CharStyle, ParagraphStyle, Story, TextFrame};
+    ObjectKind::Text(TextFrame {
+        x,
+        y,
+        width,
+        height: Length::from_units(0),
+        sizing,
+        story: Story::plain("", CharStyle::standard(), ParagraphStyle::standard()),
+    })
 }
 
 /// New shapes: light gray, no outline. New lines: black, 0.35 mm (the round mm
@@ -131,7 +150,23 @@ impl DrawTool {
         if !d.dragged {
             return None;
         }
-        self.kind_for(d.start, d.end, d.keys)
+        let kind = self.kind_for(d.start, d.end, d.keys)?;
+        // A new text frame is still empty: show it as a thin box (at least
+        // one line high: 12 pt at 120%).
+        if let ObjectKind::Text(t) = &kind {
+            return Some(ObjectKind::Rect(BoxShape {
+                x: t.x,
+                y: t.y,
+                width: t.width,
+                height: if t.sizing == document::text::TextSizing::Fixed { t.height } else { Length::from_pt(ONE_LINE_PT) },
+                corner: document::model::Corner::default(),
+                style: Style {
+                    fill: None,
+                    stroke: Some(Stroke { color: Color { r: 24, g: 119, b: 242 }, width: Length::from_pt(0.5), join: document::model::Join::Sharp }),
+                },
+            }));
+        }
+        Some(kind)
     }
 
     /// The red snap lines to show now. Before the mouse moves: the start point's.
@@ -193,6 +228,23 @@ impl DrawTool {
             }
             return Some(line(start, (start.0 + dx, start.1 + dy)));
         }
+        if self.shape == Shape::Text {
+            // The dragged box. Lower than one line: only the width counts
+            // and the frame grows with its text; otherwise a box of that size
+            // (text that does not fit spills out below it).
+            let (sx, sy) = (Length::from_units(dx.units().abs()), Length::from_units(dy.units().abs()));
+            let (left, width) = if keys.alt { (start.0 - sx, sx + sx) } else { (start.0.min(start.0 + dx), sx) };
+            let (top, height) = if keys.alt { (start.1 - sy, sy + sy) } else { (start.1.min(start.1 + dy), sy) };
+            if width.units() == 0 {
+                return None;
+            }
+            if height < Length::from_pt(ONE_LINE_PT) {
+                return Some(text_frame(left, top, width, document::text::TextSizing::AutoHeight));
+            }
+            let ObjectKind::Text(mut frame) = text_frame(left, top, width, document::text::TextSizing::Fixed) else { unreachable!() };
+            frame.height = height;
+            return Some(ObjectKind::Text(frame));
+        }
         if keys.shift {
             // A square: the larger side, keeping the drag's direction.
             let side = dx.units().abs().max(dy.units().abs());
@@ -229,6 +281,9 @@ impl DrawTool {
     /// A click without dragging: 100 x 100 mm with its top-left corner at the
     /// point (a 100 mm line to the right).
     fn click_shape(&self, at: (Length, Length)) -> ObjectKind {
+        if self.shape == Shape::Text {
+            return text_frame(at.0, at.1, Length::from_units(0), document::text::TextSizing::AutoWidth);
+        }
         let size = Length::from_mm(CLICK_SIZE_MM);
         if self.shape == Shape::Line {
             return line(at, (at.0 + size, at.1));
@@ -435,5 +490,33 @@ mod tests {
         let o = draw(&mut doc, Shape::Line, p(10.0, 10.0), p(60.0, 10.0), Keys::default()).unwrap();
         let ObjectKind::Path(path) = &o.kind else { panic!("not a path") };
         assert_eq!(path.style.stroke.unwrap().width, mm(0.35));
+    }
+
+    #[test]
+    fn the_text_tool_makes_auto_frames() {
+        let mut doc = blank();
+        let mut h = History::new();
+        // A click: a frame that grows with its text, at the point.
+        let mut tool = DrawTool::new(Shape::Text);
+        tool.press(&doc, 0, p(20.0, 30.0), SNAP, Keys::default());
+        let id = tool.release(&mut doc, &mut h).unwrap();
+        let ObjectKind::Text(t) = &doc.find_object(id).unwrap().kind else { panic!() };
+        assert_eq!((t.x, t.y, t.sizing), (mm(20.0), mm(30.0), document::text::TextSizing::AutoWidth));
+        assert!(t.height > mm(4.0), "one empty line high");
+        // A drag: a box of that size.
+        let mut tool = DrawTool::new(Shape::Text);
+        tool.press(&doc, 0, p(20.0, 60.0), SNAP, Keys::default());
+        tool.drag(p(100.0, 90.0), THRESHOLD, SNAP, Keys::default());
+        assert!(matches!(tool.preview(), Some(ObjectKind::Rect(_))));
+        let id = tool.release(&mut doc, &mut h).unwrap();
+        let ObjectKind::Text(t) = &doc.find_object(id).unwrap().kind else { panic!() };
+        assert_eq!((t.width, t.height, t.sizing), (mm(80.0), mm(30.0), document::text::TextSizing::Fixed));
+        // A nearly flat drag: that width, growing with the text.
+        let mut tool = DrawTool::new(Shape::Text);
+        tool.press(&doc, 0, p(20.0, 120.0), SNAP, Keys::default());
+        tool.drag(p(100.0, 122.0), THRESHOLD, SNAP, Keys::default());
+        let id = tool.release(&mut doc, &mut h).unwrap();
+        let ObjectKind::Text(t) = &doc.find_object(id).unwrap().kind else { panic!() };
+        assert_eq!((t.width, t.sizing), (mm(80.0), document::text::TextSizing::AutoHeight));
     }
 }

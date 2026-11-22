@@ -490,6 +490,14 @@ struct App {
     hovered: Cell<Option<document::model::Id>>,
     /// The drawing tool, when one is chosen (None = the Select tool).
     draw: RefCell<Option<DrawTool>>,
+    /// Typing in a text frame (its cursor and selection), if any.
+    editing: RefCell<Option<editor::text_edit::TextEdit>>,
+    /// The input method for typing (dead keys, other keyboard layouts).
+    im: gtk::IMMulticontext,
+    /// A drag inside the text being edited selects text.
+    text_dragging: Cell<bool>,
+    /// Updates the page list a moment after typing pauses.
+    list_timer: RefCell<Option<glib::SourceId>>,
     /// The toolbar buttons: Select, Rectangle, Ellipse, Line.
     tool_buttons: RefCell<Vec<(gtk::ToggleButton, Option<Shape>)>>,
     /// The properties panel on the right.
@@ -543,6 +551,12 @@ impl App {
 
     /// Bring the name, the save icon, the page list and the status line up to date.
     fn refresh(&self) {
+        self.refresh_status();
+        self.sync_page_list();
+    }
+
+    /// The name, the save icon and the status line (not the page list).
+    fn refresh_status(&self) {
         let session = self.session.borrow();
         if !self.name_label.is_editing() && self.name_label.text() != session.name() {
             self.name_label.set_text(session.name());
@@ -587,7 +601,6 @@ impl App {
         self.save_icon.add_css_class(class);
         drop(session);
 
-        self.sync_page_list();
         if let Some(update) = self.status_line.borrow().as_ref() {
             update();
         }
@@ -617,6 +630,26 @@ impl App {
             app.save_now();
         });
         *self.save_timer.borrow_mut() = Some(id);
+    }
+
+    /// A letter was typed (or deleted): the canvas at once; the page picture
+    /// and the layers list (whose name shows the text) after a short pause,
+    /// so fast typing never waits for them.
+    fn typed(self: &Rc<Self>) {
+        self.duplicate_memory.borrow_mut().take();
+        self.session.borrow_mut().mark_changed();
+        self.canvas.queue_draw();
+        self.refresh_status();
+        self.schedule_save(SAVE_DELAY);
+        if let Some(id) = self.list_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let app = self.clone();
+        let id = glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            app.list_timer.borrow_mut().take();
+            app.sync_page_list();
+        });
+        *self.list_timer.borrow_mut() = Some(id);
     }
 
     /// The document changed: show it, and save it shortly.
@@ -1260,8 +1293,17 @@ impl App {
                 })
                 .into_iter()
                 .collect(),
+            text_selection: Vec::new(),
+            text_caret: None,
         };
         let mut overlay = overlay;
+        // Typing: the cursor or the selected text; no handles.
+        if let Some(view) = self.editing.borrow().as_ref().and_then(|e| e.view(&session.doc)) {
+            overlay.text_caret = view.caret;
+            overlay.text_selection = view.selection.iter().map(|&(l, t, r, b)| [l, t, r, b]).collect();
+            overlay.handles.clear();
+            overlay.hover = None;
+        }
         // Dragging an item of an auto layout frame: it floats under the mouse,
         // and a blue box shows where it will land.
         if let Some((floating, slot)) = tool.reordering(&session.doc) {
@@ -1367,8 +1409,11 @@ impl App {
         self.selection_label.set_text(&text);
         self.refresh_panel();
         self.canvas.set_overlay(overlay);
-        // The layers list marks the selection (and opens its page and groups).
-        self.sync_page_list();
+        // The layers list marks the selection (and opens its page and groups);
+        // while typing it waits for a pause (see `typed`).
+        if self.list_timer.borrow().is_none() {
+            self.sync_page_list();
+        }
     }
 
     /// Show the selection's values in the properties panel.
@@ -2176,14 +2221,19 @@ impl App {
     }
 
     /// Choose a tool: None = Select, or a shape to draw.
-    fn set_tool(&self, shape: Option<Shape>) {
+    fn set_tool(self: &Rc<Self>, shape: Option<Shape>) {
         if self.draw.borrow().as_ref().is_some_and(|d| d.is_drawing()) {
             return; // not in the middle of drawing
         }
+        self.finish_text_edit();
         *self.draw.borrow_mut() = shape.map(DrawTool::new);
         self.apply_aid_settings();
         self.canvas
-            .set_cursor_from_name(Some(if shape.is_some() { "crosshair" } else { "default" }));
+            .set_cursor_from_name(Some(match shape {
+                Some(Shape::Text) => "text",
+                Some(_) => "crosshair",
+                None => "default",
+            }));
         for (button, s) in self.tool_buttons.borrow().iter() {
             if (*s == shape) != button.is_active() {
                 button.set_active(*s == shape);
@@ -2191,6 +2241,231 @@ impl App {
         }
         self.hovered.set(None);
         self.update_selection();
+    }
+
+    // --- Typing in text frames (Step 12d) --------------------------------
+
+    /// Start typing in a text frame: the cursor at `index`, or all its text
+    /// selected. The canvas takes the keyboard (with the input method, so
+    /// dead keys and other keyboard layouts work).
+    fn begin_text_edit(self: &Rc<Self>, id: document::model::Id, index: usize, select_all: bool) {
+        let edit = {
+            let session = self.session.borrow();
+            editor::text_edit::TextEdit::new(&session.doc, id, index, select_all)
+        };
+        let Some(edit) = edit else { return };
+        *self.editing.borrow_mut() = Some(edit);
+        {
+            let mut tool = self.tool.borrow_mut();
+            tool.clear();
+            tool.selection.ids = vec![id];
+        }
+        self.settle_on_page();
+        self.canvas.set_focusable(true);
+        self.canvas.grab_focus();
+        self.im.focus_in();
+        self.canvas.set_cursor_from_name(Some("text"));
+        self.update_selection();
+    }
+
+    fn is_editing_text(&self) -> bool {
+        self.editing.borrow().is_some()
+    }
+
+    /// Stop typing (Esc, a click elsewhere, another tool). The frame stays
+    /// selected; a frame left without text is removed.
+    fn finish_text_edit(self: &Rc<Self>) {
+        let Some(edit) = self.editing.borrow_mut().take() else { return };
+        self.im.focus_out();
+        self.im.reset();
+        let deleted = {
+            let session = &mut *self.session.borrow_mut();
+            edit.finish(&mut session.doc, &mut session.history)
+        };
+        if deleted {
+            self.tool.borrow_mut().clear();
+            self.changed();
+        } else {
+            self.sync_page_list();
+        }
+        self.canvas.set_cursor_from_name(Some("default"));
+        self.update_selection();
+    }
+
+    /// Run a change on the text being edited; save and redraw if it changed.
+    fn text_change(self: &Rc<Self>, f: impl FnOnce(&mut editor::text_edit::TextEdit, &mut Document, &mut document::history::History) -> bool) {
+        let changed = {
+            let mut editing = self.editing.borrow_mut();
+            let Some(edit) = editing.as_mut() else { return };
+            let session = &mut *self.session.borrow_mut();
+            f(edit, &mut session.doc, &mut session.history)
+        };
+        if changed {
+            self.typed();
+        }
+        self.update_selection();
+    }
+
+    /// Move the cursor (Shift: extend the selection).
+    fn text_move(&self, how: document::text::CaretMove, extend: bool) {
+        if let Some(edit) = self.editing.borrow_mut().as_mut() {
+            edit.move_caret(&self.session.borrow().doc, how, extend);
+        }
+        self.update_selection();
+    }
+
+    /// A click (n = 1, 2, 3: place the cursor, select the word, the
+    /// paragraph) inside the frame being edited.
+    fn text_click(&self, wx: f64, wy: f64, n: i32, extend: bool) {
+        let Some(at) = self.canvas.page_point(wx, wy) else { return };
+        if let Some(edit) = self.editing.borrow_mut().as_mut() {
+            let doc = &self.session.borrow().doc;
+            match n {
+                1 => edit.click(doc, at, extend),
+                2 => edit.select_around(doc, at, false),
+                _ => edit.select_around(doc, at, true),
+            }
+        }
+        self.canvas.grab_focus();
+        self.update_selection();
+    }
+
+    /// Is a window point inside the frame being edited?
+    fn in_edited_text(&self, wx: f64, wy: f64) -> bool {
+        let Some(at) = self.canvas.page_point(wx, wy) else { return false };
+        self.editing
+            .borrow()
+            .as_ref()
+            .is_some_and(|e| e.contains(&self.session.borrow().doc, at, self.tolerance()))
+    }
+
+    /// Double-click on a text frame (not editing): start typing there.
+    fn text_double_click(self: &Rc<Self>, wx: f64, wy: f64) -> bool {
+        let Some(at) = self.canvas.page_point(wx, wy) else { return false };
+        let found = {
+            let session = self.session.borrow();
+            editor::text_edit::text_frame_at(&session.doc, self.canvas.current_page(), at, self.tolerance())
+        };
+        let Some(id) = found else { return false };
+        // Inside a group the first double-click selects the text frame (going
+        // into the group); typing starts with the next click on it.
+        if self.tool.borrow().selection.ids != [id] {
+            return false;
+        }
+        self.begin_text_edit(id, 0, false);
+        self.text_click(wx, wy, 1, false);
+        true
+    }
+
+    /// Enter with one text frame selected: start typing, all text selected.
+    fn edit_selected_text(self: &Rc<Self>) -> bool {
+        let id = {
+            let tool = self.tool.borrow();
+            let session = self.session.borrow();
+            match tool.selection.ids.as_slice() {
+                [id] if matches!(session.doc.find_object(*id).map(|o| &o.kind), Some(document::model::ObjectKind::Text(_))) => Some(*id),
+                _ => None,
+            }
+        };
+        let Some(id) = id else { return false };
+        self.begin_text_edit(id, 0, true);
+        true
+    }
+
+    /// Ctrl+C / Ctrl+X while typing: the selected text, with its styles for
+    /// this app and as plain text for others.
+    fn text_copy(self: &Rc<Self>, cut: bool) {
+        let data = self.editing.borrow().as_ref().and_then(|e| e.copy(&self.session.borrow().doc));
+        let Some((plain, json)) = data else { return };
+        let provider = gdk::ContentProvider::new_union(&[
+            gdk::ContentProvider::for_bytes(editor::text_edit::TEXT_MIME, &glib::Bytes::from_owned(json.into_bytes())),
+            gdk::ContentProvider::for_value(&plain.to_value()),
+        ]);
+        if let Err(e) = self.window.clipboard().set_content(Some(&provider)) {
+            show_error(&self.window, "Could not copy", &e.to_string());
+            return;
+        }
+        if cut {
+            self.text_change(|e, doc, history| e.delete(doc, history, false));
+        }
+    }
+
+    /// Ctrl+V while typing: our text with its styles, or plain text from
+    /// another program in the style at the cursor.
+    fn text_paste(self: &Rc<Self>) {
+        let clipboard = self.window.clipboard();
+        let app = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if clipboard.formats().contain_mime_type(editor::text_edit::TEXT_MIME) {
+                if let Ok((stream, _)) = clipboard.read_future(&[editor::text_edit::TEXT_MIME], glib::Priority::DEFAULT).await {
+                    let memory = gio::MemoryOutputStream::new_resizable();
+                    let flags = gio::OutputStreamSpliceFlags::CLOSE_SOURCE | gio::OutputStreamSpliceFlags::CLOSE_TARGET;
+                    if memory.splice_future(&stream, flags, glib::Priority::DEFAULT).await.is_ok() {
+                        let bytes = memory.steal_as_bytes();
+                        if let Ok(json) = std::str::from_utf8(&bytes) {
+                            let json = json.to_string();
+                            app.text_change(move |e, doc, history| e.paste_story(doc, history, &json));
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Ok(Some(text)) = clipboard.read_text_future().await {
+                let text = text.to_string();
+                app.text_change(move |e, doc, history| e.paste_text(doc, history, &text));
+            }
+        });
+    }
+
+    /// Keys while typing in a text frame. Returns false for keys it leaves
+    /// alone (typed characters arrive through the input method instead).
+    fn text_key(self: &Rc<Self>, key: gdk::Key, ctrl: bool, shift: bool, alt: bool) -> bool {
+        use document::text::CaretMove;
+        if alt {
+            return false;
+        }
+        if ctrl {
+            match key {
+                gdk::Key::a | gdk::Key::A => {
+                    if let Some(e) = self.editing.borrow_mut().as_mut() {
+                        e.select_all(&self.session.borrow().doc);
+                    }
+                    self.update_selection();
+                }
+                gdk::Key::c | gdk::Key::C => self.text_copy(false),
+                gdk::Key::x | gdk::Key::X => self.text_copy(true),
+                gdk::Key::v | gdk::Key::V => self.text_paste(),
+                gdk::Key::z | gdk::Key::Z => self.undo(shift),
+                gdk::Key::Left | gdk::Key::KP_Left => self.text_move(CaretMove::WordLeft, shift),
+                gdk::Key::Right | gdk::Key::KP_Right => self.text_move(CaretMove::WordRight, shift),
+                gdk::Key::Home | gdk::Key::KP_Home => self.text_move(CaretMove::TextStart, shift),
+                gdk::Key::End | gdk::Key::KP_End => self.text_move(CaretMove::TextEnd, shift),
+                gdk::Key::BackSpace => self.text_change(|e, doc, h| e.backspace(doc, h, true)),
+                gdk::Key::Delete | gdk::Key::KP_Delete => self.text_change(|e, doc, h| e.delete(doc, h, true)),
+                _ => return false,
+            }
+            return true;
+        }
+        match key {
+            gdk::Key::Escape => self.finish_text_edit(),
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => {
+                if shift {
+                    self.text_change(|e, doc, h| e.line_break(doc, h));
+                } else {
+                    self.text_change(|e, doc, h| e.new_paragraph(doc, h));
+                }
+            }
+            gdk::Key::BackSpace => self.text_change(|e, doc, h| e.backspace(doc, h, false)),
+            gdk::Key::Delete | gdk::Key::KP_Delete => self.text_change(|e, doc, h| e.delete(doc, h, false)),
+            gdk::Key::Left | gdk::Key::KP_Left => self.text_move(CaretMove::Left, shift),
+            gdk::Key::Right | gdk::Key::KP_Right => self.text_move(CaretMove::Right, shift),
+            gdk::Key::Up | gdk::Key::KP_Up => self.text_move(CaretMove::Up, shift),
+            gdk::Key::Down | gdk::Key::KP_Down => self.text_move(CaretMove::Down, shift),
+            gdk::Key::Home | gdk::Key::KP_Home => self.text_move(CaretMove::LineStart, shift),
+            gdk::Key::End | gdk::Key::KP_End => self.text_move(CaretMove::LineEnd, shift),
+            _ => return false,
+        }
+        true
     }
 
     fn snap_distance(&self) -> Length {
@@ -2245,6 +2520,16 @@ impl App {
             }
             self.settle_on_page();
             self.changed();
+            let is_text = matches!(
+                self.session.borrow().doc.find_object(id).map(|o| &o.kind),
+                Some(document::model::ObjectKind::Text(_))
+            );
+            if is_text {
+                // A new text frame: back to Select and type right away.
+                self.set_tool(None);
+                self.begin_text_edit(id, 0, false);
+                return;
+            }
             if !keep_tool {
                 self.set_tool(None);
             } else {
@@ -2259,6 +2544,11 @@ impl App {
         self.pointer_at.set(Some((wx, wy)));
         self.canvas.set_pointer(Some((wx, wy)));
         if self.draw.borrow().is_some() {
+            return;
+        }
+        if self.is_editing_text() {
+            let inside = self.in_edited_text(wx, wy);
+            self.canvas.set_cursor_from_name(Some(if inside { "text" } else { "default" }));
             return;
         }
         // Over a handle: the resize pointer.
@@ -2778,6 +3068,9 @@ impl App {
         if self.draw.borrow().is_none() && self.guide_edit(wx, wy) {
             return;
         }
+        if self.draw.borrow().is_none() && self.text_double_click(wx, wy) {
+            return;
+        }
         let Some(at) = self.canvas.page_point(wx, wy) else {
             return;
         };
@@ -2865,6 +3158,15 @@ impl App {
         };
         match result {
             Ok(true) => {
+                let gone = self
+                    .editing
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|e| !e.refresh(&self.session.borrow().doc));
+                if gone {
+                    self.editing.borrow_mut().take();
+                    self.im.focus_out();
+                }
                 self.tool
                     .borrow_mut()
                     .forget_missing(&self.session.borrow().doc);
@@ -3161,6 +3463,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         selection_label: selection_label.clone(),
         hovered: Cell::new(None),
         draw: RefCell::new(None),
+        editing: RefCell::new(None),
+        im: gtk::IMMulticontext::new(),
+        text_dragging: Cell::new(false),
+        list_timer: RefCell::new(None),
         tool_buttons: RefCell::new(Vec::new()),
         panel: std::cell::OnceCell::new(),
         duplicate_memory: RefCell::new(None),
@@ -3293,6 +3599,7 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             ("\u{25AD} Rectangle", "Draw a rectangle (R)", Some(Shape::Rectangle)),
             ("\u{25EF} Ellipse", "Draw an ellipse (O)", Some(Shape::Ellipse)),
             ("\u{2571} Line", "Draw a line (L)", Some(Shape::Line)),
+            ("T Text", "Add text (T): click for a line that grows, drag for a width", Some(Shape::Text)),
         ] {
             let button = gtk::ToggleButton::with_label(label);
             button.set_tooltip_text(Some(tip));
@@ -3489,6 +3796,16 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             start.set((x, y));
             let select = gesture.current_button() == 1 && !space.get();
             selecting.set(select);
+            // Typing: a press inside the frame works on its text (the click
+            // handler places the cursor; dragging selects); outside, typing ends.
+            if select && a.is_editing_text() {
+                if a.in_edited_text(x, y) {
+                    a.text_dragging.set(true);
+                    a.canvas.grab_focus();
+                    return;
+                }
+                a.finish_text_edit();
+            }
             if select {
                 let state = gesture.current_event_state();
                 // A ruler or a guide: place or move a guide.
@@ -3514,6 +3831,14 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let selecting = selecting.clone();
         let update = update_status.clone();
         drag.connect_drag_update(move |gesture, dx, dy| {
+            if a.text_dragging.get() {
+                let (sx, sy) = start.get();
+                if let (Some(at), Some(edit)) = (a.canvas.page_point(sx + dx, sy + dy), a.editing.borrow_mut().as_mut()) {
+                    edit.click(&a.session.borrow().doc, at, true);
+                }
+                a.update_selection();
+                return;
+            }
             if selecting.get() {
                 let (sx, sy) = start.get();
                 let state = gesture.current_event_state();
@@ -3544,6 +3869,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let selecting = selecting.clone();
         drag.connect_drag_end(move |gesture, _, _| {
             a.edge_pointer.set(None);
+            if a.text_dragging.replace(false) {
+                selecting.set(false);
+                return;
+            }
             if selecting.replace(false) {
                 if a.guide_dragging() {
                     a.guide_release();
@@ -3564,9 +3893,18 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
     let clicks = gtk::GestureClick::builder().button(1).build();
     {
         let a = app.clone();
-        clicks.connect_pressed(move |_, n_press, x, y| {
+        clicks.connect_pressed(move |gesture, n_press, x, y| {
+            if a.is_editing_text() && a.in_edited_text(x, y) {
+                let shift = gesture.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
+                a.text_click(x, y, n_press, shift);
+                return;
+            }
             if n_press == 2 {
                 a.double_click(x, y);
+            } else if n_press >= 3 {
+                // The click after a double-click that went into a group:
+                // typing starts in the text frame it selected.
+                a.text_double_click(x, y);
             }
         });
     }
@@ -3761,6 +4099,15 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
             if typing {
                 return glib::Propagation::Proceed;
             }
+            // Typing in a text frame: its keys first; characters come through
+            // the input method on the canvas.
+            if a.is_editing_text() {
+                return if a.text_key(key, ctrl, shift, alt) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                };
+            }
 
             if matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R) {
                 a.set_alt(true);
@@ -3860,6 +4207,8 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
                 gdk::Key::r | gdk::Key::R => a.set_tool(Some(Shape::Rectangle)),
                 gdk::Key::o | gdk::Key::O => a.set_tool(Some(Shape::Ellipse)),
                 gdk::Key::l | gdk::Key::L => a.set_tool(Some(Shape::Line)),
+                gdk::Key::t | gdk::Key::T => a.set_tool(Some(Shape::Text)),
+                gdk::Key::Return | gdk::Key::KP_Enter if a.edit_selected_text() => {}
                 gdk::Key::Escape => a.escape(),
                 gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace
                     if gtk::prelude::GtkWindowExt::focus(&a.window).is_some_and(|w| a.page_list.contains(&w)) =>
@@ -3895,6 +4244,23 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         });
     }
     window.add_controller(keys);
+
+    // Typed characters (while typing in a text frame) come through the input
+    // method on the canvas, which has the keyboard while typing: dead keys,
+    // Compose and other keyboard layouts work.
+    {
+        let text_keys = gtk::EventControllerKey::new();
+        text_keys.set_im_context(Some(&app.im));
+        app.im.set_client_widget(Some(&app.canvas));
+        let a = app.clone();
+        app.im.connect_commit(move |_, typed| {
+            let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+            if a.is_editing_text() && !typed.is_empty() {
+                a.text_change(move |e, doc, h| e.insert(doc, h, &typed));
+            }
+        });
+        app.canvas.add_controller(text_keys);
+    }
 
     // Closing the window (X button, Ctrl+Q): save first; warn only if that fails.
     {

@@ -135,7 +135,8 @@ impl Story {
         let paragraphs = text.split('\n').count();
         Story {
             text: text.to_string(),
-            runs: if text.is_empty() { Vec::new() } else { vec![Run { len: text.len(), style }] },
+            // An empty story keeps its style in an empty run (for typing).
+            runs: vec![Run { len: text.len(), style }],
             paragraphs: vec![paragraph; paragraphs],
         }
     }
@@ -143,6 +144,10 @@ impl Story {
     /// The runs and paragraphs match the text (lengths add up, cut only
     /// between characters, one paragraph style per paragraph).
     pub fn is_valid(&self) -> bool {
+        // An empty story may keep one empty run: the style for new text.
+        if self.text.is_empty() && self.runs.len() == 1 && self.runs[0].len == 0 {
+            return self.paragraphs.len() == 1;
+        }
         let mut at = 0;
         for run in &self.runs {
             at += run.len;
@@ -407,13 +412,314 @@ pub struct GlyphRun {
     pub texts: Vec<(u32, String)>,
 }
 
-/// A laid-out story: its glyphs and the size it needs (points).
-#[derive(Debug, Clone, PartialEq, Default)]
+/// A laid-out story: its glyphs and the size it needs (points), and each
+/// paragraph's parley layout (for the cursor and selections while editing).
+#[derive(Clone, Default)]
 pub struct TextLayout {
     pub width: f32,
     pub height: f32,
     pub runs: Vec<GlyphRun>,
+    paragraphs: Vec<ParagraphLayout>,
 }
+
+impl std::fmt::Debug for TextLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextLayout").field("width", &self.width).field("height", &self.height).field("runs", &self.runs.len()).finish()
+    }
+}
+
+/// One paragraph as laid out: where it starts in the story (bytes), its
+/// length, its top (points from the frame's top), and parley's layout.
+#[derive(Clone)]
+struct ParagraphLayout {
+    start: usize,
+    len: usize,
+    top: f32,
+    layout: parley::Layout<Ink>,
+}
+
+// --- Editing: cursor, moving, selecting (built on parley's editing tools) ---
+
+/// A cursor position in a story: a byte index (between characters) and
+/// which side it belongs to where a line wraps (`upstream` = the end of the
+/// line before, otherwise the start of the next line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Caret {
+    pub index: usize,
+    pub upstream: bool,
+}
+
+impl Caret {
+    pub fn at(index: usize) -> Caret {
+        Caret { index, upstream: false }
+    }
+}
+
+/// Where the cursor can move with the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaretMove {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+    TextStart,
+    TextEnd,
+}
+
+/// A rectangle in points from the frame's top-left: (left, top, right, bottom).
+pub type TextRect = (f32, f32, f32, f32);
+
+impl TextLayout {
+    /// The paragraph holding byte `index` (a paragraph break belongs to the
+    /// paragraph before it).
+    fn paragraph_of(&self, index: usize) -> Option<usize> {
+        if self.paragraphs.is_empty() {
+            return None;
+        }
+        Some(self.paragraphs.iter().rposition(|p| p.start <= index).unwrap_or(0))
+    }
+
+    fn cursor_in(&self, p: &ParagraphLayout, caret: Caret) -> parley::Cursor {
+        let local = caret.index.saturating_sub(p.start).min(p.len);
+        let affinity = if caret.upstream { parley::Affinity::Upstream } else { parley::Affinity::Downstream };
+        parley::Cursor::from_byte_index(&p.layout, local, affinity)
+    }
+
+    fn caret_from(&self, p: &ParagraphLayout, cursor: parley::Cursor) -> Caret {
+        let local = if p.len == 0 { 0 } else { cursor.index().min(p.len) };
+        Caret { index: p.start + local, upstream: cursor.affinity() == parley::Affinity::Upstream }
+    }
+
+    /// The cursor's line: (x, top, bottom) in points from the frame's top-left.
+    pub fn caret_line(&self, caret: Caret) -> Option<(f32, f32, f32)> {
+        let p = &self.paragraphs[self.paragraph_of(caret.index)?];
+        let b = self.cursor_in(p, caret).geometry(&p.layout, 1.0);
+        Some((b.x0 as f32, b.y0 as f32 + p.top, b.y1 as f32 + p.top))
+    }
+
+    /// The cursor position nearest to a point (points from the frame's top-left).
+    pub fn caret_at(&self, x: f32, y: f32) -> Caret {
+        let Some(p) = self
+            .paragraphs
+            .iter()
+            .find(|p| y < p.top + p.layout.height())
+            .or(self.paragraphs.last())
+        else {
+            return Caret::default();
+        };
+        self.caret_from(p, parley::Cursor::from_point(&p.layout, x, y - p.top))
+    }
+
+    /// Moves the cursor. `goal_x` keeps the column while going up and down
+    /// (returned for the next move; None after other moves).
+    pub fn move_caret(&self, text_len: usize, caret: Caret, how: CaretMove, goal_x: Option<f32>) -> (Caret, Option<f32>) {
+        let Some(i) = self.paragraph_of(caret.index) else { return (caret, None) };
+        let p = &self.paragraphs[i];
+        let selection = parley::Selection::new(self.cursor_in(p, caret), self.cursor_in(p, caret));
+        // Within the paragraph, or on into the next/previous one.
+        let step = |moved: parley::Selection, forward: bool| -> Caret {
+            let next = self.caret_from(p, moved.focus());
+            let stuck = p.len == 0 || next.index == caret.index;
+            match (stuck, forward) {
+                (true, true) if i + 1 < self.paragraphs.len() => Caret::at(self.paragraphs[i + 1].start),
+                (true, false) if i > 0 => {
+                    let before = &self.paragraphs[i - 1];
+                    Caret { index: before.start + before.len, upstream: false }
+                }
+                _ => next,
+            }
+        };
+        match how {
+            CaretMove::Left => (step(selection.previous_visual(&p.layout, false), false), None),
+            CaretMove::Right => (step(selection.next_visual(&p.layout, false), true), None),
+            CaretMove::WordLeft => (step(selection.previous_visual_word(&p.layout, false), false), None),
+            CaretMove::WordRight => (step(selection.next_visual_word(&p.layout, false), true), None),
+            CaretMove::LineStart => (self.caret_from(p, selection.line_start(&p.layout, false).focus()), None),
+            CaretMove::LineEnd => (self.caret_from(p, selection.line_end(&p.layout, false).focus()), None),
+            CaretMove::TextStart => (Caret::at(0), None),
+            CaretMove::TextEnd => (Caret::at(text_len), None),
+            CaretMove::Up | CaretMove::Down => {
+                let Some((x, top, bottom)) = self.caret_line(caret) else { return (caret, goal_x) };
+                let x = goal_x.unwrap_or(x);
+                if how == CaretMove::Up {
+                    if top <= 0.01 {
+                        return (Caret::at(0), Some(x));
+                    }
+                    (self.caret_at(x, top - 0.5), Some(x))
+                } else {
+                    if bottom >= self.height - 0.01 {
+                        return (Caret::at(text_len), Some(x));
+                    }
+                    (self.caret_at(x, bottom + 0.5), Some(x))
+                }
+            }
+        }
+    }
+
+    /// The highlight rectangles of a selection (byte range).
+    pub fn selection_rects(&self, range: std::ops::Range<usize>) -> Vec<TextRect> {
+        let mut out = Vec::new();
+        for p in &self.paragraphs {
+            let (a, b) = (range.start.max(p.start), range.end.min(p.start + p.len));
+            let reaches_break = range.end > p.start + p.len && range.start <= p.start + p.len;
+            if a < b {
+                let s = parley::Selection::new(
+                    parley::Cursor::from_byte_index(&p.layout, a - p.start, parley::Affinity::Downstream),
+                    parley::Cursor::from_byte_index(&p.layout, b - p.start, parley::Affinity::Upstream),
+                );
+                for (r, _) in s.geometry(&p.layout) {
+                    out.push((r.x0 as f32, r.y0 as f32 + p.top, r.x1 as f32, r.y1 as f32 + p.top));
+                }
+            }
+            // A selected paragraph break shows as a small block at the line's end.
+            if reaches_break {
+                let c = parley::Cursor::from_byte_index(&p.layout, p.len, parley::Affinity::Upstream);
+                let g = c.geometry(&p.layout, 1.0);
+                let w = ((g.y1 - g.y0) * 0.25) as f32;
+                out.push((g.x0 as f32, g.y0 as f32 + p.top, g.x0 as f32 + w, g.y1 as f32 + p.top));
+            }
+        }
+        out
+    }
+}
+
+/// A word (letters and digits) around byte `index`, or the single other
+/// character there (double-click).
+/// The nearest character boundary at or before `index`.
+pub fn floor_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+pub fn word_range(text: &str, index: usize) -> std::ops::Range<usize> {
+    let index = floor_boundary(text, index);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'' || c == '\u{2BC}' || c == '\u{2BB}' || c == '\u{2019}';
+    let index = index.min(text.len());
+    let after = text[index..].chars().next();
+    let before = text[..index].chars().next_back();
+    // The character after the position decides (the one clicked on); at the
+    // end of a line, the one before.
+    let word_here = match after {
+        Some(c) if c != '\n' => is_word(c),
+        _ => before.is_some_and(is_word),
+    };
+    if !word_here {
+        return match after {
+            Some(c) if c != '\n' => index..index + c.len_utf8(),
+            _ => index..index,
+        };
+    }
+    let start = text[..index].char_indices().rev().take_while(|(_, c)| is_word(*c)).last().map_or(index, |(i, _)| i);
+    let end = index + text[index..].chars().take_while(|c| is_word(*c)).map(char::len_utf8).sum::<usize>();
+    start..end
+}
+
+/// The paragraph around byte `index` (without its break), for a triple-click.
+pub fn paragraph_range(text: &str, index: usize) -> std::ops::Range<usize> {
+    let index = floor_boundary(text, index);
+    let start = text[..index].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[index..].find('\n').map_or(text.len(), |i| index + i);
+    start..end
+}
+
+impl Story {
+    /// The paragraph number holding byte `index`.
+    pub fn paragraph_index(&self, index: usize) -> usize {
+        self.text[..index.min(self.text.len())].matches('\n').count()
+    }
+
+    /// A copy of part of the story (text, styles, the paragraphs it touches).
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Story {
+        let text = self.text[range.clone()].to_string();
+        let mut runs = Vec::new();
+        let mut at = 0;
+        for run in &self.runs {
+            let (a, b) = (at.max(range.start), (at + run.len).min(range.end));
+            if a < b {
+                runs.push(Run { len: b - a, style: run.style.clone() });
+            }
+            at += run.len;
+        }
+        if text.is_empty() {
+            runs = self.style_at(range.start).map(|s| Run { len: 0, style: s.clone() }).into_iter().collect();
+        }
+        let (pa, pb) = (self.paragraph_index(range.start), self.paragraph_index(range.end));
+        Story { text, runs, paragraphs: self.paragraphs[pa..=pb.min(self.paragraphs.len().saturating_sub(1))].to_vec() }
+    }
+
+    /// Replaces a byte range with plain text in one style. New paragraphs
+    /// (line feeds in the text) take the style of the paragraph they start in.
+    pub fn replace(&self, range: std::ops::Range<usize>, text: &str, style: &CharStyle) -> Story {
+        let pa = self.paragraph_index(range.start);
+        let paragraph = self.paragraphs.get(pa).copied().unwrap_or_else(ParagraphStyle::standard);
+        let piece = Story {
+            text: text.to_string(),
+            runs: if text.is_empty() { Vec::new() } else { vec![Run { len: text.len(), style: style.clone() }] },
+            paragraphs: vec![paragraph; text.split('\n').count()],
+        };
+        self.replace_with(range, &piece)
+    }
+
+    /// Replaces a byte range with another story's text and styles. The first
+    /// pasted paragraph joins the paragraph it lands in (keeping its style);
+    /// the following ones keep their own; the text after the range joins the
+    /// last pasted paragraph.
+    pub fn replace_with(&self, range: std::ops::Range<usize>, piece: &Story) -> Story {
+        let (pa, pb) = (self.paragraph_index(range.start), self.paragraph_index(range.end));
+        let mut text = String::with_capacity(self.text.len() + piece.text.len());
+        text.push_str(&self.text[..range.start]);
+        text.push_str(&piece.text);
+        text.push_str(&self.text[range.end..]);
+        // Runs: before the range, the piece, after the range; equal neighbours joined.
+        let mut runs: Vec<Run> = Vec::new();
+        let push = |run: Run, runs: &mut Vec<Run>| {
+            if run.len == 0 {
+                return;
+            }
+            match runs.last_mut() {
+                Some(last) if last.style == run.style => last.len += run.len,
+                _ => runs.push(run),
+            }
+        };
+        let mut at = 0;
+        for run in &self.runs {
+            let end = at + run.len;
+            if at < range.start {
+                push(Run { len: end.min(range.start) - at, style: run.style.clone() }, &mut runs);
+            }
+            at = end;
+        }
+        for run in &piece.runs {
+            push(run.clone(), &mut runs);
+        }
+        let mut at = 0;
+        for run in &self.runs {
+            let end = at + run.len;
+            if end > range.end {
+                push(Run { len: end - at.max(range.end), style: run.style.clone() }, &mut runs);
+            }
+            at = end;
+        }
+        if text.is_empty() {
+            // Keep the style for what is typed next.
+            let style = piece.runs.first().or_else(|| self.runs.first()).map(|r| r.style.clone());
+            runs = style.map(|style| Run { len: 0, style }).into_iter().collect();
+        }
+        let mut paragraphs = self.paragraphs[..pa.min(self.paragraphs.len())].to_vec();
+        paragraphs.push(self.paragraphs.get(pa).copied().unwrap_or_else(ParagraphStyle::standard));
+        paragraphs.extend(piece.paragraphs.iter().skip(1).copied());
+        paragraphs.extend(self.paragraphs.iter().skip(pb + 1).copied());
+        Story { text, runs, paragraphs }
+    }
+}
+
 
 /// The brush parley carries per character: our color.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -519,7 +825,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
     // A hair wider than the widest line, so the line never breaks again.
     let container = width.unwrap_or_else(|| laid.iter().map(|l| l.width()).fold(0.0, f32::max) + 0.001);
     let mut y = 0.0f32;
-    for (mut layout, (_, para_text, style)) in laid.into_iter().zip(paragraphs) {
+    for (mut layout, (para_start, para_text, style)) in laid.into_iter().zip(paragraphs) {
         let alignment = match style.align {
             TextAlign::Left => Alignment::Left,
             TextAlign::Center => Alignment::Center,
@@ -569,7 +875,9 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                 });
             }
         }
-        y += layout.height();
+        let height = layout.height();
+        out.paragraphs.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, layout });
+        y += height;
     }
     out.height = y;
     out
@@ -713,5 +1021,110 @@ mod tests {
         let l = layout(&doc, t);
         // "Poster headline" at 48 pt on one line: one line high (120%).
         assert!((l.height - 57.6).abs() < 0.01, "{}", l.height);
+    }
+
+    fn styled(size: f64) -> CharStyle {
+        CharStyle { size: Length::from_pt(size), ..CharStyle::standard() }
+    }
+
+    #[test]
+    fn replacing_text_keeps_styles_and_paragraphs() {
+        let a = styled(10.0);
+        let b = styled(20.0);
+        let story = Story::from_pieces(&[("Hello ", a.clone()), ("world", b.clone())], ParagraphStyle::standard());
+        // Typing inside the second style.
+        let typed = story.replace(8..8, "XY", &b);
+        assert_eq!(typed.text, "Hello woXYrld");
+        assert!(typed.is_valid());
+        assert_eq!(typed.runs.len(), 2, "joined with its neighbour");
+        // Enter: a new paragraph with the same paragraph style.
+        let centered = Story { paragraphs: vec![ParagraphStyle { align: TextAlign::Center, ..ParagraphStyle::standard() }], ..story.clone() };
+        let split = centered.replace(5..6, "\n", &a);
+        assert_eq!(split.text, "Hello\nworld");
+        assert_eq!(split.paragraphs.len(), 2);
+        assert_eq!(split.paragraphs[1].align, TextAlign::Center);
+        assert!(split.is_valid());
+        // Deleting the break joins them again, keeping the first one's style.
+        let left = Story { paragraphs: vec![ParagraphStyle::standard(), split.paragraphs[1]], ..split.clone() };
+        let joined = left.replace(5..6, "", &a);
+        assert_eq!(joined.text, "Helloworld");
+        assert_eq!(joined.paragraphs, vec![ParagraphStyle::standard()]);
+        // Everything deleted: the style stays for the next typing.
+        let empty = story.replace(0..story.text.len(), "", &a);
+        assert!(empty.is_valid());
+        assert_eq!(empty.style_at(0), Some(&a));
+    }
+
+    #[test]
+    fn slices_paste_back_with_their_styles() {
+        let a = styled(10.0);
+        let b = styled(20.0);
+        let story = Story::from_pieces(&[("one\ntwo ", a.clone()), ("three", b.clone())], ParagraphStyle::standard());
+        let piece = story.slice(2..11);
+        assert_eq!(piece.text, "e\ntwo thr");
+        assert!(piece.is_valid());
+        let pasted = story.replace_with(0..0, &piece);
+        assert_eq!(pasted.text, "e\ntwo throne\ntwo three");
+        assert!(pasted.is_valid());
+        assert_eq!(pasted.style_at(7), Some(&b));
+    }
+
+    #[test]
+    fn words_and_paragraphs_for_clicks() {
+        let t = "Oʻzbekcha matn, ikki.\nNext";
+        assert_eq!(&t[word_range(t, 3)], "Oʻzbekcha");
+        assert_eq!(&t[word_range(t, t.find(',').unwrap())], ",");
+        assert_eq!(&t[paragraph_range(t, 2)], "Oʻzbekcha matn, ikki.");
+        assert_eq!(&t[paragraph_range(t, t.len())], "Next");
+    }
+
+    #[test]
+    fn the_cursor_moves_through_lines_and_paragraphs() {
+        let doc = Document::new();
+        let frame = TextFrame {
+            x: Length::from_mm(0.0),
+            y: Length::from_mm(0.0),
+            width: Length::from_mm(30.0),
+            height: Length::from_mm(10.0),
+            sizing: TextSizing::AutoHeight,
+            story: Story::plain("first paragraph wraps onto lines\nsecond", CharStyle::standard(), ParagraphStyle::standard()),
+        };
+        let l = layout(&doc, &frame);
+        let len = frame.story.text.len();
+        // Right at the end of the first paragraph goes into the second.
+        let end_of_first = frame.story.text.find('\n').unwrap();
+        let (c, _) = l.move_caret(len, Caret::at(end_of_first), CaretMove::Right, None);
+        assert_eq!(c.index, end_of_first + 1);
+        let (c, _) = l.move_caret(len, c, CaretMove::Left, None);
+        assert_eq!(c.index, end_of_first);
+        // Down from the first line reaches a later line, keeping the column.
+        let (x0, top0, _) = l.caret_line(Caret::at(3)).unwrap();
+        let (down, goal) = l.move_caret(len, Caret::at(3), CaretMove::Down, None);
+        let (x1, top1, _) = l.caret_line(down).unwrap();
+        assert!(top1 > top0);
+        assert!((x1 - x0).abs() < 8.0, "{x0} {x1}");
+        assert_eq!(goal, Some(x0));
+        // Clicking left of the second paragraph puts the cursor at its start.
+        let (_, top, _) = l.caret_line(Caret::at(end_of_first + 1)).unwrap();
+        assert_eq!(l.caret_at(-5.0, top + 1.0).index, end_of_first + 1);
+        // A selection across the break highlights both paragraphs.
+        assert!(l.selection_rects(5..end_of_first + 3).len() >= 3);
+        assert_eq!(l.move_caret(len, Caret::at(5), CaretMove::TextEnd, None).0.index, len);
+    }
+
+    #[test]
+    fn a_line_separator_breaks_the_line_inside_a_paragraph() {
+        let doc = Document::new();
+        let frame = |text: &str| TextFrame {
+            x: Length::from_mm(0.0),
+            y: Length::from_mm(0.0),
+            width: Length::from_mm(100.0),
+            height: Length::from_mm(10.0),
+            sizing: TextSizing::AutoWidth,
+            story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
+        };
+        let one = layout(&doc, &frame("ab"));
+        let two = layout(&doc, &frame("a\u{2028}b"));
+        assert!((two.height - 2.0 * one.height).abs() < 0.01, "{} {}", one.height, two.height);
     }
 }

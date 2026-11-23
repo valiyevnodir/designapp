@@ -1,0 +1,149 @@
+//! What part of the document a window shows: the current page and the
+//! user's zoom and scroll (or "fit the current page or spread"). Window
+//! positions are in window pixels (not real screen pixels).
+
+use crate::View;
+use document::model::Document;
+
+/// Zoom limits, in window pixels per PDF point.
+pub const MIN_SCALE: f64 = 0.05;
+pub const MAX_SCALE: f64 = 60.0;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Viewport {
+    /// The user's zoom and scroll over the whole canvas (all pages, see
+    /// `document::pages::canvas_positions`); None = fit the current page.
+    pub user_view: Option<View>,
+    pub page: usize,
+    /// The canvas size in window pixels.
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Viewport {
+    /// The current page's top-left corner on the canvas, in points.
+    fn page_origin(&self, doc: &Document) -> Option<(f64, f64)> {
+        let (x, y) = *document::pages::canvas_positions(doc).get(self.page)?;
+        Some((x.to_pt(), y.to_pt()))
+    }
+
+    /// The view of the whole canvas: the user's, or the current page (or its
+    /// spread) fit to the window.
+    pub fn canvas_view(&self, doc: &Document) -> Option<View> {
+        if let Some(v) = self.user_view {
+            return Some(v);
+        }
+        let positions = document::pages::canvas_positions(doc);
+        let spread = document::pages::spreads(doc).into_iter().find(|s| s.contains(&self.page))?;
+        let b = spread
+            .iter()
+            .map(|&i| {
+                let (x, y) = positions[i];
+                let p = &doc.pages[i];
+                [x.to_pt(), y.to_pt(), (x + p.width).to_pt(), (y + p.height).to_pt()]
+            })
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
+        Some(View::fit_box(self.width, self.height, b))
+    }
+
+    /// The view of the current page: page positions <-> window.
+    pub fn view(&self, doc: &Document) -> Option<View> {
+        let (x, y) = self.page_origin(doc)?;
+        Some(self.canvas_view(doc)?.shifted(x, y))
+    }
+
+    fn set_page_view(&mut self, doc: &Document, v: View) {
+        if let Some((x, y)) = self.page_origin(doc) {
+            self.user_view = Some(v.shifted(-x, -y));
+        }
+    }
+
+    /// A window position as a position on the current page (points).
+    pub fn page_point(&self, doc: &Document, wx: f64, wy: f64) -> Option<(f64, f64)> {
+        let (x, y) = self.view(doc)?.to_page(wx, wy);
+        Some((x.to_pt(), y.to_pt()))
+    }
+
+    /// Fit the current page (or spread) into the window again.
+    pub fn fit(&mut self) {
+        self.user_view = None;
+    }
+
+    /// Zoom by `factor`, keeping the window point (px, py) on the same spot.
+    pub fn zoom_at(&mut self, doc: &Document, factor: f64, px: f64, py: f64) {
+        let Some(v) = self.view(doc) else { return };
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let scale = (v.scale * factor).clamp(MIN_SCALE, MAX_SCALE);
+        let ratio = scale / v.scale;
+        self.set_page_view(doc, View { scale, left: px - (px - v.left) * ratio, top: py - (py - v.top) * ratio });
+    }
+
+    /// Scroll by (dx, dy) window pixels (the picture moves that way).
+    pub fn scroll_by(&mut self, doc: &Document, dx: f64, dy: f64) {
+        let Some(v) = self.view(doc) else { return };
+        self.set_page_view(doc, View { left: v.left + dx, top: v.top + dy, ..v });
+    }
+
+    /// Make another page current without moving the picture.
+    pub fn set_page(&mut self, doc: &Document, index: usize) {
+        if index == self.page || index >= doc.pages.len() {
+            return;
+        }
+        self.user_view = self.canvas_view(doc);
+        self.page = index;
+    }
+
+    /// Go to another page and fit it (Page Up / Page Down).
+    pub fn go_to_page(&mut self, doc: &Document, index: usize) {
+        if !doc.pages.is_empty() {
+            self.page = index.min(doc.pages.len() - 1);
+            self.fit();
+        }
+    }
+
+    /// The zoom in percent (100 % = one window pixel per point).
+    pub fn zoom_percent(&self, doc: &Document) -> Option<f64> {
+        Some(self.view(doc)?.scale * 100.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (Document, Viewport) {
+        let doc = Document::sample_pages(3);
+        let v = Viewport { width: 800.0, height: 600.0, ..Viewport::default() };
+        (doc, v)
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_mouse() {
+        let (doc, mut vp) = setup();
+        let before = vp.page_point(&doc, 300.0, 200.0).unwrap();
+        vp.zoom_at(&doc, 2.0, 300.0, 200.0);
+        let after = vp.page_point(&doc, 300.0, 200.0).unwrap();
+        assert!((before.0 - after.0).abs() < 1e-3 && (before.1 - after.1).abs() < 1e-3);
+        vp.zoom_at(&doc, 1e9, 0.0, 0.0);
+        assert_eq!(vp.view(&doc).unwrap().scale, MAX_SCALE);
+    }
+
+    #[test]
+    fn pages_fit_and_keep_their_place() {
+        let (doc, mut vp) = setup();
+        let fit = vp.view(&doc).unwrap();
+        vp.scroll_by(&doc, 10.0, -5.0);
+        let moved = vp.view(&doc).unwrap();
+        assert_eq!((moved.left - fit.left, moved.top - fit.top), (10.0, -5.0));
+        // Another page becomes current: the picture stays where it is.
+        let canvas = vp.canvas_view(&doc).unwrap();
+        vp.set_page(&doc, 1);
+        assert_eq!(vp.canvas_view(&doc).unwrap(), canvas);
+        // Page Down: the next page fit to the window.
+        vp.go_to_page(&doc, 2);
+        assert_eq!(vp.page, 2);
+        assert!(vp.user_view.is_none());
+    }
+}

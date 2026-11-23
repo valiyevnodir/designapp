@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/app", "crates/document", "crates/editor", "crates/render"]
+members = ["crates/app", "crates/document", "crates/editor", "crates/render", "crates/shell"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,4 +13,8 @@ license = "MIT"
 opt-level = 3
 
 [profile.dev.package.render]
+opt-level = 3
+
+# The new window converts every pixel each frame: optimized too, or it lags.
+[profile.dev.package.shell]
 opt-level = 3

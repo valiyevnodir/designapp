@@ -1,0 +1,18 @@
+[package]
+name = "shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The new DesignApp window: pure Rust (winit + softbuffer); replaces the GTK app step by step"
+
+[dependencies]
+document = { version = "0.1.0", path = "../document" }
+editor = { version = "0.1.0", path = "../editor" }
+render = { version = "0.1.0", path = "../render" }
+# Windows, input and the event loop (Rust Windowing, Apache-2.0). 0.31 is a
+# beta, chosen for touchpad pinch on Wayland (Step 13 answers).
+winit = "0.31.0-beta.4"
+# Puts our renderer's pixels into the window (MIT OR Apache-2.0).
+softbuffer = "0.4.8"
+wgpu = "30.0.2"
+pollster = "1.0.3"

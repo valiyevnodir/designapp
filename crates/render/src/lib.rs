@@ -2,6 +2,9 @@
 //! No window code here: the window only shows the finished picture, so the
 //! window toolkit can be replaced without touching the drawing.
 
+pub mod viewport;
+pub use viewport::Viewport;
+
 use document::geometry::{ellipse_segments, rect_segments};
 use document::model::{Color, Document, Object, ObjectKind, Page, Point, Segment, Style};
 use document::units::Length;

@@ -13,7 +13,7 @@ use render::View;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use winit::cursor::CursorIcon;
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
 
 /// A click this close (window pixels) to a shape's outline still hits it.
 const HIT_TOLERANCE_PX: f64 = 4.0;
@@ -76,6 +76,29 @@ pub struct CanvasState {
     /// The window title shown now (only sent again when it changes).
     title: String,
     pub next_disk_check: Option<Instant>,
+}
+
+/// The letter a key stands for in shortcuts: the Latin letter it types, or,
+/// in another alphabet (Russian, ...), the letter at its place on an English
+/// keyboard, so Ctrl+Z, V, R and the others work in every layout.
+pub fn shortcut_letter(key: &Key<&str>, physical: PhysicalKey) -> Option<char> {
+    if let Key::Character(c) = key {
+        if let Some(ch) = c.chars().next().filter(char::is_ascii) {
+            return Some(ch.to_ascii_lowercase());
+        }
+    }
+    let PhysicalKey::Code(code) = physical else { return None };
+    let name = code.to_string();
+    match name.as_str() {
+        "Period" => Some('.'),
+        "Comma" => Some(','),
+        _ => name
+            .strip_prefix("Key")
+            .or_else(|| name.strip_prefix("Digit"))
+            .filter(|rest| rest.len() == 1)
+            .and_then(|rest| rest.chars().next())
+            .map(|c| c.to_ascii_lowercase()),
+    }
 }
 
 impl App {
@@ -141,7 +164,8 @@ impl App {
             self.canvas.next_disk_check = Some(now + DISK_CHECK_INTERVAL);
             self.update_title();
         }
-        [self.canvas.save_at, self.canvas.next_disk_check].into_iter().flatten().min()
+        let blink = self.blink();
+        [self.canvas.save_at, self.canvas.next_disk_check, blink].into_iter().flatten().min()
     }
 
     /// Save now (Ctrl+S, the timer, closing). Problems are shown in the title
@@ -260,6 +284,7 @@ impl App {
             overlay.guides = draw.guides().iter().map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt())).collect();
             overlay.preview = draw.preview();
         }
+        self.typing_overlay(&mut overlay);
         self.overlay = overlay;
         self.update_title();
         self.redraw();
@@ -413,6 +438,18 @@ impl App {
             _ => 1,
         };
         self.canvas.last_click = Some((now, (wx, wy), count));
+        // Typing: a press in the frame works on its text; elsewhere typing ends.
+        if self.is_editing_text() {
+            let tol = self.tolerance();
+            match self.page_point(wx, wy) {
+                Some(at) if self.in_edited_text(at, tol) => {
+                    let extend = self.canvas.shift;
+                    self.text_click(at, count, extend);
+                    return;
+                }
+                _ => self.finish_text_edit(),
+            }
+        }
         let step = self.session.doc.display_unit.step();
         if self.canvas.draw.is_some() {
             if let Some(page) = self.page_for_press(wx, wy) {
@@ -436,8 +473,13 @@ impl App {
         self.canvas.hovered = None;
         let Some(at) = self.page_point(wx, wy) else { return };
         let (page, tol) = (self.viewport.page, self.tolerance());
+        // Double-click: typing in an already selected text frame, otherwise
+        // into a group or frame; the click after one that went into a group
+        // starts typing in the text frame it selected.
+        if count >= 2 && self.text_double_click(at, tol) {
+            return;
+        }
         if count == 2 {
-            // Double-click: into a group or frame (typing in text: 13a-3).
             self.canvas.tool.double_click(&self.session.doc, page, at, tol);
         } else {
             let (shift, ctrl) = (self.canvas.shift, self.canvas.ctrl);
@@ -450,6 +492,12 @@ impl App {
     /// The mouse moved (with or without a button held).
     pub fn moved(&mut self) {
         let (wx, wy) = self.pointer;
+        if self.typing.dragging {
+            if let Some(at) = self.page_point(wx, wy) {
+                self.text_drag(at);
+            }
+            return;
+        }
         match self.canvas.held {
             Some(Held::Pan { start, view }) => {
                 // The page follows the mouse from where it was at the press.
@@ -496,6 +544,7 @@ impl App {
 
     /// The button was let go.
     pub fn release(&mut self) {
+        self.typing.dragging = false;
         let held = self.canvas.held.take();
         self.canvas.edge_last = None;
         match held {
@@ -525,6 +574,13 @@ impl App {
             self.canvas.tool.selection.ids = vec![id];
             self.settle_on_page();
             self.changed();
+            let text = matches!(self.session.doc.find_object(id).map(|o| &o.kind), Some(ObjectKind::Text(_)));
+            if text {
+                // A new text frame: back to Select and type right away.
+                self.set_tool(None);
+                self.begin_text_edit(id, 0, false);
+                return;
+            }
             if !self.canvas.shift {
                 self.set_tool(None);
             }
@@ -544,6 +600,11 @@ impl App {
 
     /// The mouse moved without a button: what a click would select, and the pointer.
     fn hover(&mut self, wx: f64, wy: f64) {
+        if self.is_editing_text() {
+            let inside = self.page_point(wx, wy).is_some_and(|at| self.in_edited_text(at, self.tolerance()));
+            self.set_cursor(if inside { CursorIcon::Text } else { CursorIcon::Default });
+            return;
+        }
         if self.canvas.draw.is_some() {
             if self.canvas.alt || self.canvas.measure_locked {
                 self.update_overlay();
@@ -629,9 +690,14 @@ impl App {
         if self.canvas.draw.as_ref().is_some_and(|d| d.is_drawing()) {
             return;
         }
+        self.finish_text_edit();
         self.canvas.draw = shape.map(DrawTool::new);
         self.apply_aid_settings();
-        self.set_cursor(if shape.is_some() { CursorIcon::Crosshair } else { CursorIcon::Default });
+        self.set_cursor(match shape {
+            Some(Shape::Text) => CursorIcon::Text,
+            Some(_) => CursorIcon::Crosshair,
+            None => CursorIcon::Default,
+        });
         self.canvas.hovered = None;
         self.update_overlay();
     }
@@ -655,15 +721,14 @@ impl App {
     }
 
     /// A key was pressed. Returns false for keys it leaves alone.
-    pub fn key(&mut self, key: Key<&str>) -> bool {
+    pub fn key(&mut self, key: Key<&str>, letter: Option<char>) -> bool {
+        if self.is_editing_text() {
+            return self.text_key(key, letter);
+        }
         let (ctrl, shift, alt) = (self.canvas.ctrl, self.canvas.shift, self.canvas.alt);
         if !matches!(key, Key::Named(NamedKey::Alt)) {
             self.canvas.last_alt_tap = None;
         }
-        let letter = match key {
-            Key::Character(c) => c.chars().next().map(|c| c.to_ascii_lowercase()),
-            _ => None,
-        };
         // Distribute: Alt+Shift+H / V, also Ctrl+Alt+H / V.
         if alt && shift != ctrl && matches!(letter, Some('h' | 'v')) {
             let ids = self.canvas.tool.selection.ids.clone();
@@ -740,6 +805,9 @@ impl App {
         let last = doc.pages.len().saturating_sub(1);
         match key {
             Key::Named(NamedKey::Escape) => self.escape(),
+            Key::Named(NamedKey::Enter) => {
+                self.edit_selected_text();
+            }
             Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
                 let session = &mut self.session;
                 if self.canvas.tool.delete(&mut session.doc, &mut session.history) {
@@ -757,6 +825,7 @@ impl App {
                 Some('r') => self.set_tool(Some(Shape::Rectangle)),
                 Some('o') => self.set_tool(Some(Shape::Ellipse)),
                 Some('l') => self.set_tool(Some(Shape::Line)),
+                Some('t') => self.set_tool(Some(Shape::Text)),
                 _ => return false,
             },
         }
@@ -854,6 +923,11 @@ impl App {
         let result = if redo { session.history.redo(&mut session.doc) } else { session.history.undo(&mut session.doc) };
         match result {
             Ok(true) => {
+                let gone = self.typing.edit.as_mut().is_some_and(|e| !e.refresh(&self.session.doc));
+                if gone {
+                    self.typing.edit = None;
+                    self.typing.preedit = None;
+                }
                 self.canvas.tool.forget_missing(&self.session.doc);
                 // The selection may now be on another page (an undone move).
                 let doc = &self.session.doc;
@@ -868,5 +942,23 @@ impl App {
             Ok(false) => {}
             Err(e) => eprintln!("Could not undo: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::keyboard::KeyCode;
+
+    #[test]
+    fn shortcuts_work_in_every_layout() {
+        // English: the letter typed.
+        assert_eq!(shortcut_letter(&Key::Character("z"), PhysicalKey::Code(KeyCode::KeyZ)), Some('z'));
+        // French AZERTY: the letter typed, not the key's place.
+        assert_eq!(shortcut_letter(&Key::Character("w"), PhysicalKey::Code(KeyCode::KeyZ)), Some('w'));
+        // Russian: the key's place on an English keyboard.
+        assert_eq!(shortcut_letter(&Key::Character("я"), PhysicalKey::Code(KeyCode::KeyZ)), Some('z'));
+        assert_eq!(shortcut_letter(&Key::Character("ю"), PhysicalKey::Code(KeyCode::Period)), Some('.'));
+        assert_eq!(shortcut_letter(&Key::Character("0"), PhysicalKey::Code(KeyCode::Digit0)), Some('0'));
     }
 }

@@ -7,6 +7,7 @@
 
 mod canvas;
 mod gpu;
+mod text;
 
 use document::model::Document;
 use document::units::Length;
@@ -19,7 +20,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::Key;
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -52,6 +53,8 @@ struct App {
     settings: Settings,
     /// Tools, the mouse and keys on the canvas, saving timers.
     canvas: canvas::CanvasState,
+    /// Typing in a text frame.
+    typing: text::Typing,
     meter: FrameMeter,
     /// When the window last changed size and no picture of the new size has
     /// been shown yet (to measure how long that takes).
@@ -153,10 +156,12 @@ impl App {
         if self.animating() {
             self.overlay.slides = self.canvas_slides();
         }
+        // Half-typed letters are shown in a copy of the document.
+        let shown = self.preedit_document();
         let (Some(window), Some(screen)) = (self.window.as_ref(), self.screen.as_mut()) else { return };
         let size = window.surface_size();
         let factor = window.scale_factor();
-        let doc = &self.session.doc;
+        let doc = shown.as_ref().unwrap_or(&self.session.doc);
         let (Some(view), false) = (self.viewport.canvas_view(doc), doc.pages.is_empty()) else { return };
         let (w, h) = (size.width as usize, size.height as usize);
         let round_up = |v: u32| (v.div_ceil(SIZE_STEP) * SIZE_STEP).min(u16::MAX as u32) as u16;
@@ -318,8 +323,22 @@ impl ApplicationHandler for App {
                 self.redraw();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                self.key(event.logical_key.as_ref());
+                let key = event.logical_key.as_ref();
+                let letter = canvas::shortcut_letter(&key, event.physical_key);
+                let handled = self.key(key, letter);
+                // Typing: letters arrive with the key (or through the input method).
+                if !handled && self.is_editing_text() && !self.canvas.ctrl && !self.canvas.alt {
+                    if let Some(text) = &event.text {
+                        self.type_text(text);
+                    }
+                }
             }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                self.set_preedit(String::new(), None);
+                self.type_text(&text);
+            }
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => self.set_preedit(text, cursor),
+            WindowEvent::Ime(Ime::Disabled) => self.set_preedit(String::new(), None),
             WindowEvent::KeyboardInput { event, .. } if event.logical_key.as_ref() == Key::Character(" ") => {
                 self.canvas.space = false;
             }
@@ -354,6 +373,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         pointer: (0.0, 0.0),
         settings: Settings::load(),
         canvas: canvas::CanvasState::default(),
+        typing: text::Typing::default(),
         meter: FrameMeter::default(),
         resized_at: None,
     };

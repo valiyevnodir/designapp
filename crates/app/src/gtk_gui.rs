@@ -1306,6 +1306,7 @@ impl App {
                 .collect(),
             text_selection: Vec::new(),
             text_caret: None,
+            text_underlines: Vec::new(),
         };
         let mut overlay = overlay;
         // Typing: the cursor or the selected text; no handles.

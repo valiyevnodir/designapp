@@ -84,6 +84,9 @@ pub struct Overlay {
     /// page's points.
     pub text_selection: Vec<[f64; 4]>,
     pub text_caret: Option<(f64, f64, f64)>,
+    /// Half-typed letters (input method): a line under them, (left, right,
+    /// baseline y) in the current page's points.
+    pub text_underlines: Vec<(f64, f64, f64)>,
 }
 
 /// How strong a 1-pixel screen line is drawn so it never looks heavier than
@@ -817,6 +820,12 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         let (x1, y1) = (view.left + b[2] * view.scale, view.top + b[3] * view.scale);
         ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
     }
+    // Half-typed letters: underlined, one window pixel thick.
+    ctx.set_paint(TEXT_CARET);
+    for &(left, right, y) in &overlay.text_underlines {
+        let y = (view.top + y * view.scale).round();
+        ctx.fill_rect(&Rect::new(view.left + left * view.scale, y, view.left + right * view.scale, y + width));
+    }
     // The text cursor: a dark line of whole pixels.
     if let Some((x, top, bottom)) = overlay.text_caret {
         let x = (view.left + x * view.scale).round();
@@ -1221,6 +1230,7 @@ mod tests {
             slant_marks: Vec::new(),
             text_selection: Vec::new(),
             text_caret: None,
+            text_underlines: Vec::new(),
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");

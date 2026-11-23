@@ -35,6 +35,9 @@ pub struct Settings {
     /// Rulers along the top and left (View > Show rulers).
     #[serde(default = "yes")]
     pub show_rulers: bool,
+    /// Font families chosen lately (newest first), at the top of the font list.
+    #[serde(default)]
+    pub recent_fonts: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -53,6 +56,7 @@ impl Default for Settings {
             show_guides: true,
             lock_guides: false,
             show_rulers: true,
+            recent_fonts: Vec::new(),
         }
     }
 }
@@ -124,6 +128,7 @@ mod tests {
             show_guides: false,
             lock_guides: true,
             show_rulers: false,
+            recent_fonts: vec!["Noto Sans".into()],
         };
         settings.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), settings);

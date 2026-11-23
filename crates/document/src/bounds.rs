@@ -108,6 +108,8 @@ pub fn geometry_bounds(kind: &ObjectKind) -> Option<Bounds> {
             .filter_map(|c| geometry_bounds(&c.kind))
             .reduce(Bounds::union),
         (None, ObjectKind::Frame(f)) => geometry_bounds(&ObjectKind::Rect(f.as_box())),
+        // A text frame's shape is its box (no outline).
+        (None, ObjectKind::Text(t)) => Some(Bounds { left: t.x, top: t.y, right: t.x + t.width, bottom: t.y + t.height }),
         (None, _) => None,
     }
 }

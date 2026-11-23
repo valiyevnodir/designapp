@@ -592,21 +592,16 @@ fn scale(o: &mut Object, horizontal: bool, origin: Length, factor: f64) {
         }
         ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => scale_box(b, horizontal, origin, factor),
         ObjectKind::Path(p) => each_point(&mut p.segments, point),
-        // A text frame gets the new box; its text keeps its size (Figma's
-        // way): a new width makes it wrap (fixed width, auto height), a new
-        // height makes it a fixed box.
+        // A text frame gets the new box and its text keeps its size; any
+        // resize makes it a fixed box (owner's rule, 23 Nov 2026), so it can
+        // be dragged on from there.
         ObjectKind::Text(t) => {
-            use document::text::TextSizing;
             let (pos, len) = if horizontal { (&mut t.x, &mut t.width) } else { (&mut t.y, &mut t.height) };
             let start = scaled(*pos, origin, factor);
             let end = scaled(*pos + *len, origin, factor);
             *pos = start;
             *len = end - start;
-            t.sizing = match (horizontal, t.sizing) {
-                (true, TextSizing::AutoWidth) => TextSizing::AutoHeight,
-                (false, _) => TextSizing::Fixed,
-                (_, s) => s,
-            };
+            t.sizing = document::text::TextSizing::Fixed;
         }
     }
 }
@@ -854,5 +849,26 @@ mod tests {
         let (mut doc, ids, mut h) = setup();
         assert_eq!(apply(&mut doc, &mut h, &[ids[0]], RefPoint::TopLeft, Change::X(mm(20.0))), Ok(false));
         assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn resizing_a_text_frame_makes_it_fixed() {
+        use document::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing, VerticalAlign};
+        for sizing in [TextSizing::AutoWidth, TextSizing::AutoHeight, TextSizing::Fixed] {
+            let frame = TextFrame {
+                x: Length::from_mm(10.0),
+                y: Length::from_mm(10.0),
+                width: Length::from_mm(40.0),
+                height: Length::from_mm(10.0),
+                sizing,
+                valign: VerticalAlign::Top,
+                story: Story::plain("Hi", CharStyle::standard(), ParagraphStyle::standard()),
+            };
+            let id = document::model::Document::new().new_id();
+            let o = Object::new(id, ObjectKind::Text(frame));
+            let wider = resized(&[o], RefPoint::TopLeft, true, Length::from_mm(60.0)).unwrap();
+            let ObjectKind::Text(t) = &wider[0].kind else { panic!() };
+            assert_eq!((t.sizing, t.width), (TextSizing::Fixed, Length::from_mm(60.0)), "{sizing:?}");
+        }
     }
 }

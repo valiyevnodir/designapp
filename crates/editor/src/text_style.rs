@@ -59,6 +59,8 @@ pub enum CharChange {
     Family(String),
     Weight(u16),
     Italic(bool),
+    /// A style from the Style list: weight and slant together.
+    Face { weight: u16, italic: bool },
     Size(Length),
     /// Bigger or smaller by this much (each size on its own), at least 1 pt.
     SizeBy(Length),
@@ -72,6 +74,10 @@ impl CharChange {
             CharChange::Family(f) => s.family = f.clone(),
             CharChange::Weight(w) => s.weight = *w,
             CharChange::Italic(i) => s.italic = *i,
+            CharChange::Face { weight, italic } => {
+                s.weight = *weight;
+                s.italic = *italic;
+            }
             CharChange::Size(l) => s.size = (*l).max(Length::from_pt(1.0)),
             CharChange::SizeBy(d) => s.size = (s.size + *d).max(Length::from_pt(1.0)),
             CharChange::Color(c) => s.color = *c,
@@ -161,8 +167,9 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
     })
 }
 
-/// Replace the given frames' contents as one undo step.
-fn replace_frames(doc: &mut Document, history: &mut History, changed: Vec<Object>) -> bool {
+/// Replace the given frames' contents as one undo step (or as part of the
+/// latest step, `join`: dragging the weight slider).
+fn replace_frames_with(doc: &mut Document, history: &mut History, changed: Vec<Object>, join: bool) -> bool {
     let commands: Vec<Command> = changed
         .into_iter()
         .filter(|o| doc.find_object(o.id) != Some(o))
@@ -171,7 +178,15 @@ fn replace_frames(doc: &mut Document, history: &mut History, changed: Vec<Object
     if commands.is_empty() {
         return false;
     }
-    history.execute(doc, Command::Batch(commands)).is_ok()
+    if join {
+        history.execute_joined(doc, Command::Batch(commands)).is_ok()
+    } else {
+        history.execute(doc, Command::Batch(commands)).is_ok()
+    }
+}
+
+fn replace_frames(doc: &mut Document, history: &mut History, changed: Vec<Object>) -> bool {
+    replace_frames_with(doc, history, changed, false)
 }
 
 /// A changed copy of each text frame.
@@ -190,6 +205,12 @@ fn changed_frames(doc: &Document, ids: &[Id], change: impl Fn(&mut TextFrame)) -
 /// Change the characters. Returns true if anything changed (also only the
 /// style for the next typed text).
 pub fn change_chars(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&mut TextEdit>, change: &CharChange) -> bool {
+    change_chars_joined(doc, history, ids, edit, change, false)
+}
+
+/// `change_chars`, joined to the latest undo step when `join` (the weight
+/// slider moving: one step for the whole drag).
+pub fn change_chars_joined(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&mut TextEdit>, change: &CharChange, join: bool) -> bool {
     match edit {
         Some(e) => {
             let range = e.selection();
@@ -205,7 +226,7 @@ pub fn change_chars(doc: &mut Document, history: &mut History, ids: &[Id], edit:
             }
             let story = f.story.restyle(range, &|s| change.apply(s));
             let (anchor, caret) = (e.anchor, e.caret);
-            let done = replace_frames(doc, history, changed_frames(doc, &[e.id], |t| t.story = story.clone()));
+            let done = replace_frames_with(doc, history, changed_frames(doc, &[e.id], |t| t.story = story.clone()), join);
             // The selection stays as it was.
             e.anchor = anchor;
             e.caret = caret;
@@ -217,7 +238,7 @@ pub fn change_chars(doc: &mut Document, history: &mut History, ids: &[Id], edit:
                 let all = 0..t.story.text.len();
                 t.story = t.story.restyle(all, &|s| change.apply(s));
             });
-            replace_frames(doc, history, changed)
+            replace_frames_with(doc, history, changed, join)
         }
     }
 }

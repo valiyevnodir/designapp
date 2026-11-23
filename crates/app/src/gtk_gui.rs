@@ -7,6 +7,8 @@ use document::file::save_to_path;
 use document::model::Document;
 use document::units::Length;
 use crate::panel::{Edit, Field, Panel};
+use crate::text_panel;
+use document::units::Unit;
 use editor::draw::{DrawTool, Keys, Shape};
 use editor::input::{parse_hex_color, parse_length};
 use editor::props::{self, Change, LayoutChange};
@@ -498,6 +500,14 @@ struct App {
     text_dragging: Cell<bool>,
     /// Updates the page list a moment after typing pauses.
     list_timer: RefCell<Option<glib::SourceId>>,
+    /// The computer's fonts (found in the background at start).
+    font_library: RefCell<Option<Rc<editor::font_library::FontLibrary>>>,
+    /// The text part of the properties panel.
+    text_panel: std::cell::OnceCell<text_panel::TextPanel>,
+    /// Each family's styles and weight range (reading them opens font files).
+    font_styles: RefCell<std::collections::HashMap<String, FamilyStyles>>,
+    /// The undo step of the last weight slider change (a drag is one step).
+    weight_step: Cell<Option<u64>>,
     /// The toolbar buttons: Select, Rectangle, Ellipse, Line.
     tool_buttons: RefCell<Vec<(gtk::ToggleButton, Option<Shape>)>>,
     /// The properties panel on the right.
@@ -910,6 +920,7 @@ impl App {
     fn install(self: &Rc<Self>, session: Session) {
         self.cancel_save_timer();
         *self.session.borrow_mut() = session;
+        self.find_missing_fonts();
         self.asked_about_problem.set(false);
         self.tool.borrow_mut().clear();
         self.canvas.document_replaced();
@@ -1451,6 +1462,21 @@ impl App {
         let page = editor::pagesize::info(&session.doc, self.canvas.current_page());
         drop(session);
         panel.show(&title, unit, props.as_ref(), page.as_ref());
+        // Text frames: the text settings instead of fill, outline and corners.
+        let info = self.text_info();
+        let only_text = {
+            let session = self.session.borrow();
+            let ids = self.tool.borrow().selection.ids.clone();
+            self.is_editing_text()
+                || (!ids.is_empty()
+                    && ids.iter().all(|id| {
+                        matches!(session.doc.find_object(*id).map(|o| &o.kind), Some(document::model::ObjectKind::Text(_)))
+                    }))
+        };
+        panel.set_shape_sections(!only_text);
+        if let Some(tp) = self.text_panel.get() {
+            tp.show(info.as_ref());
+        }
     }
 
     /// A change in the page settings (nothing selected): one undo step.
@@ -2323,7 +2349,8 @@ impl App {
             match n {
                 1 => edit.click(doc, at, extend),
                 2 => edit.select_around(doc, at, false),
-                _ => edit.select_around(doc, at, true),
+                3 => edit.select_around(doc, at, true),
+                _ => edit.select_all(doc),
             }
         }
         self.canvas.grab_focus();
@@ -2500,6 +2527,173 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    // --- The text panel and fonts (Step 12e) --------------------------------
+
+    /// Find the computer's fonts in the background (about a second), then fill
+    /// the font list and bring back fonts the open document is missing.
+    fn load_font_library(self: &Rc<Self>) {
+        let app = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let scanned = gio::spawn_blocking(|| {
+                editor::font_library::FontLibrary::scan(&editor::font_library::system_font_dirs())
+            })
+            .await;
+            let Ok(library) = scanned else { return };
+            *app.font_library.borrow_mut() = Some(Rc::new(library));
+            app.sync_font_list();
+            app.find_missing_fonts();
+            app.refresh_panel();
+        });
+    }
+
+    /// Fonts the document's text uses but does not store: taken from this
+    /// computer when installed here (they then show again).
+    fn find_missing_fonts(self: &Rc<Self>) {
+        let Some(library) = self.font_library.borrow().clone() else { return };
+        {
+            let session = &mut *self.session.borrow_mut();
+            editor::text_fonts::find_missing(&mut session.doc, &library);
+            document::layout::relayout(&mut session.doc);
+        }
+        self.canvas.queue_draw();
+        self.sync_page_list();
+    }
+
+    /// The text settings for the panel, or None without text.
+    fn text_info(&self) -> Option<text_panel::TextInfo> {
+        let session = self.session.borrow();
+        let ids = self.tool.borrow().selection.ids.clone();
+        let editing = self.editing.borrow();
+        let props = editor::text_style::read(&session.doc, &ids, editing.as_ref())?;
+        let library = self.font_library.borrow().clone();
+        let (family_label, styles, weight_range) = match (&props.family, &library) {
+            (editor::text_style::Value::Same(f), Some(lib)) => {
+                let label = if f == document::text::BUILTIN_FILE_FAMILY {
+                    editor::text_fonts::BUILTIN_LABEL.to_string()
+                } else {
+                    f.clone()
+                };
+                let mut cache = self.font_styles.borrow_mut();
+                let (styles, range) = cache
+                    .entry(f.clone())
+                    .or_insert_with(|| (editor::text_fonts::styles(lib, f), editor::text_fonts::weight_range(lib, f)))
+                    .clone();
+                (label, styles, range)
+            }
+            (editor::text_style::Value::Same(f), None) => (f.clone(), Vec::new(), None),
+            _ => (String::new(), Vec::new(), None),
+        };
+        let note = props.family.same().and_then(|f| editor::text_fonts::note(&session.doc, f));
+        Some(text_panel::TextInfo { props, family_label, styles, weight_range, note })
+    }
+
+    /// The font list in the panel: all families, the recently used first.
+    fn sync_font_list(&self) {
+        let (Some(tp), Some(lib)) = (self.text_panel.get(), self.font_library.borrow().clone()) else { return };
+        let all = editor::text_fonts::families(&lib);
+        let recent: Vec<editor::text_fonts::FamilyChoice> = self
+            .settings
+            .borrow()
+            .recent_fonts
+            .iter()
+            .filter_map(|f| all.iter().find(|c| &c.family == f).cloned())
+            .collect();
+        tp.set_families(&all, &recent);
+    }
+
+    /// Something chosen or typed in the text panel.
+    fn text_event(self: &Rc<Self>, event: text_panel::TextEvent) {
+        use editor::text_style::{change_chars_joined, change_frames, change_paragraphs, CharChange, FrameChange, ParagraphChange};
+        use text_panel::TextEvent;
+        let ids = self.tool.borrow().selection.ids.clone();
+        let library = self.font_library.borrow().clone();
+        let current = self.text_info().map(|i| i.props);
+        let (weight, italic) = current
+            .as_ref()
+            .map_or((400, false), |p| (p.weight.same().copied().unwrap_or(400), p.italic.same().copied().unwrap_or(false)));
+        let family = current.as_ref().and_then(|p| p.family.same().cloned());
+        // Characters, paragraphs, frames, or nothing (input not understood).
+        enum What {
+            Chars(CharChange, bool),
+            Paragraphs(ParagraphChange),
+            Frames(FrameChange),
+            None,
+        }
+        let what = match &event {
+            TextEvent::Family(f) => {
+                if let Some(lib) = &library {
+                    editor::text_fonts::add_to_document(&mut self.session.borrow_mut().doc, lib, f, weight, italic);
+                }
+                let mut settings = self.settings.borrow().clone();
+                settings.recent_fonts.retain(|r| r != f);
+                settings.recent_fonts.insert(0, f.clone());
+                settings.recent_fonts.truncate(8);
+                let _ = settings.save();
+                *self.settings.borrow_mut() = settings;
+                self.sync_font_list();
+                What::Chars(CharChange::Family(f.clone()), false)
+            }
+            TextEvent::Style(s) => {
+                if let (Some(lib), Some(f)) = (&library, &family) {
+                    editor::text_fonts::add_to_document(&mut self.session.borrow_mut().doc, lib, f, s.weight, s.italic);
+                }
+                What::Chars(CharChange::Face { weight: s.weight, italic: s.italic }, false)
+            }
+            TextEvent::Weight(w) => {
+                // A drag of the slider is one undo step.
+                let join = self.weight_step.get().is_some() && self.weight_step.get() == self.session.borrow().history.latest_step();
+                What::Chars(CharChange::Weight(w.round() as u16), join)
+            }
+            TextEvent::Size(t) => match editor::input::parse_length(t, Unit::Pt) {
+                Ok(l) if l > Length::from_units(0) => What::Chars(CharChange::Size(l), false),
+                _ => What::None,
+            },
+            TextEvent::LineSpacing(t) => text_panel::parse_line_spacing(t).map_or(What::None, |s| What::Paragraphs(ParagraphChange::Spacing(s))),
+            TextEvent::Tracking(t) => text_panel::parse_tracking(t).map_or(What::None, |v| What::Chars(CharChange::Tracking(v), false)),
+            TextEvent::Hex(t) => editor::input::parse_hex_color(t).map_or(What::None, |c| What::Chars(CharChange::Color(c), false)),
+            TextEvent::Color(c) => What::Chars(CharChange::Color(*c), false),
+            TextEvent::Align(a) => What::Paragraphs(ParagraphChange::Align(*a)),
+            TextEvent::VAlign(v) => What::Frames(FrameChange::VAlign(*v)),
+            TextEvent::Sizing(s) => What::Frames(FrameChange::Sizing(*s)),
+            TextEvent::StoreWhole(on) => {
+                if let Some(f) = &family {
+                    editor::text_fonts::set_store_whole(&mut self.session.borrow_mut().doc, f, *on);
+                }
+                self.changed();
+                What::None
+            }
+        };
+        let changed = {
+            let session = &mut *self.session.borrow_mut();
+            let mut editing = self.editing.borrow_mut();
+            let (doc, history) = (&mut session.doc, &mut session.history);
+            let done = match &what {
+                What::Chars(change, join) => change_chars_joined(doc, history, &ids, editing.as_mut(), change, *join),
+                What::Paragraphs(change) => change_paragraphs(doc, history, &ids, editing.as_ref(), *change),
+                What::Frames(change) => change_frames(doc, history, &ids, editing.as_ref(), *change),
+                What::None => false,
+            };
+            if let Some(e) = editing.as_mut() {
+                // Typing goes on after the change as a new undo step.
+                e.break_burst();
+            }
+            if matches!(what, What::Chars(CharChange::Weight(_), _)) {
+                self.weight_step.set(history.latest_step());
+            } else {
+                self.weight_step.set(None);
+            }
+            done
+        };
+        if changed {
+            self.changed();
+        }
+        self.update_selection();
+        // While typing, the keyboard goes back to the text.
+        if self.is_editing_text() && !matches!(event, TextEvent::Weight(_)) {
+            self.canvas.grab_focus();
+        }
     }
 
     fn snap_distance(&self) -> Length {
@@ -3230,6 +3424,12 @@ impl App {
     }
 }
 
+/// A family's styles and weight range (a variable font's lightest and heaviest).
+type FamilyStyles = (Vec<editor::text_fonts::StyleChoice>, Option<(f32, f32)>);
+
+/// The width of the properties panel on the right (window pixels).
+const RIGHT_PANEL_WIDTH: i32 = 300;
+
 /// The keys that change how a shape is drawn.
 fn keys_of(state: gdk::ModifierType) -> Keys {
     Keys {
@@ -3501,6 +3701,10 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         im: gtk::IMMulticontext::new(),
         text_dragging: Cell::new(false),
         list_timer: RefCell::new(None),
+        font_library: RefCell::new(None),
+        text_panel: std::cell::OnceCell::new(),
+        font_styles: RefCell::new(std::collections::HashMap::new()),
+        weight_step: Cell::new(None),
         tool_buttons: RefCell::new(Vec::new()),
         panel: std::cell::OnceCell::new(),
         duplicate_memory: RefCell::new(None),
@@ -3523,8 +3727,27 @@ fn build_ui(gtk_app: &gtk::Application, path: Option<PathBuf>) {
         let on_edit: Rc<dyn Fn(Edit)> = Rc::new(move |e| a.edit_props(e));
         let p = Panel::new(on_edit);
         middle.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        middle.append(&p.root);
+        // The panel scrolls when it is taller than the window (text settings,
+        // the open font list).
+        // One fixed width whatever is shown, so the canvas (and the view)
+        // never jumps when the selection changes.
+        let scroller = gtk::ScrolledWindow::builder()
+            // External: no scrollbar, and the panel's width never depends
+            // on what it shows.
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .propagate_natural_width(false)
+            .width_request(RIGHT_PANEL_WIDTH)
+            .hexpand(false)
+            .child(&p.root)
+            .build();
+        middle.append(&scroller);
+        let a = app.clone();
+        let tp = text_panel::TextPanel::new(Rc::new(move |e| a.text_event(e)));
+        p.add_text_section(&tp.root);
+        tp.show(None);
         let _ = app.panel.set(p);
+        let _ = app.text_panel.set(tp);
+        app.load_font_library();
     }
 
     {

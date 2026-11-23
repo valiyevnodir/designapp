@@ -100,6 +100,8 @@ struct SizeRow {
 
 pub struct Panel {
     pub root: gtk::Box,
+    /// Fill, outline and corners (hidden for text frames).
+    shape_box: gtk::Box,
     title: gtk::Label,
     content: gtk::Box,
     unit: gtk::DropDown,
@@ -298,6 +300,11 @@ impl Panel {
         ));
         content.append(&whole_box);
 
+        // Fill, outline and corners: shapes only (not text frames).
+        let shape_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&shape_box);
+        let content_for_shapes = content.clone();
+        let content = shape_box.clone();
         // Fill.
         content.append(&section("Fill"));
         let fill_on = gtk::CheckButton::with_label("Fill");
@@ -345,6 +352,7 @@ impl Panel {
         corner_row.append(&corner_size_row);
         content.append(&corner_row);
         entries.push((Field::CornerSize, corner_size));
+        let content = content_for_shapes;
 
         // Auto layout (only for a selected auto layout frame).
         let layout_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -638,6 +646,7 @@ impl Panel {
             size_title,
             whole_box,
             whole_title,
+            shape_box,
             entries,
             link,
             fill_on,
@@ -673,6 +682,16 @@ impl Panel {
             updating,
             shown,
         }
+    }
+
+    /// Show or hide fill, outline and corners (text frames have none).
+    pub fn set_shape_sections(&self, visible: bool) {
+        self.shape_box.set_visible(visible);
+    }
+
+    /// Put the text settings right after position and size.
+    pub fn add_text_section(&self, widget: &impl IsA<gtk::Widget>) {
+        self.content.insert_child_after(widget, Some(&self.whole_box));
     }
 
     /// Are all four sides linked (🔗) for a margin or bleed field?

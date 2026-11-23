@@ -940,7 +940,8 @@ pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
         serde_json::to_string(&frame.story).unwrap_or_default(),
         width,
         lower,
-        doc.fonts.iter().map(|f| f.key.as_str()).collect::<Vec<_>>().join(",")
+        // The font files at hand (a font found later lays the text out again).
+        doc.font_data.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",")
     );
     ENGINE.with(|cell| {
         let mut slot = cell.borrow_mut();

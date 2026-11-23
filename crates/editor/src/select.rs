@@ -291,14 +291,34 @@ impl SelectTool {
 
     /// The handle under the point (within `radius` points), if any.
     pub fn handle_at(&self, doc: &Document, at: (f64, f64), radius: f64) -> Option<Handle> {
-        self.handles(doc)
-            .into_iter()
+        let handles = self.handles(doc);
+        let square = handles
+            .iter()
             .filter(|(_, (x, y))| (x.to_pt() - at.0).abs() <= radius && (y.to_pt() - at.1).abs() <= radius)
             .min_by(|a, b| {
                 let d = |p: &(Length, Length)| (p.0.to_pt() - at.0).hypot(p.1.to_pt() - at.1);
                 d(&a.1).total_cmp(&d(&b.1))
             })
-            .map(|(h, _)| h)
+            .map(|(h, _)| *h);
+        if square.is_some() || handles.is_empty() {
+            return square;
+        }
+        // Anywhere along an edge of the blue box works like that edge's
+        // middle handle (owner, 23 Nov 2026).
+        let (b, _) = self.selection_bounds(doc)?;
+        let (l, t, r, btm) = (b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt());
+        let between = |v: f64, lo: f64, hi: f64| v >= lo && v <= hi;
+        if between(at.1, t, btm) && (at.0 - l).abs() <= radius {
+            Some(Handle::Left)
+        } else if between(at.1, t, btm) && (at.0 - r).abs() <= radius {
+            Some(Handle::Right)
+        } else if between(at.0, l, r) && (at.1 - t).abs() <= radius {
+            Some(Handle::Top)
+        } else if between(at.0, l, r) && (at.1 - btm).abs() <= radius {
+            Some(Handle::Bottom)
+        } else {
+            None
+        }
     }
 
     /// The mouse button went down. `deep` (Ctrl held) picks the deepest shape.
@@ -1271,6 +1291,9 @@ mod tests {
         assert_eq!(tool.handle_at(&doc, p(120.0, 242.0), TOL), Some(Handle::Right));
         assert_eq!(tool.handle_at(&doc, p(20.0, 217.0), TOL), Some(Handle::TopLeft));
         assert_eq!(tool.handle_at(&doc, p(70.0, 240.0), TOL), None);
+        // Anywhere along an edge works like its middle handle.
+        assert_eq!(tool.handle_at(&doc, p(120.0, 225.0), TOL), Some(Handle::Right));
+        assert_eq!(tool.handle_at(&doc, p(40.0, 267.0), TOL), Some(Handle::Bottom));
         let _ = ids;
     }
 

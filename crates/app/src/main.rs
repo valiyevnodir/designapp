@@ -1,6 +1,7 @@
 mod gtk_gui;
 mod pages_list;
 mod panel;
+mod text_panel;
 
 use document::file::{open_checked_from_path, save_to_path};
 use document::load::{extract_json, ContentStatus};

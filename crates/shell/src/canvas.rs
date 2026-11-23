@@ -102,6 +102,12 @@ pub fn shortcut_letter(key: &Key<&str>, physical: PhysicalKey) -> Option<char> {
 }
 
 impl App {
+    /// The mouse is at window point (x, y): on the canvas it is below the toolbar.
+    pub fn set_mouse(&mut self, x: f64, y: f64) {
+        self.mouse = (x, y);
+        self.pointer = (x, y - crate::bars::TOOLBAR_H);
+    }
+
     fn tolerance(&self) -> f64 {
         self.px_to_pt(HIT_TOLERANCE_PX)
     }
@@ -165,7 +171,15 @@ impl App {
             self.update_title();
         }
         let blink = self.blink();
-        [self.canvas.save_at, self.canvas.next_disk_check, blink].into_iter().flatten().min()
+        // A tooltip comes due: draw it.
+        if let Some((_, since)) = self.widget_state.hot {
+            if since.elapsed() >= ui::TOOLTIP_DELAY && !self.tip_shown {
+                self.tip_shown = true;
+                self.update_overlay();
+            }
+        }
+        let tip = self.widgets.tooltip_due(&self.widget_state);
+        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip].into_iter().flatten().min()
     }
 
     /// Save now (Ctrl+S, the timer, closing). Problems are shown in the title
@@ -179,29 +193,14 @@ impl App {
             self.canvas.save_at = Some(Instant::now() + RETRY_DELAY);
         }
         self.update_title();
+        // The save icon changes.
+        self.redraw();
     }
 
     /// The window title: name, save state, and the selection's numbers (the
     /// status line comes with 13b).
     pub fn update_title(&mut self) {
-        let icon = match self.session.state() {
-            SaveState::Untouched => "\u{25CB}",
-            SaveState::Pending => "\u{25CF}",
-            SaveState::Saved => "\u{2713}",
-            SaveState::Failed(_) => "\u{26A0} Not saved",
-        };
-        let doc = &self.session.doc;
-        let unit = doc.display_unit;
-        let fmt = |l: Length| format!("{} {}", unit.format(l), unit.name());
-        let numbers = match self.canvas.tool.selection_bounds(doc) {
-            Some((b, count)) => {
-                let (x, y) = self.canvas.tool.reference.of(&b);
-                let many = if count > 1 { format!("{count} objects  ") } else { String::new() };
-                format!("   \u{2014}   {many}x {}  y {}  w {}  h {}", fmt(x), fmt(y), fmt(b.width()), fmt(b.height()))
-            }
-            None => String::new(),
-        };
-        let title = format!("{} {icon} \u{2014} DesignApp (new window){numbers}", self.session.name());
+        let title = format!("{} \u{2014} DesignApp (new window)", self.session.name());
         if title != self.canvas.title {
             if let Some(w) = self.window() {
                 w.set_title(&title);
@@ -285,6 +284,8 @@ impl App {
             overlay.preview = draw.preview();
         }
         self.typing_overlay(&mut overlay);
+        // (The toolbar is built in `draw`, for every picture.)
+        overlay.ui = std::mem::take(&mut self.overlay.ui);
         self.overlay = overlay;
         self.update_title();
         self.redraw();
@@ -605,7 +606,9 @@ impl App {
             self.set_cursor(if inside { CursorIcon::Text } else { CursorIcon::Default });
             return;
         }
-        if self.canvas.draw.is_some() {
+        if let Some(draw) = &self.canvas.draw {
+            // Back from the toolbar: the drawing tool's own pointer.
+            self.set_cursor(if draw.shape == Shape::Text { CursorIcon::Text } else { CursorIcon::Crosshair });
             if self.canvas.alt || self.canvas.measure_locked {
                 self.update_overlay();
             }

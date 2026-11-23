@@ -5,6 +5,7 @@
 //! the screen through the graphics card when the computer has a real one,
 //! otherwise through shared memory (`DESIGNAPP_CPU=1` forces that).
 
+mod bars;
 mod canvas;
 mod gpu;
 mod text;
@@ -48,8 +49,18 @@ struct App {
     window: Option<Arc<dyn Window>>,
     /// How the picture gets into the window.
     screen: Option<Screen>,
-    /// Where the mouse is, in window pixels.
+    /// Where the mouse is: on the canvas (`pointer`, canvas pixels) and in
+    /// the window (`mouse`, window pixels).
     pointer: (f64, f64),
+    mouse: (f64, f64),
+    /// The toolbar and status line: their widgets, the mouse on them, colors.
+    widgets: ui::Widgets,
+    widget_state: ui::WidgetState,
+    theme: ui::Theme,
+    /// A light/dark change from the desktop, waiting to be applied.
+    theme_change: Arc<std::sync::Mutex<Option<bool>>>,
+    /// The tooltip now due has been drawn.
+    tip_shown: bool,
     settings: Settings,
     /// Tools, the mouse and keys on the canvas, saving timers.
     canvas: canvas::CanvasState,
@@ -145,8 +156,10 @@ impl App {
         }
         let factor = window.scale_factor();
         self.resized_at.get_or_insert_with(std::time::Instant::now);
+        // The canvas is the window between the toolbar and the status line.
         self.viewport.width = size.width as f64 / factor;
-        self.viewport.height = size.height as f64 / factor;
+        self.viewport.height = (size.height as f64 / factor - bars::TOOLBAR_H).max(1.0);
+        self.update_overlay();
         self.redraw();
     }
 
@@ -158,11 +171,17 @@ impl App {
         }
         // Half-typed letters are shown in a copy of the document.
         let shown = self.preedit_document();
+        // The toolbar, built for every picture so it always shows the
+        // current zoom, save state, selection and mouse position.
+        self.widgets = self.build_widgets();
+        self.overlay.ui = self.widgets.draw(&self.theme, &self.widget_state, self.window_size());
         let (Some(window), Some(screen)) = (self.window.as_ref(), self.screen.as_mut()) else { return };
         let size = window.surface_size();
         let factor = window.scale_factor();
         let doc = shown.as_ref().unwrap_or(&self.session.doc);
         let (Some(view), false) = (self.viewport.canvas_view(doc), doc.pages.is_empty()) else { return };
+        // The canvas starts below the toolbar.
+        let view = render::View { top: view.top + bars::TOOLBAR_H, ..view };
         let (w, h) = (size.width as usize, size.height as usize);
         let round_up = |v: u32| (v.div_ceil(SIZE_STEP) * SIZE_STEP).min(u16::MAX as u32) as u16;
         let (pw, ph) = (round_up(size.width), round_up(size.height));
@@ -220,6 +239,20 @@ impl ApplicationHandler for App {
             }
         };
         let window: Arc<dyn Window> = Arc::from(window);
+        // Light or dark: the desktop's setting (on Linux through the XDG
+        // desktop portal; winit does not report it on KDE Wayland), else
+        // what winit knows; changes are followed while the app runs.
+        let dark = system_dark().or(window.theme().map(|t| t == winit::window::Theme::Dark)).unwrap_or(false);
+        self.theme = if dark { ui::Theme::dark() } else { ui::Theme::light() };
+        let proxy = event_loop.create_proxy();
+        let changed = self.theme_change.clone();
+        std::thread::spawn(move || {
+            let Ok(watcher) = dark_light::subscribe() else { return };
+            for mode in watcher.iter() {
+                *changed.lock().unwrap_or_else(|e| e.into_inner()) = Some(mode == dark_light::Mode::Dark);
+                proxy.wake_up();
+            }
+        });
         let display = event_loop.owned_display_handle();
         // The graphics card when there is a real one, otherwise shared memory
         // (DESIGNAPP_CPU=1 forces shared memory).
@@ -251,6 +284,14 @@ impl ApplicationHandler for App {
         self.resized();
     }
 
+    /// The desktop's light/dark setting changed (see `can_create_surfaces`).
+    fn proxy_wake_up(&mut self, _: &dyn ActiveEventLoop) {
+        if let Some(dark) = self.theme_change.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.theme = if dark { ui::Theme::dark() } else { ui::Theme::light() };
+            self.redraw();
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         let next = self.run_timers();
         if self.animating() {
@@ -274,14 +315,54 @@ impl ApplicationHandler for App {
             }
             WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resized(),
             WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::PointerMoved { position, .. } => {
-                self.pointer = (position.x / factor, position.y / factor);
-                self.moved();
+            WindowEvent::ThemeChanged(theme) => {
+                self.theme = if theme == winit::window::Theme::Dark { ui::Theme::dark() } else { ui::Theme::light() };
+                self.update_overlay();
             }
-            WindowEvent::PointerLeft { .. } => self.unhover(),
+            WindowEvent::PointerMoved { position, .. } => {
+                self.set_mouse(position.x / factor, position.y / factor);
+                let holding = self.canvas.held.is_some() || self.typing.dragging;
+                if !holding && self.widgets.on_bar(self.mouse) {
+                    // Over the toolbar or status line: the buttons, not the canvas.
+                    self.unhover();
+                    if let Some(w) = self.window() {
+                        w.set_cursor(winit::cursor::CursorIcon::Default.into());
+                    }
+                    if self.widgets.hover(&mut self.widget_state, Some(self.mouse)) {
+                        self.tip_shown = false;
+                        self.update_overlay();
+                    }
+                } else {
+                    self.widgets.hover(&mut self.widget_state, None);
+                    self.moved();
+                    if !holding {
+                        // The mouse position in the status line.
+                        self.update_overlay();
+                    }
+                }
+            }
+            WindowEvent::PointerLeft { .. } => {
+                self.unhover();
+                if self.widgets.hover(&mut self.widget_state, None) {
+                    self.update_overlay();
+                }
+            }
             WindowEvent::PointerButton { state, button, position, .. } => {
-                self.pointer = (position.x / factor, position.y / factor);
+                self.set_mouse(position.x / factor, position.y / factor);
+                let on_bar = self.canvas.held.is_none() && self.widgets.on_bar(self.mouse);
                 match (state, button.mouse_button()) {
+                    (ElementState::Pressed, Some(MouseButton::Left)) if on_bar => {
+                        self.widget_state.pressed = self.widgets.button_at(self.mouse);
+                        self.update_overlay();
+                    }
+                    (ElementState::Released, Some(MouseButton::Left)) if self.widget_state.pressed.is_some() => {
+                        let pressed = self.widget_state.pressed.take();
+                        if pressed.is_some() && self.widgets.button_at(self.mouse) == pressed {
+                            self.button_clicked(pressed.unwrap_or_default());
+                        } else {
+                            self.update_overlay();
+                        }
+                    }
                     (ElementState::Pressed, Some(MouseButton::Left)) => self.press(false),
                     (ElementState::Pressed, Some(MouseButton::Middle)) => self.press(true),
                     (ElementState::Released, Some(MouseButton::Left | MouseButton::Middle)) => self.release(),
@@ -347,6 +428,15 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Whether the desktop is set to dark (None: it does not say).
+fn system_dark() -> Option<bool> {
+    match dark_light::detect() {
+        Ok(dark_light::Mode::Dark) => Some(true),
+        Ok(dark_light::Mode::Light) => Some(false),
+        _ => None,
+    }
+}
+
 /// The document to show: the file given (through the library, like the GTK
 /// app), or a new A4 page.
 fn open(path: Option<PathBuf>) -> Result<Session, Box<dyn Error>> {
@@ -371,6 +461,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         window: None,
         screen: None,
         pointer: (0.0, 0.0),
+        mouse: (0.0, 0.0),
+        widgets: ui::Widgets::default(),
+        widget_state: ui::WidgetState::default(),
+        theme: ui::Theme::light(),
+        theme_change: Default::default(),
+        tip_shown: false,
         settings: Settings::load(),
         canvas: canvas::CanvasState::default(),
         typing: text::Typing::default(),

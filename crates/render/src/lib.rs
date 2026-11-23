@@ -2,6 +2,7 @@
 //! No window code here: the window only shows the finished picture, so the
 //! window toolkit can be replaced without touching the drawing.
 
+pub mod ui;
 pub mod viewport;
 pub use viewport::Viewport;
 
@@ -87,6 +88,9 @@ pub struct Overlay {
     /// Half-typed letters (input method): a line under them, (left, right,
     /// baseline y) in the current page's points.
     pub text_underlines: Vec<(f64, f64, f64)>,
+    /// The window's own controls (toolbar, status line), drawn last, in
+    /// window pixels.
+    pub ui: Vec<ui::UiItem>,
 }
 
 /// How strong a 1-pixel screen line is drawn so it never looks heavier than
@@ -372,6 +376,7 @@ impl Renderer {
         if overlay.rulers {
             draw_rulers(context, doc, &page_view, overlay.pointer, pixel_factor);
         }
+        ui::draw(context, &overlay.ui, pixel_factor);
         context.flush();
 
         let pixmap = self.pixmap.get_or_insert_with(|| Pixmap::new(width, height));
@@ -1231,6 +1236,7 @@ mod tests {
             text_selection: Vec::new(),
             text_caret: None,
             text_underlines: Vec::new(),
+            ui: Vec::new(),
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");

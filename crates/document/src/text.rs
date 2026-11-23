@@ -419,6 +419,20 @@ impl skrifa::outline::OutlinePen for Pen {
     }
 }
 
+/// The outline of one character of a font (first face), at `size` points,
+/// baseline at y = 0, y down. For icon fonts and other single characters.
+pub fn char_outline(bytes: &[u8], ch: char, size: f64) -> Option<kurbo::BezPath> {
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::DrawSettings;
+    use skrifa::MetadataProvider;
+    let font = skrifa::FontRef::new(bytes).ok()?;
+    let glyph = font.charmap().map(ch)?;
+    let outline = font.outline_glyphs().get(glyph)?;
+    let mut pen = Pen(kurbo::BezPath::new());
+    outline.draw(DrawSettings::unhinted(Size::new(size as f32), LocationRef::default()), &mut pen).ok()?;
+    Some(pen.0)
+}
+
 /// A glyph's true outline in points at the run's size and variable
 /// settings (baseline at y = 0, y down), without hinting: the screen and the
 /// PDF draw exactly this.

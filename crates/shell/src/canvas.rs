@@ -1,0 +1,872 @@
+//! Working on the canvas in the new window (Step 13a-2): selecting, moving,
+//! resizing, snapping, drawing, Alt distances, edge scrolling, keys, undo and
+//! auto-save. All the rules live in the shared `editor` library (the same the
+//! GTK app uses); this file only passes the mouse and keys in and shows the
+//! result. Rulers and guides come with the toolbar (13b), typing with 13a-3.
+
+use crate::App;
+use document::model::{Id, ObjectKind};
+use document::units::Length;
+use editor::draw::{DrawTool, Keys, Shape};
+use editor::session::SaveState;
+use render::View;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use winit::cursor::CursorIcon;
+use winit::keyboard::{Key, NamedKey};
+
+/// A click this close (window pixels) to a shape's outline still hits it.
+const HIT_TOLERANCE_PX: f64 = 4.0;
+/// The mouse must move this far (window pixels) before a click becomes a drag.
+const DRAG_THRESHOLD_PX: f64 = 3.0;
+/// Snapping catches lines this close: whichever is larger, window pixels or mm.
+const SNAP_DISTANCE_PX: f64 = 6.0;
+const SNAP_DISTANCE_MM: f64 = 1.0;
+/// Edge scrolling while holding something near the canvas edge (as in the GTK app).
+const EDGE_ZONE_PX: f64 = 56.0;
+const EDGE_SPEED_MIN: f64 = 60.0;
+const EDGE_SPEED_MAX: f64 = 1800.0;
+/// Auto-save waits this long after the last change; a failed save retries.
+pub const SAVE_DELAY: Duration = Duration::from_secs(1);
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// How often the saved file is checked (still there, unchanged).
+pub const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Two clicks this close in time and place are a double-click.
+const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_PX: f64 = 4.0;
+/// Items making room in an auto layout frame slide there in this long.
+const SLIDE_TIME: Duration = Duration::from_millis(150);
+
+/// What a held mouse button is doing.
+#[derive(Debug, Clone, Copy)]
+pub enum Held {
+    /// The Select tool (moving, resizing, a selection box).
+    Select,
+    /// A drawing tool.
+    Draw,
+    /// Moving the view (middle button, or Space + left button).
+    Pan { start: (f64, f64), view: View },
+}
+
+/// The canvas state of the window.
+#[derive(Default)]
+pub struct CanvasState {
+    pub tool: editor::select::SelectTool,
+    pub draw: Option<DrawTool>,
+    pub hovered: Option<Id>,
+    pub held: Option<Held>,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub space: bool,
+    /// Alt distances locked on (two quick Alt taps).
+    pub measure_locked: bool,
+    last_alt_tap: Option<Instant>,
+    /// The last left press (time, place, how many in a row).
+    last_click: Option<(Instant, (f64, f64), u32)>,
+    /// The copies of the last Ctrl+D and how far they were moved since.
+    duplicate_memory: Option<(Vec<Id>, Length, Length)>,
+    /// Auto layout items sliding to their new place.
+    layout_positions: HashMap<Id, (f64, f64)>,
+    slides: HashMap<Id, ((f64, f64), Instant)>,
+    /// Edge scrolling: when the view last moved by itself.
+    edge_last: Option<Instant>,
+    /// When to save next (None: nothing waiting).
+    pub save_at: Option<Instant>,
+    /// The window title shown now (only sent again when it changes).
+    title: String,
+    pub next_disk_check: Option<Instant>,
+}
+
+impl App {
+    fn tolerance(&self) -> f64 {
+        self.px_to_pt(HIT_TOLERANCE_PX)
+    }
+
+    fn px_to_pt(&self, px: f64) -> f64 {
+        self.viewport.view(&self.session.doc).map_or(px, |v| px / v.scale)
+    }
+
+    fn snap_distance(&self) -> Length {
+        Length::from_pt(self.px_to_pt(SNAP_DISTANCE_PX)).max(Length::from_mm(SNAP_DISTANCE_MM))
+    }
+
+    fn keys(&self) -> Keys {
+        Keys { shift: self.canvas.shift, alt: self.canvas.alt, ctrl: self.canvas.ctrl }
+    }
+
+    fn page_point(&self, wx: f64, wy: f64) -> Option<(f64, f64)> {
+        self.viewport.page_point(&self.session.doc, wx, wy)
+    }
+
+    fn set_cursor(&self, icon: CursorIcon) {
+        if let Some(w) = self.window() {
+            w.set_cursor(icon.into());
+        }
+    }
+
+    /// Snapping to the layout aids that are shown (margins, bleed, guides).
+    pub fn apply_aid_settings(&mut self) {
+        let st = &self.settings;
+        let aids = editor::snap::AidSnap { margins: st.show_margins, bleed: st.show_bleed, guides: st.show_guides };
+        self.canvas.tool.aids = aids;
+        self.canvas.tool.snapping = st.snapping;
+        self.canvas.tool.reference = st.reference_point;
+        if let Some(d) = self.canvas.draw.as_mut() {
+            d.aids = aids;
+        }
+    }
+
+    // --- Changes and saving ------------------------------------------------
+
+    /// The document changed: show it and save it shortly.
+    pub fn changed(&mut self) {
+        self.canvas.duplicate_memory = None;
+        self.session.mark_changed();
+        self.canvas.save_at = Some(Instant::now() + SAVE_DELAY);
+        self.update_overlay();
+    }
+
+    /// Timers: auto-save and the check of the saved file. Returns when to wake next.
+    pub fn run_timers(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        if self.canvas.save_at.is_some_and(|t| t <= now) && self.canvas.held.is_none() {
+            self.save_now();
+        }
+        if self.canvas.next_disk_check.is_none_or(|t| t <= now) {
+            let library = self.settings.library.clone();
+            if self.session.check_disk(library.as_deref()) {
+                self.save_now();
+            }
+            self.canvas.next_disk_check = Some(now + DISK_CHECK_INTERVAL);
+            self.update_title();
+        }
+        [self.canvas.save_at, self.canvas.next_disk_check].into_iter().flatten().min()
+    }
+
+    /// Save now (Ctrl+S, the timer, closing). Problems are shown in the title
+    /// (dialogs come with 13e) and retried.
+    pub fn save_now(&mut self) {
+        self.canvas.save_at = None;
+        let library = self.settings.library.clone();
+        let state = self.session.save_now(library.as_deref()).clone();
+        if let SaveState::Failed(problem) = &state {
+            eprintln!("Not saved: {problem}");
+            self.canvas.save_at = Some(Instant::now() + RETRY_DELAY);
+        }
+        self.update_title();
+    }
+
+    /// The window title: name, save state, and the selection's numbers (the
+    /// status line comes with 13b).
+    pub fn update_title(&mut self) {
+        let icon = match self.session.state() {
+            SaveState::Untouched => "\u{25CB}",
+            SaveState::Pending => "\u{25CF}",
+            SaveState::Saved => "\u{2713}",
+            SaveState::Failed(_) => "\u{26A0} Not saved",
+        };
+        let doc = &self.session.doc;
+        let unit = doc.display_unit;
+        let fmt = |l: Length| format!("{} {}", unit.format(l), unit.name());
+        let numbers = match self.canvas.tool.selection_bounds(doc) {
+            Some((b, count)) => {
+                let (x, y) = self.canvas.tool.reference.of(&b);
+                let many = if count > 1 { format!("{count} objects  ") } else { String::new() };
+                format!("   \u{2014}   {many}x {}  y {}  w {}  h {}", fmt(x), fmt(y), fmt(b.width()), fmt(b.height()))
+            }
+            None => String::new(),
+        };
+        let title = format!("{} {icon} \u{2014} DesignApp (new window){numbers}", self.session.name());
+        if title != self.canvas.title {
+            if let Some(w) = self.window() {
+                w.set_title(&title);
+            }
+            self.canvas.title = title;
+        }
+    }
+
+    // --- What is shown over the pages ---------------------------------------
+
+    /// Selection boxes, handles, snap lines, the shape being drawn, Alt
+    /// distances: the same overlay as in the GTK app (no rulers yet).
+    pub fn update_overlay(&mut self) {
+        let doc = &self.session.doc;
+        let tool = &self.canvas.tool;
+        let box_of = |b: editor::hit::Bounds| [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
+        let st = &self.settings;
+        let mut overlay = render::Overlay {
+            selected: editor::hit::bounds_of_all(tool.selected(doc).into_iter()).map(box_of).into_iter().collect(),
+            selection_box: tool.selection_box().map(|(a, b)| [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]),
+            guides: tool.guides().iter().map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt())).collect(),
+            hover: self.hovered_bounds().map(box_of),
+            handles: tool.handles(doc).into_iter().map(|(_, (x, y))| [x.to_pt(), y.to_pt()]).collect(),
+            slides: self.current_slides(),
+            dragging: tool.is_moving(),
+            clip_content: st.clip_content,
+            aids: render::AidsShown { margins: st.show_margins, bleed: st.show_bleed, guides: st.show_guides },
+            pointer: Some(self.pointer),
+            slant_marks: tool
+                .slant_guide()
+                .and_then(|s| {
+                    let page = doc.pages.get(self.viewport.page)?;
+                    document::aids::clip_slant(&s, [0.0, 0.0, page.width.to_pt(), page.height.to_pt()])
+                })
+                .into_iter()
+                .collect(),
+            ..render::Overlay::default()
+        };
+        // Dragging an item of an auto layout frame: it floats, a blue box
+        // shows where it will land.
+        if let Some((floating, slot)) = tool.reordering(doc) {
+            overlay.preview = Some(floating.kind);
+            overlay.hover = slot.map(box_of);
+            overlay.handles.clear();
+        }
+        // Alt (held, or locked by two taps): distances from the selection.
+        if tool.selection.ids.is_empty() {
+            self.canvas.measure_locked = false;
+        }
+        let measuring = self.canvas.alt || self.canvas.measure_locked;
+        if measuring && self.canvas.draw.is_none() && !tool.is_moving() {
+            let unit = doc.display_unit;
+            let at = self.page_point(self.pointer.0, self.pointer.1);
+            if let (Some((sel, _)), Some(at), Some(page)) = (tool.selection_bounds(doc), at, doc.pages.get(self.viewport.page)) {
+                let inside = at.0 >= sel.left.to_pt() && at.0 <= sel.right.to_pt() && at.1 >= sel.top.to_pt() && at.1 <= sel.bottom.to_pt();
+                let page_box = editor::hit::Bounds { left: Length::default(), top: Length::default(), right: page.width, bottom: page.height };
+                let other = if inside {
+                    None
+                } else {
+                    match self.hovered_bounds() {
+                        Some(b) => Some((b, b.left <= sel.left && b.top <= sel.top && b.right >= sel.right && b.bottom >= sel.bottom)),
+                        None => Some((page_box, true)),
+                    }
+                };
+                if let Some((other, container)) = other {
+                    overlay.hover = Some(box_of(other));
+                    for d in editor::measure::distances(&sel, &other, container) {
+                        let (at, from, to) = (d.at.to_pt(), d.from.to_pt(), d.to.to_pt());
+                        overlay.guides.push((d.vertical, at, from, to));
+                        let middle = (from + to) / 2.0;
+                        let (x, y) = if d.vertical { (at, middle) } else { (middle, at) };
+                        overlay.labels.push((x, y, unit.format(d.length())));
+                    }
+                }
+            }
+        }
+        if let Some(draw) = &self.canvas.draw {
+            overlay.hover = None;
+            overlay.handles.clear();
+            overlay.guides = draw.guides().iter().map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt())).collect();
+            overlay.preview = draw.preview();
+        }
+        self.overlay = overlay;
+        self.update_title();
+        self.redraw();
+    }
+
+    /// The box of the object under the mouse, measured on the current page.
+    fn hovered_bounds(&self) -> Option<editor::hit::Bounds> {
+        let doc = &self.session.doc;
+        let id = self.canvas.hovered?;
+        let b = editor::hit::bounds(doc.find_object(id)?)?;
+        let page = document::pages::page_of_object(doc, id)?;
+        let (dx, dy) = document::pages::offset_between(doc, page, self.viewport.page);
+        Some(editor::hit::Bounds { left: b.left + dx, top: b.top + dy, right: b.right + dx, bottom: b.bottom + dy })
+    }
+
+    // --- Sliding items of auto layout frames ---------------------------------
+
+    fn layout_item_positions(&self) -> HashMap<Id, (f64, f64)> {
+        fn walk(objects: &[document::model::Object], out: &mut HashMap<Id, (f64, f64)>) {
+            for o in objects {
+                if let ObjectKind::Frame(f) = &o.kind {
+                    if f.layout.is_some() {
+                        for c in &f.children {
+                            if let Some(b) = editor::hit::bounds(c) {
+                                out.insert(c.id, (b.left.to_pt(), b.top.to_pt()));
+                            }
+                        }
+                    }
+                }
+                walk(o.children(), out);
+            }
+        }
+        let mut out = HashMap::new();
+        if let Some(page) = self.session.doc.pages.get(self.viewport.page) {
+            walk(&page.objects, &mut out);
+        }
+        out
+    }
+
+    /// The sliding items' current shifts (for the overlay).
+    pub fn canvas_slides(&self) -> Vec<(Id, f64, f64)> {
+        self.current_slides()
+    }
+
+    fn current_slides(&self) -> Vec<(Id, f64, f64)> {
+        let now = Instant::now();
+        self.canvas
+            .slides
+            .iter()
+            .filter(|(_, (_, start))| now.duration_since(*start) < SLIDE_TIME)
+            .map(|(id, ((dx, dy), start))| {
+                let t = now.duration_since(*start).as_secs_f64() / SLIDE_TIME.as_secs_f64();
+                let left = (1.0 - t).powi(3);
+                (*id, dx * left, dy * left)
+            })
+            .collect()
+    }
+
+    fn slide_moved_items(&mut self) {
+        let now_positions = self.layout_item_positions();
+        let still: HashMap<Id, (f64, f64)> = self.current_slides().into_iter().map(|(id, dx, dy)| (id, (dx, dy))).collect();
+        for (id, (x, y)) in &now_positions {
+            if let Some((ox, oy)) = self.canvas.layout_positions.get(id) {
+                if (ox - x).abs() > 0.01 || (oy - y).abs() > 0.01 {
+                    let (rx, ry) = still.get(id).copied().unwrap_or((0.0, 0.0));
+                    self.canvas.slides.insert(*id, ((ox + rx - x, oy + ry - y), Instant::now()));
+                }
+            }
+        }
+        self.canvas.layout_positions = now_positions;
+    }
+
+    /// Something still moves by itself (sliding items, edge scrolling).
+    pub fn animating(&mut self) -> bool {
+        let now = Instant::now();
+        self.canvas.slides.retain(|_, (_, start)| now.duration_since(*start) < SLIDE_TIME);
+        !self.canvas.slides.is_empty() || self.canvas.edge_last.is_some()
+    }
+
+    // --- Pages ---------------------------------------------------------------
+
+    /// The page a press works on (as in the GTK app): the current one if the
+    /// point is on its selection, else the nearest page or its spread partner
+    /// with something there.
+    fn page_for_press(&self, wx: f64, wy: f64) -> Option<usize> {
+        let doc = &self.session.doc;
+        let current = self.viewport.page;
+        let (cx, cy) = self.viewport.canvas_view(doc)?.to_page(wx, wy);
+        let nearest = document::pages::nearest_page(doc, cx, cy)?;
+        let tol = self.tolerance();
+        let at = self.page_point(wx, wy)?;
+        let tool = &self.canvas.tool;
+        if tool.handle_at(doc, at, tol * 1.5).is_some() {
+            return Some(current);
+        }
+        if let Some((b, _)) = tool.selection_bounds(doc) {
+            if at.0 >= b.left.to_pt() - tol && at.0 <= b.right.to_pt() + tol && at.1 >= b.top.to_pt() - tol && at.1 <= b.bottom.to_pt() + tol {
+                return Some(current);
+            }
+        }
+        let mut candidates = vec![nearest];
+        if let Some((other, _)) = document::pages::partner(doc, nearest) {
+            candidates.push(other);
+            if document::pages::side(doc, other) == document::pages::Side::Right {
+                candidates.reverse();
+            }
+        }
+        let hit = candidates.iter().copied().find(|&page| {
+            let (dx, dy) = document::pages::offset_between(doc, current, page);
+            editor::hit::top_most(&doc.pages[page].objects, at.0 + dx.to_pt(), at.1 + dy.to_pt(), tol).is_some()
+        });
+        Some(hit.unwrap_or(nearest))
+    }
+
+    fn switch_page(&mut self, page: usize) {
+        if page != self.viewport.page {
+            self.canvas.tool.clear();
+            self.viewport.set_page(&self.session.doc, page);
+        }
+    }
+
+    /// After a move or a new shape: if the selection's center now lies on
+    /// another page, it goes there (part of the same undo step).
+    fn settle_on_page(&mut self) {
+        let ids = self.canvas.tool.selection.ids.clone();
+        let from = self.viewport.page;
+        let session = &mut self.session;
+        let moved = document::pages::move_to_page(&session.doc, from, &ids)
+            .and_then(|(command, to)| session.history.execute_joined(&mut session.doc, command).ok().map(|_| to));
+        if let Some(to) = moved {
+            self.viewport.set_page(&self.session.doc, to);
+        }
+    }
+
+    // --- The mouse -------------------------------------------------------------
+
+    /// The left button went down (or the middle one: `pan`).
+    pub fn press(&mut self, pan: bool) {
+        let (wx, wy) = self.pointer;
+        if pan || self.canvas.space {
+            if let Some(view) = self.viewport.view(&self.session.doc) {
+                self.canvas.held = Some(Held::Pan { start: (wx, wy), view });
+                self.set_cursor(CursorIcon::Grabbing);
+            }
+            return;
+        }
+        // Double-clicks: two presses close in time and place.
+        let now = Instant::now();
+        let count = match self.canvas.last_click {
+            Some((t, (x, y), n)) if now.duration_since(t) < DOUBLE_CLICK_TIME && (x - wx).hypot(y - wy) < DOUBLE_CLICK_PX => n + 1,
+            _ => 1,
+        };
+        self.canvas.last_click = Some((now, (wx, wy), count));
+        let step = self.session.doc.display_unit.step();
+        if self.canvas.draw.is_some() {
+            if let Some(page) = self.page_for_press(wx, wy) {
+                self.switch_page(page);
+            }
+            let (Some(at), keys, snap) = (self.page_point(wx, wy), self.keys(), self.snap_distance()) else { return };
+            let page = self.viewport.page;
+            if let Some(draw) = self.canvas.draw.as_mut() {
+                draw.step = step;
+                draw.press(&self.session.doc, page, at, snap, keys);
+            }
+            self.canvas.held = Some(Held::Draw);
+            self.update_overlay();
+            return;
+        }
+        if let Some(page) = self.page_for_press(wx, wy) {
+            self.switch_page(page);
+        }
+        self.canvas.layout_positions = self.layout_item_positions();
+        self.canvas.tool.step = step;
+        self.canvas.hovered = None;
+        let Some(at) = self.page_point(wx, wy) else { return };
+        let (page, tol) = (self.viewport.page, self.tolerance());
+        if count == 2 {
+            // Double-click: into a group or frame (typing in text: 13a-3).
+            self.canvas.tool.double_click(&self.session.doc, page, at, tol);
+        } else {
+            let (shift, ctrl) = (self.canvas.shift, self.canvas.ctrl);
+            self.canvas.tool.press(&self.session.doc, page, at, tol, shift, ctrl);
+        }
+        self.canvas.held = Some(Held::Select);
+        self.update_overlay();
+    }
+
+    /// The mouse moved (with or without a button held).
+    pub fn moved(&mut self) {
+        let (wx, wy) = self.pointer;
+        match self.canvas.held {
+            Some(Held::Pan { start, view }) => {
+                // The page follows the mouse from where it was at the press.
+                let doc = &self.session.doc;
+                if let Some(now) = self.viewport.view(doc) {
+                    let (left, top) = (view.left + wx - start.0, view.top + wy - start.1);
+                    self.viewport.scroll_by(doc, left - now.left, top - now.top);
+                }
+                self.redraw();
+            }
+            Some(Held::Select) => {
+                self.drag_to(wx, wy);
+                self.start_edge_scroll();
+            }
+            Some(Held::Draw) => {
+                self.draw_drag(wx, wy);
+                self.start_edge_scroll();
+            }
+            None => self.hover(wx, wy),
+        }
+    }
+
+    fn drag_to(&mut self, wx: f64, wy: f64) {
+        let Some(at) = self.page_point(wx, wy) else { return };
+        let (page, threshold, snap, keys) = (self.viewport.page, self.px_to_pt(DRAG_THRESHOLD_PX), self.snap_distance(), self.keys());
+        let moved = self.canvas.tool.drag_with(&mut self.session.doc, page, at, threshold, snap, keys);
+        if moved {
+            if self.canvas.tool.reordering(&self.session.doc).is_some() {
+                self.slide_moved_items();
+            }
+            self.session.mark_changed();
+        }
+        self.update_overlay();
+    }
+
+    fn draw_drag(&mut self, wx: f64, wy: f64) {
+        let Some(at) = self.page_point(wx, wy) else { return };
+        let (threshold, snap, keys) = (self.px_to_pt(DRAG_THRESHOLD_PX), self.snap_distance(), self.keys());
+        if let Some(draw) = self.canvas.draw.as_mut() {
+            draw.drag(at, threshold, snap, keys);
+        }
+        self.update_overlay();
+    }
+
+    /// The button was let go.
+    pub fn release(&mut self) {
+        let held = self.canvas.held.take();
+        self.canvas.edge_last = None;
+        match held {
+            Some(Held::Pan { .. }) => self.set_cursor(CursorIcon::Default),
+            Some(Held::Draw) => self.draw_release(),
+            Some(Held::Select) => {
+                let session = &mut self.session;
+                let recorded = self.canvas.tool.release_in(&mut session.doc, &mut session.history);
+                if recorded {
+                    self.settle_on_page();
+                    let memory = self.canvas.duplicate_memory.take();
+                    self.changed();
+                    self.remember_move(memory);
+                }
+                self.update_overlay();
+            }
+            None => {}
+        }
+    }
+
+    /// A new shape is made: back to Select with it selected (Shift keeps the tool).
+    fn draw_release(&mut self) {
+        let session = &mut self.session;
+        let made = self.canvas.draw.as_mut().and_then(|t| t.release(&mut session.doc, &mut session.history));
+        if let Some(id) = made {
+            self.canvas.tool.clear();
+            self.canvas.tool.selection.ids = vec![id];
+            self.settle_on_page();
+            self.changed();
+            if !self.canvas.shift {
+                self.set_tool(None);
+            }
+        }
+        self.update_overlay();
+    }
+
+    /// The copies of the last Ctrl+D were just moved: remember by how much.
+    fn remember_move(&mut self, memory: Option<(Vec<Id>, Length, Length)>) {
+        let Some((dx, dy)) = self.canvas.tool.last_move else { return };
+        if let Some((ids, x, y)) = memory {
+            if ids == self.canvas.tool.selection.ids {
+                self.canvas.duplicate_memory = Some((ids, x + dx, y + dy));
+            }
+        }
+    }
+
+    /// The mouse moved without a button: what a click would select, and the pointer.
+    fn hover(&mut self, wx: f64, wy: f64) {
+        if self.canvas.draw.is_some() {
+            if self.canvas.alt || self.canvas.measure_locked {
+                self.update_overlay();
+            }
+            return;
+        }
+        let doc = &self.session.doc;
+        let handle = self.page_point(wx, wy).and_then(|at| self.canvas.tool.handle_at(doc, at, self.tolerance() * 1.5));
+        let icon = handle.map_or(CursorIcon::Default, |h| h.cursor().parse().unwrap_or_default());
+        self.set_cursor(icon);
+        let current = self.viewport.page;
+        let found = self.page_point(wx, wy).zip(self.page_for_press(wx, wy)).and_then(|(at, page)| {
+            let (dx, dy) = document::pages::offset_between(doc, current, page);
+            let at = (at.0 + dx.to_pt(), at.1 + dy.to_pt());
+            if page == current {
+                self.canvas.tool.hover(doc, page, at, self.tolerance())
+            } else {
+                editor::select::SelectTool::new().hover(doc, page, at, self.tolerance())
+            }
+        });
+        if self.canvas.hovered != found || self.canvas.alt || self.canvas.measure_locked {
+            self.canvas.hovered = found;
+            self.update_overlay();
+        }
+    }
+
+    /// The mouse left the window.
+    pub fn unhover(&mut self) {
+        if self.canvas.hovered.take().is_some() {
+            self.update_overlay();
+        }
+    }
+
+    // --- Edge scrolling --------------------------------------------------------
+
+    fn edge_speed(&self) -> (f64, f64) {
+        let (wx, wy) = self.pointer;
+        let axis = |v: f64, size: f64| {
+            let depth = if v < EDGE_ZONE_PX {
+                -(EDGE_ZONE_PX - v)
+            } else if v > size - EDGE_ZONE_PX {
+                v - (size - EDGE_ZONE_PX)
+            } else {
+                return 0.0;
+            };
+            let t = (depth.abs() / EDGE_ZONE_PX).min(1.0);
+            depth.signum() * (EDGE_SPEED_MIN + (EDGE_SPEED_MAX - EDGE_SPEED_MIN) * t * t)
+        };
+        (axis(wx, self.viewport.width), axis(wy, self.viewport.height))
+    }
+
+    fn start_edge_scroll(&mut self) {
+        if self.canvas.edge_last.is_none() && self.edge_speed() != (0.0, 0.0) {
+            self.canvas.edge_last = Some(Instant::now());
+            self.redraw();
+        }
+    }
+
+    /// One frame of edge scrolling (called while drawing frames): the view
+    /// moves, and the held thing follows the mouse.
+    pub fn edge_scroll_step(&mut self) {
+        let Some(last) = self.canvas.edge_last else { return };
+        let (vx, vy) = self.edge_speed();
+        if (vx, vy) == (0.0, 0.0) || matches!(self.canvas.held, None | Some(Held::Pan { .. })) {
+            self.canvas.edge_last = None;
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64().min(0.05);
+        self.canvas.edge_last = Some(now);
+        self.viewport.scroll_by(&self.session.doc, -vx * dt, -vy * dt);
+        let (wx, wy) = self.pointer;
+        match self.canvas.held {
+            Some(Held::Draw) => self.draw_drag(wx, wy),
+            _ => self.drag_to(wx, wy),
+        }
+    }
+
+    // --- Tools and keys ----------------------------------------------------------
+
+    /// Choose a tool: None = Select, or a shape to draw.
+    pub fn set_tool(&mut self, shape: Option<Shape>) {
+        if self.canvas.draw.as_ref().is_some_and(|d| d.is_drawing()) {
+            return;
+        }
+        self.canvas.draw = shape.map(DrawTool::new);
+        self.apply_aid_settings();
+        self.set_cursor(if shape.is_some() { CursorIcon::Crosshair } else { CursorIcon::Default });
+        self.canvas.hovered = None;
+        self.update_overlay();
+    }
+
+    /// Alt pressed or released: show or hide the distances; two quick taps lock them.
+    pub fn set_alt(&mut self, down: bool) {
+        let was = self.canvas.alt;
+        self.canvas.alt = down;
+        if down && !was {
+            let now = Instant::now();
+            if self.canvas.last_alt_tap.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400)) {
+                self.canvas.measure_locked = !self.canvas.measure_locked;
+                self.canvas.last_alt_tap = None;
+            } else {
+                self.canvas.last_alt_tap = Some(now);
+            }
+        }
+        if was != down {
+            self.update_overlay();
+        }
+    }
+
+    /// A key was pressed. Returns false for keys it leaves alone.
+    pub fn key(&mut self, key: Key<&str>) -> bool {
+        let (ctrl, shift, alt) = (self.canvas.ctrl, self.canvas.shift, self.canvas.alt);
+        if !matches!(key, Key::Named(NamedKey::Alt)) {
+            self.canvas.last_alt_tap = None;
+        }
+        let letter = match key {
+            Key::Character(c) => c.chars().next().map(|c| c.to_ascii_lowercase()),
+            _ => None,
+        };
+        // Distribute: Alt+Shift+H / V, also Ctrl+Alt+H / V.
+        if alt && shift != ctrl && matches!(letter, Some('h' | 'v')) {
+            let ids = self.canvas.tool.selection.ids.clone();
+            let session = &mut self.session;
+            let done = editor::align::distribute(&session.doc, &ids, letter == Some('h'))
+                .is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok());
+            if done {
+                self.changed();
+            }
+            return true;
+        }
+        // Alignment: Alt + A / D / W / S / H / V.
+        if alt && !ctrl && !shift {
+            use editor::align::Align;
+            let how = match letter {
+                Some('a') => Align::Left,
+                Some('d') => Align::Right,
+                Some('w') => Align::Top,
+                Some('s') => Align::Bottom,
+                Some('h') => Align::HCenter,
+                Some('v') => Align::VCenter,
+                _ => return matches!(key, Key::Named(NamedKey::Alt)),
+            };
+            let (page, ids) = (self.viewport.page, self.canvas.tool.selection.ids.clone());
+            let session = &mut self.session;
+            if editor::align::align(&session.doc, page, &ids, how).is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok()) {
+                self.changed();
+            }
+            return true;
+        }
+        if shift && !ctrl && !alt && letter == Some('a') {
+            self.auto_layout();
+            return true;
+        }
+        if ctrl && !alt {
+            match letter {
+                Some('g') => self.group(shift),
+                Some('d') if !shift => self.duplicate(),
+                Some('z') => self.undo(shift),
+                Some('s') if !shift => self.save_now(),
+                Some('b' | 'i') if !shift => self.text_style_key(letter == Some('b')),
+                _ => {}
+            }
+            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i')) {
+                return true;
+            }
+        }
+        // Arrow keys: 1 step of the unit; Ctrl 1/10, Shift 10 steps.
+        if !alt {
+            let (fine, normal, big) = self.session.doc.display_unit.nudges();
+            let step = if ctrl { fine } else if shift { big } else { normal };
+            let zero = Length::from_units(0);
+            let delta = match key {
+                Key::Named(NamedKey::ArrowLeft) => Some((-step, zero)),
+                Key::Named(NamedKey::ArrowRight) => Some((step, zero)),
+                Key::Named(NamedKey::ArrowUp) => Some((zero, -step)),
+                Key::Named(NamedKey::ArrowDown) => Some((zero, step)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = delta {
+                let session = &mut self.session;
+                if self.canvas.tool.nudge(&mut session.doc, &mut session.history, dx, dy) {
+                    let memory = self.canvas.duplicate_memory.take();
+                    self.changed();
+                    self.remember_move(memory);
+                }
+                return true;
+            }
+        }
+        if ctrl || alt || shift {
+            return false;
+        }
+        let doc = &self.session.doc;
+        let last = doc.pages.len().saturating_sub(1);
+        match key {
+            Key::Named(NamedKey::Escape) => self.escape(),
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
+                let session = &mut self.session;
+                if self.canvas.tool.delete(&mut session.doc, &mut session.history) {
+                    self.changed();
+                }
+            }
+            Key::Character(" ") => self.canvas.space = true,
+            Key::Named(NamedKey::PageDown) => self.viewport.go_to_page(doc, self.viewport.page + 1),
+            Key::Named(NamedKey::PageUp) => self.viewport.go_to_page(doc, self.viewport.page.saturating_sub(1)),
+            Key::Named(NamedKey::Home) => self.viewport.go_to_page(doc, 0),
+            Key::Named(NamedKey::End) => self.viewport.go_to_page(doc, last),
+            _ => match letter {
+                Some('0') => self.viewport.fit(),
+                Some('v') => self.set_tool(None),
+                Some('r') => self.set_tool(Some(Shape::Rectangle)),
+                Some('o') => self.set_tool(Some(Shape::Ellipse)),
+                Some('l') => self.set_tool(Some(Shape::Line)),
+                _ => return false,
+            },
+        }
+        self.update_overlay();
+        true
+    }
+
+    fn escape(&mut self) {
+        match self.canvas.draw.as_ref().map(|d| d.is_drawing()) {
+            Some(true) => {
+                if let Some(d) = self.canvas.draw.as_mut() {
+                    d.cancel();
+                }
+                self.canvas.held = None;
+            }
+            Some(false) => self.set_tool(None),
+            None => {
+                if self.canvas.tool.escape(&mut self.session.doc) {
+                    self.changed();
+                }
+                self.canvas.held = None;
+            }
+        }
+    }
+
+    fn group(&mut self, apart: bool) {
+        let ids = self.canvas.tool.selection.ids.clone();
+        let session = &mut self.session;
+        let made = if apart {
+            editor::group::ungroup(&session.doc, &ids)
+        } else {
+            editor::group::group(&mut session.doc, &ids).map(|(c, g)| (c, vec![g]))
+        };
+        if let Some(select) = made.and_then(|(c, s)| session.history.execute(&mut session.doc, c).ok().map(|()| s)) {
+            self.canvas.tool.selection.ids = select;
+            self.changed();
+        }
+    }
+
+    fn auto_layout(&mut self) {
+        let ids = self.canvas.tool.selection.ids.clone();
+        let step = self.session.doc.display_unit.step();
+        let session = &mut self.session;
+        let made = editor::autolayout::wrap(&mut session.doc, &ids, step)
+            .and_then(|(c, frame)| session.history.execute(&mut session.doc, c).ok().map(|()| frame));
+        if let Some(frame) = made {
+            self.canvas.tool.selection.ids = vec![frame];
+            self.changed();
+        }
+    }
+
+    /// Ctrl+D: a copy right above; if the last copies were moved, the new
+    /// ones move the same way (like Figma).
+    fn duplicate(&mut self) {
+        let ids = self.canvas.tool.selection.ids.clone();
+        if ids.is_empty() {
+            return;
+        }
+        let zero = Length::default();
+        let offset = match &self.canvas.duplicate_memory {
+            Some((copies, x, y)) if *copies == ids => (*x, *y),
+            _ => (zero, zero),
+        };
+        let session = &mut self.session;
+        let made = editor::clipboard::duplicate(&mut session.doc, &ids, offset)
+            .and_then(|(c, new)| session.history.execute(&mut session.doc, c).ok().map(|()| new));
+        if let Some(new_ids) = made {
+            self.canvas.tool.selection.ids = new_ids.clone();
+            self.canvas.tool.last_move = None;
+            self.changed();
+            self.canvas.duplicate_memory = Some((new_ids, offset.0, offset.1));
+        }
+    }
+
+    /// Ctrl+B / Ctrl+I on the selected text frames.
+    fn text_style_key(&mut self, bold: bool) {
+        let ids = self.canvas.tool.selection.ids.clone();
+        let session = &mut self.session;
+        let (doc, history) = (&mut session.doc, &mut session.history);
+        let done = if bold {
+            editor::text_style::toggle_bold(doc, history, &ids, None)
+        } else {
+            editor::text_style::toggle_italic(doc, history, &ids, None)
+        };
+        if done {
+            self.changed();
+        }
+    }
+
+    pub fn undo(&mut self, redo: bool) {
+        if self.canvas.tool.is_moving() {
+            return;
+        }
+        let session = &mut self.session;
+        let result = if redo { session.history.redo(&mut session.doc) } else { session.history.undo(&mut session.doc) };
+        match result {
+            Ok(true) => {
+                self.canvas.tool.forget_missing(&self.session.doc);
+                // The selection may now be on another page (an undone move).
+                let doc = &self.session.doc;
+                let page = self.canvas.tool.selection.ids.first().and_then(|id| document::pages::page_of_object(doc, *id));
+                match page {
+                    Some(p) => self.viewport.set_page(doc, p),
+                    None if self.viewport.page >= doc.pages.len() => self.viewport.go_to_page(doc, usize::MAX),
+                    None => {}
+                }
+                self.changed();
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("Could not undo: {e}"),
+        }
+    }
+}

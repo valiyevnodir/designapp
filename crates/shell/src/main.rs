@@ -5,6 +5,7 @@
 //! the screen through the graphics card when the computer has a real one,
 //! otherwise through shared memory (`DESIGNAPP_CPU=1` forces that).
 
+mod canvas;
 mod gpu;
 
 use document::model::Document;
@@ -18,9 +19,9 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
-use winit::event::{MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
-use winit::keyboard::{Key, NamedKey};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
+use winit::keyboard::Key;
 use winit::window::{Window, WindowAttributes, WindowId};
 
 /// Pinch zoom strength. Higher = faster (owner: 1.8 is right).
@@ -48,7 +49,9 @@ struct App {
     screen: Option<Screen>,
     /// Where the mouse is, in window pixels.
     pointer: (f64, f64),
-    ctrl: bool,
+    settings: Settings,
+    /// Tools, the mouse and keys on the canvas, saving timers.
+    canvas: canvas::CanvasState,
     meter: FrameMeter,
     /// When the window last changed size and no picture of the new size has
     /// been shown yet (to measure how long that takes).
@@ -145,6 +148,11 @@ impl App {
     }
 
     fn draw(&mut self) {
+        // Things that move by themselves: edge scrolling, sliding items.
+        self.edge_scroll_step();
+        if self.animating() {
+            self.overlay.slides = self.canvas_slides();
+        }
         let (Some(window), Some(screen)) = (self.window.as_ref(), self.screen.as_mut()) else { return };
         let size = window.surface_size();
         let factor = window.scale_factor();
@@ -191,11 +199,6 @@ impl App {
         }
     }
 
-    fn set_title(&self) {
-        if let Some(w) = self.window() {
-            w.set_title(&format!("{} \u{2014} DesignApp (new window)", self.session.name()));
-        }
-    }
 }
 
 impl ApplicationHandler for App {
@@ -238,24 +241,61 @@ impl ApplicationHandler for App {
             }
         }
         self.window = Some(window);
-        self.set_title();
+        self.apply_aid_settings();
+        self.update_overlay();
         self.resized();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        let next = self.run_timers();
+        if self.animating() {
+            self.redraw();
+        }
+        event_loop.set_control_flow(match next {
+            Some(t) => ControlFlow::WaitUntil(t),
+            None => ControlFlow::Wait,
+        });
     }
 
     fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let factor = self.scale_factor();
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // Closing saves first (a failed save is reported in the terminal).
+                if self.session.has_unsaved_changes() {
+                    self.save_now();
+                }
+                event_loop.exit();
+            }
             WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resized(),
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::PointerMoved { position, .. } => {
                 self.pointer = (position.x / factor, position.y / factor);
+                self.moved();
             }
-            WindowEvent::ModifiersChanged(m) => self.ctrl = m.state().control_key(),
+            WindowEvent::PointerLeft { .. } => self.unhover(),
+            WindowEvent::PointerButton { state, button, position, .. } => {
+                self.pointer = (position.x / factor, position.y / factor);
+                match (state, button.mouse_button()) {
+                    (ElementState::Pressed, Some(MouseButton::Left)) => self.press(false),
+                    (ElementState::Pressed, Some(MouseButton::Middle)) => self.press(true),
+                    (ElementState::Released, Some(MouseButton::Left | MouseButton::Middle)) => self.release(),
+                    _ => {}
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let state = m.state();
+                self.canvas.shift = state.shift_key();
+                self.canvas.ctrl = state.control_key();
+                self.set_alt(state.alt_key());
+            }
+            // While something is held, scrolling and pinching are ignored
+            // (a touchpad could move the page under a held object).
+            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if self.canvas.held.is_some() => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 let doc = &self.session.doc;
                 let (px, py) = self.pointer;
-                match (delta, self.ctrl) {
+                match (delta, self.canvas.ctrl) {
                     (MouseScrollDelta::LineDelta(_, y), true) => {
                         self.viewport.zoom_at(doc, (y as f64 * WHEEL_ZOOM_STEP).exp(), px, py)
                     }
@@ -278,17 +318,10 @@ impl ApplicationHandler for App {
                 self.redraw();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                let doc = &self.session.doc;
-                let last = doc.pages.len().saturating_sub(1);
-                match event.logical_key.as_ref() {
-                    Key::Character("0") => self.viewport.fit(),
-                    Key::Named(NamedKey::PageDown) => self.viewport.go_to_page(doc, self.viewport.page + 1),
-                    Key::Named(NamedKey::PageUp) => self.viewport.go_to_page(doc, self.viewport.page.saturating_sub(1)),
-                    Key::Named(NamedKey::Home) => self.viewport.go_to_page(doc, 0),
-                    Key::Named(NamedKey::End) => self.viewport.go_to_page(doc, last),
-                    _ => return,
-                }
-                self.redraw();
+                self.key(event.logical_key.as_ref());
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.logical_key.as_ref() == Key::Character(" ") => {
+                self.canvas.space = false;
             }
             _ => {}
         }
@@ -319,7 +352,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         window: None,
         screen: None,
         pointer: (0.0, 0.0),
-        ctrl: false,
+        settings: Settings::load(),
+        canvas: canvas::CanvasState::default(),
         meter: FrameMeter::default(),
         resized_at: None,
     };

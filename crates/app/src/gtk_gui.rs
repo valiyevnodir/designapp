@@ -1295,6 +1295,8 @@ impl App {
             guide_preview: self.guide_preview(&session.doc),
             pointer: self.pointer_at.get(),
             moving_guide: self.guide_drag.borrow().as_ref().and_then(|d| d.existing),
+            ruler_top: 0.0,
+            ruler_colors: None,
             // The diagonal guide a moving selection snapped onto, in red.
             slant_marks: tool
                 .slant_guide()

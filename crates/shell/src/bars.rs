@@ -156,6 +156,8 @@ impl App {
             out.labels.push(Label { x, y: text_y, text: name, dim: false });
         }
         out.buttons.push(button(SAVE, x + block - BUTTON, icon(state_icon), &state_tip, false));
+        // A guide's position box, over the canvas.
+        self.guide_widgets(&mut out);
         out
     }
 

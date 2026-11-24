@@ -75,6 +75,11 @@ pub struct Overlay {
     pub guide_preview: Option<document::model::Guide>,
     /// Where the mouse is (window pixels), marked on the rulers.
     pub pointer: Option<(f64, f64)>,
+    /// Where the rulers start from the window's top (window pixels; the new
+    /// window has its toolbar above them), and their colors (background,
+    /// ink; None = the dark ones).
+    pub ruler_top: f64,
+    pub ruler_colors: Option<(ui::Rgba, ui::Rgba)>,
     /// A guide being moved (page index, place in its list): not drawn at its
     /// old place (the preview shows it where it goes).
     pub moving_guide: Option<(usize, usize)>,
@@ -374,7 +379,8 @@ impl Renderer {
         }
         draw_overlay(context, overlay, &page_view, pixel_factor);
         if overlay.rulers {
-            draw_rulers(context, doc, &page_view, overlay.pointer, pixel_factor);
+            let (back, ink) = overlay.ruler_colors.map_or((RULER_BACK, RULER_INK), |(b, i)| (b.paint(), i.paint()));
+            draw_rulers(context, doc, &page_view, overlay.pointer, overlay.ruler_top * pixel_factor, (back, ink), pixel_factor);
         }
         ui::draw(context, &overlay.ui, pixel_factor);
         context.flush();
@@ -720,12 +726,21 @@ fn draw_digits(ctx: &mut RenderContext, x: f64, y: f64, text: &str, height: f64,
 /// Rulers along the top and left, in the document's unit, with 0 at the
 /// current page's top-left (`view` is the current page's view), and the
 /// mouse's place marked on both.
-fn draw_rulers(ctx: &mut RenderContext, doc: &Document, view: &View, pointer: Option<(f64, f64)>, pixel_factor: f64) {
+#[allow(clippy::too_many_arguments)]
+fn draw_rulers(
+    ctx: &mut RenderContext,
+    doc: &Document,
+    view: &View,
+    pointer: Option<(f64, f64)>,
+    top: f64,
+    (back, ink): (AlphaColor<Srgb>, AlphaColor<Srgb>),
+    pixel_factor: f64,
+) {
     let (w, h) = (ctx.width() as f64, ctx.height() as f64);
     let size = RULER_PX * pixel_factor;
-    ctx.set_paint(RULER_BACK);
-    ctx.fill_rect(&Rect::new(0.0, 0.0, w, size));
-    ctx.fill_rect(&Rect::new(0.0, 0.0, size, h));
+    ctx.set_paint(back);
+    ctx.fill_rect(&Rect::new(0.0, top, w, top + size));
+    ctx.fill_rect(&Rect::new(0.0, top, size, h));
     let unit = doc.display_unit;
     let per_unit = Length::from_units(unit.units()).to_pt() * view.scale;
     let line_w = pixel_factor.round().max(1.0);
@@ -736,20 +751,20 @@ fn draw_rulers(ctx: &mut RenderContext, doc: &Document, view: &View, pointer: Op
         let t = t.trim_end_matches('0').trim_end_matches('.').to_string();
         if t == "-0" { "0".to_string() } else { t }
     };
-    ctx.set_paint(RULER_INK);
+    ctx.set_paint(ink);
     for (x, big, value) in ruler_ticks(view.left, per_unit, size, w, 60.0 * pixel_factor) {
         let x = crisp(x);
         ctx.set_stroke(kurbo::Stroke::new(line_w));
         let len = if big { size } else { size * 0.3 };
         let mut path = BezPath::new();
-        path.move_to((x, size - len));
-        path.line_to((x, size));
+        path.move_to((x, top + size - len));
+        path.line_to((x, top + size));
         ctx.stroke_path(&path);
         if big {
-            draw_digits(ctx, x + 3.0 * pixel_factor, 3.0 * pixel_factor, &label(value), digit_h, false, pixel_factor);
+            draw_digits(ctx, x + 3.0 * pixel_factor, top + 3.0 * pixel_factor, &label(value), digit_h, false, pixel_factor);
         }
     }
-    for (y, big, value) in ruler_ticks(view.top, per_unit, size, h, 60.0 * pixel_factor) {
+    for (y, big, value) in ruler_ticks(view.top, per_unit, top + size, h, 60.0 * pixel_factor) {
         let y = crisp(y);
         ctx.set_stroke(kurbo::Stroke::new(line_w));
         let len = if big { size } else { size * 0.3 };
@@ -762,14 +777,14 @@ fn draw_rulers(ctx: &mut RenderContext, doc: &Document, view: &View, pointer: Op
         }
     }
     // The corner, and the rulers' inner edges.
-    ctx.set_paint(RULER_BACK);
-    ctx.fill_rect(&Rect::new(0.0, 0.0, size, size));
-    ctx.set_paint(RULER_INK);
+    ctx.set_paint(back);
+    ctx.fill_rect(&Rect::new(0.0, top, size, top + size));
+    ctx.set_paint(ink);
     ctx.set_stroke(kurbo::Stroke::new(line_w));
     let mut edges = BezPath::new();
-    edges.move_to((crisp(size), crisp(size)));
-    edges.line_to((w, crisp(size)));
-    edges.move_to((crisp(size), crisp(size)));
+    edges.move_to((crisp(size), crisp(top + size)));
+    edges.line_to((w, crisp(top + size)));
+    edges.move_to((crisp(size), crisp(top + size)));
     edges.line_to((crisp(size), h));
     ctx.stroke_path(&edges);
     // The mouse's place.
@@ -778,10 +793,10 @@ fn draw_rulers(ctx: &mut RenderContext, doc: &Document, view: &View, pointer: Op
         let (px, py) = (crisp(px * pixel_factor), crisp(py * pixel_factor));
         let mut marks = BezPath::new();
         if px > size {
-            marks.move_to((px, 0.0));
-            marks.line_to((px, size));
+            marks.move_to((px, top));
+            marks.line_to((px, top + size));
         }
-        if py > size {
+        if py > top + size {
             marks.move_to((0.0, py));
             marks.line_to((size, py));
         }
@@ -1232,6 +1247,8 @@ mod tests {
             guide_preview: None,
             pointer: None,
             moving_guide: None,
+            ruler_top: 0.0,
+            ruler_colors: None,
             slant_marks: Vec::new(),
             text_selection: Vec::new(),
             text_caret: None,

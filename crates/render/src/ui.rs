@@ -16,7 +16,7 @@ use vello_cpu::RenderContext;
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
 
 impl Rgba {
-    fn paint(self) -> AlphaColor<Srgb> {
+    pub(crate) fn paint(self) -> AlphaColor<Srgb> {
         AlphaColor::from_rgba8(self.0, self.1, self.2, self.3)
     }
 }

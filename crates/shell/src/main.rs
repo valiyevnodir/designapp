@@ -8,6 +8,7 @@
 mod bars;
 mod canvas;
 mod gpu;
+mod guides;
 mod text;
 
 use document::model::Document;
@@ -66,6 +67,8 @@ struct App {
     canvas: canvas::CanvasState,
     /// Typing in a text frame.
     typing: text::Typing,
+    /// A guide being dragged, or its position box.
+    guides: guides::GuideState,
     meter: FrameMeter,
     /// When the window last changed size and no picture of the new size has
     /// been shown yet (to measure how long that takes).
@@ -175,6 +178,9 @@ impl App {
         // current zoom, save state, selection and mouse position.
         self.widgets = self.build_widgets();
         self.overlay.ui = self.widgets.draw(&self.theme, &self.widget_state, self.window_size());
+        // The mouse's place on the rulers (window pixels), over the canvas only.
+        let (mx, my) = self.mouse;
+        self.overlay.pointer = (my >= bars::TOOLBAR_H && !self.widgets.on_bar(self.mouse)).then_some((mx, my));
         let (Some(window), Some(screen)) = (self.window.as_ref(), self.screen.as_mut()) else { return };
         let size = window.surface_size();
         let factor = window.scale_factor();
@@ -351,6 +357,8 @@ impl ApplicationHandler for App {
                 self.set_mouse(position.x / factor, position.y / factor);
                 let on_bar = self.canvas.held.is_none() && self.widgets.on_bar(self.mouse);
                 match (state, button.mouse_button()) {
+                    // The guide's position box: clicks go to it (outside, it closes).
+                    (ElementState::Pressed, Some(MouseButton::Left)) if self.guide_box_open() => self.guide_box_press(self.mouse),
                     (ElementState::Pressed, Some(MouseButton::Left)) if on_bar => {
                         self.widget_state.pressed = self.widgets.button_at(self.mouse);
                         self.update_overlay();
@@ -406,6 +414,10 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 let key = event.logical_key.as_ref();
                 let letter = canvas::shortcut_letter(&key, event.physical_key);
+                if self.guide_box_open() {
+                    self.guide_box_key(&key, letter, event.text.as_deref());
+                    return;
+                }
                 let handled = self.key(key, letter);
                 // Typing: letters arrive with the key (or through the input method).
                 if !handled && self.is_editing_text() && !self.canvas.ctrl && !self.canvas.alt {
@@ -470,6 +482,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         settings: Settings::load(),
         canvas: canvas::CanvasState::default(),
         typing: text::Typing::default(),
+        guides: guides::GuideState::default(),
         meter: FrameMeter::default(),
         resized_at: None,
     };

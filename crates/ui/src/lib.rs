@@ -6,6 +6,8 @@
 //! what they show); `Widgets` draws them and finds the one under the mouse.
 
 pub use lucide_icons::Icon;
+mod field;
+pub use field::{FieldKey, TextField, PAD as FIELD_PAD};
 use render::ui::{text_width, Rgba, UiItem};
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,10 @@ pub struct Theme {
     pub active_text: Rgba,
     pub tip: Rgba,
     pub tip_text: Rgba,
+    /// Inside a text field, selected text in it, a small window over the canvas.
+    pub field: Rgba,
+    pub selection: Rgba,
+    pub popup: Rgba,
 }
 
 impl Theme {
@@ -47,6 +53,9 @@ impl Theme {
             active_text: Rgba(255, 255, 255, 255),
             tip: Rgba(40, 40, 40, 240),
             tip_text: Rgba(255, 255, 255, 255),
+            field: Rgba(255, 255, 255, 255),
+            selection: Rgba(13, 153, 255, 80),
+            popup: Rgba(250, 250, 250, 255),
         }
     }
 
@@ -62,6 +71,9 @@ impl Theme {
             active_text: Rgba(255, 255, 255, 255),
             tip: Rgba(230, 230, 230, 245),
             tip_text: Rgba(25, 25, 25, 255),
+            field: Rgba(30, 30, 30, 255),
+            selection: Rgba(13, 153, 255, 110),
+            popup: Rgba(52, 52, 52, 255),
         }
     }
 }
@@ -108,8 +120,13 @@ pub struct WidgetState {
 #[derive(Debug, Default)]
 pub struct Widgets {
     pub bars: Vec<([f64; 4], bool)>,
+    /// Small windows over the canvas (a guide's position field), drawn
+    /// over the bars, under the buttons, labels and fields.
+    pub popups: Vec<[f64; 4]>,
     pub buttons: Vec<Button>,
     pub labels: Vec<Label>,
+    /// Text fields: where, what they hold, and whether they have the keyboard.
+    pub fields: Vec<([f64; 4], TextField, bool)>,
 }
 
 fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
@@ -119,7 +136,12 @@ fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
 impl Widgets {
     /// Is a window point on a bar (not the canvas)?
     pub fn on_bar(&self, p: (f64, f64)) -> bool {
-        self.bars.iter().any(|(r, _)| inside(r, p))
+        self.bars.iter().any(|(r, _)| inside(r, p)) || self.popups.iter().any(|r| inside(r, p))
+    }
+
+    /// The text field under a window point (its place in `fields`).
+    pub fn field_at(&self, p: (f64, f64)) -> Option<usize> {
+        self.fields.iter().position(|(r, _, _)| inside(r, p))
     }
 
     /// The button under a window point.
@@ -151,6 +173,10 @@ impl Widgets {
             out.push(UiItem::Rect { rect: *r, color: theme.bar, radius: 0.0 });
             let y = if *divider_on_top { r[1] } else { r[3] - 1.0 };
             out.push(UiItem::Rect { rect: [r[0], y, r[2], y + 1.0], color: theme.divider, radius: 0.0 });
+        }
+        for r in &self.popups {
+            out.push(UiItem::Rect { rect: [r[0] - 1.0, r[1] - 1.0, r[2] + 1.0, r[3] + 1.0], color: theme.divider, radius: 7.0 });
+            out.push(UiItem::Rect { rect: *r, color: theme.popup, radius: 6.0 });
         }
         for b in &self.buttons {
             let hot = state.hot.is_some_and(|(id, _)| id == b.id);
@@ -189,6 +215,9 @@ impl Widgets {
             let color = if l.dim { theme.dim } else { theme.text };
             out.push(UiItem::Text { x: l.x, y: l.y, size: TEXT_SIZE, weight: 400, color, text: l.text.clone() });
         }
+        for (rect, field, focused) in &self.fields {
+            out.extend(field.draw(*rect, *focused, theme));
+        }
         // The tooltip of the button rested on: below it, or above near the bottom.
         if let Some((id, since)) = state.hot {
             if since.elapsed() >= TOOLTIP_DELAY && state.pressed.is_none() {
@@ -221,6 +250,7 @@ mod tests {
             bars: vec![([0.0, 0.0, 400.0, 40.0], false)],
             buttons: vec![Button { id: 7, rect: [10.0, 6.0, 38.0, 34.0], icon: Some(icon(Icon::Square)), label: None, active: false, tip: "Rectangle (R)".into() }],
             labels: vec![Label { x: 100.0, y: 12.0, text: "page 1 of 4".into(), dim: true }],
+            ..Widgets::default()
         }
     }
 

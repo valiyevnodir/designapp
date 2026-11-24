@@ -46,6 +46,8 @@ pub enum Held {
     Draw,
     /// Moving the view (middle button, or Space + left button).
     Pan { start: (f64, f64), view: View },
+    /// Placing a guide from a ruler, or moving one.
+    Guide,
 }
 
 /// The canvas state of the window.
@@ -91,6 +93,7 @@ pub fn shortcut_letter(key: &Key<&str>, physical: PhysicalKey) -> Option<char> {
     let name = code.to_string();
     match name.as_str() {
         "Period" => Some('.'),
+        "Semicolon" => Some(';'),
         "Comma" => Some(','),
         _ => name
             .strip_prefix("Key")
@@ -112,11 +115,11 @@ impl App {
         self.px_to_pt(HIT_TOLERANCE_PX)
     }
 
-    fn px_to_pt(&self, px: f64) -> f64 {
+    pub fn px_to_pt(&self, px: f64) -> f64 {
         self.viewport.view(&self.session.doc).map_or(px, |v| px / v.scale)
     }
 
-    fn snap_distance(&self) -> Length {
+    pub fn snap_distance(&self) -> Length {
         Length::from_pt(self.px_to_pt(SNAP_DISTANCE_PX)).max(Length::from_mm(SNAP_DISTANCE_MM))
     }
 
@@ -228,7 +231,11 @@ impl App {
             dragging: tool.is_moving(),
             clip_content: st.clip_content,
             aids: render::AidsShown { margins: st.show_margins, bleed: st.show_bleed, guides: st.show_guides },
-            pointer: Some(self.pointer),
+            rulers: st.show_rulers,
+            ruler_top: crate::bars::TOOLBAR_H,
+            ruler_colors: Some((self.theme.bar, self.theme.dim)),
+            guide_preview: self.guide_preview(),
+            moving_guide: self.moving_guide(),
             slant_marks: tool
                 .slant_guide()
                 .and_then(|s| {
@@ -451,6 +458,16 @@ impl App {
                 _ => self.finish_text_edit(),
             }
         }
+        // Rulers and guides: a double-click on a guide opens its position
+        // box; a press on a ruler or a guide places or moves one.
+        if count == 2 && self.canvas.draw.is_none() && self.guide_edit(wx, wy) {
+            return;
+        }
+        if self.guide_press(wx, wy) {
+            self.canvas.held = Some(Held::Guide);
+            self.update_overlay();
+            return;
+        }
         let step = self.session.doc.display_unit.step();
         if self.canvas.draw.is_some() {
             if let Some(page) = self.page_for_press(wx, wy) {
@@ -517,6 +534,7 @@ impl App {
                 self.draw_drag(wx, wy);
                 self.start_edge_scroll();
             }
+            Some(Held::Guide) => self.guide_drag_to(wx, wy),
             None => self.hover(wx, wy),
         }
     }
@@ -551,6 +569,7 @@ impl App {
         match held {
             Some(Held::Pan { .. }) => self.set_cursor(CursorIcon::Default),
             Some(Held::Draw) => self.draw_release(),
+            Some(Held::Guide) => self.guide_release(),
             Some(Held::Select) => {
                 let session = &mut self.session;
                 let recorded = self.canvas.tool.release_in(&mut session.doc, &mut session.history);
@@ -606,6 +625,13 @@ impl App {
             self.set_cursor(if inside { CursorIcon::Text } else { CursorIcon::Default });
             return;
         }
+        if self.ruler_at(wx, wy).is_some() {
+            self.set_cursor(CursorIcon::Default);
+            if self.canvas.hovered.take().is_some() {
+                self.update_overlay();
+            }
+            return;
+        }
         if let Some(draw) = &self.canvas.draw {
             // Back from the toolbar: the drawing tool's own pointer.
             self.set_cursor(if draw.shape == Shape::Text { CursorIcon::Text } else { CursorIcon::Crosshair });
@@ -616,7 +642,11 @@ impl App {
         }
         let doc = &self.session.doc;
         let handle = self.page_point(wx, wy).and_then(|at| self.canvas.tool.handle_at(doc, at, self.tolerance() * 1.5));
-        let icon = handle.map_or(CursorIcon::Default, |h| h.cursor().parse().unwrap_or_default());
+        // A selection's handle wins over a guide under it.
+        let icon = match handle {
+            Some(h) => h.cursor().parse().unwrap_or_default(),
+            None => self.guide_hover_cursor(wx, wy).unwrap_or(CursorIcon::Default),
+        };
         self.set_cursor(icon);
         let current = self.viewport.page;
         let found = self.page_point(wx, wy).zip(self.page_for_press(wx, wy)).and_then(|(at, page)| {
@@ -671,7 +701,7 @@ impl App {
     pub fn edge_scroll_step(&mut self) {
         let Some(last) = self.canvas.edge_last else { return };
         let (vx, vy) = self.edge_speed();
-        if (vx, vy) == (0.0, 0.0) || matches!(self.canvas.held, None | Some(Held::Pan { .. })) {
+        if (vx, vy) == (0.0, 0.0) || matches!(self.canvas.held, None | Some(Held::Pan { .. } | Held::Guide)) {
             self.canvas.edge_last = None;
             return;
         }
@@ -766,6 +796,10 @@ impl App {
             self.auto_layout();
             return true;
         }
+        if shift && !ctrl && !alt && letter == Some('r') {
+            self.toggle_rulers_and_guides();
+            return true;
+        }
         if ctrl && !alt {
             match letter {
                 Some('g') => self.group(shift),
@@ -773,9 +807,10 @@ impl App {
                 Some('z') => self.undo(shift),
                 Some('s') if !shift => self.save_now(),
                 Some('b' | 'i') if !shift => self.text_style_key(letter == Some('b')),
+                Some(';') if !shift => self.toggle_guides(),
                 _ => {}
             }
-            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i')) {
+            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';')) {
                 return true;
             }
         }
@@ -837,6 +872,10 @@ impl App {
     }
 
     fn escape(&mut self) {
+        if self.guide_cancel() {
+            self.canvas.held = None;
+            return;
+        }
         match self.canvas.draw.as_ref().map(|d| d.is_drawing()) {
             Some(true) => {
                 if let Some(d) = self.canvas.draw.as_mut() {

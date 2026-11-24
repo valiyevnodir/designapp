@@ -79,6 +79,8 @@ pub struct Overlay {
     /// window has its toolbar above them), and their colors (background,
     /// ink; None = the dark ones).
     pub ruler_top: f64,
+    /// Where the left ruler starts from the window's left (a panel may be there).
+    pub ruler_left: f64,
     pub ruler_colors: Option<(ui::Rgba, ui::Rgba)>,
     /// A guide being moved (page index, place in its list): not drawn at its
     /// old place (the preview shows it where it goes).
@@ -380,9 +382,9 @@ impl Renderer {
         draw_overlay(context, overlay, &page_view, pixel_factor);
         if overlay.rulers {
             let (back, ink) = overlay.ruler_colors.map_or((RULER_BACK, RULER_INK), |(b, i)| (b.paint(), i.paint()));
-            draw_rulers(context, doc, &page_view, overlay.pointer, overlay.ruler_top * pixel_factor, (back, ink), pixel_factor);
+            draw_rulers(context, doc, &page_view, overlay.pointer, (overlay.ruler_left * pixel_factor, overlay.ruler_top * pixel_factor), (back, ink), pixel_factor);
         }
-        ui::draw(context, &overlay.ui, pixel_factor);
+        ui::draw(context, doc, &overlay.ui, pixel_factor);
         context.flush();
 
         let pixmap = self.pixmap.get_or_insert_with(|| Pixmap::new(width, height));
@@ -732,15 +734,15 @@ fn draw_rulers(
     doc: &Document,
     view: &View,
     pointer: Option<(f64, f64)>,
-    top: f64,
+    (left, top): (f64, f64),
     (back, ink): (AlphaColor<Srgb>, AlphaColor<Srgb>),
     pixel_factor: f64,
 ) {
     let (w, h) = (ctx.width() as f64, ctx.height() as f64);
     let size = RULER_PX * pixel_factor;
     ctx.set_paint(back);
-    ctx.fill_rect(&Rect::new(0.0, top, w, top + size));
-    ctx.fill_rect(&Rect::new(0.0, top, size, h));
+    ctx.fill_rect(&Rect::new(left, top, w, top + size));
+    ctx.fill_rect(&Rect::new(left, top, left + size, h));
     let unit = doc.display_unit;
     let per_unit = Length::from_units(unit.units()).to_pt() * view.scale;
     let line_w = pixel_factor.round().max(1.0);
@@ -752,7 +754,7 @@ fn draw_rulers(
         if t == "-0" { "0".to_string() } else { t }
     };
     ctx.set_paint(ink);
-    for (x, big, value) in ruler_ticks(view.left, per_unit, size, w, 60.0 * pixel_factor) {
+    for (x, big, value) in ruler_ticks(view.left, per_unit, left + size, w, 60.0 * pixel_factor) {
         let x = crisp(x);
         ctx.set_stroke(kurbo::Stroke::new(line_w));
         let len = if big { size } else { size * 0.3 };
@@ -769,36 +771,36 @@ fn draw_rulers(
         ctx.set_stroke(kurbo::Stroke::new(line_w));
         let len = if big { size } else { size * 0.3 };
         let mut path = BezPath::new();
-        path.move_to((size - len, y));
-        path.line_to((size, y));
+        path.move_to((left + size - len, y));
+        path.line_to((left + size, y));
         ctx.stroke_path(&path);
         if big {
-            draw_digits(ctx, 3.0 * pixel_factor, y - 3.0 * pixel_factor, &label(value), digit_h, true, pixel_factor);
+            draw_digits(ctx, left + 3.0 * pixel_factor, y - 3.0 * pixel_factor, &label(value), digit_h, true, pixel_factor);
         }
     }
     // The corner, and the rulers' inner edges.
     ctx.set_paint(back);
-    ctx.fill_rect(&Rect::new(0.0, top, size, top + size));
+    ctx.fill_rect(&Rect::new(left, top, left + size, top + size));
     ctx.set_paint(ink);
     ctx.set_stroke(kurbo::Stroke::new(line_w));
     let mut edges = BezPath::new();
-    edges.move_to((crisp(size), crisp(top + size)));
+    edges.move_to((crisp(left + size), crisp(top + size)));
     edges.line_to((w, crisp(top + size)));
-    edges.move_to((crisp(size), crisp(top + size)));
-    edges.line_to((crisp(size), h));
+    edges.move_to((crisp(left + size), crisp(top + size)));
+    edges.line_to((crisp(left + size), h));
     ctx.stroke_path(&edges);
     // The mouse's place.
     if let Some((px, py)) = pointer {
         ctx.set_paint(SELECTION_BLUE);
         let (px, py) = (crisp(px * pixel_factor), crisp(py * pixel_factor));
         let mut marks = BezPath::new();
-        if px > size {
+        if px > left + size {
             marks.move_to((px, top));
             marks.line_to((px, top + size));
         }
         if py > top + size {
-            marks.move_to((0.0, py));
-            marks.line_to((size, py));
+            marks.move_to((left, py));
+            marks.line_to((left + size, py));
         }
         ctx.stroke_path(&marks);
     }
@@ -1248,6 +1250,7 @@ mod tests {
             pointer: None,
             moving_guide: None,
             ruler_top: 0.0,
+            ruler_left: 0.0,
             ruler_colors: None,
             slant_marks: Vec::new(),
             text_selection: Vec::new(),

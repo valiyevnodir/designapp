@@ -294,7 +294,8 @@ impl App {
             overlay.text_selection = view.selection.iter().map(|&(l, t, r, b)| [l, t, r, b]).collect();
             // The input method's word list opens next to the cursor.
             if let (Some((x, top, bottom)), Some(v), Some(w)) = (view.caret, self.viewport.view(&self.session.doc), self.window()) {
-                let (wx, wy) = (v.left + x * v.scale, v.top + top * v.scale);
+                let (ox, oy) = self.canvas_origin();
+                let (wx, wy) = (ox + v.left + x * v.scale, oy + v.top + top * v.scale);
                 #[allow(deprecated)]
                 w.set_ime_cursor_area(
                     winit::dpi::LogicalPosition::new(wx, wy).into(),

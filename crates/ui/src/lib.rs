@@ -7,6 +7,8 @@
 
 pub use lucide_icons::Icon;
 mod field;
+mod menu;
+pub use menu::{Menu, MenuItem};
 pub use field::{FieldKey, TextField, PAD as FIELD_PAD};
 use render::ui::{text_width, Rgba, UiItem};
 use std::time::{Duration, Instant};
@@ -127,6 +129,13 @@ pub struct Widgets {
     pub labels: Vec<Label>,
     /// Text fields: where, what they hold, and whether they have the keyboard.
     pub fields: Vec<([f64; 4], TextField, bool)>,
+    /// Small pictures of the document's pages: (page index, where, the
+    /// visible part they are cut to).
+    pub pages: Vec<(usize, [f64; 4], [f64; 4])>,
+    /// Plain colored boxes (lines, marks, covers), drawn over the pages.
+    pub rects: Vec<([f64; 4], Rgba)>,
+    /// An open menu, drawn over everything.
+    pub menu: Option<Menu>,
 }
 
 fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
@@ -136,7 +145,9 @@ fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
 impl Widgets {
     /// Is a window point on a bar (not the canvas)?
     pub fn on_bar(&self, p: (f64, f64)) -> bool {
-        self.bars.iter().any(|(r, _)| inside(r, p)) || self.popups.iter().any(|r| inside(r, p))
+        self.bars.iter().any(|(r, _)| inside(r, p))
+            || self.popups.iter().any(|r| inside(r, p))
+            || self.menu.as_ref().is_some_and(|m| m.contains(p))
     }
 
     /// The text field under a window point (its place in `fields`).
@@ -173,6 +184,12 @@ impl Widgets {
             out.push(UiItem::Rect { rect: *r, color: theme.bar, radius: 0.0 });
             let y = if *divider_on_top { r[1] } else { r[3] - 1.0 };
             out.push(UiItem::Rect { rect: [r[0], y, r[2], y + 1.0], color: theme.divider, radius: 0.0 });
+        }
+        for &(page, rect, clip) in &self.pages {
+            out.push(UiItem::Page { page, rect, clip });
+        }
+        for &(rect, color) in &self.rects {
+            out.push(UiItem::Rect { rect, color, radius: 0.0 });
         }
         for r in &self.popups {
             out.push(UiItem::Rect { rect: [r[0] - 1.0, r[1] - 1.0, r[2] + 1.0, r[3] + 1.0], color: theme.divider, radius: 7.0 });
@@ -217,6 +234,10 @@ impl Widgets {
         }
         for (rect, field, focused) in &self.fields {
             out.extend(field.draw(*rect, *focused, theme));
+        }
+        if let Some(menu) = &self.menu {
+            out.extend(menu.draw(theme));
+            return out;
         }
         // The tooltip of the button rested on: below it, or above near the bottom.
         if let Some((id, since)) = state.hot {

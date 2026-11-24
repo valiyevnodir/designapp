@@ -84,6 +84,11 @@ pub struct CanvasState {
 /// in another alphabet (Russian, ...), the letter at its place on an English
 /// keyboard, so Ctrl+Z, V, R and the others work in every layout.
 pub fn shortcut_letter(key: &Key<&str>, physical: PhysicalKey) -> Option<char> {
+    // The backslash key, whatever it types with Shift or in this layout
+    // (Ctrl+\ and Shift+\ hide the panels).
+    if physical == PhysicalKey::Code(winit::keyboard::KeyCode::Backslash) {
+        return Some('\\');
+    }
     if let Key::Character(c) = key {
         if let Some(ch) = c.chars().next().filter(char::is_ascii) {
             return Some(ch.to_ascii_lowercase());
@@ -94,6 +99,7 @@ pub fn shortcut_letter(key: &Key<&str>, physical: PhysicalKey) -> Option<char> {
     match name.as_str() {
         "Period" => Some('.'),
         "Semicolon" => Some(';'),
+        "Backslash" => Some('\\'),
         "Comma" => Some(','),
         _ => name
             .strip_prefix("Key")
@@ -108,7 +114,8 @@ impl App {
     /// The mouse is at window point (x, y): on the canvas it is below the toolbar.
     pub fn set_mouse(&mut self, x: f64, y: f64) {
         self.mouse = (x, y);
-        self.pointer = (x, y - crate::bars::TOOLBAR_H);
+        let (ox, oy) = self.canvas_origin();
+        self.pointer = (x - ox, y - oy);
     }
 
     fn tolerance(&self) -> f64 {
@@ -233,6 +240,7 @@ impl App {
             aids: render::AidsShown { margins: st.show_margins, bleed: st.show_bleed, guides: st.show_guides },
             rulers: st.show_rulers,
             ruler_top: crate::bars::TOOLBAR_H,
+            ruler_left: self.left_width(),
             ruler_colors: Some((self.theme.bar, self.theme.dim)),
             guide_preview: self.guide_preview(),
             moving_guide: self.moving_guide(),
@@ -431,6 +439,7 @@ impl App {
 
     /// The left button went down (or the middle one: `pan`).
     pub fn press(&mut self, pan: bool) {
+        self.pages.focused = false;
         let (wx, wy) = self.pointer;
         if pan || self.canvas.space {
             if let Some(view) = self.viewport.view(&self.session.doc) {
@@ -796,6 +805,11 @@ impl App {
             self.auto_layout();
             return true;
         }
+        // Ctrl+\ or Shift+\ (as in Figma): hide or show the side panels.
+        if !alt && (ctrl != shift) && letter == Some('\\') {
+            self.toggle_panels();
+            return true;
+        }
         if shift && !ctrl && !alt && letter == Some('r') {
             self.toggle_rulers_and_guides();
             return true;
@@ -808,9 +822,11 @@ impl App {
                 Some('s') if !shift => self.save_now(),
                 Some('b' | 'i') if !shift => self.text_style_key(letter == Some('b')),
                 Some(';') if !shift => self.toggle_guides(),
+                Some('n') if shift => self.add_page(false),
+                Some('d') if shift => self.add_page(true),
                 _ => {}
             }
-            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';')) {
+            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\')) || (shift && letter == Some('n')) {
                 return true;
             }
         }
@@ -846,6 +862,8 @@ impl App {
             Key::Named(NamedKey::Enter) => {
                 self.edit_selected_text();
             }
+            // In the page list, Delete deletes the current page.
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) if self.pages.focused => self.delete_page(),
             Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
                 let session = &mut self.session;
                 if self.canvas.tool.delete(&mut session.doc, &mut session.history) {
@@ -872,6 +890,9 @@ impl App {
     }
 
     fn escape(&mut self) {
+        if self.panel_cancel() {
+            return;
+        }
         if self.guide_cancel() {
             self.canvas.held = None;
             return;

@@ -9,6 +9,7 @@ mod bars;
 mod canvas;
 mod gpu;
 mod guides;
+mod pages_panel;
 mod text;
 
 use document::model::Document;
@@ -69,6 +70,8 @@ struct App {
     typing: text::Typing,
     /// A guide being dragged, or its position box.
     guides: guides::GuideState,
+    /// The left panel: the pages.
+    pages: pages_panel::PagesPanel,
     meter: FrameMeter,
     /// When the window last changed size and no picture of the new size has
     /// been shown yet (to measure how long that takes).
@@ -157,18 +160,41 @@ impl App {
             }
             Screen::Gpu(gpu) => gpu.resize(w.get(), h.get()),
         }
-        let factor = window.scale_factor();
         self.resized_at.get_or_insert_with(std::time::Instant::now);
-        // The canvas is the window between the toolbar and the status line.
-        self.viewport.width = size.width as f64 / factor;
+        self.canvas_area_changed();
+    }
+
+    /// The canvas is the window right of the left panel and below the
+    /// toolbar; when the panel's width changes, the pages stay where they
+    /// are in the window.
+    fn canvas_area_changed(&mut self) {
+        let Some(window) = self.window.as_ref() else { return };
+        let size = window.surface_size();
+        let factor = window.scale_factor();
+        let left = self.left_width();
+        if let (Some(before), Some(v)) = (self.pages.applied_width, self.viewport.user_view.as_mut()) {
+            v.left += before - left;
+        }
+        self.pages.applied_width = Some(left);
+        self.viewport.width = (size.width as f64 / factor - left).max(1.0);
         self.viewport.height = (size.height as f64 / factor - bars::TOOLBAR_H).max(1.0);
         self.update_overlay();
         self.redraw();
     }
 
+    /// Where the canvas starts in the window (window pixels).
+    fn canvas_origin(&self) -> (f64, f64) {
+        (self.left_width(), bars::TOOLBAR_H)
+    }
+
     fn draw(&mut self) {
-        // Things that move by themselves: edge scrolling, sliding items.
+        // Things that move by themselves: edge scrolling, sliding items,
+        // the page list while a page is dragged at its edge.
         self.edge_scroll_step();
+        if self.page_edge_step() {
+            self.redraw();
+        }
+        self.reveal_current_page();
         if self.animating() {
             self.overlay.slides = self.canvas_slides();
         }
@@ -181,13 +207,14 @@ impl App {
         // The mouse's place on the rulers (window pixels), over the canvas only.
         let (mx, my) = self.mouse;
         self.overlay.pointer = (my >= bars::TOOLBAR_H && !self.widgets.on_bar(self.mouse)).then_some((mx, my));
+        let (ox, oy) = self.canvas_origin();
         let (Some(window), Some(screen)) = (self.window.as_ref(), self.screen.as_mut()) else { return };
         let size = window.surface_size();
         let factor = window.scale_factor();
         let doc = shown.as_ref().unwrap_or(&self.session.doc);
         let (Some(view), false) = (self.viewport.canvas_view(doc), doc.pages.is_empty()) else { return };
-        // The canvas starts below the toolbar.
-        let view = render::View { top: view.top + bars::TOOLBAR_H, ..view };
+        // The canvas starts below the toolbar, right of the left panel.
+        let view = render::View { left: view.left + ox, top: view.top + oy, ..view };
         let (w, h) = (size.width as usize, size.height as usize);
         let round_up = |v: u32| (v.div_ceil(SIZE_STEP) * SIZE_STEP).min(u16::MAX as u32) as u16;
         let (pw, ph) = (round_up(size.width), round_up(size.height));
@@ -328,6 +355,21 @@ impl ApplicationHandler for App {
             WindowEvent::PointerMoved { position, .. } => {
                 self.set_mouse(position.x / factor, position.y / factor);
                 let holding = self.canvas.held.is_some() || self.typing.dragging;
+                if self.menu_open() {
+                    self.menu_hover(self.mouse);
+                    return;
+                }
+                // The left panel: a page or its edge held, or the mouse over it.
+                if self.panel_holding() || (!holding && self.on_left_panel(self.mouse) && !self.guide_box_open()) {
+                    self.unhover();
+                    self.widgets.hover(&mut self.widget_state, None);
+                    let icon = self.panel_cursor(self.mouse);
+                    if let Some(w) = self.window() {
+                        w.set_cursor(icon.into());
+                    }
+                    self.panel_moved(self.mouse);
+                    return;
+                }
                 if !holding && self.widgets.on_bar(self.mouse) {
                     // Over the toolbar or status line: the buttons, not the canvas.
                     self.unhover();
@@ -356,6 +398,28 @@ impl ApplicationHandler for App {
             WindowEvent::PointerButton { state, button, position, .. } => {
                 self.set_mouse(position.x / factor, position.y / factor);
                 let on_bar = self.canvas.held.is_none() && self.widgets.on_bar(self.mouse);
+                // An open menu takes the clicks (outside, it closes).
+                if self.menu_open() {
+                    match state {
+                        ElementState::Pressed => self.menu_press(self.mouse),
+                        ElementState::Released => self.menu_release(self.mouse),
+                    }
+                    return;
+                }
+                // The left panel (pages, its width handle).
+                if self.panel_holding() && state == ElementState::Released {
+                    self.panel_release();
+                    return;
+                }
+                let free = self.canvas.held.is_none() && !self.typing.dragging && !self.guide_box_open();
+                if free && state == ElementState::Pressed && self.on_left_panel(self.mouse) {
+                    match button.mouse_button() {
+                        Some(MouseButton::Left) => self.panel_press(self.mouse, false),
+                        Some(MouseButton::Right) => self.panel_press(self.mouse, true),
+                        _ => {}
+                    }
+                    return;
+                }
                 match (state, button.mouse_button()) {
                     // The guide's position box: clicks go to it (outside, it closes).
                     (ElementState::Pressed, Some(MouseButton::Left)) if self.guide_box_open() => self.guide_box_press(self.mouse),
@@ -385,7 +449,14 @@ impl ApplicationHandler for App {
             }
             // While something is held, scrolling and pinching are ignored
             // (a touchpad could move the page under a held object).
-            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if self.canvas.held.is_some() => {}
+            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if self.canvas.held.is_some() || self.panel_holding() => {}
+            // Over the left panel: the page list scrolls.
+            WindowEvent::MouseWheel { delta, .. } if self.on_left_panel(self.mouse) => match delta {
+                MouseScrollDelta::LineDelta(_, y) => self.panel_scroll(Some(y as f64), None),
+                MouseScrollDelta::PixelDelta(p) => self.panel_scroll(None, Some(p.y / factor)),
+                _ => {}
+            },
+            WindowEvent::PinchGesture { .. } if self.on_left_panel(self.mouse) => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 let doc = &self.session.doc;
                 let (px, py) = self.pointer;
@@ -414,6 +485,10 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 let key = event.logical_key.as_ref();
                 let letter = canvas::shortcut_letter(&key, event.physical_key);
+                if self.menu_open() {
+                    self.menu_key(&key);
+                    return;
+                }
                 if self.guide_box_open() {
                     self.guide_box_key(&key, letter, event.text.as_deref());
                     return;
@@ -483,6 +558,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         canvas: canvas::CanvasState::default(),
         typing: text::Typing::default(),
         guides: guides::GuideState::default(),
+        pages: pages_panel::PagesPanel::default(),
         meter: FrameMeter::default(),
         resized_at: None,
     };

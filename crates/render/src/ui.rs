@@ -28,6 +28,10 @@ pub enum UiItem {
     Rect { rect: [f64; 4], color: Rgba, radius: f64 },
     /// One line of text; (x, y) is the top-left of its line.
     Text { x: f64, y: f64, size: f64, weight: u16, color: Rgba, text: String },
+    /// A small picture of a page of the document (`page` = its index),
+    /// filling `rect`: white paper with its objects, cut at the page edges
+    /// and at `clip` (a scrolled list's visible part).
+    Page { page: usize, rect: [f64; 4], clip: [f64; 4] },
     /// An icon (a character of an icon font) centered in a square box.
     Icon { x: f64, y: f64, size: f64, color: Rgba, ch: char, font: &'static [u8] },
 }
@@ -56,9 +60,26 @@ pub fn text_width(text: &str, size: f64, weight: u16) -> f64 {
 }
 
 /// Draw the window's controls; `factor` = real pixels per window pixel.
-pub(crate) fn draw(ctx: &mut RenderContext, items: &[UiItem], factor: f64) {
+pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], factor: f64) {
     for item in items {
         match item {
+            UiItem::Page { page, rect, clip } => {
+                let Some(p) = doc.pages.get(*page) else { continue };
+                let r = kurbo::Rect::new(rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor);
+                let c = kurbo::Rect::new(clip[0] * factor, clip[1] * factor, clip[2] * factor, clip[3] * factor);
+                let visible = r.intersect(c);
+                if visible.width() <= 0.0 || visible.height() <= 0.0 {
+                    continue;
+                }
+                ctx.set_fill_rule(Fill::NonZero);
+                ctx.set_paint(crate::PAPER);
+                ctx.fill_rect(&visible);
+                let scale = r.width() / p.width.to_pt().max(1e-9);
+                let view = crate::View { scale, left: r.x0, top: r.y0 };
+                ctx.push_clip_layer(&visible.to_path(0.1));
+                crate::draw_objects(ctx, doc, &p.objects, &view);
+                ctx.pop_layer();
+            }
             UiItem::Rect { rect, color, radius } => {
                 let r = kurbo::Rect::new(rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor);
                 ctx.set_fill_rule(Fill::NonZero);

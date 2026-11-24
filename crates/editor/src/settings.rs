@@ -38,6 +38,19 @@ pub struct Settings {
     /// Font families chosen lately (newest first), at the top of the font list.
     #[serde(default)]
     pub recent_fonts: Vec<String>,
+    /// The new window's left panel width (window pixels; it can be dragged).
+    #[serde(default = "left_panel_width")]
+    pub left_panel_width: f64,
+    /// The side panels are hidden (Ctrl+\ in the new window).
+    #[serde(default)]
+    pub panels_hidden: bool,
+}
+
+/// The left panel's width at first.
+pub const LEFT_PANEL_WIDTH: f64 = 200.0;
+
+fn left_panel_width() -> f64 {
+    LEFT_PANEL_WIDTH
 }
 
 fn yes() -> bool {
@@ -57,6 +70,8 @@ impl Default for Settings {
             lock_guides: false,
             show_rulers: true,
             recent_fonts: Vec::new(),
+            left_panel_width: LEFT_PANEL_WIDTH,
+            panels_hidden: false,
         }
     }
 }
@@ -129,6 +144,8 @@ mod tests {
             lock_guides: true,
             show_rulers: false,
             recent_fonts: vec!["Noto Sans".into()],
+            left_panel_width: 260.0,
+            panels_hidden: true,
         };
         settings.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), settings);

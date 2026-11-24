@@ -1,0 +1,633 @@
+//! The right panel of the new window (Step 13d-1): the document's unit,
+//! position and size (each object, and the selection as a whole), fill,
+//! outline and corners, built from our own panel controls. Every change is
+//! one undo step (`editor::props`); dragging a field's label changes the
+//! number (Shift: bigger steps, Ctrl: finer) and the color picker can be
+//! dragged, each drag also one undo step. Its left edge can be dragged to
+//! make it wider (remembered).
+
+use crate::bars::TOOLBAR_H;
+use crate::App;
+use document::edit::Command;
+use document::model::{Color, Id, Join, ObjectKind};
+use document::units::{Length, Unit};
+use editor::input::{hex_of, parse_hex_color, parse_length};
+use editor::props::{self, Change, Shared};
+use ui::{icon, ChoiceOption, Control, FieldKey, Icon, Panel, PanelEvent, PanelState, Widgets};
+use winit::keyboard::{Key, NamedKey};
+
+pub const MIN_WIDTH: f64 = 220.0;
+pub const MAX_WIDTH: f64 = 480.0;
+const EDGE_GRAB_PX: f64 = 4.0;
+const PAD: f64 = 12.0;
+const ROW: f64 = 32.0;
+const FIELD_H: f64 = 26.0;
+/// Dragging a label: one step of the unit per this many pixels.
+const SCRUB_PX: f64 = 4.0;
+const TOUCHPAD_SPEED: f64 = 2.0;
+const WHEEL_STEP: f64 = 60.0;
+/// A shape's fill or outline when switched on.
+const NEW_FILL: Color = Color { r: 217, g: 217, b: 217 };
+const NEW_OUTLINE: Color = Color { r: 0, g: 0, b: 0 };
+
+// Control ids.
+const UNITS: u32 = 1;
+const X: u32 = 10;
+const Y: u32 = 11;
+const W: u32 = 12;
+const H: u32 = 13;
+const LINK: u32 = 14;
+const WHOLE_X: u32 = 20;
+const WHOLE_Y: u32 = 21;
+const WHOLE_W: u32 = 22;
+const WHOLE_H: u32 = 23;
+const FILL_ON: u32 = 30;
+const FILL_SWATCH: u32 = 31;
+const FILL_HEX: u32 = 32;
+const OUTLINE_ON: u32 = 40;
+const OUTLINE_SWATCH: u32 = 41;
+const OUTLINE_HEX: u32 = 42;
+const OUTLINE_WIDTH: u32 = 43;
+const CORNERS: u32 = 50;
+const CORNER_SIZE: u32 = 51;
+
+#[derive(Default)]
+pub struct RightPanel {
+    pub state: PanelState,
+    /// How far the panel is scrolled down (window pixels).
+    scroll: f64,
+    /// Dragging the panel's edge: where it started and the width then.
+    resizing: Option<(f64, f64)>,
+    /// Width and height change together (in proportion).
+    linked: bool,
+    /// A label drag: the field's value when it started.
+    scrub_start: Option<Length>,
+    /// The last label or picker drag change is in the history; the next
+    /// one replaces it (so a whole drag is one undo step).
+    live_step: bool,
+}
+
+/// Shown for different values.
+const MIXED: &str = "Mixed";
+
+impl App {
+    /// The right panel's width (0 when the panels are hidden).
+    pub fn right_width(&self) -> f64 {
+        if self.settings.panels_hidden {
+            0.0
+        } else {
+            self.settings.right_panel_width.clamp(MIN_WIDTH, MAX_WIDTH)
+        }
+    }
+
+    /// The panel's left edge (window pixels).
+    fn right_left(&self) -> f64 {
+        self.window_size().0 - self.right_width()
+    }
+
+    pub fn on_right_panel(&self, p: (f64, f64)) -> bool {
+        let w = self.right_width();
+        w > 0.0 && p.1 >= TOOLBAR_H && p.0 >= self.right_left() - EDGE_GRAB_PX
+    }
+
+    fn on_right_edge(&self, p: (f64, f64)) -> bool {
+        self.right_width() > 0.0 && p.1 >= TOOLBAR_H && (p.0 - self.right_left()).abs() <= EDGE_GRAB_PX
+    }
+
+    /// The panel holds the mouse (its edge, a label drag, a picker drag).
+    pub fn right_holding(&self) -> bool {
+        self.right.resizing.is_some() || self.right_controls().holding(&self.right.state)
+    }
+
+    /// Width and height are linked in the panel (handles keep the proportion).
+    pub fn right_linked(&self) -> bool {
+        self.right.linked
+    }
+
+    /// The color picker is open (it lies over the canvas: clicks go to it).
+    pub fn picker_open(&self) -> bool {
+        self.right.state.picker.is_some()
+    }
+
+    /// A field of the panel is being typed in (keys go to it).
+    pub fn right_typing(&self) -> bool {
+        self.right.state.editing.is_some() || self.right.state.picker.as_ref().is_some_and(|k| k.hex_focus)
+    }
+
+    fn unit(&self) -> Unit {
+        self.session.doc.display_unit
+    }
+
+    fn selected_props(&self) -> Option<props::Props> {
+        props::read(&self.session.doc, &self.canvas.tool.selection.ids, self.canvas.tool.reference)
+    }
+
+    /// Any selected object with a fill and outline (text has its own styles).
+    fn has_shapes(&self) -> bool {
+        fn shape(o: &document::model::Object) -> bool {
+            match &o.kind {
+                ObjectKind::Text(_) => false,
+                ObjectKind::Group(g) => g.children.iter().any(shape),
+                _ => true,
+            }
+        }
+        let doc = &self.session.doc;
+        self.canvas.tool.selection.ids.iter().filter_map(|id| doc.find_object(*id)).any(shape)
+    }
+
+    /// The panel's controls as they are now (scrolled).
+    pub fn right_controls(&self) -> Panel {
+        let mut c = Vec::new();
+        let width = self.right_width();
+        if width <= 0.0 {
+            return Panel::default();
+        }
+        let left = self.right_left() + PAD;
+        let right = self.right_left() + width - PAD;
+        let mut y = TOOLBAR_H + 8.0 - self.right.scroll;
+        let unit = self.unit();
+        let fmt = |v: Shared<Length>| match v {
+            Shared::Same(l) => unit.format(l),
+            Shared::Mixed => MIXED.to_string(),
+        };
+        let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
+        let heading = |text: &str, y: f64, c: &mut Vec<Control>| c.push(Control::Heading { rect: [left, y, right, y + ROW], text: text.into() });
+        // Two labelled fields side by side (and room for a button at the end).
+        let pair = |a: (u32, &str, String), b: (u32, &str, String), y: f64, end: f64, c: &mut Vec<Control>| {
+            let r = row(y);
+            let half = (r[2] - end - r[0] - 8.0) / 2.0;
+            for (i, (id, label, text)) in [a, b].into_iter().enumerate() {
+                let x0 = r[0] + i as f64 * (half + 8.0);
+                c.push(Control::Field {
+                    id,
+                    rect: [x0 + 18.0, r[1], x0 + half, r[3]],
+                    text,
+                    label: Some((label.to_string(), [x0, r[1], x0 + 16.0, r[3]])),
+                    scrub: true,
+                });
+            }
+        };
+
+        // The document's unit.
+        let units: Vec<ChoiceOption> = Unit::ALL.iter().map(|u| ChoiceOption { icon: None, text: Some(u.name().into()), tip: String::new() }).collect();
+        c.push(Control::Note { rect: [left, y, left + 50.0, y + ROW], text: "Units".into(), dim: true });
+        let r = row(y);
+        c.push(Control::Choice { id: UNITS, rect: [left + 56.0, r[1], right, r[3]], options: units, selected: Unit::ALL.iter().position(|u| *u == unit) });
+        y += ROW + 8.0;
+
+        let Some(p) = self.selected_props() else {
+            c.push(Control::Note { rect: [left, y, right, y + ROW], text: "Nothing selected".into(), dim: true });
+            c.push(Control::Note { rect: [left, y + ROW, right, y + 2.0 * ROW], text: "(page settings come in the next step)".into(), dim: true });
+            return Panel { controls: c };
+        };
+
+        heading("Position and size", y, &mut c);
+        y += ROW;
+        pair((X, "X", fmt(p.x)), (Y, "Y", fmt(p.y)), y, 0.0, &mut c);
+        y += ROW;
+        pair((W, "W", fmt(p.w)), (H, "H", fmt(p.h)), y, 30.0, &mut c);
+        let r = row(y);
+        c.push(Control::IconButton {
+            id: LINK,
+            rect: [right - 26.0, r[1], right, r[3]],
+            icon: icon(if self.right.linked { Icon::Link } else { Icon::Unlink }),
+            active: self.right.linked,
+            tip: "Keep width and height in proportion".into(),
+        });
+        y += ROW;
+        if let Some(whole) = p.whole {
+            heading("Selection as a whole", y, &mut c);
+            y += ROW;
+            pair((WHOLE_X, "X", unit.format(whole.x)), (WHOLE_Y, "Y", unit.format(whole.y)), y, 0.0, &mut c);
+            y += ROW;
+            pair((WHOLE_W, "W", unit.format(whole.w)), (WHOLE_H, "H", unit.format(whole.h)), y, 30.0, &mut c);
+            y += ROW;
+        }
+
+        if self.has_shapes() {
+            // Fill and outline: a switch, the color square and its hex.
+            let color_row = |on_id: u32, swatch_id: u32, hex_id: u32, label: &str, value: Shared<Option<Color>>, y: f64, c: &mut Vec<Control>| {
+                let r = row(y);
+                let on = matches!(value, Shared::Same(Some(_)) | Shared::Mixed);
+                c.push(Control::Toggle { id: on_id, rect: [r[0], r[1], r[0] + 100.0, r[3]], label: label.into(), on });
+                let (color, mixed, hex) = match value {
+                    Shared::Same(Some(k)) => (Some([k.r, k.g, k.b]), false, hex_of(k)),
+                    Shared::Same(None) => (None, false, String::new()),
+                    Shared::Mixed => (None, true, MIXED.into()),
+                };
+                let sx = r[0] + 104.0;
+                c.push(Control::Swatch { id: swatch_id, rect: [sx, r[1], sx + FIELD_H, r[3]], color, mixed });
+                c.push(Control::Field { id: hex_id, rect: [sx + FIELD_H + 6.0, r[1], r[2], r[3]], text: hex, label: None, scrub: false });
+            };
+            y += 4.0;
+            color_row(FILL_ON, FILL_SWATCH, FILL_HEX, "Fill", p.fill, y, &mut c);
+            y += ROW;
+            color_row(OUTLINE_ON, OUTLINE_SWATCH, OUTLINE_HEX, "Outline", p.outline, y, &mut c);
+            y += ROW;
+            let width_text = match p.width {
+                Shared::Same(Some(w)) => unit.format(w),
+                Shared::Same(None) => String::new(),
+                Shared::Mixed => MIXED.into(),
+            };
+            let r = row(y);
+            c.push(Control::Field {
+                id: OUTLINE_WIDTH,
+                rect: [r[0] + 104.0, r[1], r[2], r[3]],
+                text: width_text,
+                label: Some(("Outline width".into(), [r[0], r[1], r[0] + 100.0, r[3]])),
+                scrub: true,
+            });
+            y += ROW + 4.0;
+            // Corners.
+            let joins = [Join::Sharp, Join::Round, Join::Cut];
+            let options = ["Sharp", "Round", "Cut"]
+                .into_iter()
+                .map(|t| ChoiceOption { icon: None, text: Some(t.into()), tip: String::new() })
+                .collect();
+            let r = row(y);
+            let selected = match p.corner {
+                Shared::Same(j) => joins.iter().position(|x| *x == j),
+                Shared::Mixed => None,
+            };
+            c.push(Control::Note { rect: [r[0], y, r[0] + 60.0, y + ROW], text: "Corners".into(), dim: true });
+            c.push(Control::Choice { id: CORNERS, rect: [r[0] + 104.0, r[1], r[2], r[3]], options, selected });
+            if let Some(size) = p.corner_size {
+                y += ROW;
+                let r = row(y);
+                c.push(Control::Field {
+                    id: CORNER_SIZE,
+                    rect: [r[0] + 104.0, r[1], r[2], r[3]],
+                    text: fmt(size),
+                    label: Some(("Corner size".into(), [r[0], r[1], r[0] + 100.0, r[3]])),
+                    scrub: true,
+                });
+            }
+        }
+        Panel { controls: c }
+    }
+
+    // --- The mouse -------------------------------------------------------------------
+
+    pub fn right_press(&mut self, p: (f64, f64)) {
+        self.finish_text_edit();
+        if self.on_right_edge(p) && !self.picker_open() {
+            self.right.resizing = Some((p.0, self.right_width()));
+            return;
+        }
+        let panel = self.right_controls();
+        let shift = self.canvas.shift;
+        let events = panel.press(&mut self.right.state, p, shift);
+        self.right_events(events);
+        self.redraw();
+    }
+
+    pub fn right_moved(&mut self, p: (f64, f64)) {
+        if let Some((start_x, start_w)) = self.right.resizing {
+            self.settings.right_panel_width = (start_w - (p.0 - start_x)).clamp(MIN_WIDTH, MAX_WIDTH);
+            self.canvas_area_changed();
+            return;
+        }
+        let panel = self.right_controls();
+        let events = panel.moved(&mut self.right.state, p);
+        let had = !events.is_empty();
+        self.right_events(events);
+        if had {
+            self.redraw();
+        }
+    }
+
+    pub fn right_release(&mut self) {
+        if self.right.resizing.take().is_some() {
+            if let Err(e) = self.settings.save() {
+                eprintln!("Could not save the settings: {e}");
+            }
+            return;
+        }
+        let panel = self.right_controls();
+        let events = panel.release(&mut self.right.state);
+        self.right_events(events);
+        self.redraw();
+    }
+
+    /// The pointer shape over the panel.
+    pub fn right_cursor(&self, p: (f64, f64)) -> winit::cursor::CursorIcon {
+        use winit::cursor::CursorIcon;
+        if self.right.resizing.is_some() || self.on_right_edge(p) || self.right.state.scrub.is_some() || self.right_controls().on_scrub_label(p) {
+            CursorIcon::EwResize
+        } else {
+            CursorIcon::Default
+        }
+    }
+
+    pub fn right_scroll(&mut self, dy_lines: Option<f64>, dy_pixels: Option<f64>) {
+        let dy = dy_lines.map(|l| l * WHEEL_STEP).or(dy_pixels.map(|p| p * TOUCHPAD_SPEED)).unwrap_or(0.0);
+        self.right.scroll = (self.right.scroll - dy).clamp(0.0, 2000.0);
+        // Never further than the last control.
+        let (_, h) = self.window_size();
+        let controls = self.right_controls().controls;
+        let bottom = controls.iter().map(|c| match c {
+            Control::Field { rect, .. } | Control::Note { rect, .. } | Control::Heading { rect, .. } | Control::Choice { rect, .. } => rect[3],
+            _ => 0.0,
+        });
+        let last = bottom.fold(0.0, f64::max);
+        if last < h - 20.0 {
+            self.right.scroll = (self.right.scroll - (h - 20.0 - last)).max(0.0);
+        }
+        self.redraw();
+    }
+
+    /// A click outside the panel while typing in a field applies the field.
+    pub fn right_commit(&mut self) {
+        let panel = self.right_controls();
+        let mut events = Vec::new();
+        panel.commit(&mut self.right.state, &mut events);
+        self.right_events(events);
+    }
+
+    // --- Keys ----------------------------------------------------------------------
+
+    /// Keys while typing in a field: Enter applies, Esc drops the typing, Tab
+    /// goes to the next field; Ctrl+Z drops the typing (the next one undoes).
+    pub fn right_key(&mut self, key: &Key<&str>, letter: Option<char>, text: Option<&str>) {
+        let (shift, ctrl) = (self.canvas.shift, self.canvas.ctrl);
+        // The picker's hex field: Enter applies the color, Esc leaves it.
+        if let Some(picker) = self.right.state.picker.as_mut().filter(|k| k.hex_focus) {
+            let field_key = match key {
+                Key::Named(NamedKey::Enter) => {
+                    let (id, text) = (picker.id, picker.hex.text.clone());
+                    self.right_events(vec![PanelEvent::PickerHex(id, text)]);
+                    self.redraw();
+                    return;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    picker.hex_focus = false;
+                    self.redraw();
+                    return;
+                }
+                Key::Named(NamedKey::ArrowLeft) => Some(FieldKey::Left),
+                Key::Named(NamedKey::ArrowRight) => Some(FieldKey::Right),
+                Key::Named(NamedKey::Home) => Some(FieldKey::Home),
+                Key::Named(NamedKey::End) => Some(FieldKey::End),
+                Key::Named(NamedKey::Backspace) => Some(FieldKey::Backspace),
+                Key::Named(NamedKey::Delete) => Some(FieldKey::Delete),
+                _ if ctrl && letter == Some('a') => Some(FieldKey::SelectAll),
+                _ => None,
+            };
+            match field_key {
+                Some(k) => picker.hex.key(k, shift, ctrl),
+                None => {
+                    if let Some(t) = text.filter(|_| !ctrl) {
+                        picker.hex.insert(t);
+                    }
+                }
+            }
+            self.redraw();
+            return;
+        }
+        let panel = self.right_controls();
+        let mut events = Vec::new();
+        let field_key = match key {
+            Key::Named(NamedKey::Enter) => {
+                panel.commit(&mut self.right.state, &mut events);
+                None
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.right.state.editing = None;
+                None
+            }
+            Key::Named(NamedKey::Tab) => {
+                panel.tab(&mut self.right.state, shift, &mut events);
+                None
+            }
+            _ if ctrl && letter == Some('z') => {
+                self.right.state.editing = None;
+                None
+            }
+            Key::Named(NamedKey::ArrowLeft) => Some(FieldKey::Left),
+            Key::Named(NamedKey::ArrowRight) => Some(FieldKey::Right),
+            Key::Named(NamedKey::Home) => Some(FieldKey::Home),
+            Key::Named(NamedKey::End) => Some(FieldKey::End),
+            Key::Named(NamedKey::Backspace) => Some(FieldKey::Backspace),
+            Key::Named(NamedKey::Delete) => Some(FieldKey::Delete),
+            _ if ctrl && letter == Some('a') => Some(FieldKey::SelectAll),
+            _ => {
+                if let (Some(t), Some((_, f))) = (text.filter(|_| !ctrl), self.right.state.editing.as_mut()) {
+                    f.insert(t);
+                }
+                None
+            }
+        };
+        if let (Some(k), Some((_, f))) = (field_key, self.right.state.editing.as_mut()) {
+            f.key(k, shift, ctrl);
+        }
+        self.right_events(events);
+        self.redraw();
+    }
+
+    /// Esc with the picker open closes it.
+    pub fn close_picker(&mut self) -> bool {
+        self.right.state.picker.take().is_some()
+    }
+
+    // --- Changes -----------------------------------------------------------------------
+
+    fn right_events(&mut self, events: Vec<PanelEvent>) {
+        for e in events {
+            match e {
+                PanelEvent::Commit(id, text) => self.commit_field(id, &text),
+                PanelEvent::ScrubStart(id) => {
+                    self.right.live_step = false;
+                    self.right.scrub_start = self.field_value(id);
+                }
+                PanelEvent::Scrub(id, dx) => {
+                    let Some(start) = self.right.scrub_start else { continue };
+                    let (fine, normal, big) = self.unit().nudges();
+                    let step = if self.canvas.shift { big } else if self.canvas.ctrl { fine } else { normal };
+                    let steps = (dx / SCRUB_PX).round() as i64;
+                    let mut value = Length::from_units(start.units() + step.units() * steps);
+                    if matches!(id, W | H | WHOLE_W | WHOLE_H | OUTLINE_WIDTH | CORNER_SIZE) {
+                        value = value.max(Length::from_units(0));
+                    }
+                    if let Some(change) = self.change_for(id, value) {
+                        self.apply_live(change);
+                    }
+                }
+                PanelEvent::ScrubEnd(_) => {
+                    self.right.scrub_start = None;
+                    self.right.live_step = false;
+                }
+                PanelEvent::Click(id) => self.click(id),
+                PanelEvent::Choose(UNITS, i) => {
+                    if let Some(unit) = Unit::ALL.get(i).copied().filter(|u| *u != self.unit()) {
+                        let session = &mut self.session;
+                        if session.history.execute(&mut session.doc, Command::SetUnit { unit }).is_ok() {
+                            self.changed();
+                        }
+                    }
+                }
+                PanelEvent::Choose(CORNERS, i) => {
+                    if let Some(join) = [Join::Sharp, Join::Round, Join::Cut].get(i) {
+                        self.apply_change(Change::Corner(*join));
+                    }
+                }
+                PanelEvent::Choose(..) => {}
+                PanelEvent::Color(id, [r, g, b]) => {
+                    let color = Color { r, g, b };
+                    let change = if id == FILL_SWATCH { Change::Fill(Some(color)) } else { Change::Outline(Some(color)) };
+                    self.apply_live(change);
+                }
+                PanelEvent::ColorDone(_) => self.right.live_step = false,
+                PanelEvent::PickerHex(id, text) => {
+                    if let Some(color) = parse_hex_color(&text) {
+                        if let Some(picker) = self.right.state.picker.as_mut() {
+                            picker.set_rgb([color.r, color.g, color.b]);
+                        }
+                        let change = if id == FILL_SWATCH { Change::Fill(Some(color)) } else { Change::Outline(Some(color)) };
+                        self.right.live_step = false;
+                        self.apply_change(change);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A field's value now (for dragging its label).
+    fn field_value(&self, id: u32) -> Option<Length> {
+        let p = self.selected_props()?;
+        let same = |v: Shared<Length>| match v {
+            Shared::Same(l) => Some(l),
+            Shared::Mixed => None,
+        };
+        match id {
+            X => same(p.x),
+            Y => same(p.y),
+            W => same(p.w),
+            H => same(p.h),
+            WHOLE_X => p.whole.map(|w| w.x),
+            WHOLE_Y => p.whole.map(|w| w.y),
+            WHOLE_W => p.whole.map(|w| w.w),
+            WHOLE_H => p.whole.map(|w| w.h),
+            OUTLINE_WIDTH => match p.width {
+                Shared::Same(w) => Some(w.unwrap_or_default()),
+                Shared::Mixed => None,
+            },
+            CORNER_SIZE => p.corner_size.and_then(same),
+            _ => None,
+        }
+    }
+
+    fn change_for(&self, id: u32, v: Length) -> Option<Change> {
+        let linked = self.right.linked;
+        Some(match id {
+            X => Change::X(v),
+            Y => Change::Y(v),
+            W => Change::W(v, linked),
+            H => Change::H(v, linked),
+            WHOLE_X => Change::WholeX(v),
+            WHOLE_Y => Change::WholeY(v),
+            WHOLE_W => Change::WholeW(v, linked),
+            WHOLE_H => Change::WholeH(v, linked),
+            OUTLINE_WIDTH => Change::Width(v),
+            CORNER_SIZE => Change::CornerSize(v),
+            _ => return None,
+        })
+    }
+
+    /// A field's typed text: lengths in the unit (sums allowed), hex
+    /// colors; text that is not understood changes nothing.
+    fn commit_field(&mut self, id: u32, text: &str) {
+        let change = match id {
+            FILL_HEX => parse_hex_color(text).map(|c| Change::Fill(Some(c))),
+            OUTLINE_HEX => parse_hex_color(text).map(|c| Change::Outline(Some(c))),
+            _ => parse_length(text, self.unit()).ok().and_then(|v| self.change_for(id, v)),
+        };
+        if let Some(change) = change {
+            self.apply_change(change);
+        }
+    }
+
+    fn click(&mut self, id: u32) {
+        let Some(p) = self.selected_props() else { return };
+        match id {
+            LINK => self.right.linked = !self.right.linked,
+            FILL_ON => {
+                let on = matches!(p.fill, Shared::Same(Some(_)) | Shared::Mixed);
+                self.apply_change(Change::Fill(if on { None } else { Some(NEW_FILL) }));
+            }
+            OUTLINE_ON => {
+                let on = matches!(p.outline, Shared::Same(Some(_)) | Shared::Mixed);
+                self.apply_change(Change::Outline(if on { None } else { Some(NEW_OUTLINE) }));
+            }
+            _ => {}
+        }
+    }
+
+    /// One change as one undo step.
+    fn apply_change(&mut self, change: Change) {
+        let ids: Vec<Id> = self.canvas.tool.selection.ids.clone();
+        let reference = self.canvas.tool.reference;
+        let session = &mut self.session;
+        match props::apply(&mut session.doc, &mut session.history, &ids, reference, change) {
+            Ok(true) => self.changed(),
+            Ok(false) => {}
+            Err(e) => eprintln!("Not changed: {e}"),
+        }
+        self.update_overlay();
+    }
+
+    /// A change while dragging (a label or the picker): it replaces the
+    /// previous change of the same drag, so the drag is one undo step.
+    fn apply_live(&mut self, change: Change) {
+        let ids: Vec<Id> = self.canvas.tool.selection.ids.clone();
+        let reference = self.canvas.tool.reference;
+        let session = &mut self.session;
+        if self.right.live_step {
+            let _ = session.history.undo(&mut session.doc);
+            self.right.live_step = false;
+        }
+        match props::apply(&mut session.doc, &mut session.history, &ids, reference, change) {
+            Ok(true) => {
+                self.right.live_step = true;
+                self.changed();
+            }
+            Ok(false) => {}
+            Err(_) => {}
+        }
+        self.update_overlay();
+    }
+
+    // --- Drawing -----------------------------------------------------------------
+
+    pub fn right_widgets(&self, out: &mut Widgets) {
+        let width = self.right_width();
+        if width <= 0.0 {
+            return;
+        }
+        let (w, h) = self.window_size();
+        let x0 = w - width;
+        out.bars.push(([x0, TOOLBAR_H, w, h], false));
+        let edge = if self.right.resizing.is_some() { self.theme.active } else { self.theme.divider };
+        out.rects.push(([x0, TOOLBAR_H, x0 + 1.0, h], edge));
+        let panel = self.right_controls();
+        // Controls scrolled up under the toolbar are left out.
+        let visible = Panel {
+            controls: panel
+                .controls
+                .into_iter()
+                .filter(|c| {
+                    let r = match c {
+                        Control::Heading { rect, .. }
+                        | Control::Note { rect, .. }
+                        | Control::Field { rect, .. }
+                        | Control::Toggle { rect, .. }
+                        | Control::Choice { rect, .. }
+                        | Control::Swatch { rect, .. }
+                        | Control::IconButton { rect, .. } => *rect,
+                    };
+                    r[1] >= TOOLBAR_H
+                })
+                .collect(),
+        };
+        out.panel.extend(visible.draw(&self.right.state, &self.theme));
+    }
+}

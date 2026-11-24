@@ -41,6 +41,9 @@ pub struct Settings {
     /// The new window's left panel width (window pixels; it can be dragged).
     #[serde(default = "left_panel_width")]
     pub left_panel_width: f64,
+    /// The new window's right panel width (window pixels; it can be dragged).
+    #[serde(default = "right_panel_width")]
+    pub right_panel_width: f64,
     /// The side panels are hidden (Ctrl+\ in the new window).
     #[serde(default)]
     pub panels_hidden: bool,
@@ -51,6 +54,13 @@ pub const LEFT_PANEL_WIDTH: f64 = 200.0;
 
 fn left_panel_width() -> f64 {
     LEFT_PANEL_WIDTH
+}
+
+/// The right panel's width at first.
+pub const RIGHT_PANEL_WIDTH: f64 = 280.0;
+
+fn right_panel_width() -> f64 {
+    RIGHT_PANEL_WIDTH
 }
 
 fn yes() -> bool {
@@ -71,6 +81,7 @@ impl Default for Settings {
             show_rulers: true,
             recent_fonts: Vec::new(),
             left_panel_width: LEFT_PANEL_WIDTH,
+            right_panel_width: RIGHT_PANEL_WIDTH,
             panels_hidden: false,
         }
     }
@@ -145,6 +156,7 @@ mod tests {
             show_rulers: false,
             recent_fonts: vec!["Noto Sans".into()],
             left_panel_width: 260.0,
+            right_panel_width: 300.0,
             panels_hidden: true,
         };
         settings.save_to(&dir).unwrap();

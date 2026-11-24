@@ -8,6 +8,8 @@
 pub use lucide_icons::Icon;
 mod field;
 mod menu;
+mod panel;
+pub use panel::{hex_text, hsv_to_rgb, rgb_to_hsv, ChoiceOption, Control, Panel, PanelEvent, PanelState, Picker};
 pub use menu::{Menu, MenuItem};
 pub use field::{FieldKey, TextField, PAD as FIELD_PAD};
 use render::ui::{text_width, Rgba, UiItem};
@@ -134,6 +136,8 @@ pub struct Widgets {
     pub pages: Vec<(usize, [f64; 4], [f64; 4])>,
     /// Plain colored boxes (lines, marks, covers), drawn over the pages.
     pub rects: Vec<([f64; 4], Rgba)>,
+    /// Panel controls (drawn over the bars, like the labels).
+    pub panel: Vec<UiItem>,
     /// Icons outside buttons: (character, left, top, size, dim).
     pub icons: Vec<(char, f64, f64, f64, bool)>,
     /// An open menu, drawn over everything.
@@ -241,6 +245,7 @@ impl Widgets {
         for (rect, field, focused) in &self.fields {
             out.extend(field.draw(*rect, *focused, theme));
         }
+        out.extend(self.panel.iter().cloned());
         if let Some(menu) = &self.menu {
             out.extend(menu.draw(theme));
             return out;

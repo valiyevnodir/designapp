@@ -356,7 +356,7 @@ pub struct Frame {
     pub y: Length,
     pub width: Length,
     pub height: Length,
-    #[serde(default, skip_serializing_if = "Corner::is_sharp")]
+    #[serde(default, skip_serializing_if = "Corner::is_plain")]
     pub corner: Corner,
     #[serde(flatten)]
     pub style: Style,
@@ -460,7 +460,7 @@ pub struct BoxShape {
     pub height: Length,
     /// Rounded or cut corners (rectangles only; ellipses ignore it).
     /// Older data without it has sharp corners.
-    #[serde(default, skip_serializing_if = "Corner::is_sharp")]
+    #[serde(default, skip_serializing_if = "Corner::is_plain")]
     pub corner: Corner,
     #[serde(flatten)]
     pub style: Style,
@@ -475,6 +475,13 @@ pub struct Corner {
 }
 
 impl Corner {
+    /// Nothing to save: sharp with no size (a sharp corner that remembers a
+    /// size from before, or a round corner of size 0, is saved as it is, so
+    /// reading the file back gives exactly the same).
+    pub fn is_plain(&self) -> bool {
+        *self == Corner::default()
+    }
+
     pub fn is_sharp(&self) -> bool {
         self.kind == Join::Sharp || self.size.units() <= 0
     }
@@ -880,6 +887,25 @@ mod tests {
         let json = serde_json::to_string_pretty(&doc).unwrap();
         let back: Document = serde_json::from_str(&json).unwrap();
         assert_eq!(doc, back);
+    }
+
+    #[test]
+    fn corners_that_remember_a_size_survive_saving() {
+        // Round, then Sharp again keeps the size; a round corner of size 0.
+        for corner in [Corner { kind: Join::Sharp, size: Length::from_mm(5.0) }, Corner { kind: Join::Round, size: Length::from_units(0) }] {
+            let mut doc = Document::sample();
+            let mut found = false;
+            for o in &mut doc.pages[0].objects {
+                if let ObjectKind::Rect(b) = &mut o.kind {
+                    b.corner = corner;
+                    found = true;
+                }
+            }
+            assert!(found, "the sample has a rectangle on the page");
+            let json = serde_json::to_string(&doc).unwrap();
+            let back: Document = serde_json::from_str(&json).unwrap();
+            assert_eq!(doc, back, "{corner:?}");
+        }
     }
 
     #[test]

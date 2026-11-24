@@ -5,6 +5,10 @@
 
 use crate::{label_width, Theme, TEXT_SIZE};
 use render::ui::UiItem;
+use std::time::{Duration, Instant};
+
+/// Two clicks this close in time = a double-click (selects all).
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// Keys a text field understands (Shift extends the selection, Ctrl moves
 /// by words; the window passes both along).
@@ -26,13 +30,16 @@ pub struct TextField {
     pub text: String,
     pub caret: usize,
     pub anchor: usize,
+    /// The last click (or when the field opened, which a click does): a
+    /// click soon after it is a double-click.
+    last_click: Option<Instant>,
 }
 
 impl TextField {
     /// A field showing `text`, all of it selected (ready to type over).
     pub fn new(text: impl Into<String>) -> TextField {
         let text = text.into();
-        TextField { caret: text.len(), anchor: 0, text }
+        TextField { caret: text.len(), anchor: 0, text, last_click: Some(Instant::now()) }
     }
 
     /// The selected part (start, end).
@@ -108,7 +115,16 @@ impl TextField {
 
     /// A click at `x` pixels from the text's start: the cursor goes to the
     /// nearest character boundary (Shift extends the selection).
+    /// A double-click selects all of the text.
     pub fn click(&mut self, x: f64, extend: bool) {
+        let now = Instant::now();
+        let double = self.last_click.is_some_and(|t| now.duration_since(t) < DOUBLE_CLICK);
+        self.last_click = Some(now);
+        if double && !extend {
+            self.anchor = 0;
+            self.caret = self.text.len();
+            return;
+        }
         let mut best = (0, f64::INFINITY);
         for i in self.text.char_indices().map(|(i, _)| i).chain([self.text.len()]) {
             let d = (label_width(&self.text[..i]) - x).abs();
@@ -181,7 +197,11 @@ mod tests {
         f.insert("a b");
         f.key(FieldKey::Backspace, false, true);
         assert_eq!(f.text, "a ");
+        f.last_click = None;
         f.click(0.0, false);
         assert_eq!(f.caret, 0);
+        // A second click right away selects everything.
+        f.click(0.0, false);
+        assert_eq!(f.selection(), (0, f.text.len()));
     }
 }

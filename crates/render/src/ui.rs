@@ -32,6 +32,12 @@ pub enum UiItem {
     /// filling `rect`: white paper with its objects, cut at the page edges
     /// and at `clip` (a scrolled list's visible part).
     Page { page: usize, rect: [f64; 4], clip: [f64; 4] },
+    /// A color picker's square for one hue: white at the left, the pure hue
+    /// at the right, darker downwards to black (`hue` in degrees).
+    ColorSquare { rect: [f64; 4], hue: f64 },
+    /// A strip of all hues, left to right (red, yellow, green, cyan, blue,
+    /// magenta, red).
+    HueStrip { rect: [f64; 4] },
     /// An icon (a character of an icon font) centered in a square box.
     Icon { x: f64, y: f64, size: f64, color: Rgba, ch: char, font: &'static [u8] },
 }
@@ -63,6 +69,33 @@ pub fn text_width(text: &str, size: f64, weight: u16) -> f64 {
 pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], factor: f64) {
     for item in items {
         match item {
+            UiItem::ColorSquare { rect, hue } => {
+                use vello_cpu::peniko::Gradient;
+                let r = kurbo::Rect::new(rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor);
+                let (hr, hg, hb) = hue_rgb(*hue);
+                ctx.set_fill_rule(Fill::NonZero);
+                let across = Gradient::new_linear((r.x0, r.y0), (r.x1, r.y0))
+                    .with_stops([AlphaColor::<Srgb>::from_rgb8(255, 255, 255), AlphaColor::<Srgb>::from_rgb8(hr, hg, hb)]);
+                ctx.set_paint(across);
+                ctx.fill_rect(&r);
+                let down = Gradient::new_linear((r.x0, r.y0), (r.x0, r.y1))
+                    .with_stops([AlphaColor::<Srgb>::from_rgba8(0, 0, 0, 0), AlphaColor::<Srgb>::from_rgba8(0, 0, 0, 255)]);
+                ctx.set_paint(down);
+                ctx.fill_rect(&r);
+            }
+            UiItem::HueStrip { rect } => {
+                use vello_cpu::peniko::Gradient;
+                let r = kurbo::Rect::new(rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor);
+                let stops: Vec<AlphaColor<Srgb>> = (0..=6)
+                    .map(|i| {
+                        let (r, g, b) = hue_rgb(i as f64 * 60.0);
+                        AlphaColor::from_rgb8(r, g, b)
+                    })
+                    .collect();
+                ctx.set_fill_rule(Fill::NonZero);
+                ctx.set_paint(Gradient::new_linear((r.x0, r.y0), (r.x1, r.y0)).with_stops(stops.as_slice()));
+                ctx.fill_rect(&r);
+            }
             UiItem::Page { page, rect, clip } => {
                 let Some(p) = doc.pages.get(*page) else { continue };
                 let r = kurbo::Rect::new(rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor);
@@ -120,4 +153,20 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
             }
         }
     }
+}
+
+/// The pure color of a hue (degrees, 0 = red).
+pub fn hue_rgb(hue: f64) -> (u8, u8, u8) {
+    let h = hue.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    let byte = |v: f64| (v * 255.0).round() as u8;
+    (byte(r), byte(g), byte(b))
 }

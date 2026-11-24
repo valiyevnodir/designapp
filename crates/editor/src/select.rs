@@ -36,6 +36,9 @@ enum Gesture {
         on_selected_object: bool,
         shift: bool,
         before: Vec<Id>,
+        /// A press on an object inside the selected frame: a click (no
+        /// drag) goes in and selects that object; a drag moves the frame.
+        enter: Option<(Id, Id)>,
     },
     Moving {
         start: (f64, f64),
@@ -102,7 +105,7 @@ impl Handle {
     ];
 
     /// Which edges it moves: x (-1 left, 0 none, 1 right), y (-1 top, 1 bottom).
-    fn moves(self) -> (i8, i8) {
+    pub fn moves(self) -> (i8, i8) {
         match self {
             Handle::TopLeft => (-1, -1),
             Handle::Top => (0, -1),
@@ -213,8 +216,8 @@ impl Default for SelectTool {
     }
 }
 
-/// A click on a frame reaches the item inside it under the point (frames are
-/// worked inside, unlike groups). Returns that item's ID, if there is one.
+/// The item inside a frame under the point, if there is one (a click on a
+/// selected frame goes into it, one level per click; owner, 24 Nov 2026).
 fn item_in_frame(object: &Object, at: (f64, f64), tol: f64) -> Option<Id> {
     match &object.kind {
         document::model::ObjectKind::Frame(f) => hit::top_most(&f.children, at.0, at.1, tol).map(|o| o.id),
@@ -348,6 +351,7 @@ impl SelectTool {
             }
         }
         let before = self.selection.ids.clone();
+        let mut enter = None;
         let picked = if deep {
             let objects = doc.pages.get(page).map_or(&[][..], |p| &p.objects);
             let found = deepest(objects, at, tol, None);
@@ -365,24 +369,17 @@ impl SelectTool {
             // Something under the mouse at this level wins; otherwise the
             // selection can be grabbed anywhere inside its blue box, so a drag
             // does not miss it (a group, a thin line, several objects).
+            // A frame is selected first; once it is selected (alone), a click
+            // on an object inside it goes in (on release, so a drag still
+            // moves the frame).
             let at_level = hit::top_most(self.level(doc, page), at.0, at.1, tol).map(|o| {
-                match item_in_frame(o, at, tol) {
-                    // An item of a frame: select it directly, working inside the frame.
-                    Some(item) => (item, Some(o.id)),
-                    None => (o.id, None),
+                if !shift && self.selection.ids == [o.id] {
+                    enter = item_in_frame(o, at, tol).map(|item| (item, o.id));
                 }
+                o.id
             });
             match at_level {
-                Some((id, Some(frame))) => {
-                    if self.selection.scope != Some(frame) {
-                        self.selection.scope = Some(frame);
-                        if !shift {
-                            self.selection.ids.clear();
-                        }
-                    }
-                    Some(id)
-                }
-                Some((id, None)) => Some(id),
+                Some(id) => Some(id),
                 None => self
                     .selection_box_at(doc, at, tol)
                     .or_else(|| self.pick(doc, page, at, tol)),
@@ -417,6 +414,7 @@ impl SelectTool {
             on_selected_object,
             shift,
             before: if picked.is_some() { Vec::new() } else { before },
+            enter,
         };
     }
 
@@ -504,6 +502,7 @@ impl SelectTool {
             on_selected_object,
             shift,
             ref before,
+            ..
         } = self.gesture
         {
             if (at.0 - start.0).hypot(at.1 - start.1) < threshold {
@@ -801,6 +800,12 @@ impl SelectTool {
                 ));
                 true
             }
+            // A click on an object inside the selected frame: go in.
+            Gesture::Pressed { enter: Some((item, frame)), .. } => {
+                self.selection.scope = Some(frame);
+                self.selection.ids = vec![item];
+                false
+            }
             _ => false,
         }
     }
@@ -837,6 +842,14 @@ impl SelectTool {
                 self.selection.ids = self.selection.scope.take().into_iter().collect();
                 false
             }
+        }
+    }
+
+    /// The handle being dragged, while resizing.
+    pub fn resize_handle(&self) -> Option<Handle> {
+        match &self.gesture {
+            Gesture::Resizing { handle, .. } => Some(*handle),
+            _ => None,
         }
     }
 
@@ -894,7 +907,8 @@ impl SelectTool {
                 hit::top_most(page_objects, at.0, at.1, tol)
             })
         })?;
-        let id = item_in_frame(object, at, tol).unwrap_or(object.id);
+        // Over a selected frame, the object a click would go into.
+        let id = if self.selection.ids == [object.id] { item_in_frame(object, at, tol).unwrap_or(object.id) } else { object.id };
         (!self.selection.ids.contains(&id)).then_some(id)
     }
 

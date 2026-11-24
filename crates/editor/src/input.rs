@@ -192,7 +192,8 @@ impl Parser {
             "" => return Ok(Value::Number(n)),
             "mm" => 1.0,
             "cm" => 10.0,
-            "pt" => 25.4 / 72.0,
+            // Pixels at 72 per inch for now (the DPI setting comes later).
+            "pt" | "px" => 25.4 / 72.0,
             "in" => 25.4,
             other => return Err(InputError::UnknownUnit(other.to_string())),
         };
@@ -242,6 +243,8 @@ mod tests {
         assert_eq!(parse_length("2", Unit::In), Ok(mm(50.8)));
         assert_eq!(parse_length("2+1mm", Unit::In), Ok(mm(51.8)));
         assert_eq!(parse_length("72", Unit::Pt), Ok(mm(25.4)));
+        assert_eq!(parse_length("72", Unit::Px), Ok(mm(25.4)));
+        assert_eq!(parse_length("1in+72px", Unit::Mm), Ok(mm(50.8)));
         assert_eq!(parse_length("1.5", Unit::Cm), Ok(mm(15.0)));
         assert_eq!(parse_length("10/2", Unit::Cm), Ok(mm(50.0)));
     }
@@ -277,7 +280,7 @@ mod tests {
     #[test]
     fn mistakes_are_explained() {
         assert_eq!(mm_in(""), Err(InputError::Empty));
-        assert_eq!(mm_in("5px"), Err(InputError::UnknownUnit("px".into())));
+        assert_eq!(mm_in("5ft"), Err(InputError::UnknownUnit("ft".into())));
         assert_eq!(mm_in("5/0"), Err(InputError::DivideByZero));
         assert_eq!(mm_in("5mm*2mm"), Err(InputError::NotALength));
         assert!(matches!(mm_in("5+"), Err(InputError::Unexpected(_))));

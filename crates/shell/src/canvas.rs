@@ -255,6 +255,20 @@ impl App {
                 .collect(),
             ..render::Overlay::default()
         };
+        // Resizing with the proportion kept (Shift, or W/H linked): a red
+        // diagonal over the selection, from the fixed corner to the dragged one.
+        if let (Some(handle), Some((b, _))) = (tool.resize_handle(), tool.selection_bounds(doc)) {
+            if self.canvas.shift || self.right_linked() {
+                let (mx, my) = handle.moves();
+                let (l, t, r, bo) = (b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt());
+                // A side handle: the diagonal from the top-left (or top-right) corner.
+                let x_from = if mx > 0 { l } else if mx < 0 { r } else { l };
+                let x_to = if mx > 0 { r } else if mx < 0 { l } else { r };
+                let y_from = if my > 0 { t } else if my < 0 { bo } else { t };
+                let y_to = if my > 0 { bo } else if my < 0 { t } else { bo };
+                overlay.slant_marks.push(((x_from, y_from), (x_to, y_to)));
+            }
+        }
         // Dragging an item of an auto layout frame: it floats, a blue box
         // shows where it will land.
         if let Some((floating, slot)) = tool.reordering(doc) {
@@ -551,7 +565,12 @@ impl App {
 
     fn drag_to(&mut self, wx: f64, wy: f64) {
         let Some(at) = self.page_point(wx, wy) else { return };
-        let (page, threshold, snap, keys) = (self.viewport.page, self.px_to_pt(DRAG_THRESHOLD_PX), self.snap_distance(), self.keys());
+        let (page, threshold, snap, mut keys) = (self.viewport.page, self.px_to_pt(DRAG_THRESHOLD_PX), self.snap_distance(), self.keys());
+        // With width and height linked in the panel, handles keep the
+        // proportion like Shift does.
+        if self.right_linked() && self.canvas.tool.resize_handle().is_some() {
+            keys.shift = true;
+        }
         let moved = self.canvas.tool.drag_with(&mut self.session.doc, page, at, threshold, snap, keys);
         if moved {
             if self.canvas.tool.reordering(&self.session.doc).is_some() {

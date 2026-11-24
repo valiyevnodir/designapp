@@ -364,12 +364,21 @@ mod tests {
     }
 
     #[test]
-    fn a_click_selects_the_item_and_a_drag_reorders_it() {
+    fn clicks_go_into_the_frame_and_a_drag_reorders_the_item() {
         let (mut doc, frame, ids) = setup();
         let mut tool = crate::select::SelectTool::new();
         let mut h = History::new();
+        // The first click selects the frame (owner, 24 Nov 2026) ...
         tool.press(&doc, 0, p(15.0, 15.0), 1.0, false, false);
-        assert_eq!(tool.selection.ids, vec![ids[0]], "the item, not the frame");
+        assert_eq!(tool.selection.ids, vec![frame], "the frame first");
+        assert!(!tool.release_in(&mut doc, &mut h));
+        // ... the next goes in and selects the item.
+        tool.press(&doc, 0, p(15.0, 15.0), 1.0, false, false);
+        assert_eq!(tool.selection.ids, vec![frame], "a drag would still move the frame");
+        assert!(!tool.release_in(&mut doc, &mut h));
+        assert_eq!(tool.selection.ids, vec![ids[0]], "the item");
+        tool.press(&doc, 0, p(15.0, 15.0), 1.0, false, false);
+        assert_eq!(tool.selection.ids, vec![ids[0]]);
         tool.drag(&mut doc, 0, p(48.0, 15.0), 1.0, mm(1.0), false);
         assert!(tool.reordering(&doc).is_some_and(|(_, slot)| slot.is_some()));
         assert!(tool.release_in(&mut doc, &mut h));

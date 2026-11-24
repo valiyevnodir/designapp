@@ -10,6 +10,7 @@ mod canvas;
 mod gpu;
 mod guides;
 mod pages_panel;
+mod right_panel;
 mod text;
 
 use document::model::Document;
@@ -72,6 +73,8 @@ struct App {
     guides: guides::GuideState,
     /// The left panel: the pages.
     pages: pages_panel::PagesPanel,
+    /// The right panel: the selection's properties.
+    right: right_panel::RightPanel,
     meter: FrameMeter,
     /// When the window last changed size and no picture of the new size has
     /// been shown yet (to measure how long that takes).
@@ -176,7 +179,7 @@ impl App {
             v.left += before - left;
         }
         self.pages.applied_width = Some(left);
-        self.viewport.width = (size.width as f64 / factor - left).max(1.0);
+        self.viewport.width = (size.width as f64 / factor - left - self.right_width()).max(1.0);
         self.viewport.height = (size.height as f64 / factor - bars::TOOLBAR_H).max(1.0);
         self.update_overlay();
         self.redraw();
@@ -360,6 +363,18 @@ impl ApplicationHandler for App {
                     self.menu_hover(self.mouse);
                     return;
                 }
+                // The right panel: its edge, a label or picker drag held, or
+                // the mouse over it.
+                if self.right_holding() || (!holding && !self.panel_holding() && self.on_right_panel(self.mouse) && !self.guide_box_open()) {
+                    self.unhover();
+                    self.widgets.hover(&mut self.widget_state, None);
+                    let icon = self.right_cursor(self.mouse);
+                    if let Some(w) = self.window() {
+                        w.set_cursor(icon.into());
+                    }
+                    self.right_moved(self.mouse);
+                    return;
+                }
                 // The left panel: a page or its edge held, or the mouse over it.
                 if self.panel_holding() || (!holding && self.on_left_panel(self.mouse) && !self.guide_box_open()) {
                     self.widgets.hover(&mut self.widget_state, None);
@@ -397,6 +412,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::PointerButton { state, button, position, .. } => {
+                let which = button.clone().mouse_button();
                 self.set_mouse(position.x / factor, position.y / factor);
                 let on_bar = self.canvas.held.is_none() && self.widgets.on_bar(self.mouse);
                 // An open menu takes the clicks (outside, it closes).
@@ -405,6 +421,29 @@ impl ApplicationHandler for App {
                         ElementState::Pressed => self.menu_press(self.mouse),
                         ElementState::Released => self.menu_release(self.mouse),
                     }
+                    return;
+                }
+                // The right panel: the color picker takes the next press
+                // (outside it, it closes); a held label or picker lets go.
+                if self.right_holding() && state == ElementState::Released {
+                    self.right_release();
+                    return;
+                }
+                if self.picker_open() && state == ElementState::Pressed {
+                    self.right_press(self.mouse);
+                    return;
+                }
+                if self.right_typing() && state == ElementState::Pressed && !self.on_right_panel(self.mouse) {
+                    self.right_commit();
+                }
+                if state == ElementState::Pressed
+                    && which == Some(MouseButton::Left)
+                    && self.canvas.held.is_none()
+                    && !self.typing.dragging
+                    && !self.guide_box_open()
+                    && self.on_right_panel(self.mouse)
+                {
+                    self.right_press(self.mouse);
                     return;
                 }
                 // A layer being renamed: a click outside the panel applies it.
@@ -454,7 +493,14 @@ impl ApplicationHandler for App {
             }
             // While something is held, scrolling and pinching are ignored
             // (a touchpad could move the page under a held object).
-            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if self.canvas.held.is_some() || self.panel_holding() => {}
+            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if self.canvas.held.is_some() || self.panel_holding() || self.right_holding() => {}
+            // Over the right panel: it scrolls.
+            WindowEvent::MouseWheel { delta, .. } if self.on_right_panel(self.mouse) => match delta {
+                MouseScrollDelta::LineDelta(_, y) => self.right_scroll(Some(y as f64), None),
+                MouseScrollDelta::PixelDelta(p) => self.right_scroll(None, Some(p.y / factor)),
+                _ => {}
+            },
+            WindowEvent::PinchGesture { .. } if self.on_right_panel(self.mouse) => {}
             // Over the left panel: the page list scrolls.
             WindowEvent::MouseWheel { delta, .. } if self.on_left_panel(self.mouse) => match delta {
                 MouseScrollDelta::LineDelta(_, y) => self.panel_scroll(Some(y as f64), None),
@@ -496,6 +542,14 @@ impl ApplicationHandler for App {
                 }
                 if self.guide_box_open() {
                     self.guide_box_key(&key, letter, event.text.as_deref());
+                    return;
+                }
+                if self.right_typing() {
+                    self.right_key(&key, letter, event.text.as_deref());
+                    return;
+                }
+                if key == Key::Named(winit::keyboard::NamedKey::Escape) && self.close_picker() {
+                    self.redraw();
                     return;
                 }
                 if self.renaming_layer() {
@@ -568,6 +622,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         typing: text::Typing::default(),
         guides: guides::GuideState::default(),
         pages: pages_panel::PagesPanel::default(),
+        right: right_panel::RightPanel::default(),
         meter: FrameMeter::default(),
         resized_at: None,
     };

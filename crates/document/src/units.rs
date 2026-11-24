@@ -135,10 +135,16 @@ pub enum Unit {
     Cm,
     Pt,
     In,
+    /// Pixels: 72 per inch for now (so 1 px = 1 pt in size); a DPI setting
+    /// comes later. A unit of its own, listed separately.
+    Px,
 }
 
+/// Pixels per inch until the DPI setting exists.
+pub const PIXELS_PER_INCH: i64 = 72;
+
 impl Unit {
-    pub const ALL: [Unit; 4] = [Unit::Mm, Unit::Cm, Unit::Pt, Unit::In];
+    pub const ALL: [Unit; 5] = [Unit::Mm, Unit::Cm, Unit::Pt, Unit::In, Unit::Px];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -146,6 +152,7 @@ impl Unit {
             Unit::Cm => "cm",
             Unit::Pt => "pt",
             Unit::In => "in",
+            Unit::Px => "px",
         }
     }
 
@@ -156,6 +163,7 @@ impl Unit {
             Unit::Cm => 10 * Length::UNITS_PER_MM,
             Unit::Pt => Length::UNITS_PER_POINT,
             Unit::In => Length::UNITS_PER_INCH,
+            Unit::Px => Length::UNITS_PER_INCH / PIXELS_PER_INCH,
         }
     }
 
@@ -165,6 +173,7 @@ impl Unit {
             Unit::Mm | Unit::Cm => Length::UNITS_PER_MM,
             Unit::Pt => Length::UNITS_PER_POINT,
             Unit::In => Length::UNITS_PER_INCH / 16,
+            Unit::Px => Length::UNITS_PER_INCH / PIXELS_PER_INCH,
         })
     }
 
@@ -176,6 +185,7 @@ impl Unit {
             Unit::Mm | Unit::Cm => Length::UNITS_PER_MM,
             Unit::Pt => Length::UNITS_PER_POINT,
             Unit::In => Length::UNITS_PER_INCH / 10,
+            Unit::Px => Length::UNITS_PER_INCH / PIXELS_PER_INCH,
         };
         (
             Length::from_units(base / 10),
@@ -218,5 +228,7 @@ mod unit_tests {
         assert_eq!(Unit::In.nudges().0, Length::from_inch(0.01));
         assert_eq!(Unit::Pt.nudges().2, Length::from_pt(10.0));
         assert_eq!(Unit::Mm.nudges().0, Length::from_mm(0.1));
+        assert_eq!(Unit::Px.format(Length::from_inch(1.0)), "72");
+        assert_eq!(Unit::Px.step(), Length::from_pt(1.0));
     }
 }

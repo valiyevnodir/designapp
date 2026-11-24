@@ -1,15 +1,23 @@
-//! The left panel of the new window (Step 13c-1): the pages as small
-//! pictures, one per row, with their numbers. A click goes to a page and
-//! fits it; dragging a page moves it between two others (a blue line shows
-//! where); right-click opens the page menu; the panel's right edge can be
-//! dragged to make it wider (remembered); Ctrl+\ hides the side panels.
+//! The left panel of the new window (Step 13c): the pages as small
+//! pictures, one per row, with their numbers, and under each page its
+//! layers (13c-2; opened with the ▸ next to the number, as decided in
+//! Steps 10e/10f). A click on a page goes there and fits it; dragging a
+//! page moves it between two others (a blue line shows where);
+//! right-click opens the page menu; the panel's right edge can be dragged
+//! to make it wider (remembered); Ctrl+\ or Shift+\ hides the side panels.
+//! Layer rows: click selects (Shift adds or removes at the same level),
+//! double-click renames, dragging moves objects in the stacking order, into
+//! or out of groups and frames, or onto another page's picture.
 
 use crate::bars::TOOLBAR_H;
 use crate::App;
-use document::edit::Command;
-use document::model::Document;
-use std::time::Instant;
-use ui::{Label, Menu, MenuItem, Widgets};
+use document::edit::{Command, Parent};
+use document::model::{Document, Id, ObjectKind, Segment};
+use editor::layers::{self, Drop, LayerRow};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use ui::{icon, FieldKey, Icon, Label, Menu, MenuItem, TextField, Widgets};
+use winit::keyboard::{Key, NamedKey};
 
 /// The panel's title row.
 const HEADER_H: f64 = 32.0;
@@ -21,19 +29,31 @@ const ROW_BOTTOM: f64 = 2.0;
 const SIDE: f64 = 24.0;
 /// The tallest picture is at most this many times the widest's width.
 const TALL: f64 = 1.25;
-/// How far the mouse must move before a page is dragged.
+/// How far the mouse must move before a page or a layer is dragged.
 const DRAG_START_PX: f64 = 8.0;
 /// The width handle: this close to the panel's edge.
 const EDGE_GRAB_PX: f64 = 4.0;
 pub const MIN_WIDTH: f64 = 140.0;
 pub const MAX_WIDTH: f64 = 420.0;
-/// Scrolling the list while a page is dragged near its top or bottom.
+/// Scrolling the list while something is dragged near its top or bottom.
 const EDGE_ZONE_PX: f64 = 40.0;
 const EDGE_SPEED_MIN: f64 = 60.0;
 const EDGE_SPEED_MAX: f64 = 1400.0;
 /// Two-finger scrolling speed in the list (like the canvas).
 const TOUCHPAD_SPEED: f64 = 2.0;
 const WHEEL_STEP: f64 = 60.0;
+/// Layer rows: height, where level 0 starts, indent per level.
+const LAYER_H: f64 = 24.0;
+const LAYER_LEFT: f64 = 8.0;
+const LAYER_INDENT: f64 = 12.0;
+/// Drop lines are indented more than the rows, so levels stand out.
+const DROP_INDENT: f64 = 18.0;
+/// The strip below a page's last row (stepping out of groups).
+const BELOW_LAST_PX: f64 = 20.0;
+/// Holding dragged layers over a closed page this long opens its layers.
+const SPRING: Duration = Duration::from_millis(500);
+/// Two clicks on one row this close in time = a double-click (rename).
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// Page menu entries.
 const ADD: u32 = 1;
@@ -47,11 +67,36 @@ struct PagePress {
     dragging: bool,
 }
 
+/// A press on a layer row: a click, or the start of dragging layers.
+struct LayerPress {
+    page: usize,
+    id: Id,
+    start: (f64, f64),
+    dragging: bool,
+    /// What a drag moves: the selection if the row is in it, else the row.
+    ids: Vec<Id>,
+    /// The row was already selected at the press (it is selected alone on
+    /// release, so several selected rows can be dragged together).
+    was_selected: bool,
+    shift: bool,
+}
+
+/// Where dragged layers would land, as drawn.
+enum Mark {
+    /// A line between rows, starting at x (the level it drops to).
+    Line { x: f64, y: f64 },
+    /// A box around a group or frame row (into it).
+    Box([f64; 4]),
+    /// A frame around a page picture (onto that page).
+    Page(usize),
+}
+
 #[derive(Default)]
 pub struct PagesPanel {
     /// How far the list is scrolled down (window pixels).
     scroll: f64,
     press: Option<PagePress>,
+    layer_press: Option<LayerPress>,
     /// Dragging the panel's edge: where it started and the width then.
     resizing: Option<(f64, f64)>,
     /// The page list has the keyboard (Delete deletes the current page).
@@ -60,17 +105,92 @@ pub struct PagesPanel {
     pub menu: Option<Menu>,
     /// The current page the list last showed (to scroll to a new one).
     shown_current: Option<usize>,
-    /// Edge scrolling while dragging a page: when the list last moved.
+    /// Edge scrolling while dragging: when the list last moved.
     edge_last: Option<Instant>,
     /// The panel width the canvas was last laid out for.
     pub applied_width: Option<f64>,
+    /// Pages whose layers are open, and open groups and frames (not saved).
+    open_pages: HashSet<Id>,
+    open_groups: HashSet<Id>,
+    /// The selection and current page the open state last followed.
+    last_selection: Vec<Id>,
+    layers_current: Option<usize>,
+    /// The last click on a layer row (for double-clicks).
+    last_row_click: Option<(Instant, Id)>,
+    /// A layer being renamed, and its field.
+    rename: Option<(Id, TextField)>,
+    /// Dragged layers held over a closed page picture: which, since when.
+    spring: Option<(usize, Instant)>,
+    /// The mouse is over this layer row (its object's blue box shows).
+    hovered_row: Option<Id>,
 }
 
-/// One page's row in the list (window pixels).
+/// One layer row (window pixels).
+struct Line {
+    row: LayerRow,
+    rect: [f64; 4],
+    /// The ▸ that opens a group or frame.
+    chevron: Option<[f64; 4]>,
+    /// Where the type icon and the name start.
+    icon_x: f64,
+    text_x: f64,
+}
+
+/// One page's part of the list (window pixels).
 struct Row {
-    /// The whole row, the picture, and the number's top.
+    /// The whole block: picture, number and the open layers.
     row: [f64; 4],
     picture: [f64; 4],
+    /// The picture and its number (clicks there are page clicks).
+    page_area: [f64; 4],
+    /// The ▸ next to the number, and where the number starts.
+    toggle: [f64; 4],
+    number_x: f64,
+    lines: Vec<Line>,
+    /// "No objects", for an open page without objects.
+    empty: Option<[f64; 4]>,
+}
+
+/// What a point of the panel is on.
+enum Hit {
+    Toggle(usize),
+    Page(usize),
+    Chevron(Id),
+    Layer(usize, Id),
+}
+
+fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
+    p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3]
+}
+
+/// The type icon of an object (Lucide).
+fn kind_icon(kind: &ObjectKind) -> char {
+    icon(match kind {
+        ObjectKind::Rect(_) => Icon::Square,
+        ObjectKind::Ellipse(_) => Icon::Circle,
+        ObjectKind::Path(p) if p.segments.iter().any(|s| matches!(s, Segment::Close)) => Icon::Pentagon,
+        ObjectKind::Path(_) => Icon::Slash,
+        ObjectKind::Group(_) => Icon::Group,
+        ObjectKind::Frame(f) if f.layout.is_some() => Icon::Columns3,
+        ObjectKind::Frame(_) => Icon::Frame,
+        ObjectKind::Text(_) => Icon::Type,
+    })
+}
+
+/// `text` cut with "…" to fit `width` pixels.
+fn fitted(text: &str, width: f64) -> String {
+    if ui::label_width(text) <= width {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let t: String = chars.iter().collect::<String>() + "\u{2026}";
+        if ui::label_width(&t) <= width {
+            return t;
+        }
+    }
+    String::new()
 }
 
 impl App {
@@ -99,19 +219,42 @@ impl App {
         (TOOLBAR_H + HEADER_H, h)
     }
 
-    /// Where every page's row is now (scrolled), and the list's full height.
+    /// Where every page and layer row is now (scrolled), and the list's full height.
     fn page_rows(&self) -> (Vec<Row>, f64) {
         let scale = self.thumb_scale();
         let width = self.left_width();
         let (top, _) = self.list_area();
+        let selected = &self.canvas.tool.selection.ids;
         let mut y = top - self.pages.scroll;
         let mut rows = Vec::new();
-        for page in &self.session.doc.pages {
+        for (i, page) in self.session.doc.pages.iter().enumerate() {
             let (w, h) = ((page.width.to_pt() * scale).round().max(4.0), (page.height.to_pt() * scale).round().max(4.0));
-            let row_h = ROW_TOP + h + NUMBER_H + ROW_BOTTOM;
             let x = ((width - w) / 2.0).round();
-            rows.push(Row { row: [0.0, y, width, y + row_h], picture: [x, y + ROW_TOP, x + w, y + ROW_TOP + h] });
-            y += row_h;
+            let picture = [x, y + ROW_TOP, x + w, y + ROW_TOP + h];
+            let number_top = picture[3];
+            let number_w = ui::label_width(&(i + 1).to_string());
+            let group_x = ((width - (14.0 + 4.0 + number_w)) / 2.0).round();
+            let toggle = [group_x - 6.0, number_top, group_x + 16.0, number_top + NUMBER_H];
+            let page_area = [0.0, y, width, number_top + NUMBER_H];
+            let mut ly = number_top + NUMBER_H;
+            let mut lines = Vec::new();
+            let mut empty = None;
+            if self.pages.open_pages.contains(&page.id) {
+                for row in layers::rows(page, &self.pages.open_groups, selected) {
+                    let x = LAYER_LEFT + LAYER_INDENT * row.depth as f64;
+                    let chevron = row.has_children.then_some([x, ly, x + 16.0, ly + LAYER_H]);
+                    lines.push(Line { rect: [0.0, ly, width, ly + LAYER_H], chevron, icon_x: x + 16.0, text_x: x + 16.0 + 20.0, row });
+                    ly += LAYER_H;
+                }
+                if lines.is_empty() {
+                    empty = Some([0.0, ly, width, ly + LAYER_H]);
+                    ly += LAYER_H;
+                }
+                ly += 4.0;
+            }
+            let end = ly + ROW_BOTTOM;
+            rows.push(Row { row: [0.0, y, width, end], picture, page_area, toggle, number_x: group_x + 18.0, lines, empty });
+            y = end;
         }
         let total = y + self.pages.scroll - top + ROW_TOP;
         (rows, total)
@@ -134,26 +277,46 @@ impl App {
         w > 0.0 && p.1 >= TOOLBAR_H && (p.0 - w).abs() <= EDGE_GRAB_PX
     }
 
-    /// The page whose picture (or row) is under a window point.
-    fn page_at(&self, p: (f64, f64)) -> Option<usize> {
-        let (top, _) = self.list_area();
-        if p.1 < top {
+    /// What a window point of the list is on.
+    fn hit(&self, p: (f64, f64)) -> Option<Hit> {
+        let (top, bottom) = self.list_area();
+        if p.1 < top || p.1 >= bottom {
             return None;
         }
         let (rows, _) = self.page_rows();
-        rows.iter().position(|r| p.1 >= r.row[1] && p.1 < r.row[3] && p.0 < r.row[2])
+        for (i, r) in rows.iter().enumerate() {
+            if inside(&r.toggle, p) {
+                return Some(Hit::Toggle(i));
+            }
+            if inside(&r.page_area, p) {
+                return Some(Hit::Page(i));
+            }
+            for line in &r.lines {
+                if line.chevron.is_some_and(|c| inside(&c, p)) {
+                    return Some(Hit::Chevron(line.row.id));
+                }
+                if inside(&line.rect, p) {
+                    return Some(Hit::Layer(i, line.row.id));
+                }
+            }
+        }
+        None
     }
 
     /// The gap a dragged page would land in: the number of pages whose
-    /// middle is above the mouse.
+    /// picture's middle is above the mouse.
     fn gap_at(&self, y: f64) -> usize {
         let (rows, _) = self.page_rows();
-        rows.iter().filter(|r| (r.row[1] + r.row[3]) / 2.0 < y).count()
+        rows.iter().filter(|r| (r.picture[1] + r.picture[3]) / 2.0 < y).count()
     }
 
-    /// Something holds the panel (a page drag, the width handle).
+    /// Something holds the panel (a page or layer drag, the width handle).
     pub fn panel_holding(&self) -> bool {
-        self.pages.press.is_some() || self.pages.resizing.is_some()
+        self.pages.press.is_some() || self.pages.layer_press.is_some() || self.pages.resizing.is_some()
+    }
+
+    fn panel_dragging(&self) -> bool {
+        self.pages.press.as_ref().is_some_and(|d| d.dragging) || self.pages.layer_press.as_ref().is_some_and(|d| d.dragging)
     }
 
     /// The pointer shape over the panel.
@@ -161,10 +324,40 @@ impl App {
         use winit::cursor::CursorIcon;
         if self.pages.resizing.is_some() || self.on_width_handle(p) {
             CursorIcon::ColResize
-        } else if self.pages.press.as_ref().is_some_and(|d| d.dragging) {
+        } else if self.panel_dragging() {
             CursorIcon::Grabbing
         } else {
             CursorIcon::Default
+        }
+    }
+
+    /// Before drawing: which pages' layers are open. Going to another page
+    /// closes the others (except when the selection itself moved there:
+    /// then both stay open); a new selection opens its page's layers and
+    /// the groups around it.
+    pub fn sync_layers_open(&mut self) {
+        let doc = &self.session.doc;
+        let selected = self.canvas.tool.selection.ids.clone();
+        let current = self.viewport.page;
+        let p = &mut self.pages;
+        let selection_changed = p.last_selection != selected;
+        if p.layers_current != Some(current) {
+            p.layers_current = Some(current);
+            let current_id = doc.pages.get(current).map(|pg| pg.id);
+            if selection_changed || selected.is_empty() {
+                p.open_pages.retain(|id| Some(*id) == current_id);
+            } else {
+                p.open_pages.extend(current_id);
+            }
+        }
+        if selection_changed {
+            p.last_selection = selected.clone();
+            if let Some(page) = selected.first().and_then(|id| document::pages::page_of_object(doc, *id)) {
+                p.open_pages.insert(doc.pages[page].id);
+                for id in &selected {
+                    p.open_groups.extend(layers::ancestors(doc, *id));
+                }
+            }
         }
     }
 
@@ -177,26 +370,75 @@ impl App {
             self.pages.resizing = Some((p.0, self.left_width()));
             return;
         }
-        self.pages.focused = true;
-        let Some(page) = self.page_at(p) else { return };
-        if right {
-            // The page becomes current, then its menu opens.
-            self.go_to_page_from_list(page, false);
-            let last = self.session.doc.pages.len() > 1;
-            let items = vec![
-                MenuItem { id: ADD, label: "Add page after".into(), shortcut: "Ctrl+Shift+N".into(), enabled: true },
-                MenuItem { id: DUPLICATE, label: "Duplicate page".into(), shortcut: "Ctrl+Shift+D".into(), enabled: true },
-                MenuItem { id: DELETE, label: "Delete page".into(), shortcut: "Delete".into(), enabled: last },
-            ];
-            self.pages.menu = Some(Menu::new(p, items, self.window_size()));
-            self.update_overlay();
-            return;
+        // A rename in progress: a click in its field places the cursor; a
+        // click anywhere else applies it first.
+        if let Some(field) = self.rename_field_rect() {
+            if inside(&field, p) && !right {
+                let shift = self.canvas.shift;
+                if let Some((_, f)) = self.pages.rename.as_mut() {
+                    f.click(p.0 - field[0] - ui::FIELD_PAD, shift);
+                }
+                self.redraw();
+                return;
+            }
+            self.apply_rename();
         }
-        self.pages.press = Some(PagePress { page, start: p, dragging: false });
+        let hit = self.hit(p);
+        match hit {
+            Some(Hit::Page(page) | Hit::Toggle(page)) if right => {
+                // The page becomes current, then its menu opens.
+                self.pages.focused = true;
+                self.go_to_page_from_list(page, false);
+                let last = self.session.doc.pages.len() > 1;
+                let items = vec![
+                    MenuItem { id: ADD, label: "Add page after".into(), shortcut: "Ctrl+Shift+N".into(), enabled: true },
+                    MenuItem { id: DUPLICATE, label: "Duplicate page".into(), shortcut: "Ctrl+Shift+D".into(), enabled: true },
+                    MenuItem { id: DELETE, label: "Delete page".into(), shortcut: "Delete".into(), enabled: last },
+                ];
+                self.pages.menu = Some(Menu::new(p, items, self.window_size()));
+            }
+            _ if right => {}
+            Some(Hit::Toggle(page)) => {
+                self.pages.focused = true;
+                if let Some(id) = self.session.doc.pages.get(page).map(|pg| pg.id) {
+                    if !self.pages.open_pages.remove(&id) {
+                        self.pages.open_pages.insert(id);
+                    }
+                }
+            }
+            Some(Hit::Page(page)) => {
+                self.pages.focused = true;
+                self.pages.press = Some(PagePress { page, start: p, dragging: false });
+            }
+            Some(Hit::Chevron(id)) => {
+                if !self.pages.open_groups.remove(&id) {
+                    self.pages.open_groups.insert(id);
+                }
+            }
+            Some(Hit::Layer(page, id)) => {
+                self.pages.focused = false;
+                let now = Instant::now();
+                let double = self.pages.last_row_click.is_some_and(|(t, last)| last == id && now.duration_since(t) < DOUBLE_CLICK);
+                if double {
+                    self.pages.last_row_click = None;
+                    self.start_rename(id);
+                    return;
+                }
+                self.pages.last_row_click = Some((now, id));
+                let shift = self.canvas.shift;
+                let was_selected = self.canvas.tool.selection.ids.contains(&id);
+                if !was_selected {
+                    self.select_from_list(page, id, shift);
+                }
+                let ids = if self.canvas.tool.selection.ids.contains(&id) { self.canvas.tool.selection.ids.clone() } else { vec![id] };
+                self.pages.layer_press = Some(LayerPress { page, id, start: p, dragging: false, ids, was_selected, shift });
+            }
+            None => self.pages.focused = true,
+        }
         self.update_overlay();
     }
 
-    /// The mouse moved while the panel holds it.
+    /// The mouse moved over the panel, or while the panel holds it.
     pub fn panel_moved(&mut self, p: (f64, f64)) {
         if let Some((start_x, start_w)) = self.pages.resizing {
             self.settings.left_panel_width = (start_w + p.0 - start_x).clamp(MIN_WIDTH, MAX_WIDTH);
@@ -207,15 +449,52 @@ impl App {
             if !press.dragging && (p.0 - press.start.0).hypot(p.1 - press.start.1) >= DRAG_START_PX {
                 press.dragging = true;
             }
-            if press.dragging && self.pages.edge_last.is_none() && self.page_edge_speed() != 0.0 {
-                self.pages.edge_last = Some(Instant::now());
+        } else if let Some(press) = self.pages.layer_press.as_mut() {
+            if !press.dragging && (p.0 - press.start.0).hypot(p.1 - press.start.1) >= DRAG_START_PX {
+                press.dragging = true;
             }
-            self.redraw();
+            // Held over a closed page's picture: its layers open after a moment.
+            if press.dragging {
+                let over = match self.hit(p) {
+                    Some(Hit::Page(i)) => self.session.doc.pages.get(i).filter(|pg| !self.pages.open_pages.contains(&pg.id)).map(|_| i),
+                    _ => None,
+                };
+                match (over, self.pages.spring) {
+                    (Some(i), Some((s, _))) if s == i => {}
+                    (Some(i), _) => self.pages.spring = Some((i, Instant::now())),
+                    (None, _) => self.pages.spring = None,
+                }
+            }
+        } else {
+            // Just moving over the list: a layer row shows its object's box.
+            let row = match self.hit(p) {
+                Some(Hit::Layer(_, id) | Hit::Chevron(id)) => Some(id),
+                _ => None,
+            };
+            if row != self.pages.hovered_row || row != self.canvas.hovered {
+                self.pages.hovered_row = row;
+                self.canvas.hovered = row;
+                self.update_overlay();
+            }
+            return;
+        }
+        if self.panel_dragging() && self.pages.edge_last.is_none() && self.page_edge_speed() != 0.0 {
+            self.pages.edge_last = Some(Instant::now());
+        }
+        self.redraw();
+    }
+
+    /// The mouse left the panel: no row hovered any more.
+    pub fn panel_left(&mut self) {
+        if self.pages.hovered_row.take().is_some() {
+            self.canvas.hovered = None;
+            self.update_overlay();
         }
     }
 
     /// Let go: the end of a width change (remembered), a click on a page
-    /// (go there and fit it), or a dragged page dropped between two others.
+    /// (go there, fit it and open its layers), a dragged page dropped
+    /// between two others, a click on a layer row, or dragged layers dropped.
     pub fn panel_release(&mut self) {
         if self.pages.resizing.take().is_some() {
             if let Err(e) = self.settings.save() {
@@ -224,8 +503,25 @@ impl App {
             return;
         }
         self.pages.edge_last = None;
+        self.pages.spring = None;
+        if let Some(press) = self.pages.layer_press.take() {
+            if press.dragging {
+                if let Some((drop, _)) = self.drop_at(self.mouse, &press.ids) {
+                    self.move_layers(&press.ids, drop);
+                }
+            } else if press.was_selected {
+                // A click on a selected row: Shift takes it out, otherwise
+                // it is selected alone.
+                self.select_from_list(press.page, press.id, press.shift);
+            }
+            self.update_overlay();
+            return;
+        }
         let Some(press) = self.pages.press.take() else { return };
         if !press.dragging {
+            if let Some(id) = self.session.doc.pages.get(press.page).map(|pg| pg.id) {
+                self.pages.open_pages.insert(id);
+            }
             self.go_to_page_from_list(press.page, true);
             return;
         }
@@ -237,14 +533,30 @@ impl App {
         self.update_overlay();
     }
 
-    /// Esc while dragging a page: nothing changes.
+    /// Esc while dragging a page or layers: nothing changes.
     pub fn panel_cancel(&mut self) -> bool {
         self.pages.edge_last = None;
-        let had = self.pages.press.take().is_some();
+        self.pages.spring = None;
+        let had = self.pages.press.take().is_some() | self.pages.layer_press.take().is_some();
         if had {
             self.update_overlay();
         }
         had
+    }
+
+    /// The spring-loaded page: when to wake up for it, opening it when due.
+    pub fn panel_timers(&mut self) -> Option<Instant> {
+        let (page, since) = self.pages.spring?;
+        let due = since + SPRING;
+        if Instant::now() < due {
+            return Some(due);
+        }
+        self.pages.spring = None;
+        if let Some(id) = self.session.doc.pages.get(page).map(|pg| pg.id) {
+            self.pages.open_pages.insert(id);
+        }
+        self.redraw();
+        None
     }
 
     /// Two-finger scrolling or the wheel over the list.
@@ -256,7 +568,7 @@ impl App {
     }
 
     fn page_edge_speed(&self) -> f64 {
-        if !self.pages.press.as_ref().is_some_and(|d| d.dragging) {
+        if !self.panel_dragging() {
             return 0.0;
         }
         let (top, bottom) = self.list_area();
@@ -272,8 +584,8 @@ impl App {
         depth.signum() * (EDGE_SPEED_MIN + (EDGE_SPEED_MAX - EDGE_SPEED_MIN) * t * t)
     }
 
-    /// One frame of scrolling the list while a page is dragged at its edge.
-    /// True while it goes on.
+    /// One frame of scrolling the list while something is dragged at its
+    /// edge. True while it goes on.
     pub fn page_edge_step(&mut self) -> bool {
         let Some(last) = self.pages.edge_last else { return false };
         let speed = self.page_edge_speed();
@@ -290,7 +602,7 @@ impl App {
     }
 
     /// Before drawing: when the current page changed, scroll the list just
-    /// far enough to show it.
+    /// far enough to show its picture.
     pub fn reveal_current_page(&mut self) {
         let current = self.viewport.page;
         if self.pages.shown_current == Some(current) {
@@ -299,13 +611,183 @@ impl App {
         self.pages.shown_current = Some(current);
         let (rows, _) = self.page_rows();
         let Some(row) = rows.get(current) else { return };
+        let area = row.page_area;
         let (top, bottom) = self.list_area();
-        if row.row[1] < top {
-            self.pages.scroll -= top - row.row[1];
-        } else if row.row[3] > bottom {
-            self.pages.scroll += (row.row[3] - bottom).min(row.row[1] - top);
+        if area[1] < top {
+            self.pages.scroll -= top - area[1];
+        } else if area[3] > bottom {
+            self.pages.scroll += (area[3] - bottom).min(area[1] - top);
         }
         self.clamp_page_scroll();
+    }
+
+    // --- Layers ------------------------------------------------------------------
+
+    /// A layer row was clicked: select its object (its page becomes
+    /// current); Shift adds or removes it at the same level. Working inside
+    /// the group or frame it is in (Esc steps out).
+    fn select_from_list(&mut self, page: usize, id: Id, shift: bool) {
+        if page != self.viewport.page {
+            self.canvas.tool.clear();
+            self.viewport.set_page(&self.session.doc, page);
+        }
+        let doc = &self.session.doc;
+        let parent = document::edit::locate(doc, id).map(|(p, _)| p);
+        let tool = &mut self.canvas.tool;
+        let same_level = tool.selection.ids.first().and_then(|first| document::edit::locate(doc, *first)).map(|(p, _)| p) == parent;
+        if shift && same_level && !tool.selection.ids.is_empty() {
+            if let Some(at) = tool.selection.ids.iter().position(|x| *x == id) {
+                tool.selection.ids.remove(at);
+            } else {
+                tool.selection.ids.push(id);
+            }
+        } else {
+            tool.selection.ids = vec![id];
+        }
+        tool.selection.scope = match parent {
+            Some(Parent::Group(g)) => Some(g),
+            _ => None,
+        };
+        // The list follows this selection without closing anything.
+        self.pages.last_selection = self.canvas.tool.selection.ids.clone();
+        self.pages.layers_current = Some(self.viewport.page);
+        self.update_overlay();
+    }
+
+    /// Dragged layers were dropped (one undo step). They stay selected;
+    /// their page becomes the current page.
+    fn move_layers(&mut self, ids: &[Id], drop: Drop) {
+        let session = &mut self.session;
+        let done = layers::move_layers(&session.doc, ids, drop).is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok());
+        if !done {
+            return;
+        }
+        let doc = &self.session.doc;
+        let first = ids.first().copied();
+        let page = first.and_then(|id| document::pages::page_of_object(doc, id));
+        let parent = first.and_then(|id| document::edit::locate(doc, id)).map(|(p, _)| p);
+        if let Some(page) = page {
+            self.viewport.set_page(doc, page);
+        }
+        let doc = &self.session.doc;
+        let tool = &mut self.canvas.tool;
+        tool.selection.ids = ids.iter().copied().filter(|id| document::edit::locate(doc, *id).map(|(p, _)| p) == parent).collect();
+        tool.selection.scope = match parent {
+            Some(Parent::Group(g)) => Some(g),
+            _ => None,
+        };
+        self.pages.last_selection = self.canvas.tool.selection.ids.clone();
+        self.pages.layers_current = Some(self.viewport.page);
+        if let Some(pg) = page.and_then(|p| self.session.doc.pages.get(p)) {
+            self.pages.open_pages.insert(pg.id);
+        }
+        self.changed();
+    }
+
+    /// Where dragged layers would land with the mouse at `p`, and the mark
+    /// to show (Figma's rule, as in the GTK app): the middle half of a group
+    /// or frame row = into it; otherwise a line between two rows (above a
+    /// row in its top part, below it in its bottom half). Below the last
+    /// object in a group the line stays inside the group; dragging further
+    /// down, into the top of the next row (or the strip below a page's last
+    /// row), steps out one level at a time. Right below an open group's row
+    /// = into it, in front. A page picture = onto that page, in front.
+    fn drop_at(&self, p: (f64, f64), ids: &[Id]) -> Option<(Drop, Mark)> {
+        let (rows, _) = self.page_rows();
+        let y = p.1;
+        for r in &rows {
+            let n = r.lines.len();
+            for (k, line) in r.lines.iter().enumerate() {
+                let (top, height) = (line.rect[1], LAYER_H);
+                if k + 1 == n && y >= top + height && y < top + height + BELOW_LAST_PX {
+                    let t = (y - top - height) / BELOW_LAST_PX;
+                    return gap_drop(&r.lines, n, Some(t), ids);
+                }
+                if y < top || y >= top + height {
+                    continue;
+                }
+                let f = (y - top) / height;
+                if line.row.holder && (0.25..=0.75).contains(&f) {
+                    if ids.contains(&line.row.id) {
+                        return None;
+                    }
+                    return Some((Drop::Into(line.row.id), Mark::Box(line.rect)));
+                }
+                if f >= 0.5 {
+                    return gap_drop(&r.lines, k + 1, None, ids);
+                }
+                let top_part = if line.row.holder { 0.25 } else { 0.5 };
+                return gap_drop(&r.lines, k, Some(f / top_part), ids);
+            }
+        }
+        let index = rows.iter().position(|r| inside(&r.page_area, p))?;
+        Some((Drop::OntoPage(self.session.doc.pages.get(index)?.id), Mark::Page(index)))
+    }
+
+    // --- Renaming ------------------------------------------------------------------
+
+    fn start_rename(&mut self, id: Id) {
+        let Some(object) = self.session.doc.find_object(id) else { return };
+        self.pages.rename = Some((id, TextField::new(layers::shown_name(object))));
+        self.update_overlay();
+    }
+
+    pub fn renaming_layer(&self) -> bool {
+        self.pages.rename.is_some()
+    }
+
+    /// The rename field (window pixels), if its row is shown.
+    fn rename_field_rect(&self) -> Option<[f64; 4]> {
+        let (id, _) = self.pages.rename.as_ref()?;
+        let (rows, _) = self.page_rows();
+        let line = rows.iter().flat_map(|r| r.lines.iter()).find(|l| l.row.id == *id)?;
+        Some([line.text_x - ui::FIELD_PAD, line.rect[1] + 1.0, line.rect[2] - 6.0, line.rect[3] - 1.0])
+    }
+
+    /// Enter, or a click outside the field: the new name (one undo step;
+    /// empty or the type name = no own name).
+    pub fn apply_rename(&mut self) {
+        let Some((id, field)) = self.pages.rename.take() else { return };
+        let session = &mut self.session;
+        if layers::rename(&session.doc, id, &field.text).is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok()) {
+            self.changed();
+        }
+        self.update_overlay();
+    }
+
+    /// Keys while renaming: Enter applies, Esc keeps the old name, the rest
+    /// edits the field.
+    pub fn rename_key(&mut self, key: &Key<&str>, letter: Option<char>, text: Option<&str>) {
+        let (shift, ctrl) = (self.canvas.shift, self.canvas.ctrl);
+        let field_key = match key {
+            Key::Named(NamedKey::Enter) => {
+                self.apply_rename();
+                return;
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.pages.rename = None;
+                self.update_overlay();
+                return;
+            }
+            Key::Named(NamedKey::ArrowLeft) => Some(FieldKey::Left),
+            Key::Named(NamedKey::ArrowRight) => Some(FieldKey::Right),
+            Key::Named(NamedKey::Home) => Some(FieldKey::Home),
+            Key::Named(NamedKey::End) => Some(FieldKey::End),
+            Key::Named(NamedKey::Backspace) => Some(FieldKey::Backspace),
+            Key::Named(NamedKey::Delete) => Some(FieldKey::Delete),
+            _ if ctrl && letter == Some('a') => Some(FieldKey::SelectAll),
+            _ => None,
+        };
+        let Some((_, field)) = self.pages.rename.as_mut() else { return };
+        match field_key {
+            Some(k) => field.key(k, shift, ctrl),
+            None => {
+                if let Some(t) = text.filter(|_| !ctrl) {
+                    field.insert(t);
+                }
+            }
+        }
+        self.redraw();
     }
 
     // --- Page actions ------------------------------------------------------------
@@ -430,6 +912,8 @@ impl App {
     pub fn toggle_panels(&mut self) {
         self.settings.panels_hidden = !self.settings.panels_hidden;
         self.pages.press = None;
+        self.pages.layer_press = None;
+        self.apply_rename();
         self.pages.focused = false;
         if let Err(e) = self.settings.save() {
             eprintln!("Could not save the settings: {e}");
@@ -455,9 +939,13 @@ impl App {
         let (rows, _) = self.page_rows();
         let current = self.viewport.page;
         let dragged = self.pages.press.as_ref().filter(|d| d.dragging).map(|d| d.page);
+        let doc = &self.session.doc;
+        let shown = |r: &[f64; 4]| r[1] >= top - 1.0 && r[3] <= bottom + LAYER_H;
         // Everything in the list is cut to its visible part (never over the
         // title row or the toolbar).
         let first_rect = out.rects.len();
+        let text_y = |r: &[f64; 4]| r[1] + ((r[3] - r[1]) - ui::TEXT_SIZE * 1.2) / 2.0;
+        let renaming = self.pages.rename.as_ref().map(|(id, _)| *id);
         for (i, r) in rows.iter().enumerate() {
             if r.row[3] < top || r.row[1] > bottom {
                 continue;
@@ -476,11 +964,42 @@ impl App {
                 veil.3 = 150;
                 out.rects.push((pic, veil));
             }
-            let number = (i + 1).to_string();
-            let nx = (width - ui::label_width(&number)) / 2.0;
-            let ny = pic[3] + (NUMBER_H - ui::TEXT_SIZE * 1.2) / 2.0;
-            if ny >= top {
-                out.labels.push(Label { x: nx, y: ny, text: number, dim: i != current });
+            // ▸ / ▾ and the number.
+            if r.toggle[1] >= top {
+                let open = doc.pages.get(i).is_some_and(|pg| self.pages.open_pages.contains(&pg.id));
+                let chevron = icon(if open { Icon::ChevronDown } else { Icon::ChevronRight });
+                out.icons.push((chevron, r.toggle[0] + 6.0, r.toggle[1] + (NUMBER_H - 14.0) / 2.0, 14.0, true));
+                out.labels.push(Label { x: r.number_x, y: text_y(&r.toggle), text: (i + 1).to_string(), dim: i != current });
+            }
+            // The layer rows.
+            if let Some(e) = r.empty.filter(|e| shown(e) && e[1] >= top) {
+                out.labels.push(Label { x: LAYER_LEFT + 16.0, y: text_y(&e), text: "No objects".into(), dim: true });
+            }
+            for line in &r.lines {
+                if !shown(&line.rect) {
+                    continue;
+                }
+                if line.row.selected {
+                    out.rects.push(([line.rect[0], line.rect[1], width - 1.0, line.rect[3]], theme.selection));
+                } else if self.canvas.hovered == Some(line.row.id) {
+                    out.rects.push(([line.rect[0], line.rect[1], width - 1.0, line.rect[3]], theme.hover));
+                }
+                if line.rect[1] < top {
+                    continue;
+                }
+                let iy = line.rect[1] + (LAYER_H - 14.0) / 2.0;
+                if let Some(c) = line.chevron {
+                    let ch = icon(if line.row.open { Icon::ChevronDown } else { Icon::ChevronRight });
+                    out.icons.push((ch, c[0], line.rect[1] + (LAYER_H - 12.0) / 2.0, 12.0, true));
+                }
+                if let Some(object) = doc.find_object(line.row.id) {
+                    out.icons.push((kind_icon(&object.kind), line.icon_x, iy, 14.0, false));
+                }
+                if renaming == Some(line.row.id) {
+                    continue;
+                }
+                let name = fitted(&line.row.name, width - line.text_x - 8.0);
+                out.labels.push(Label { x: line.text_x, y: text_y(&line.rect), text: name, dim: false });
             }
         }
         // The blue line where a dragged page would land.
@@ -488,12 +1007,31 @@ impl App {
             let gap = self.gap_at(self.mouse.1);
             if gap != from && gap != from + 1 {
                 let y = match (rows.get(gap.wrapping_sub(1)), rows.get(gap)) {
-                    (Some(above), Some(below)) => (above.row[3] + below.row[1]) / 2.0 + ROW_TOP / 2.0,
-                    (Some(above), None) => above.row[3] + ROW_TOP / 2.0,
+                    (Some(above), _) => above.row[3] + ROW_TOP / 2.0,
                     (None, Some(below)) => below.row[1] + ROW_TOP / 2.0,
                     _ => top,
                 };
                 out.rects.push(([SIDE / 2.0, y - 1.0, width - SIDE / 2.0, y + 1.0], theme.active));
+            }
+        }
+        // Where dragged layers would land.
+        if let Some(press) = self.pages.layer_press.as_ref().filter(|d| d.dragging) {
+            let outline = |r: [f64; 4], out: &mut Widgets| {
+                out.rects.push(([r[0], r[1], r[2], r[1] + 2.0], theme.active));
+                out.rects.push(([r[0], r[3] - 2.0, r[2], r[3]], theme.active));
+                out.rects.push(([r[0], r[1], r[0] + 2.0, r[3]], theme.active));
+                out.rects.push(([r[2] - 2.0, r[1], r[2], r[3]], theme.active));
+            };
+            match self.drop_at(self.mouse, &press.ids).map(|(_, m)| m) {
+                Some(Mark::Line { x, y }) => out.rects.push(([x, y - 1.0, width - 6.0, y + 1.0], theme.active)),
+                Some(Mark::Box(r)) => outline([r[0] + 2.0, r[1], width - 3.0, r[3]], out),
+                Some(Mark::Page(i)) => {
+                    if let Some(r) = rows.get(i) {
+                        let p = r.picture;
+                        outline([p[0] - 3.0, p[1] - 3.0, p[2] + 3.0, p[3] + 3.0], out);
+                    }
+                }
+                None => {}
             }
         }
         for (r, _) in &mut out.rects[first_rect..] {
@@ -501,11 +1039,65 @@ impl App {
             r[3] = r[3].min(bottom);
         }
         out.rects.retain(|(r, _)| r[3] > r[1]);
+        // The rename field.
+        if let (Some((_, field)), Some(rect)) = (self.pages.rename.as_ref(), self.rename_field_rect()) {
+            if rect[1] >= top && rect[3] <= bottom {
+                out.fields.push((rect, field.clone(), true));
+            }
+        }
         out.rects.push(([0.0, top - 1.0, width - 1.0, top], theme.divider));
         let ty = TOOLBAR_H + (HEADER_H - ui::TEXT_SIZE * 1.2) / 2.0;
         out.labels.push(Label { x: 12.0, y: ty, text: "Pages".into(), dim: false });
-        let count = format!("{}", self.session.doc.pages.len());
+        let count = format!("{}", doc.pages.len());
         out.labels.push(Label { x: width - 12.0 - ui::label_width(&count), y: ty, text: count, dim: true });
         out.menu = self.pages.menu.clone();
     }
+}
+
+/// The drop place for the line between row `gap - 1` and row `gap` of a
+/// page's layers (0 = above the first row, len = below the last). `out`:
+/// None = at the level of the row above (inside its group); Some(t), t from
+/// 0 to 1 = coming down into the row below: stepping out of the groups the
+/// row above is in, one level at a time as t grows, to the level of the row
+/// below (or the page) at the end.
+fn gap_drop(lines: &[Line], gap: usize, out: Option<f64>, ids: &[Id]) -> Option<(Drop, Mark)> {
+    let n = lines.len();
+    if n == 0 {
+        return None;
+    }
+    let above = gap.checked_sub(1).map(|i| &lines[i].row);
+    let below = lines.get(gap).map(|l| &l.row);
+    let (drop, depth) = match (above, below) {
+        (Some(a), _) if a.open => (Drop::Into(a.id), a.depth + 1),
+        (Some(a), b) => {
+            let deepest = a.depth;
+            let shallowest = b.map_or(0, |b| b.depth).min(deepest);
+            let d = match out {
+                None => deepest,
+                Some(t) => {
+                    let steps = deepest - shallowest;
+                    if steps == 0 {
+                        deepest
+                    } else {
+                        let band = (t.clamp(0.0, 0.999) * steps as f64).floor() as usize;
+                        deepest - 1 - band
+                    }
+                }
+            };
+            // The object at that level just above the line.
+            let anchor = lines[..gap].iter().rev().find(|l| l.row.depth == d)?;
+            (Drop::Behind(anchor.row.id), d)
+        }
+        (None, Some(b)) => (Drop::InFront(b.id), b.depth),
+        (None, None) => return None,
+    };
+    let target = match drop {
+        Drop::InFront(t) | Drop::Behind(t) | Drop::Into(t) => t,
+        Drop::OntoPage(_) => return None,
+    };
+    if ids.contains(&target) {
+        return None;
+    }
+    let y = if gap < n { lines[gap].rect[1] } else { lines[n - 1].rect[3] };
+    Some((drop, Mark::Line { x: LAYER_LEFT + DROP_INDENT * depth as f64, y }))
 }

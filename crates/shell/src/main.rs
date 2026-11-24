@@ -194,6 +194,7 @@ impl App {
         if self.page_edge_step() {
             self.redraw();
         }
+        self.sync_layers_open();
         self.reveal_current_page();
         if self.animating() {
             self.overlay.slides = self.canvas_slides();
@@ -361,7 +362,6 @@ impl ApplicationHandler for App {
                 }
                 // The left panel: a page or its edge held, or the mouse over it.
                 if self.panel_holding() || (!holding && self.on_left_panel(self.mouse) && !self.guide_box_open()) {
-                    self.unhover();
                     self.widgets.hover(&mut self.widget_state, None);
                     let icon = self.panel_cursor(self.mouse);
                     if let Some(w) = self.window() {
@@ -391,6 +391,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::PointerLeft { .. } => {
                 self.unhover();
+                self.panel_left();
                 if self.widgets.hover(&mut self.widget_state, None) {
                     self.update_overlay();
                 }
@@ -405,6 +406,10 @@ impl ApplicationHandler for App {
                         ElementState::Released => self.menu_release(self.mouse),
                     }
                     return;
+                }
+                // A layer being renamed: a click outside the panel applies it.
+                if self.renaming_layer() && state == ElementState::Pressed && !self.on_left_panel(self.mouse) {
+                    self.apply_rename();
                 }
                 // The left panel (pages, its width handle).
                 if self.panel_holding() && state == ElementState::Released {
@@ -491,6 +496,10 @@ impl ApplicationHandler for App {
                 }
                 if self.guide_box_open() {
                     self.guide_box_key(&key, letter, event.text.as_deref());
+                    return;
+                }
+                if self.renaming_layer() {
+                    self.rename_key(&key, letter, event.text.as_deref());
                     return;
                 }
                 let handled = self.key(key, letter);

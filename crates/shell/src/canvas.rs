@@ -189,7 +189,8 @@ impl App {
             }
         }
         let tip = self.widgets.tooltip_due(&self.widget_state);
-        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip].into_iter().flatten().min()
+        let spring = self.panel_timers();
+        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring].into_iter().flatten().min()
     }
 
     /// Save now (Ctrl+S, the timer, closing). Problems are shown in the title

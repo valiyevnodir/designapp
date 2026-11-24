@@ -134,6 +134,8 @@ pub struct Widgets {
     pub pages: Vec<(usize, [f64; 4], [f64; 4])>,
     /// Plain colored boxes (lines, marks, covers), drawn over the pages.
     pub rects: Vec<([f64; 4], Rgba)>,
+    /// Icons outside buttons: (character, left, top, size, dim).
+    pub icons: Vec<(char, f64, f64, f64, bool)>,
     /// An open menu, drawn over everything.
     pub menu: Option<Menu>,
 }
@@ -227,6 +229,10 @@ impl Widgets {
             if let Some(label) = &b.label {
                 out.push(UiItem::Text { x, y: b.rect[1] + (h - TEXT_SIZE * 1.2) / 2.0, size: TEXT_SIZE, weight: 400, color: ink, text: label.clone() });
             }
+        }
+        for &(ch, x, y, size, dim) in &self.icons {
+            let color = if dim { theme.dim } else { theme.text };
+            out.push(UiItem::Icon { x, y, size, color, ch, font: icon_font() });
         }
         for l in &self.labels {
             let color = if l.dim { theme.dim } else { theme.text };

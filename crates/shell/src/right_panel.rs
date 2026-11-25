@@ -41,6 +41,9 @@ const WHOLE_X: u32 = 20;
 const WHOLE_Y: u32 = 21;
 const WHOLE_W: u32 = 22;
 const WHOLE_H: u32 = 23;
+/// The gap between objects in a row or column (all gaps equal).
+const GAP: u32 = 24;
+const GAP_ROWS: u32 = 25;
 const FILL_ON: u32 = 30;
 const FILL_SWATCH: u32 = 31;
 const FILL_HEX: u32 = 32;
@@ -65,6 +68,15 @@ pub struct RightPanel {
     /// The last label or picker drag change is in the history; the next
     /// one replaces it (so a whole drag is one undo step).
     live_step: bool,
+}
+
+/// The gap fields: which gaps they change.
+fn gap_axis(id: u32) -> Option<editor::spacing::Axis> {
+    match id {
+        GAP => Some(editor::spacing::Axis::Row),
+        GAP_ROWS => Some(editor::spacing::Axis::Column),
+        _ => None,
+    }
 }
 
 /// Shown for different values.
@@ -202,6 +214,23 @@ impl App {
             y += ROW;
             pair((WHOLE_W, "W", unit.format(whole.w)), (WHOLE_H, "H", unit.format(whole.h)), y, 30.0, &mut c);
             y += ROW;
+            // The gaps between columns (↔) and between rows (↕).
+            if let Some(sp) = self.selection_spacing().filter(|sp| sp.frame.is_none()) {
+                use editor::spacing::Axis;
+                let fields: Vec<(u32, &str, Axis)> = [(GAP, "Gap ↔", Axis::Row), (GAP_ROWS, "Gap ↕", Axis::Column)]
+                    .into_iter()
+                    .filter(|f| sp.has(f.2))
+                    .collect();
+                let r = row(y);
+                let n = fields.len() as f64;
+                let w = (r[2] - r[0] - 8.0 * (n - 1.0)) / n;
+                for (k, (id, label, axis)) in fields.into_iter().enumerate() {
+                    let x0 = r[0] + k as f64 * (w + 8.0);
+                    let text = sp.equal_gap(axis).map_or(MIXED.to_string(), |g| unit.format(g));
+                    c.push(Control::Field { id, rect: [x0 + 50.0, r[1], x0 + w, r[3]], text, label: Some((label.into(), [x0, r[1], x0 + 48.0, r[3]])), scrub: true });
+                }
+                y += ROW;
+            }
         }
 
         if self.has_shapes() {
@@ -437,7 +466,13 @@ impl App {
                 PanelEvent::Commit(id, text) => self.commit_field(id, &text),
                 PanelEvent::ScrubStart(id) => {
                     self.right.live_step = false;
-                    self.right.scrub_start = self.field_value(id);
+                    self.right.scrub_start = if let Some(axis) = gap_axis(id) {
+                        self.selection_spacing().and_then(|sp| {
+                            sp.equal_gap(axis).or(sp.gaps.iter().find(|g| g.axis == axis && g.kind == editor::spacing::GapKind::Between).map(|g| g.size))
+                        })
+                    } else {
+                        self.field_value(id)
+                    };
                 }
                 PanelEvent::Scrub(id, dx) => {
                     let Some(start) = self.right.scrub_start else { continue };
@@ -448,7 +483,14 @@ impl App {
                     if matches!(id, W | H | WHOLE_W | WHOLE_H | OUTLINE_WIDTH | CORNER_SIZE) {
                         value = value.max(Length::from_units(0));
                     }
-                    if let Some(change) = self.change_for(id, value) {
+                    if let Some(axis) = gap_axis(id) {
+                        if let Some(sp) = self.selection_spacing() {
+                            let mut live = self.right.live_step;
+                            self.set_gap_live(&sp, editor::spacing::GapKind::Between, axis, value, &mut live);
+                            self.right.live_step = live;
+                            self.changed();
+                        }
+                    } else if let Some(change) = self.change_for(id, value) {
                         self.apply_live(change);
                     }
                 }
@@ -536,6 +578,16 @@ impl App {
     /// A field's typed text: lengths in the unit (sums allowed), hex
     /// colors; text that is not understood changes nothing.
     fn commit_field(&mut self, id: u32, text: &str) {
+        if let Some(axis) = gap_axis(id) {
+            if let (Ok(v), Some(sp)) = (parse_length(text, self.unit()), self.selection_spacing()) {
+                let mut live = false;
+                self.set_gap_live(&sp, editor::spacing::GapKind::Between, axis, v, &mut live);
+                if live {
+                    self.changed();
+                }
+            }
+            return;
+        }
         let change = match id {
             FILL_HEX => parse_hex_color(text).map(|c| Change::Fill(Some(c))),
             OUTLINE_HEX => parse_hex_color(text).map(|c| Change::Outline(Some(c))),

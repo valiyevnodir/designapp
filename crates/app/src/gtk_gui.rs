@@ -1298,6 +1298,7 @@ impl App {
             ruler_top: 0.0,
             ruler_left: 0.0,
             ruler_colors: None,
+            spacing: Vec::new(),
             // The diagonal guide a moving selection snapped onto, in red.
             slant_marks: tool
                 .slant_guide()

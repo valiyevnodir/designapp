@@ -37,6 +37,9 @@ const SELECTION_AREA: AlphaColor<Srgb> = AlphaColor::from_rgba8(13, 153, 255, 30
 const TEXT_SELECTION: AlphaColor<Srgb> = AlphaColor::from_rgba8(13, 153, 255, 80);
 const TEXT_CARET: AlphaColor<Srgb> = AlphaColor::from_rgb8(20, 20, 20);
 const SNAP_RED: AlphaColor<Srgb> = AlphaColor::from_rgb8(242, 72, 34);
+/// Spacing handles (the gaps between selected objects, a frame's padding).
+const SPACING_PINK: AlphaColor<Srgb> = AlphaColor::from_rgb8(242, 78, 158);
+const SPACING_AREA: AlphaColor<Srgb> = AlphaColor::from_rgba8(242, 78, 158, 50);
 
 /// Editing marks drawn over the page; not part of the document and never printed.
 /// Boxes are page positions in PDF points: [left, top, right, bottom].
@@ -95,6 +98,10 @@ pub struct Overlay {
     /// Half-typed letters (input method): a line under them, (left, right,
     /// baseline y) in the current page's points.
     pub text_underlines: Vec<(f64, f64, f64)>,
+    /// Spacing handles in the current page's points: the gap's area, whether
+    /// the mouse is on it (it is then filled), and whether the gap is
+    /// measured left-right (its mark is an upright bar).
+    pub spacing: Vec<([f64; 4], bool, bool)>,
     /// The window's own controls (toolbar, status line), drawn last, in
     /// window pixels.
     pub ui: Vec<ui::UiItem>,
@@ -854,6 +861,28 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         ctx.set_paint(TEXT_CARET);
         ctx.fill_rect(&Rect::new(x - (width / 2.0).floor(), (view.top + top * view.scale).round(), x - (width / 2.0).floor() + width, (view.top + bottom * view.scale).round()));
     }
+    // Spacing handles: a short pink bar in the middle of each gap; the gap
+    // under the mouse is filled light pink.
+    for &(r, hot, upright) in &overlay.spacing {
+        let (x0, y0) = (view.left + r[0] * view.scale, view.top + r[1] * view.scale);
+        let (x1, y1) = (view.left + r[2] * view.scale, view.top + r[3] * view.scale);
+        if hot {
+            ctx.set_paint(SPACING_AREA);
+            ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
+        }
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let half = 7.0 * width;
+        let thick = if hot { 2.0 * width } else { width.max(2.0) };
+        ctx.set_paint(SPACING_PINK);
+        let bar = if upright {
+            let h = half.min((y1 - y0) / 2.0);
+            Rect::new(cx - thick / 2.0, cy - h, cx + thick / 2.0, cy + h)
+        } else {
+            let w = half.min((x1 - x0) / 2.0);
+            Rect::new(cx - w, cy - thick / 2.0, cx + w, cy + thick / 2.0)
+        };
+        ctx.fill_rect(&bar);
+    }
     ctx.set_paint(SNAP_RED);
     for &seg in &overlay.slant_marks {
         stroke_guide(ctx, view, seg, pixel_factor);
@@ -1252,6 +1281,7 @@ mod tests {
             ruler_top: 0.0,
             ruler_left: 0.0,
             ruler_colors: None,
+            spacing: Vec::new(),
             slant_marks: Vec::new(),
             text_selection: Vec::new(),
             text_caret: None,

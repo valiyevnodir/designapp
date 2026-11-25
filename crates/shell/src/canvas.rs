@@ -48,6 +48,8 @@ pub enum Held {
     Pan { start: (f64, f64), view: View },
     /// Placing a guide from a ruler, or moving one.
     Guide,
+    /// Dragging a gap between objects, or a frame's padding.
+    Gap,
 }
 
 /// The canvas state of the window.
@@ -78,6 +80,9 @@ pub struct CanvasState {
     /// The window title shown now (only sent again when it changes).
     title: String,
     pub next_disk_check: Option<Instant>,
+    /// A gap being dragged, and the gap under the mouse.
+    pub gap: Option<crate::spacing::GapDrag>,
+    hot_gap: Option<usize>,
 }
 
 /// The letter a key stands for in shortcuts: the Latin letter it types, or,
@@ -134,7 +139,7 @@ impl App {
         Keys { shift: self.canvas.shift, alt: self.canvas.alt, ctrl: self.canvas.ctrl }
     }
 
-    fn page_point(&self, wx: f64, wy: f64) -> Option<(f64, f64)> {
+    pub fn page_point(&self, wx: f64, wy: f64) -> Option<(f64, f64)> {
         self.viewport.page_point(&self.session.doc, wx, wy)
     }
 
@@ -313,6 +318,7 @@ impl App {
             overlay.guides = draw.guides().iter().map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt())).collect();
             overlay.preview = draw.preview();
         }
+        self.spacing_overlay(&mut overlay);
         self.typing_overlay(&mut overlay);
         // (The toolbar is built in `draw`, for every picture.)
         overlay.ui = std::mem::take(&mut self.overlay.ui);
@@ -518,6 +524,10 @@ impl App {
         // Double-click: typing in an already selected text frame, otherwise
         // into a group or frame; the click after one that went into a group
         // starts typing in the text frame it selected.
+        // A gap between selected objects (or a frame's padding): drag it.
+        if count == 1 && !self.canvas.shift && self.canvas.tool.handle_at(&self.session.doc, at, tol * 1.5).is_none() && self.gap_press(at) {
+            return;
+        }
         if count >= 2 && self.text_double_click(at, tol) {
             return;
         }
@@ -559,6 +569,11 @@ impl App {
                 self.start_edge_scroll();
             }
             Some(Held::Guide) => self.guide_drag_to(wx, wy),
+            Some(Held::Gap) => {
+                if let Some(at) = self.page_point(wx, wy) {
+                    self.gap_drag(at);
+                }
+            }
             None => self.hover(wx, wy),
         }
     }
@@ -599,6 +614,7 @@ impl App {
             Some(Held::Pan { .. }) => self.set_cursor(CursorIcon::Default),
             Some(Held::Draw) => self.draw_release(),
             Some(Held::Guide) => self.guide_release(),
+            Some(Held::Gap) => self.gap_release(),
             Some(Held::Select) => {
                 let session = &mut self.session;
                 let recorded = self.canvas.tool.release_in(&mut session.doc, &mut session.history);
@@ -671,12 +687,23 @@ impl App {
         }
         let doc = &self.session.doc;
         let handle = self.page_point(wx, wy).and_then(|at| self.canvas.tool.handle_at(doc, at, self.tolerance() * 1.5));
-        // A selection's handle wins over a guide under it.
-        let icon = match handle {
-            Some(h) => h.cursor().parse().unwrap_or_default(),
-            None => self.guide_hover_cursor(wx, wy).unwrap_or(CursorIcon::Default),
+        // A selection's handle wins over a gap, a gap over a guide under it.
+        let spacing = if handle.is_none() { self.selection_spacing() } else { None };
+        let gap = spacing.as_ref().zip(self.page_point(wx, wy)).and_then(|(sp, at)| self.spacing_gap_at(sp, at));
+        let icon = match (handle, gap, &spacing) {
+            (Some(h), _, _) => h.cursor().parse().unwrap_or_default(),
+            (None, Some(i), Some(sp)) => Self::gap_cursor(sp, i),
+            _ => self.guide_hover_cursor(wx, wy).unwrap_or(CursorIcon::Default),
         };
         self.set_cursor(icon);
+        if gap != self.canvas.hot_gap {
+            self.canvas.hot_gap = gap;
+            self.update_overlay();
+        }
+        if gap.is_some() {
+            return;
+        }
+        let doc = &self.session.doc;
         let current = self.viewport.page;
         let found = self.page_point(wx, wy).zip(self.page_for_press(wx, wy)).and_then(|(at, page)| {
             let (dx, dy) = document::pages::offset_between(doc, current, page);
@@ -730,7 +757,7 @@ impl App {
     pub fn edge_scroll_step(&mut self) {
         let Some(last) = self.canvas.edge_last else { return };
         let (vx, vy) = self.edge_speed();
-        if (vx, vy) == (0.0, 0.0) || matches!(self.canvas.held, None | Some(Held::Pan { .. } | Held::Guide)) {
+        if (vx, vy) == (0.0, 0.0) || matches!(self.canvas.held, None | Some(Held::Pan { .. } | Held::Guide | Held::Gap)) {
             self.canvas.edge_last = None;
             return;
         }
@@ -910,6 +937,9 @@ impl App {
     }
 
     fn escape(&mut self) {
+        if self.gap_cancel() {
+            return;
+        }
         if self.panel_cancel() {
             return;
         }

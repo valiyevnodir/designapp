@@ -21,6 +21,7 @@ pub mod select;
 pub mod session;
 pub mod settings;
 pub mod snap;
+pub mod spacing;
 pub mod text_edit;
 pub mod text_fonts;
 pub mod text_style;

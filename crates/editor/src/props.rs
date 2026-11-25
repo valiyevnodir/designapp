@@ -323,12 +323,13 @@ pub fn apply(
                         }
                         LayoutChange::Wrap(w) => l.wrap = w,
                         // Typing a gap means: use this gap, not Auto.
+                        // Gaps may be negative: the items then overlap.
                         LayoutChange::Gap(g) => {
-                            l.gap = g.max(Length::default());
+                            l.gap = g;
                             l.auto_gap = false;
                         }
                         LayoutChange::GapCross(g) => {
-                            l.gap_cross = g.max(Length::default());
+                            l.gap_cross = g;
                             l.auto_gap = false;
                         }
                         LayoutChange::Padding(side, p) => {

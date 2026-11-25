@@ -11,6 +11,7 @@ mod gpu;
 mod guides;
 mod pages_panel;
 mod right_panel;
+mod spacing;
 mod text;
 
 use document::model::Document;

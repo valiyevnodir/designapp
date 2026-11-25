@@ -36,6 +36,10 @@ pub enum Control {
     Swatch { id: u32, rect: [f64; 4], color: Option<[u8; 3]>, mixed: bool },
     /// A small button with an icon (pressed in = active).
     IconButton { id: u32, rect: [f64; 4], icon: char, active: bool, tip: String },
+    /// A section title that folds the section away when clicked (▾ open, ▸ closed).
+    Section { id: u32, rect: [f64; 4], text: String, open: bool },
+    /// A button with a short text (also a list opener: "A4 · 210 × 297 mm ▾").
+    Button { id: u32, rect: [f64; 4], text: String },
 }
 
 impl Control {
@@ -45,12 +49,14 @@ impl Control {
             | Control::Toggle { id, .. }
             | Control::Choice { id, .. }
             | Control::Swatch { id, .. }
-            | Control::IconButton { id, .. } => Some(*id),
+            | Control::IconButton { id, .. }
+            | Control::Section { id, .. }
+            | Control::Button { id, .. } => Some(*id),
             _ => None,
         }
     }
 
-    fn rect(&self) -> [f64; 4] {
+    pub fn rect(&self) -> [f64; 4] {
         match self {
             Control::Heading { rect, .. }
             | Control::Note { rect, .. }
@@ -58,7 +64,9 @@ impl Control {
             | Control::Toggle { rect, .. }
             | Control::Choice { rect, .. }
             | Control::Swatch { rect, .. }
-            | Control::IconButton { rect, .. } => *rect,
+            | Control::IconButton { rect, .. }
+            | Control::Section { rect, .. }
+            | Control::Button { rect, .. } => *rect,
         }
     }
 }
@@ -113,7 +121,7 @@ const HUE_H: f64 = 14.0;
 const HEX_H: f64 = 26.0;
 
 impl Picker {
-    fn rect(&self) -> [f64; 4] {
+    pub fn rect(&self) -> [f64; 4] {
         let h = PICKER_PAD * 4.0 + SQUARE_H + HUE_H + HEX_H;
         [self.at.0, self.at.1, self.at.0 + PICKER_W, self.at.1 + h]
     }
@@ -327,7 +335,12 @@ impl Panel {
                         }
                     }
                 }
-                Control::Toggle { id, rect, .. } | Control::IconButton { id, rect, .. } if inside(rect, p) => {
+                Control::Toggle { id, rect, .. }
+                | Control::IconButton { id, rect, .. }
+                | Control::Section { id, rect, .. }
+                | Control::Button { id, rect, .. }
+                    if inside(rect, p) =>
+                {
                     out.push(PanelEvent::Click(*id));
                     return out;
                 }
@@ -457,6 +470,22 @@ impl Panel {
                             out.push(UiItem::Rect { rect: [inner[0] + 3.0, mid - 0.5, inner[2] - 3.0, mid + 0.5], color: render::ui::Rgba(220, 50, 50, 255), radius: 0.0 });
                         }
                     }
+                }
+                Control::Section { id, rect, text, open } => {
+                    if state.hot == Some(*id) {
+                        out.push(UiItem::Rect { rect: *rect, color: theme.hover, radius: 4.0 });
+                    }
+                    let ch = crate::icon(if *open { crate::Icon::ChevronDown } else { crate::Icon::ChevronRight });
+                    let s = 14.0;
+                    out.push(UiItem::Icon { x: rect[0], y: rect[1] + ((rect[3] - rect[1]) - s) / 2.0, size: s, color: theme.dim, ch, font: crate::icon_font() });
+                    out.push(UiItem::Text { x: rect[0] + s + 4.0, y: text_y(rect), size: TEXT_SIZE, weight: 600, color: theme.text, text: text.clone() });
+                }
+                Control::Button { id, rect, text } => {
+                    out.push(UiItem::Rect { rect: *rect, color: theme.divider, radius: 5.0 });
+                    let fill = if state.hot == Some(*id) { theme.hover } else { theme.field };
+                    out.push(UiItem::Rect { rect: [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 1.0, rect[3] - 1.0], color: theme.field, radius: 4.0 });
+                    out.push(UiItem::Rect { rect: [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 1.0, rect[3] - 1.0], color: fill, radius: 4.0 });
+                    out.push(UiItem::Text { x: rect[0] + FIELD_PAD + 2.0, y: text_y(rect), size: TEXT_SIZE, weight: 400, color: theme.text, text: text.clone() });
                 }
                 Control::IconButton { rect, icon, active, .. } => {
                     if *active {

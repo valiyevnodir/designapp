@@ -422,9 +422,28 @@ impl App {
         self.update_overlay();
     }
 
+    /// Guides and rulers both on (guides without rulers cannot be placed
+    /// or read; owner, 25 Nov 2026). Remembered.
+    pub fn show_guides_and_rulers(&mut self) {
+        if self.settings.show_guides && self.settings.show_rulers {
+            return;
+        }
+        self.settings.show_guides = true;
+        self.settings.show_rulers = true;
+        if let Err(e) = self.settings.save() {
+            eprintln!("Could not save the settings: {e}");
+        }
+        self.apply_aid_settings();
+        self.update_overlay();
+    }
+
     /// Ctrl+; : show or hide the guides (remembered).
     pub fn toggle_guides(&mut self) {
         self.settings.show_guides = !self.settings.show_guides;
+        // Guides on: the rulers come on too.
+        if self.settings.show_guides {
+            self.settings.show_rulers = true;
+        }
         if let Err(e) = self.settings.save() {
             eprintln!("Could not save the settings: {e}");
         }

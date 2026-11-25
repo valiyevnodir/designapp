@@ -44,6 +44,9 @@ pub struct Settings {
     /// The new window's right panel width (window pixels; it can be dragged).
     #[serde(default = "right_panel_width")]
     pub right_panel_width: f64,
+    /// Sections of the new window's panels that are folded away (by name).
+    #[serde(default)]
+    pub folded_sections: Vec<String>,
     /// The side panels are hidden (Ctrl+\ in the new window).
     #[serde(default)]
     pub panels_hidden: bool,
@@ -82,6 +85,7 @@ impl Default for Settings {
             recent_fonts: Vec::new(),
             left_panel_width: LEFT_PANEL_WIDTH,
             right_panel_width: RIGHT_PANEL_WIDTH,
+            folded_sections: Vec::new(),
             panels_hidden: false,
         }
     }
@@ -157,6 +161,7 @@ mod tests {
             recent_fonts: vec!["Noto Sans".into()],
             left_panel_width: 260.0,
             right_panel_width: 300.0,
+            folded_sections: vec!["bleed".into()],
             panels_hidden: true,
         };
         settings.save_to(&dir).unwrap();

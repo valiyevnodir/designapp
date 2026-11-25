@@ -9,6 +9,7 @@ mod bars;
 mod canvas;
 mod gpu;
 mod guides;
+mod page_panel;
 mod pages_panel;
 mod right_panel;
 mod spacing;
@@ -320,6 +321,14 @@ impl ApplicationHandler for App {
         self.apply_aid_settings();
         self.update_overlay();
         self.resized();
+    }
+
+    /// Raw pointer motion: drives a label drag while the pointer is locked.
+    fn device_event(&mut self, _: &dyn ActiveEventLoop, _: Option<winit::event::DeviceId>, event: winit::event::DeviceEvent) {
+        // (On Wayland the motion is in window pixels, like the pointer's.)
+        if let winit::event::DeviceEvent::PointerMotion { delta } = event {
+            self.right_motion(delta.0);
+        }
     }
 
     /// The desktop's light/dark setting changed (see `can_create_surfaces`).

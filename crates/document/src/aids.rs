@@ -62,6 +62,9 @@ pub fn margin_box(doc: &Document, index: usize) -> Bounds {
 pub fn split(start: Length, end: Length, count: u32, gap: Length) -> Vec<(Length, Length)> {
     let count = count.max(1) as i128;
     let total = (end - start).units() as i128;
+    // A gap too big for the area shrinks the columns to nothing, never
+    // pushes them past the end (owner, 25 Nov 2026).
+    let gap = if count > 1 { Length::from_units((gap.units() as i128).min(total / (count - 1)).max(0) as i64) } else { gap };
     let space = total - gap.units() as i128 * (count - 1);
     (0..count)
         .map(|i| {
@@ -234,6 +237,14 @@ mod tests {
 
     fn mm(v: f64) -> Length {
         Length::from_mm(v)
+    }
+
+    #[test]
+    fn a_gap_too_big_never_pushes_columns_past_the_end() {
+        let mm = Length::from_mm;
+        let cols = split(mm(0.0), mm(100.0), 3, mm(80.0));
+        assert!(cols.iter().all(|&(a, b)| a >= mm(0.0) && b <= mm(100.0)), "{cols:?}");
+        assert_eq!(cols.last().unwrap().1, mm(100.0), "the last ends at the edge");
     }
 
     #[test]

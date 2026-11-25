@@ -1,0 +1,450 @@
+//! The right panel with nothing selected (Step 13d-2): the page settings,
+//! as decided in Steps 10c and 11d, in sections that fold away (remembered):
+//! Document size (preset list, W/H, upright/sideways), This page (its own
+//! size, Reset), Facing pages, Margins (own for this page, link), Bleed
+//! (link), Columns and rows, Guides (ready-made grids, a grid of columns and
+//! rows fitted to the margins or the page, remove the grid, clear the
+//! hand-made guides). Every change is one undo step.
+
+use crate::App;
+use document::edit::Command;
+use document::model::{GridFit, GridPattern, GuideGrid};
+use document::units::Length;
+use editor::input::parse_length;
+use editor::pagesize::{self, SizeChange, PRESETS};
+use ui::{icon, ChoiceOption, Control, Icon, Menu, MenuItem};
+
+// Control ids (200 and up: page settings).
+const SEC_SIZE: u32 = 200;
+const SEC_PAGE: u32 = 201;
+const SEC_MARGINS: u32 = 202;
+const SEC_GRID: u32 = 203;
+const SEC_BLEED: u32 = 204;
+const SEC_GUIDES: u32 = 205;
+const DOC_PRESET: u32 = 210;
+const DOC_W: u32 = 211;
+const DOC_H: u32 = 212;
+const DOC_TURN: u32 = 213;
+const PAGE_PRESET: u32 = 220;
+const PAGE_W: u32 = 221;
+const PAGE_H: u32 = 222;
+const PAGE_TURN: u32 = 223;
+const PAGE_RESET: u32 = 224;
+const FACING: u32 = 230;
+const OWN_AIDS: u32 = 240;
+/// Margins: top, bottom, inside, outside (241..244).
+const MARGIN: u32 = 241;
+const MARGIN_LINK: u32 = 245;
+/// Columns, column gap, rows, row gap (250..253).
+const GRID: u32 = 250;
+/// Bleed: top, bottom, inside, outside (260..263).
+const BLEED: u32 = 260;
+const BLEED_LINK: u32 = 264;
+const READY: u32 = 270;
+/// The guide grid: columns, column gap, rows, row gap (280..283).
+const GUIDE_GRID: u32 = 280;
+const GUIDE_FIT: u32 = 284;
+const GUIDE_REMOVE: u32 = 285;
+const GUIDE_CLEAR: u32 = 286;
+/// Menu entries of the preset lists: document 1000 + i, this page 1100 + i.
+const MENU_DOC: u32 = 1000;
+const MENU_PAGE: u32 = 1100;
+
+pub fn is_page_id(id: u32) -> bool {
+    (200..400).contains(&id)
+}
+
+pub fn is_page_menu(id: u32) -> bool {
+    (MENU_DOC..MENU_PAGE + 100).contains(&id)
+}
+
+const ROW: f64 = 32.0;
+const FIELD_H: f64 = 26.0;
+
+/// The ready-made guide grids (in the margins).
+const READY_MADE: [&str; 5] = ["½", "⅓", "Golden", "6 col", "12 col"];
+
+impl App {
+    fn folded(&self, name: &str) -> bool {
+        self.settings.folded_sections.iter().any(|s| s == name)
+    }
+
+    /// The guide grid fields' values: the page's grid of columns and rows, or
+    /// one column and row with the page's gaps.
+    fn guide_divide(&self) -> (u32, Length, u32, Length, GridFit) {
+        let doc = &self.session.doc;
+        let page = self.viewport.page.min(doc.pages.len().saturating_sub(1));
+        let aids = document::aids::grid_of(doc, page);
+        match doc.pages.get(page).and_then(|p| p.guide_grid) {
+            Some(GuideGrid { pattern: GridPattern::Divide { columns, column_gap, rows, row_gap }, fit }) => (columns, column_gap, rows, row_gap, fit),
+            Some(g) => (1, aids.column_gap, 1, aids.row_gap, g.fit),
+            None => (1, aids.column_gap, 1, aids.row_gap, GridFit::Margins),
+        }
+    }
+
+    /// The page settings' controls, from `y` down.
+    pub fn page_controls(&self, c: &mut Vec<Control>, mut y: f64, left: f64, right: f64) {
+        let doc = &self.session.doc;
+        let page = self.viewport.page.min(doc.pages.len().saturating_sub(1));
+        let Some(info) = pagesize::info(doc, page) else { return };
+        let unit = doc.display_unit;
+        let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
+        let section = |id: u32, text: String, name: &str, y: &mut f64, c: &mut Vec<Control>| -> bool {
+            let open = !self.folded(name);
+            c.push(Control::Section { id, rect: [left - 4.0, *y + 2.0, right, *y + ROW - 2.0], text, open });
+            *y += ROW;
+            open
+        };
+        // Two labelled length fields side by side, room for a button at the end.
+        let pair = |a: (u32, &str, String), b: (u32, &str, String), y: f64, end: f64, label_w: f64, c: &mut Vec<Control>| {
+            let r = row(y);
+            let half = (r[2] - end - r[0] - 8.0) / 2.0;
+            for (i, (id, label, text)) in [a, b].into_iter().enumerate() {
+                let x0 = r[0] + i as f64 * (half + 8.0);
+                c.push(Control::Field { id, rect: [x0 + label_w, r[1], x0 + half, r[3]], text, label: Some((label.to_string(), [x0, r[1], x0 + label_w - 2.0, r[3]])), scrub: true });
+            }
+        };
+        let preset_text = |size: document::model::Size| match pagesize::preset_of(size) {
+            Some(i) => format!("{} \u{25BE}", pagesize::preset_label(i, unit)),
+            None => "Custom \u{25BE}".to_string(),
+        };
+        let turn = |id: u32, size: document::model::Size, y: f64, c: &mut Vec<Control>| {
+            let r = row(y);
+            let options = ["Upright", "Sideways"].iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect();
+            c.push(Control::Choice { id, rect: r, options, selected: Some(pagesize::is_sideways(size) as usize) });
+        };
+
+        // Document size.
+        if section(SEC_SIZE, "Document size (all pages)".into(), "size", &mut y, c) {
+            c.push(Control::Button { id: DOC_PRESET, rect: row(y), text: preset_text(info.document) });
+            y += ROW;
+            pair((DOC_W, "W", unit.format(info.document.width)), (DOC_H, "H", unit.format(info.document.height)), y, 0.0, 18.0, c);
+            y += ROW;
+            turn(DOC_TURN, info.document, y, c);
+            y += ROW + 4.0;
+        }
+        // This page.
+        if section(SEC_PAGE, format!("This page ({})", info.number), "page", &mut y, c) {
+            if info.own_size {
+                let r = row(y);
+                c.push(Control::Note { rect: [r[0], y, r[0] + 120.0, y + ROW], text: "Own size".into(), dim: true });
+                c.push(Control::Button { id: PAGE_RESET, rect: [r[2] - 70.0, r[1], r[2], r[3]], text: "Reset".into() });
+                y += ROW;
+            }
+            c.push(Control::Button { id: PAGE_PRESET, rect: row(y), text: preset_text(info.page) });
+            y += ROW;
+            pair((PAGE_W, "W", unit.format(info.page.width)), (PAGE_H, "H", unit.format(info.page.height)), y, 0.0, 18.0, c);
+            y += ROW;
+            turn(PAGE_TURN, info.page, y, c);
+            y += ROW + 4.0;
+        }
+        let r = row(y);
+        c.push(Control::Toggle { id: FACING, rect: [r[0], r[1], r[2], r[3]], label: "Facing pages (spreads)".into(), on: info.facing });
+        y += ROW + 4.0;
+
+        // Margins.
+        let (inside, outside) = if info.facing { ("Inside", "Outside") } else { ("Left", "Right") };
+        let own = info.page_margins.is_some() || info.page_grid.is_some();
+        if section(SEC_MARGINS, "Margins".into(), "margins", &mut y, c) {
+            let r = row(y);
+            c.push(Control::Toggle { id: OWN_AIDS, rect: r, label: format!("Own for page {}", info.number), on: own });
+            y += ROW;
+            let m = info.page_margins.unwrap_or(info.margins);
+            pair((MARGIN, "Top", unit.format(m.top)), (MARGIN + 1, "Bottom", unit.format(m.bottom)), y, 30.0, 54.0, c);
+            y += ROW;
+            pair((MARGIN + 2, inside, unit.format(m.inside)), (MARGIN + 3, outside, unit.format(m.outside)), y, 30.0, 54.0, c);
+            let r = row(y - ROW);
+            c.push(Control::IconButton {
+                id: MARGIN_LINK,
+                rect: [right - 26.0, r[1] + ROW / 2.0, right, r[3] + ROW / 2.0],
+                icon: icon(if self.right.margins_linked { Icon::Link } else { Icon::Unlink }),
+                active: self.right.margins_linked,
+                tip: "All four the same".into(),
+            });
+            y += ROW + 4.0;
+        }
+        // Bleed.
+        if section(SEC_BLEED, "Bleed (all pages)".into(), "bleed", &mut y, c) {
+            let b = info.bleed;
+            pair((BLEED, "Top", unit.format(b.top)), (BLEED + 1, "Bottom", unit.format(b.bottom)), y, 30.0, 54.0, c);
+            y += ROW;
+            pair((BLEED + 2, inside, unit.format(b.inside)), (BLEED + 3, outside, unit.format(b.outside)), y, 30.0, 54.0, c);
+            let r = row(y - ROW);
+            c.push(Control::IconButton {
+                id: BLEED_LINK,
+                rect: [right - 26.0, r[1] + ROW / 2.0, right, r[3] + ROW / 2.0],
+                icon: icon(if self.right.bleed_linked { Icon::Link } else { Icon::Unlink }),
+                active: self.right.bleed_linked,
+                tip: "All four the same".into(),
+            });
+            y += ROW + 4.0;
+        }
+        // Columns and rows (inside the margins).
+        if section(SEC_GRID, "Columns and rows".into(), "grid", &mut y, c) {
+            let g = info.page_grid.unwrap_or(info.grid);
+            pair((GRID, "Columns", g.columns.to_string()), (GRID + 1, "Gap", unit.format(g.column_gap)), y, 0.0, 58.0, c);
+            y += ROW;
+            pair((GRID + 2, "Rows", g.rows.to_string()), (GRID + 3, "Gap", unit.format(g.row_gap)), y, 0.0, 58.0, c);
+            y += ROW + 4.0;
+        }
+        // Guides.
+        if section(SEC_GUIDES, format!("Guides (page {})", info.number), "guides", &mut y, c) {
+            let current = doc.pages.get(page).and_then(|p| p.guide_grid);
+            let selected = match current.map(|g| g.pattern) {
+                Some(GridPattern::Halves) => Some(0),
+                Some(GridPattern::Thirds) => Some(1),
+                Some(GridPattern::Golden) => Some(2),
+                Some(GridPattern::Divide { columns: 6, rows: 1, .. }) => Some(3),
+                Some(GridPattern::Divide { columns: 12, rows: 1, .. }) => Some(4),
+                _ => None,
+            };
+            let options = READY_MADE.iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect();
+            c.push(Control::Choice { id: READY, rect: row(y), options, selected });
+            y += ROW;
+            let (cols, cgap, rows, rgap, fit) = self.guide_divide();
+            pair((GUIDE_GRID, "Columns", cols.to_string()), (GUIDE_GRID + 1, "Gap", unit.format(cgap)), y, 0.0, 58.0, c);
+            y += ROW;
+            pair((GUIDE_GRID + 2, "Rows", rows.to_string()), (GUIDE_GRID + 3, "Gap", unit.format(rgap)), y, 0.0, 58.0, c);
+            y += ROW;
+            let options = ["In the margins", "On the page"].iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect();
+            c.push(Control::Choice { id: GUIDE_FIT, rect: row(y), options, selected: Some((fit == GridFit::Page) as usize) });
+            y += ROW;
+            let r = row(y);
+            let half = (r[2] - r[0] - 8.0) / 2.0;
+            c.push(Control::Button { id: GUIDE_REMOVE, rect: [r[0], r[1], r[0] + half, r[3]], text: "Remove the grid".into() });
+            c.push(Control::Button { id: GUIDE_CLEAR, rect: [r[0] + half + 8.0, r[1], r[2], r[3]], text: "Clear my guides".into() });
+        }
+    }
+
+    // --- Changes ---------------------------------------------------------------------
+
+    fn current_page_index(&self) -> usize {
+        self.viewport.page.min(self.session.doc.pages.len().saturating_sub(1))
+    }
+
+    /// The page whose margins and columns change: the current one if it has
+    /// its own, otherwise the document's (None).
+    fn aids_target(&self) -> Option<usize> {
+        let page = self.current_page_index();
+        let p = self.session.doc.pages.get(page)?;
+        (p.margins.is_some() || p.grid.is_some()).then_some(page)
+    }
+
+    /// A length field's value now (for dragging its label).
+    pub fn page_value(&self, id: u32) -> Option<Length> {
+        let doc = &self.session.doc;
+        let page = self.current_page_index();
+        let info = pagesize::info(doc, page)?;
+        let m = info.page_margins.unwrap_or(info.margins);
+        let g = info.page_grid.unwrap_or(info.grid);
+        let (_, cgap, _, rgap, _) = self.guide_divide();
+        Some(match id {
+            DOC_W => info.document.width,
+            DOC_H => info.document.height,
+            PAGE_W => info.page.width,
+            PAGE_H => info.page.height,
+            x if x == MARGIN => m.top,
+            x if x == MARGIN + 1 => m.bottom,
+            x if x == MARGIN + 2 => m.inside,
+            x if x == MARGIN + 3 => m.outside,
+            x if x == GRID + 1 => g.column_gap,
+            x if x == GRID + 3 => g.row_gap,
+            x if x == BLEED => info.bleed.top,
+            x if x == BLEED + 1 => info.bleed.bottom,
+            x if x == BLEED + 2 => info.bleed.inside,
+            x if x == BLEED + 3 => info.bleed.outside,
+            x if x == GUIDE_GRID + 1 => cgap,
+            x if x == GUIDE_GRID + 3 => rgap,
+            _ => return None,
+        })
+    }
+
+    /// A count field's value now (columns, rows), for dragging its label.
+    pub fn page_count(&self, id: u32) -> Option<u32> {
+        let doc = &self.session.doc;
+        let page = self.current_page_index();
+        let g = document::aids::grid_of(doc, page);
+        let (cols, _, rows, _, _) = self.guide_divide();
+        match id {
+            GRID => Some(g.columns),
+            x if x == GRID + 2 => Some(g.rows),
+            GUIDE_GRID => Some(cols),
+            x if x == GUIDE_GRID + 2 => Some(rows),
+            _ => None,
+        }
+    }
+
+    /// The command for a count typed (or dragged) into a page field.
+    pub fn page_count_command(&self, id: u32, n: u32) -> Option<Command> {
+        match id {
+            x if x == GRID || x == GRID + 2 => pagesize::grid_command(&self.session.doc, self.aids_target(), (x - GRID) as u8, Some(n), None),
+            x if x == GUIDE_GRID || x == GUIDE_GRID + 2 => {
+                let (mut c, cg, mut r, rg, fit) = self.guide_divide();
+                if x == GUIDE_GRID { c = n } else { r = n }
+                self.guide_grid_command(c, cg, r, rg, fit)
+            }
+            _ => None,
+        }
+    }
+
+    /// The command for a length typed (or dragged) into a page field.
+    pub fn page_length_command(&self, id: u32, v: Length) -> Option<Command> {
+        let doc = &self.session.doc;
+        let page = self.current_page_index();
+        let anchor = self.canvas.tool.reference;
+        match id {
+            DOC_W => pagesize::command(doc, None, SizeChange::Width(v), anchor),
+            DOC_H => pagesize::command(doc, None, SizeChange::Height(v), anchor),
+            PAGE_W => pagesize::command(doc, Some(page), SizeChange::Width(v), anchor),
+            PAGE_H => pagesize::command(doc, Some(page), SizeChange::Height(v), anchor),
+            x if (MARGIN..MARGIN + 4).contains(&x) => pagesize::margin_command(doc, self.aids_target(), (x - MARGIN) as u8, v, self.right.margins_linked),
+            x if x == GRID + 1 || x == GRID + 3 => pagesize::grid_command(doc, self.aids_target(), (x - GRID) as u8, None, Some(v)),
+            x if (BLEED..BLEED + 4).contains(&x) => pagesize::bleed_command(doc, (x - BLEED) as u8, v, self.right.bleed_linked),
+            x if x == GUIDE_GRID + 1 || x == GUIDE_GRID + 3 => {
+                let (c, mut cg, r, mut rg, fit) = self.guide_divide();
+                if x == GUIDE_GRID + 1 { cg = v } else { rg = v }
+                self.guide_grid_command(c, cg, r, rg, fit)
+            }
+            _ => None,
+        }
+    }
+
+    fn guide_grid_command(&self, columns: u32, column_gap: Length, rows: u32, row_gap: Length, fit: GridFit) -> Option<Command> {
+        if !(1..=1000).contains(&columns) || !(1..=1000).contains(&rows) || column_gap.units() < 0 || row_gap.units() < 0 {
+            return None;
+        }
+        let grid = GuideGrid { pattern: GridPattern::Divide { columns, column_gap, rows, row_gap }, fit };
+        editor::guides::set_grid(&self.session.doc, self.current_page_index(), Some(grid))
+    }
+
+    /// Run a page command as one undo step.
+    fn run_page_command(&mut self, command: Option<Command>) {
+        // Guides made while they are hidden: show them (and the rulers).
+        if command.as_ref().is_some_and(|c| matches!(c, Command::SetGuideGrid { grid: Some(_), .. })) {
+            self.show_guides_and_rulers();
+        }
+        let session = &mut self.session;
+        if command.is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok()) {
+            self.changed();
+        }
+        self.update_overlay();
+    }
+
+    /// A page field's typed text.
+    pub fn page_commit(&mut self, id: u32, text: &str) {
+        let unit = self.session.doc.display_unit;
+        let count = |t: &str| t.trim().parse::<u32>().ok();
+        let command = match self.page_count(id) {
+            Some(_) => count(text).and_then(|n| self.page_count_command(id, n)),
+            None => parse_length(text, unit).ok().and_then(|v| self.page_length_command(id, v)),
+        };
+        self.run_page_command(command);
+    }
+
+    /// A click on a page control (sections fold, buttons act, presets open their list).
+    pub fn page_click(&mut self, id: u32) {
+        let page = self.current_page_index();
+        let anchor = self.canvas.tool.reference;
+        match id {
+            SEC_SIZE | SEC_PAGE | SEC_MARGINS | SEC_GRID | SEC_BLEED | SEC_GUIDES => {
+                let name = match id {
+                    SEC_SIZE => "size",
+                    SEC_PAGE => "page",
+                    SEC_MARGINS => "margins",
+                    SEC_GRID => "grid",
+                    SEC_BLEED => "bleed",
+                    _ => "guides",
+                };
+                let folded = &mut self.settings.folded_sections;
+                match folded.iter().position(|s| s == name) {
+                    Some(i) => {
+                        folded.remove(i);
+                    }
+                    None => folded.push(name.to_string()),
+                }
+                if let Err(e) = self.settings.save() {
+                    eprintln!("Could not save the settings: {e}");
+                }
+                self.redraw();
+            }
+            DOC_PRESET | PAGE_PRESET => {
+                let base = if id == DOC_PRESET { MENU_DOC } else { MENU_PAGE };
+                let unit = self.session.doc.display_unit;
+                let items = (0..PRESETS.len())
+                    .map(|i| MenuItem { id: base + i as u32, label: pagesize::preset_label(i, unit), shortcut: String::new(), enabled: true })
+                    .collect();
+                let rect = self.right_controls().controls.iter().find(|c| matches!(c, Control::Button { id: b, .. } if *b == id)).map(|c| c.rect());
+                let at = rect.map_or(self.mouse, |r| (r[0], r[3] + 2.0));
+                self.pages.menu = Some(Menu::new(at, items, self.window_size()));
+                self.redraw();
+            }
+            PAGE_RESET => {
+                let command = pagesize::reset(&self.session.doc, page, anchor);
+                self.run_page_command(command);
+            }
+            FACING => {
+                let on = !self.session.doc.facing_pages;
+                self.run_page_command(Some(Command::SetFacingPages { on }));
+                self.viewport.fit();
+            }
+            OWN_AIDS => {
+                let own = self.aids_target().is_some();
+                let command = pagesize::own_aids(&self.session.doc, page, !own);
+                self.run_page_command(command);
+            }
+            MARGIN_LINK => self.right.margins_linked = !self.right.margins_linked,
+            BLEED_LINK => self.right.bleed_linked = !self.right.bleed_linked,
+            GUIDE_REMOVE => {
+                let command = editor::guides::set_grid(&self.session.doc, page, None);
+                self.run_page_command(command);
+            }
+            GUIDE_CLEAR => {
+                let command = editor::guides::clear(&self.session.doc, page);
+                self.run_page_command(command);
+            }
+            _ => {}
+        }
+    }
+
+    /// A choice button of the page settings.
+    pub fn page_choose(&mut self, id: u32, i: usize) {
+        let page = self.current_page_index();
+        let anchor = self.canvas.tool.reference;
+        let command = match id {
+            DOC_TURN => pagesize::command(&self.session.doc, None, SizeChange::Sideways(i == 1), anchor),
+            PAGE_TURN => pagesize::command(&self.session.doc, Some(page), SizeChange::Sideways(i == 1), anchor),
+            READY => {
+                let aids = document::aids::grid_of(&self.session.doc, page);
+                let pattern = match i {
+                    0 => GridPattern::Halves,
+                    1 => GridPattern::Thirds,
+                    2 => GridPattern::Golden,
+                    3 => GridPattern::Divide { columns: 6, column_gap: aids.column_gap, rows: 1, row_gap: Length::from_units(0) },
+                    _ => GridPattern::Divide { columns: 12, column_gap: aids.column_gap, rows: 1, row_gap: Length::from_units(0) },
+                };
+                editor::guides::set_grid(&self.session.doc, page, Some(GuideGrid { pattern, fit: GridFit::Margins }))
+            }
+            GUIDE_FIT => {
+                let fit = if i == 1 { GridFit::Page } else { GridFit::Margins };
+                let grid = self.session.doc.pages.get(page).and_then(|p| p.guide_grid);
+                match grid {
+                    Some(g) => editor::guides::set_grid(&self.session.doc, page, Some(GuideGrid { fit, ..g })),
+                    None => {
+                        let (c, cg, r, rg, _) = self.guide_divide();
+                        self.guide_grid_command(c, cg, r, rg, fit)
+                    }
+                }
+            }
+            _ => None,
+        };
+        self.run_page_command(command);
+    }
+
+    /// A preset was chosen in the list.
+    pub fn page_menu_choose(&mut self, id: u32) {
+        let anchor = self.canvas.tool.reference;
+        let (page, i) = if id >= MENU_PAGE { (Some(self.current_page_index()), id - MENU_PAGE) } else { (None, id - MENU_DOC) };
+        let command = pagesize::command(&self.session.doc, page, SizeChange::Preset(i as usize), anchor);
+        self.run_page_command(command);
+    }
+}

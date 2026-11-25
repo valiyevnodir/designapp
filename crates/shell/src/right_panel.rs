@@ -63,6 +63,18 @@ pub struct RightPanel {
     resizing: Option<(f64, f64)>,
     /// Width and height change together (in proportion).
     linked: bool,
+    /// A label drag of a count (columns, rows): the count when it started.
+    scrub_count: Option<u32>,
+    /// The endless label drag: how far the mouse has moved in all, where it
+    /// last was, whether the pointer is locked (hidden, moves reported as
+    /// raw motion), and the drawn pointer that wraps round the window.
+    scrub_dx: f64,
+    scrub_last: f64,
+    scrub_locked: bool,
+    fake_pointer: Option<(f64, f64)>,
+    /// Margins / bleed: all four sides together.
+    pub margins_linked: bool,
+    pub bleed_linked: bool,
     /// A label drag: the field's value when it started.
     scrub_start: Option<Length>,
     /// The last label or picker drag change is in the history; the next
@@ -188,8 +200,8 @@ impl App {
         y += ROW + 8.0;
 
         let Some(p) = self.selected_props() else {
-            c.push(Control::Note { rect: [left, y, right, y + ROW], text: "Nothing selected".into(), dim: true });
-            c.push(Control::Note { rect: [left, y + ROW, right, y + 2.0 * ROW], text: "(page settings come in the next step)".into(), dim: true });
+            // Nothing selected: the page settings.
+            self.page_controls(&mut c, y, left, right);
             return Panel { controls: c };
         };
 
@@ -316,6 +328,27 @@ impl App {
             self.canvas_area_changed();
             return;
         }
+        // A label drag never stops at the window's edge (Figma): with the
+        // pointer locked the raw motion drives it (`right_motion`); else the
+        // pointer jumps to the other side and the drag goes on.
+        if let Some((id, _)) = self.right.state.scrub {
+            if self.right.scrub_locked {
+                return;
+            }
+            let (w, _) = self.window_size();
+            self.right.scrub_dx += p.0 - self.right.scrub_last;
+            self.right.scrub_last = p.0;
+            let jump = if p.0 <= 1.0 { Some(w - 3.0) } else if p.0 >= w - 1.0 { Some(3.0) } else { None };
+            if let (Some(x), Some(win)) = (jump, self.window()) {
+                if win.set_cursor_position(winit::dpi::LogicalPosition::new(x, p.1).into()).is_ok() {
+                    self.right.scrub_last = x;
+                }
+            }
+            let dx = self.right.scrub_dx;
+            self.right_events(vec![PanelEvent::Scrub(id, dx)]);
+            self.redraw();
+            return;
+        }
         let panel = self.right_controls();
         let events = panel.moved(&mut self.right.state, p);
         let had = !events.is_empty();
@@ -338,6 +371,48 @@ impl App {
         self.redraw();
     }
 
+    /// A label drag starts: lock the pointer where it is and hide it (the
+    /// drawn pointer takes over), if the system allows.
+    fn begin_endless_drag(&mut self) {
+        self.right.scrub_dx = 0.0;
+        self.right.scrub_last = self.mouse.0;
+        self.right.fake_pointer = Some(self.mouse);
+        self.right.scrub_locked = self.window().is_some_and(|w| w.set_cursor_grab(winit::window::CursorGrabMode::Locked).is_ok());
+        if self.right.scrub_locked {
+            if let Some(w) = self.window() {
+                w.set_cursor_visible(false);
+            }
+        }
+    }
+
+    /// The label drag ends: the real pointer comes back where the drawn one is.
+    fn end_endless_drag(&mut self) {
+        if self.right.scrub_locked {
+            if let (Some(w), Some((x, y))) = (self.window(), self.right.fake_pointer) {
+                let _ = w.set_cursor_position(winit::dpi::LogicalPosition::new(x, y).into());
+                let _ = w.set_cursor_grab(winit::window::CursorGrabMode::None);
+                w.set_cursor_visible(true);
+            }
+        }
+        self.right.scrub_locked = false;
+        self.right.fake_pointer = None;
+        self.redraw();
+    }
+
+    /// Raw pointer motion (while the pointer is locked for a label drag):
+    /// the drag goes on, the drawn pointer wraps round the window.
+    pub fn right_motion(&mut self, dx: f64) {
+        let (Some((id, _)), true) = (self.right.state.scrub, self.right.scrub_locked) else { return };
+        self.right.scrub_dx += dx;
+        let (w, _) = self.window_size();
+        if let Some(f) = self.right.fake_pointer.as_mut() {
+            f.0 = (f.0 + dx).rem_euclid(w.max(1.0));
+        }
+        let total = self.right.scrub_dx;
+        self.right_events(vec![PanelEvent::Scrub(id, total)]);
+        self.redraw();
+    }
+
     /// The pointer shape over the panel.
     pub fn right_cursor(&self, p: (f64, f64)) -> winit::cursor::CursorIcon {
         use winit::cursor::CursorIcon;
@@ -354,10 +429,7 @@ impl App {
         // Never further than the last control.
         let (_, h) = self.window_size();
         let controls = self.right_controls().controls;
-        let bottom = controls.iter().map(|c| match c {
-            Control::Field { rect, .. } | Control::Note { rect, .. } | Control::Heading { rect, .. } | Control::Choice { rect, .. } => rect[3],
-            _ => 0.0,
-        });
+        let bottom = controls.iter().map(|c| c.rect()[3]);
         let last = bottom.fold(0.0, f64::max);
         if last < h - 20.0 {
             self.right.scroll = (self.right.scroll - (h - 20.0 - last)).max(0.0);
@@ -463,6 +535,43 @@ impl App {
     fn right_events(&mut self, events: Vec<PanelEvent>) {
         for e in events {
             match e {
+                PanelEvent::Commit(id, text) if crate::page_panel::is_page_id(id) => self.page_commit(id, &text),
+                PanelEvent::ScrubStart(id) if crate::page_panel::is_page_id(id) => {
+                    self.right.live_step = false;
+                    self.right.scrub_start = self.page_value(id);
+                    self.right.scrub_count = self.page_count(id);
+                    self.begin_endless_drag();
+                }
+                PanelEvent::Scrub(id, dx) if crate::page_panel::is_page_id(id) => {
+                    // The previous change of this drag is taken back first.
+                    let session = &mut self.session;
+                    if self.right.live_step {
+                        let _ = session.history.undo(&mut session.doc);
+                        self.right.live_step = false;
+                    }
+                    let command = if let Some(n0) = self.right.scrub_count {
+                        // Counts: one more per 8 pixels (Shift: 10 more).
+                        let steps = (dx / (2.0 * SCRUB_PX)).round() as i64 * if self.canvas.shift { 10 } else { 1 };
+                        let n = (n0 as i64 + steps).clamp(1, 1000) as u32;
+                        self.page_count_command(id, n)
+                    } else if let Some(start) = self.right.scrub_start {
+                        let (fine, normal, big) = self.unit().nudges();
+                        let step = if self.canvas.shift { big } else if self.canvas.ctrl { fine } else { normal };
+                        let value = Length::from_units(start.units() + step.units() * (dx / SCRUB_PX).round() as i64).max(Length::from_units(0));
+                        self.page_length_command(id, value)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = command {
+                        let session = &mut self.session;
+                        if session.history.execute(&mut session.doc, c).is_ok() {
+                            self.right.live_step = true;
+                        }
+                    }
+                    self.changed();
+                }
+                PanelEvent::Click(id) if crate::page_panel::is_page_id(id) => self.page_click(id),
+                PanelEvent::Choose(id, i) if crate::page_panel::is_page_id(id) => self.page_choose(id, i),
                 PanelEvent::Commit(id, text) => self.commit_field(id, &text),
                 PanelEvent::ScrubStart(id) => {
                     self.right.live_step = false;
@@ -473,6 +582,7 @@ impl App {
                     } else {
                         self.field_value(id)
                     };
+                    self.begin_endless_drag();
                 }
                 PanelEvent::Scrub(id, dx) => {
                     let Some(start) = self.right.scrub_start else { continue };
@@ -496,7 +606,9 @@ impl App {
                 }
                 PanelEvent::ScrubEnd(_) => {
                     self.right.scrub_start = None;
+                    self.right.scrub_count = None;
                     self.right.live_step = false;
+                    self.end_endless_drag();
                 }
                 PanelEvent::Click(id) => self.click(id),
                 PanelEvent::Choose(UNITS, i) => {
@@ -667,19 +779,15 @@ impl App {
                 .controls
                 .into_iter()
                 .filter(|c| {
-                    let r = match c {
-                        Control::Heading { rect, .. }
-                        | Control::Note { rect, .. }
-                        | Control::Field { rect, .. }
-                        | Control::Toggle { rect, .. }
-                        | Control::Choice { rect, .. }
-                        | Control::Swatch { rect, .. }
-                        | Control::IconButton { rect, .. } => *rect,
-                    };
+                    let r = c.rect();
                     r[1] >= TOOLBAR_H
                 })
                 .collect(),
         };
         out.panel.extend(visible.draw(&self.right.state, &self.theme));
+        // The drawn pointer of a locked label drag.
+        if let (true, Some((x, y))) = (self.right.scrub_locked, self.right.fake_pointer) {
+            out.icons.push((icon(Icon::MoveHorizontal), x - 10.0, y - 10.0, 20.0, false));
+        }
     }
 }

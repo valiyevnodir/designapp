@@ -7,7 +7,7 @@
 
 use crate::hit::{self, Bounds};
 use document::edit::Command;
-use document::model::{Direction, Document, Id, ObjectKind};
+use document::model::{Document, Id, ObjectKind};
 use document::units::Length;
 
 /// A direction on the page.
@@ -222,15 +222,12 @@ fn of_frame(doc: &Document, id: Id) -> Option<Spacing> {
     let object = doc.find_object(id)?;
     let ObjectKind::Frame(frame) = &object.kind else { return None };
     let layout = frame.layout?;
-    let axis = match layout.direction {
-        Direction::Row => Axis::Row,
-        Direction::Column => Axis::Column,
-        Direction::Grid { .. } => return None,
-    };
     let outer = hit::geometry_bounds(&object.kind)?;
     let items: Vec<(Id, Bounds)> = frame.children.iter().filter_map(|c| Some((c.id, hit::bounds(c)?))).collect();
-    // Between items, unless the frame wraps them onto several lines.
-    let mut gaps = if layout.wrap { Vec::new() } else { gaps_between(&lines(&items, axis), axis) };
+    // Between its columns and between its rows (a row, a column, a grid or
+    // wrapped lines alike).
+    let mut gaps = gaps_between(&lines(&items, Axis::Row), Axis::Row);
+    gaps.extend(gaps_between(&lines(&items, Axis::Column), Axis::Column));
     let p = layout.padding;
     let (l, t, r, b) = (outer.left, outer.top, outer.right, outer.bottom);
     let sides = [

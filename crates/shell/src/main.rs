@@ -9,6 +9,7 @@ mod bars;
 mod canvas;
 mod gpu;
 mod guides;
+mod layout_panel;
 mod page_panel;
 mod pages_panel;
 mod right_panel;
@@ -446,8 +447,10 @@ impl ApplicationHandler for App {
                 if self.right_typing() && state == ElementState::Pressed && !self.on_right_panel(self.mouse) {
                     self.right_commit();
                 }
+                // The middle button (a touchpad's middle) works on the panel's
+                // labels like the left one; it never moves the page from there.
                 if state == ElementState::Pressed
-                    && which == Some(MouseButton::Left)
+                    && matches!(which, Some(MouseButton::Left | MouseButton::Middle))
                     && self.canvas.held.is_none()
                     && !self.typing.dragging
                     && !self.guide_box_open()
@@ -490,6 +493,8 @@ impl ApplicationHandler for App {
                         }
                     }
                     (ElementState::Pressed, Some(MouseButton::Left)) => self.press(false),
+                    // Over the toolbar the middle button does nothing.
+                    (ElementState::Pressed, Some(MouseButton::Middle)) if on_bar => {}
                     (ElementState::Pressed, Some(MouseButton::Middle)) => self.press(true),
                     (ElementState::Released, Some(MouseButton::Left | MouseButton::Middle)) => self.release(),
                     _ => {}

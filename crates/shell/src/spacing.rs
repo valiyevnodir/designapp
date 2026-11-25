@@ -171,8 +171,18 @@ impl App {
         }
         let done = match (sp.frame, kind) {
             (Some(frame), kind) => {
+                // Along the frame's direction = `gap`, across it = `gap_cross`
+                // (a grid: between columns = `gap`, between rows = `gap_cross`).
+                let along = match session.doc.find_object(frame).map(|o| &o.kind) {
+                    Some(document::model::ObjectKind::Frame(f)) => match f.layout.map(|l| l.direction) {
+                        Some(document::model::Direction::Column) => Axis::Column,
+                        _ => Axis::Row,
+                    },
+                    _ => Axis::Row,
+                };
                 let change = match kind {
-                    GapKind::Between => LayoutChange::Gap(size),
+                    GapKind::Between if axis == along => LayoutChange::Gap(size),
+                    GapKind::Between => LayoutChange::GapCross(size),
                     GapKind::Padding(side) => LayoutChange::Padding(side, size),
                 };
                 props::apply(&mut session.doc, &mut session.history, &[frame], Default::default(), Change::Layout(change)).unwrap_or(false)

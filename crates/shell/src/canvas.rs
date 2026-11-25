@@ -869,11 +869,12 @@ impl App {
                 Some('s') if !shift => self.save_now(),
                 Some('b' | 'i') if !shift => self.text_style_key(letter == Some('b')),
                 Some(';') if !shift => self.toggle_guides(),
+                Some('a') if !shift => self.select_all(),
                 Some('n') if shift => self.add_page(false),
                 Some('d') if shift => self.add_page(true),
                 _ => {}
             }
-            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\')) || (shift && letter == Some('n')) {
+            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a')) || (shift && letter == Some('n')) {
                 return true;
             }
         }
@@ -936,6 +937,32 @@ impl App {
         true
     }
 
+    /// Ctrl+A: one selected group or frame = everything inside it; a page
+    /// (nothing selected, or the page list in use) = everything on it;
+    /// otherwise everything at the level being worked in.
+    fn select_all(&mut self) {
+        let doc = &self.session.doc;
+        let page = self.viewport.page.min(doc.pages.len().saturating_sub(1));
+        let tool = &mut self.canvas.tool;
+        if self.pages.focused {
+            tool.selection.scope = None;
+        }
+        if let [id] = tool.selection.ids[..] {
+            if let Some(o) = doc.find_object(id).filter(|o| !o.children().is_empty()) {
+                tool.selection.scope = Some(id);
+                tool.selection.ids = o.children().iter().map(|c| c.id).collect();
+                self.update_overlay();
+                return;
+            }
+        }
+        let objects = match tool.selection.scope.and_then(|s| doc.find_object(s)) {
+            Some(group) => group.children(),
+            None => doc.pages.get(page).map_or(&[][..], |p| &p.objects),
+        };
+        tool.selection.ids = objects.iter().map(|o| o.id).collect();
+        self.update_overlay();
+    }
+
     fn escape(&mut self) {
         if self.gap_cancel() {
             return;
@@ -978,7 +1005,7 @@ impl App {
         }
     }
 
-    fn auto_layout(&mut self) {
+    pub fn auto_layout(&mut self) {
         let ids = self.canvas.tool.selection.ids.clone();
         let step = self.session.doc.display_unit.step();
         let session = &mut self.session;

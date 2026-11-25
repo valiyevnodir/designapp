@@ -74,6 +74,9 @@ pub struct RightPanel {
     fake_pointer: Option<(f64, f64)>,
     /// Margins / bleed: all four sides together.
     pub margins_linked: bool,
+    /// Auto layout padding: four fields instead of two; all four together.
+    pub padding_open: bool,
+    pub padding_linked: bool,
     pub bleed_linked: bool,
     /// A label drag: the field's value when it started.
     scrub_start: Option<Length>,
@@ -244,6 +247,9 @@ impl App {
                 y += ROW;
             }
         }
+
+        // Auto layout (or the button that adds it).
+        y = self.layout_controls(&mut c, y + 4.0, left, right);
 
         if self.has_shapes() {
             // Fill and outline: a switch, the color square and its hex.
@@ -570,6 +576,36 @@ impl App {
                     }
                     self.changed();
                 }
+                PanelEvent::Commit(id, text) if crate::layout_panel::is_layout_id(id) => self.layout_commit(id, &text),
+                PanelEvent::ScrubStart(id) if crate::layout_panel::is_layout_id(id) => {
+                    self.right.live_step = false;
+                    self.right.scrub_start = self.layout_value(id);
+                    self.right.scrub_count = self.layout_count(id);
+                    self.begin_endless_drag();
+                }
+                PanelEvent::Scrub(id, dx) if crate::layout_panel::is_layout_id(id) => {
+                    let session = &mut self.session;
+                    if self.right.live_step {
+                        let _ = session.history.undo(&mut session.doc);
+                        self.right.live_step = false;
+                    }
+                    let changes = if let Some(n0) = self.right.scrub_count {
+                        let steps = (dx / (2.0 * SCRUB_PX)).round() as i64 * if self.canvas.shift { 10 } else { 1 };
+                        self.layout_count_changes(id, (n0 as i64 + steps).clamp(1, 1000) as u32)
+                    } else if let Some(start) = self.right.scrub_start {
+                        let (fine, normal, big) = self.unit().nudges();
+                        let step = if self.canvas.shift { big } else if self.canvas.ctrl { fine } else { normal };
+                        self.layout_changes(id, Length::from_units(start.units() + step.units() * (dx / SCRUB_PX).round() as i64))
+                    } else {
+                        Vec::new()
+                    };
+                    if self.apply_layout_changes(changes) {
+                        self.right.live_step = true;
+                    }
+                    self.changed();
+                }
+                PanelEvent::Click(id) if crate::layout_panel::is_layout_id(id) => self.layout_click(id),
+                PanelEvent::Choose(id, i) if crate::layout_panel::is_layout_id(id) => self.layout_choose(id, i),
                 PanelEvent::Click(id) if crate::page_panel::is_page_id(id) => self.page_click(id),
                 PanelEvent::Choose(id, i) if crate::page_panel::is_page_id(id) => self.page_choose(id, i),
                 PanelEvent::Commit(id, text) => self.commit_field(id, &text),

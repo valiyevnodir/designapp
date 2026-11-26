@@ -8,7 +8,7 @@
 //! notes about the font. Every change is one undo step (a drag too).
 
 use crate::App;
-use document::text::{LineSpacing, TextAlign, TextSizing, VerticalAlign, BUILTIN_FILE_FAMILY};
+use document::text::{LineSpacing, TextAlign, TextCase, TextPosition, TextSizing, VerticalAlign, BUILTIN_FILE_FAMILY};
 use document::units::{Length, Unit};
 use editor::font_library::{FaceSource, FontLibrary};
 use editor::input::{hex_of, parse_hex_color, parse_length};
@@ -34,6 +34,14 @@ const ALIGN: u32 = 510;
 const SIZING: u32 = 511;
 const VALIGN: u32 = 512;
 const STORE_WHOLE: u32 = 513;
+const TYPOGRAPHY: u32 = 514;
+const CASE_A: u32 = 516;
+const CASE_B: u32 = 517;
+const UNDERLINE: u32 = 518;
+const STRIKE: u32 = 519;
+const POSITION: u32 = 590;
+/// Underline offset, thickness, strike height, thickness: 591 + i.
+const LINE_FIELD: u32 = 591;
 /// A variable font's other axes: sliders 520 + i, fields 540 + i.
 const AXIS_SLIDER: u32 = 520;
 const AXIS_FIELD: u32 = 540;
@@ -53,6 +61,11 @@ const FIELD_H: f64 = 26.0;
 const ALIGNS: [TextAlign; 5] = [TextAlign::Left, TextAlign::Center, TextAlign::Right, TextAlign::Justify, TextAlign::JustifyAll];
 const SIZINGS: [TextSizing; 3] = [TextSizing::AutoWidth, TextSizing::AutoHeight, TextSizing::Fixed];
 const VALIGNS: [VerticalAlign; 3] = [VerticalAlign::Top, VerticalAlign::Middle, VerticalAlign::Bottom];
+/// The case buttons, in two rows.
+const CASES_A: [TextCase; 3] = [TextCase::AsTyped, TextCase::Upper, TextCase::Lower];
+const CASES_B: [TextCase; 2] = [TextCase::Title, TextCase::SmallCaps];
+const POSITIONS: [TextPosition; 3] = [TextPosition::Normal, TextPosition::Superscript, TextPosition::Subscript];
+const TYPO_W: f64 = 270.0;
 
 /// A family's styles and weight range (variable fonts), worked out once.
 type StyleCache = std::cell::RefCell<HashMap<String, (Vec<StyleChoice>, Option<(f32, f32)>)>>;
@@ -244,6 +257,9 @@ impl App {
             c.push(Control::Choice { id: VALIGN, rect: row(y), options: text_options(&["Top", "Middle", "Bottom"]), selected: p.valign.same().and_then(|v| VALIGNS.iter().position(|x| x == v)) });
             y += ROW;
         }
+        c.push(Control::Button { id: TYPOGRAPHY, rect: row(y), text: "Typography…".into() });
+        self.right.typography_y.set(row(y)[1]);
+        y += ROW;
         // Notes about the font.
         let note = p.family.same().and_then(|f| text_fonts::note(&self.session.doc, f));
         let (text, switch) = match &note {
@@ -329,6 +345,15 @@ impl App {
             },
             LINE => text_style::parse_line_spacing(text).map(|s| TextWhat::Paragraphs(ParagraphChange::Spacing(s))),
             LETTERS => text_style::parse_tracking(text).map(|t| TextWhat::Chars(CharChange::Tracking(t))),
+            _ if (LINE_FIELD..LINE_FIELD + 4).contains(&id) => {
+                let i = (id - LINE_FIELD) as usize;
+                let t = text.trim().to_lowercase();
+                if t.is_empty() || t.starts_with('a') {
+                    Some(TextWhat::Chars(CharChange::Line(i, None)))
+                } else {
+                    text_style::parse_tracking(&t).map(|v| TextWhat::Chars(CharChange::Line(i, Some(if i % 2 == 1 { v.max(1) } else { v }))))
+                }
+            }
             HEX => parse_hex_color(text).map(|c| TextWhat::Chars(CharChange::Color(c))),
             _ => None,
         };
@@ -349,6 +374,11 @@ impl App {
                 let (tag, min, _) = axis.clone().unwrap_or_default();
                 p.axes.same().and_then(|a| a.iter().find(|(t, _)| *t == tag).map(|a| a.1 as f64)).unwrap_or(min as f64)
             }
+            _ if (LINE_FIELD..LINE_FIELD + 4).contains(&id) => {
+                let i = (id - LINE_FIELD) as usize;
+                let own = p.lines.same().and_then(|l| l[i]);
+                own.unwrap_or_else(|| document::text::auto_lines(&self.session.doc, &p.first)[i]) as f64
+            }
             WEIGHT => p.weight.same().map_or(400.0, |w| *w as f64),
             SIZE => p.size.same().map_or(12.0, |l| l.to_pt()),
             LINE => match p.spacing.same() {
@@ -363,6 +393,11 @@ impl App {
             _ if axis.is_some() => {
                 let (tag, min, max) = axis.unwrap_or_default();
                 TextWhat::Chars(CharChange::Axis(tag, ((start + steps * big) as f32).clamp(min, max)))
+            }
+            _ if (LINE_FIELD..LINE_FIELD + 4).contains(&id) => {
+                let i = (id - LINE_FIELD) as usize;
+                let v = (start + steps * big) as i32;
+                TextWhat::Chars(CharChange::Line(i, Some(if i % 2 == 1 { v.max(1) } else { v })))
             }
             WEIGHT => TextWhat::Chars(CharChange::Weight((start + steps * big).clamp(1.0, 1000.0) as u16)),
             SIZE => TextWhat::Chars(CharChange::Size(Length::from_pt((start + steps * big).max(1.0)))),
@@ -405,7 +440,22 @@ impl App {
                 }
                 self.redraw();
             }
+            TYPOGRAPHY => {
+                self.right.typography = !self.right.typography;
+                self.right.font_list = None;
+                self.redraw();
+            }
+            UNDERLINE | STRIKE => {
+                let Some(p) = self.text_props() else { return };
+                let change = if id == UNDERLINE {
+                    CharChange::Underline(p.underline != Value::Same(true))
+                } else {
+                    CharChange::Strike(p.strike != Value::Same(true))
+                };
+                self.style_text(TextWhat::Chars(change), false);
+            }
             FONT => {
+                self.right.typography = false;
                 self.right.font_list = Some(FontList { search: TextField::new(""), scroll: 0.0, hot: None });
                 self.redraw();
             }
@@ -436,6 +486,9 @@ impl App {
             ALIGN => ALIGNS.get(i).map(|a| TextWhat::Paragraphs(ParagraphChange::Align(*a))),
             SIZING => SIZINGS.get(i).map(|s| TextWhat::Frames(FrameChange::Sizing(*s))),
             VALIGN => VALIGNS.get(i).map(|v| TextWhat::Frames(FrameChange::VAlign(*v))),
+            CASE_A => CASES_A.get(i).map(|c| TextWhat::Chars(CharChange::Case(*c))),
+            CASE_B => CASES_B.get(i).map(|c| TextWhat::Chars(CharChange::Case(*c))),
+            POSITION => POSITIONS.get(i).map(|p| TextWhat::Chars(CharChange::Position(*p))),
             _ => None,
         };
         if let Some(what) = what {
@@ -477,6 +530,113 @@ impl App {
         }
         self.right.font_list = None;
         self.style_text(TextWhat::Chars(CharChange::Family(family)), false);
+    }
+
+    // --- The Typography list -------------------------------------------------------------
+
+    /// Where the Typography list is (window pixels), when it is open: left
+    /// of the panel, at the top.
+    pub fn typography_rect(&self) -> Option<[f64; 4]> {
+        if !self.right.typography || self.right_width() <= 0.0 || self.text_props().is_none() {
+            return None;
+        }
+        let x1 = self.window_size().0 - self.right_width() - 8.0;
+        // Level with the Typography button, but always inside the window.
+        let p = self.text_props()?;
+        let extra = [p.underline == Value::Same(true), p.strike == Value::Same(true)].iter().filter(|on| **on).count();
+        let height = 12.0 + (7 + extra) as f64 * ROW + 16.0;
+        let (_, h) = self.window_size();
+        let lowest = (h - 8.0 - height).max(crate::bars::TOOLBAR_H + 8.0);
+        let top = (self.right.typography_y.get() - 6.0).clamp(crate::bars::TOOLBAR_H + 8.0, lowest);
+        Some([x1 - TYPO_W, top, x1, top + height])
+    }
+
+    pub fn on_typography(&self, p: (f64, f64)) -> bool {
+        self.typography_rect().is_some_and(|r| p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3])
+    }
+
+    /// Closes the list (Esc); true if it was open.
+    pub fn close_typography(&mut self) -> bool {
+        std::mem::take(&mut self.right.typography)
+    }
+
+    /// A press while the list is open (like the color picker): on the list
+    /// it works; anywhere else the list closes. Returns true when the press
+    /// is used up (outside the panel, or on the Typography button, which
+    /// would open it again).
+    pub fn typography_press(&mut self, p: (f64, f64)) -> bool {
+        if self.typography_rect().is_none() || self.on_typography(p) {
+            return false;
+        }
+        self.right.typography = false;
+        self.redraw();
+        let on_button = self.right_controls().controls.iter().any(|c| matches!(c, Control::Button { id, .. } if *id == TYPOGRAPHY) && {
+            let r = c.rect();
+            p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3]
+        });
+        on_button || !self.on_right_panel(p)
+    }
+
+    /// With no text selected the list is closed for good (it never comes
+    /// back by itself when text is selected again).
+    pub fn forget_typography(&mut self) {
+        if self.right.typography && self.text_props().is_none() {
+            self.right.typography = false;
+        }
+    }
+
+    /// The list's controls (not scrolled with the panel): case, underline,
+    /// strikethrough, superscript / subscript.
+    pub fn typography_controls(&self, c: &mut Vec<Control>) {
+        let (Some(r), Some(p)) = (self.typography_rect(), self.text_props()) else { return };
+        let (left, right) = (r[0] + 12.0, r[2] - 12.0);
+        let mut y = r[1] + 6.0;
+        let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
+        c.push(Control::Heading { rect: [left, y, right, y + ROW], text: "Typography".into() });
+        y += ROW;
+        let texts = |names: &[&str]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect::<Vec<_>>();
+        // Case: how the typed letters are shown (they stay as typed).
+        c.push(Control::Note { rect: [left, y, right, y + ROW], text: "Case (the typed letters stay)".into(), dim: true });
+        y += ROW;
+        let case = p.case.same().copied();
+        c.push(Control::Choice { id: CASE_A, rect: row(y), options: texts(&["As typed", "UPPER", "lower"]), selected: case.and_then(|k| CASES_A.iter().position(|x| *x == k)) });
+        y += ROW;
+        c.push(Control::Choice { id: CASE_B, rect: row(y), options: texts(&["Title Case", "Small Caps"]), selected: case.and_then(|k| CASES_B.iter().position(|x| *x == k)) });
+        y += ROW + 4.0;
+        // Underline and strikethrough, each with its place and thickness
+        // (Auto = the font's own) when it is on.
+        let half = (right - left - 8.0) / 2.0;
+        let percent = |v: Option<i32>| v.map_or("Auto".to_string(), |v| {
+            let t = format!("{:.1}", v as f64 / 10.0);
+            format!("{}%", t.trim_end_matches('0').trim_end_matches('.'))
+        });
+        let lines = p.lines.same().copied();
+        for (k, (id, label, on, place)) in [(UNDERLINE, "Underline", p.underline == Value::Same(true), "Offset"), (STRIKE, "Strikethrough", p.strike == Value::Same(true), "Height")].into_iter().enumerate() {
+            c.push(Control::Toggle { id, rect: row(y), label: label.into(), on });
+            y += ROW;
+            if on {
+                let r = row(y);
+                for (j, name) in [place, "Thick"].into_iter().enumerate() {
+                    let i = k * 2 + j;
+                    let x0 = left + j as f64 * (half + 8.0);
+                    c.push(Control::Field {
+                        id: LINE_FIELD + i as u32,
+                        rect: [x0 + 50.0, r[1], x0 + half, r[3]],
+                        text: lines.map_or("Mixed".into(), |l| percent(l[i])),
+                        label: Some((name.into(), [x0, r[1], x0 + 48.0, r[3]])),
+                        scrub: true,
+                    });
+                }
+                y += ROW;
+            }
+        }
+        y += 4.0;
+        c.push(Control::Choice {
+            id: POSITION,
+            rect: row(y),
+            options: texts(&["Normal", "Superscript", "Subscript"]),
+            selected: p.position.same().and_then(|k| POSITIONS.iter().position(|x| x == k)),
+        });
     }
 
     // --- The font list ------------------------------------------------------------------

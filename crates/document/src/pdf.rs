@@ -315,6 +315,15 @@ impl PageWriter<'_> {
         if open {
             self.out.push_str("ET\nQ\n");
         }
+        // Underlines and strike-through lines: filled boxes.
+        for (r, c) in &layout.lines {
+            let left = frame.x + Length::from_pt(r[0] as f64);
+            let bottom = self.y(frame.y + Length::from_pt(r[3] as f64));
+            let (w, h) = (Length::from_pt((r[2] - r[0]) as f64), Length::from_pt((r[3] - r[1]) as f64));
+            self.out.push_str("q\n");
+            self.color(*c, "rg");
+            self.out.push_str(&format!("{} {} {} {} re f\nQ\n", fmt_pt(left), fmt_pt(bottom), fmt_pt(w), fmt_pt(h)));
+        }
     }
 
     /// One run's glyphs: one TJ per line (a new one where a glyph sits higher

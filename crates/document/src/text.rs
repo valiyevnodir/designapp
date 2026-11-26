@@ -97,6 +97,107 @@ pub struct CharStyle {
     /// `weight`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub axes: Vec<(String, f32)>,
+    /// Shown and printed as UPPERCASE, lowercase, Title Case or Small caps;
+    /// the typed letters stay as they are (owner, 26 Nov 2026).
+    #[serde(default, skip_serializing_if = "TextCase::is_none")]
+    pub case: TextCase,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub underline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strike: bool,
+    /// Superscript or subscript: smaller and raised or lowered.
+    #[serde(default, skip_serializing_if = "TextPosition::is_normal")]
+    pub position: TextPosition,
+    /// The underline's place (baseline down to the line's top edge) and
+    /// thickness, and the strikethrough's (baseline up to its top edge) and
+    /// thickness, in 1/1000 of the type size; None = the font's own value
+    /// (owner, 26 Nov 2026).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline_offset: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline_thickness: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike_offset: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike_thickness: Option<i32>,
+}
+
+/// How letters are shown (the typed letters do not change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextCase {
+    #[default]
+    AsTyped,
+    Upper,
+    Lower,
+    /// The first letter of each word in capitals.
+    Title,
+    /// Small letters as small capitals (made from capitals at 70%).
+    SmallCaps,
+}
+
+impl TextCase {
+    fn is_none(&self) -> bool {
+        *self == TextCase::AsTyped
+    }
+}
+
+/// Raised or lowered, smaller letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextPosition {
+    #[default]
+    Normal,
+    Superscript,
+    Subscript,
+}
+
+impl TextPosition {
+    fn is_normal(&self) -> bool {
+        *self == TextPosition::Normal
+    }
+}
+
+/// Size of superscript / subscript letters, and how far they move (both as
+/// parts of the type size; the usual values of InDesign and Word).
+const POSITION_SIZE: f32 = 0.6;
+const SUPER_RAISE: f32 = 0.33;
+const SUB_LOWER: f32 = 0.15;
+/// Small capitals: capitals at this part of the size.
+const SMALL_CAPS_SIZE: f32 = 0.7;
+
+/// A character shown in another case, if the change keeps its length in
+/// bytes (so every position in the text stays the same; the few that would
+/// grow, like ß -> SS, stay as typed).
+fn recase(c: char, upper: bool) -> char {
+    let changed: Vec<char> = if upper { c.to_uppercase().collect() } else { c.to_lowercase().collect() };
+    match (changed.first().copied(), changed.get(1)) {
+        (Some(one), None) if one.len_utf8() == c.len_utf8() => one,
+        _ => c,
+    }
+}
+
+/// The text as shown: each run's case applied (same length as `text`).
+fn shown_case(story: &Story, start: usize, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    let mut cases: Vec<(usize, usize, TextCase)> = Vec::new();
+    for run in &story.runs {
+        cases.push((at, at + run.len, run.style.case));
+        at += run.len;
+    }
+    let case_at = |i: usize| cases.iter().find(|(a, b, _)| i >= *a && i < *b).map_or(TextCase::AsTyped, |c| c.2);
+    let mut word_start = true;
+    for (i, c) in text.char_indices() {
+        let shown = match case_at(start + i) {
+            TextCase::AsTyped => c,
+            TextCase::Upper | TextCase::SmallCaps => recase(c, true),
+            TextCase::Lower => recase(c, false),
+            TextCase::Title if word_start => recase(c, true),
+            TextCase::Title => c,
+        };
+        word_start = !c.is_alphanumeric() && c != '\'' && c != '\u{2019}';
+        out.push(shown);
+    }
+    out
 }
 
 fn is_zero(v: &i32) -> bool {
@@ -142,6 +243,14 @@ impl CharStyle {
             color: Color { r: 0, g: 0, b: 0 },
             tracking: 0,
             axes: Vec::new(),
+            case: TextCase::AsTyped,
+            underline: false,
+            strike: false,
+            position: TextPosition::Normal,
+            underline_offset: None,
+            underline_thickness: None,
+            strike_offset: None,
+            strike_thickness: None,
         }
     }
 }
@@ -520,6 +629,9 @@ pub struct TextLayout {
     /// alignment in a fixed box; 0 otherwise).
     pub top: f32,
     pub runs: Vec<GlyphRun>,
+    /// Underlines and strike-through lines: (left, top, right, bottom) in
+    /// points from the frame's top-left, and their color.
+    pub lines: Vec<([f32; 4], Color)>,
     paragraphs: Vec<ParagraphLayout>,
 }
 
@@ -585,6 +697,10 @@ impl TextLayout {
         }
         for p in &mut self.paragraphs {
             p.top += dy;
+        }
+        for (r, _) in &mut self.lines {
+            r[1] += dy;
+            r[3] += dy;
         }
     }
 
@@ -898,10 +1014,25 @@ impl Story {
 }
 
 
-/// The brush parley carries per character: our color, and the variable
-/// font settings (axes) asked for (so the PDF fixes the font there too).
+/// The brush parley carries per character: our color, the variable font
+/// settings (axes) asked for (so the PDF fixes the font there too), how far
+/// superscript/subscript moves (points, down = positive), and the lines.
 #[derive(Debug, Clone, PartialEq, Default)]
-struct Ink(u8, u8, u8, Vec<([u8; 4], f32)>);
+struct Ink {
+    color: (u8, u8, u8),
+    axes: Vec<([u8; 4], f32)>,
+    shift: f32,
+    underline: bool,
+    strike: bool,
+    /// The style's type size, and its size as superscript/subscript (both
+    /// before small caps): lines keep one place and thickness along a run
+    /// of mixed small and big letters.
+    full: f32,
+    sized: f32,
+    /// Own line settings as parts of the size (underline offset and
+    /// thickness, strike height and thickness); None = the font's.
+    lines: [Option<f32>; 4],
+}
 
 /// The text engine of this thread: parley's font and layout contexts with
 /// the fonts registered so far, and the layouts made so far.
@@ -915,6 +1046,8 @@ struct Engine {
     /// The latest layout per frame look (story, width, box), whatever the
     /// document's fonts: for questions asked without the document.
     latest: HashMap<String, Arc<TextLayout>>,
+    /// (font blob, face, feature tag) -> the glyphs the feature changes.
+    features: HashMap<(u64, u32, [u8; 4]), Arc<std::collections::HashSet<u32>>>,
 }
 
 thread_local! {
@@ -933,6 +1066,7 @@ impl Engine {
             keys: HashMap::new(),
             cache: HashMap::new(),
             latest: HashMap::new(),
+            features: HashMap::new(),
         };
         for (_, bytes) in fonts::builtin_fonts() {
             e.register(&fonts::font_key(bytes), Arc::new(bytes.to_vec()));
@@ -1095,7 +1229,29 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                 }
                 let font = run.font();
                 let Some(font_key) = engine.keys.get(&font.data.id()).cloned() else { continue };
-                let Ink(r, g, b, axes) = glyph_run.style().brush.clone();
+                let Ink { color: (r, g, b), axes, shift, underline, strike, full, sized, lines } = glyph_run.style().brush.clone();
+                // Underline and strike-through: the font's own place and
+                // thickness for them, under the whole run, measured at the
+                // style's full size (small caps keep the same line). The
+                // underline stays on the normal baseline under superscript
+                // and subscript; the strike goes through the moved letters.
+                let metrics = run.font_metrics();
+                let per = 1.0 / run.font_size().max(0.01);
+                // (Fonts give the line's TOP edge, as OpenType says;
+                // own settings come from the Typography list.)
+                let thick = |own: Option<f32>, font: f32| own.map_or((font * full * per).max(full * 0.02), |t| (t * full).max(0.0));
+                let base = glyph_run.baseline() + y;
+                let (x0, x1) = (glyph_run.offset(), glyph_run.offset() + glyph_run.advance());
+                if underline {
+                    let size = thick(lines[1], metrics.underline_size);
+                    let top = base + lines[0].map_or(-metrics.underline_offset * full * per, |o| o * full);
+                    out.lines.push(([x0, top, x1, top + size], Color { r, g, b }));
+                }
+                if strike {
+                    let size = thick(lines[3], metrics.strikethrough_size);
+                    let top = base + shift - lines[2].map_or(metrics.strikethrough_offset * sized * per, |o| o * sized);
+                    out.lines.push(([x0, top, x1, top + size], Color { r, g, b }));
+                }
                 // The settings used: parley's own (weight, slant), then ours.
                 let mut variations: Vec<([u8; 4], f32)> = run.synthesis().variation_settings().iter().map(|(t, v)| (t.to_be_bytes(), *v)).collect();
                 for (tag, value) in axes {
@@ -1111,7 +1267,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                     variations,
                     size: run.font_size(),
                     color: Color { r, g, b },
-                    glyphs: glyph_run.positioned_glyphs().map(|g| (g.id, g.x, g.y + y)).collect(),
+                    glyphs: glyph_run.positioned_glyphs().map(|g| (g.id, g.x, g.y + y + shift)).collect(),
                     texts,
                 });
             }
@@ -1133,8 +1289,10 @@ fn lay_out_paragraph(
     style: ParagraphStyle,
     width: Option<f32>,
 ) -> parley::Layout<Ink> {
-    // An empty paragraph still needs a line: lay out a space.
-    let shown = if text.is_empty() { " " } else { text };
+    // An empty paragraph still needs a line: lay out a space. The text is
+    // laid out in the case its style asks for (same length as typed).
+    let cased = shown_case(story, start, text);
+    let shown = if text.is_empty() { " " } else { cased.as_str() };
     // Fonts not on this computer and not in the document: Source Sans 3
     // stands in (the text keeps its own font's name; it comes back when the
     // font is there).
@@ -1152,6 +1310,77 @@ fn lay_out_paragraph(
             _ => style.clone(),
         }
     };
+    // Small caps, superscript and subscript: the font's own shapes where it
+    // has them (OpenType smcp + c2sc, sups, subs), else made from capitals
+    // or smaller letters (owner, 26 Nov: A).
+    let mut shown_text = shown.to_string();
+    let mut features: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+    let mut real_position: Vec<(std::ops::Range<usize>, CharStyle)> = Vec::new();
+    let mut shrink: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
+    if !text.is_empty() {
+        let end = start + text.len();
+        let mut at = 0;
+        for run in &story.runs {
+            let (a, b) = (at, at + run.len);
+            at = b;
+            let (from, to) = (a.max(start) - start, b.min(end).saturating_sub(start));
+            if a.max(start) >= b.min(end) {
+                continue;
+            }
+            let small_caps = run.style.case == TextCase::SmallCaps;
+            if !small_caps && run.style.position == TextPosition::Normal {
+                continue;
+            }
+            let style = resolve(&run.style);
+            let face = face_of(engine, &style);
+            let has = |engine: &mut Engine, tag: &[u8; 4], c: char| -> bool {
+                let Some((blob, index)) = &face else { return false };
+                let set = engine
+                    .features
+                    .entry((blob.id(), *index, *tag))
+                    .or_insert_with(|| Arc::new(fonts::feature_glyphs(blob.data(), *index, tag)))
+                    .clone();
+                let g = fonts::glyph_for(blob.data(), *index, c);
+                g != 0 && set.contains(&g)
+            };
+            let piece = &text[from..to];
+            // Superscript / subscript: real shapes only when the font has
+            // them for every character of the piece (one consistent look).
+            let mut real_pos = false;
+            if run.style.position != TextPosition::Normal {
+                let tag = if run.style.position == TextPosition::Superscript { b"sups" } else { b"subs" };
+                real_pos = piece.chars().filter(|c| !c.is_whitespace()).all(|c| has(engine, tag, c)) && piece.chars().any(|c| !c.is_whitespace());
+                if real_pos {
+                    features.push((from..to, if tag == b"sups" { "\"sups\" 1" } else { "\"subs\" 1" }));
+                    real_position.push((from..to, style.clone()));
+                }
+            }
+            if small_caps {
+                let full = run.style.size.to_pt() as f32 * if run.style.position == TextPosition::Normal || real_pos { 1.0 } else { POSITION_SIZE };
+                let mut any_real = false;
+                for (i, c) in piece.char_indices() {
+                    if c.is_whitespace() {
+                        continue;
+                    }
+                    let real = if c.is_lowercase() { has(engine, b"smcp", c) } else { has(engine, b"c2sc", c) || has(engine, b"smcp", c) };
+                    let r = from + i..from + i + c.len_utf8();
+                    if real {
+                        // The typed letter goes to the font as it is; the
+                        // feature gives it its small capital.
+                        shown_text.replace_range(r, &c.to_string());
+                        any_real = true;
+                    } else {
+                        // Made up: a capital (or digit, sign) at 70%.
+                        shrink.push((r, full * SMALL_CAPS_SIZE));
+                    }
+                }
+                if any_real {
+                    features.push((from..to, "\"smcp\" 1, \"c2sc\" 1"));
+                }
+            }
+        }
+    }
+    let shown = shown_text.as_str();
     let mut builder = engine.layout.ranged_builder(&mut engine.fonts, shown, 1.0, false);
     let base = story.style_at(start.saturating_sub(usize::from(text.is_empty() && start > 0))).cloned().unwrap_or_else(CharStyle::standard);
     push_style(&mut builder, &resolve(&base), None);
@@ -1160,7 +1389,6 @@ fn lay_out_paragraph(
         LineSpacing::Exact(l) => builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(l.to_pt() as f32))),
     }
     if !text.is_empty() {
-        // The runs that fall into this paragraph.
         let end = start + text.len();
         let mut at = 0;
         for run in &story.runs {
@@ -1170,6 +1398,19 @@ fn lay_out_paragraph(
             if from < to {
                 push_style(&mut builder, &resolve(&run.style), Some((from - start)..(to - start)));
             }
+        }
+        // Real superscript / subscript shapes: full size, on the baseline
+        // (the font draws them raised or lowered).
+        for (r, st) in real_position {
+            builder.push(StyleProperty::FontSize(st.size.to_pt() as f32), r.clone());
+            builder.push(StyleProperty::Brush(ink(&st, true)), r.clone());
+            builder.push(StyleProperty::LetterSpacing(st.size.to_pt() as f32 * st.tracking as f32 / 1000.0), r);
+        }
+        for (r, size) in shrink {
+            builder.push(StyleProperty::FontSize(size), r);
+        }
+        for (r, css) in features {
+            builder.push(StyleProperty::FontFeatures(parley::style::FontFeatures::Source(std::borrow::Cow::Borrowed(css))), r);
         }
     }
     let _ = width;
@@ -1183,14 +1424,76 @@ fn axis_tags(axes: &[(String, f32)]) -> Vec<([u8; 4], f32)> {
         .collect()
 }
 
+/// The brush of a style (`real_position`: the font's own superscript or
+/// subscript shapes, so no made-up raising).
+fn ink(style: &CharStyle, real_position: bool) -> Ink {
+    let full = style.size.to_pt() as f32;
+    let made_up = !real_position && style.position != TextPosition::Normal;
+    Ink {
+        color: (style.color.r, style.color.g, style.color.b),
+        axes: axis_tags(&style.axes),
+        shift: match (made_up, style.position) {
+            (true, TextPosition::Superscript) => -SUPER_RAISE * full,
+            (true, TextPosition::Subscript) => SUB_LOWER * full,
+            _ => 0.0,
+        },
+        underline: style.underline,
+        strike: style.strike,
+        full,
+        sized: if made_up { full * POSITION_SIZE } else { full },
+        lines: [style.underline_offset, style.underline_thickness, style.strike_offset, style.strike_thickness].map(|v| v.map(|v| v as f32 / 1000.0)),
+    }
+}
+
+/// The font's own underline and strikethrough of a style, in 1/1000 of
+/// the size: [underline offset (down), thickness, strike height (up),
+/// thickness] (HarfBuzz's fallback when the font has none).
+pub fn auto_lines(doc: &Document, style: &CharStyle) -> [i32; 4] {
+    use skrifa::instance::{LocationRef, Size};
+    let fallback = [56, 56, 250, 56];
+    ENGINE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let engine = slot.get_or_insert_with(Engine::new);
+        for (k, bytes) in &doc.font_data {
+            engine.register(k, bytes.clone());
+        }
+        let mut style = style.clone();
+        if engine.fonts.collection.family_id(&style.family).is_none() {
+            style.family = BUILTIN_FILE_FAMILY.to_string();
+        }
+        let Some((blob, index)) = face_of(engine, &style) else { return fallback };
+        let Ok(font) = skrifa::FontRef::from_index(blob.data(), index) else { return fallback };
+        let m = skrifa::metrics::Metrics::new(&font, Size::new(1000.0), LocationRef::default());
+        let r = |v: f32| v.round() as i32;
+        let (uo, ut) = m.underline.map_or((fallback[0], fallback[1]), |d| (r(-d.offset), r(d.thickness)));
+        let (so, st) = m.strikeout.map_or((fallback[2], fallback[3]), |d| (r(d.offset), r(d.thickness)));
+        [uo, ut, so, st]
+    })
+}
+
+/// The face parley picks for a style (family, weight, slant).
+fn face_of(engine: &mut Engine, style: &CharStyle) -> Option<(Blob<u8>, u32)> {
+    use parley::fontique::{Attributes, FontStyle as Slant, FontWeight as Weight, FontWidth, QueryFamily, QueryStatus};
+    let mut found = None;
+    let mut q = engine.fonts.collection.query(&mut engine.fonts.source_cache);
+    q.set_families([QueryFamily::Named(&style.family)]);
+    q.set_attributes(Attributes::new(FontWidth::NORMAL, if style.italic { Slant::Italic } else { Slant::Normal }, Weight::new(style.weight as f32)));
+    q.matches_with(|f| {
+        found = Some((f.blob.clone(), f.index));
+        QueryStatus::Stop
+    });
+    found
+}
+
 fn push_style(builder: &mut parley::RangedBuilder<'_, Ink>, style: &CharStyle, range: Option<std::ops::Range<usize>>) {
-    let size = style.size.to_pt() as f32;
+    let full = style.size.to_pt() as f32;
+    let size = if style.position == TextPosition::Normal { full } else { full * POSITION_SIZE };
     let properties = [
         StyleProperty::FontFamily(FontFamily::named(&style.family)),
         StyleProperty::FontSize(size),
         StyleProperty::FontWeight(FontWeight::new(style.weight as f32)),
         StyleProperty::FontStyle(if style.italic { FontStyle::Italic } else { FontStyle::Normal }),
-        StyleProperty::Brush(Ink(style.color.r, style.color.g, style.color.b, axis_tags(&style.axes))),
+        StyleProperty::Brush(ink(style, false)),
         StyleProperty::LetterSpacing(size * style.tracking as f32 / 1000.0),
     ];
     for p in properties {
@@ -1213,6 +1516,71 @@ fn push_style(builder: &mut parley::RangedBuilder<'_, Ink>, style: &CharStyle, r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_is_shown_without_changing_the_typed_letters() {
+        let mut story = Story::plain("straße and the ﬁsh", CharStyle { case: TextCase::Upper, ..CharStyle::standard() }, ParagraphStyle::standard());
+        let shown = shown_case(&story, 0, &story.text.clone());
+        assert_eq!(shown.len(), story.text.len(), "same length: positions stay");
+        assert!(shown.starts_with("STRAßE AND"), "{shown}");
+        story.runs[0].style.case = TextCase::Title;
+        assert_eq!(shown_case(&story, 0, &story.text.clone()), "Straße And The ﬁsh");
+        assert_eq!(story.text, "straße and the ﬁsh", "typed letters kept");
+    }
+
+    #[test]
+    fn underlines_follow_the_font_or_their_own_settings() {
+        let doc = Document::new();
+        let mut f = frame("Hello", TextSizing::AutoWidth, 50.0);
+        f.story.runs[0].style.underline = true;
+        let base = layout(&doc, &f).runs[0].glyphs[0].2;
+        let auto = auto_lines(&doc, &f.story.runs[0].style);
+        let line = layout(&doc, &f).lines[0].0;
+        // The font's own: its top edge at the font's offset below the baseline.
+        assert!((line[1] - (base + auto[0] as f32 * 0.012)).abs() < 0.01, "{line:?} {auto:?}");
+        assert!((line[3] - line[1] - auto[1] as f32 * 0.012).abs() < 0.01);
+        // Own settings: 20% down, 10% thick (12 pt: 2.4 pt and 1.2 pt).
+        f.story.runs[0].style.underline_offset = Some(200);
+        f.story.runs[0].style.underline_thickness = Some(100);
+        let line = layout(&doc, &f).lines[0].0;
+        assert!((line[1] - (base + 2.4)).abs() < 0.001 && (line[3] - line[1] - 1.2).abs() < 0.001, "{line:?}");
+    }
+
+    #[test]
+    fn the_fonts_own_small_caps_and_superscripts_are_used() {
+        let doc = Document::new();
+        let mut f = frame("Hello", TextSizing::AutoWidth, 50.0);
+        let plain: Vec<u32> = layout(&doc, &f).runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.0)).collect();
+        f.story.runs[0].style.case = TextCase::SmallCaps;
+        let l = layout(&doc, &f);
+        // Source Sans 3 has small capitals (smcp, c2sc): full size, other glyphs.
+        assert!(l.runs.iter().all(|r| r.size == 12.0), "real small caps are not shrunk");
+        let caps: Vec<u32> = l.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.0)).collect();
+        assert_eq!(caps.len(), plain.len());
+        assert!(caps.iter().zip(&plain).all(|(a, b)| a != b), "every letter is a small capital glyph");
+        // It has superscript figures (sups): "2" at full size on the baseline.
+        let mut f = frame("m2", TextSizing::AutoWidth, 50.0);
+        let base = layout(&doc, &f).runs[0].glyphs[0].2;
+        f.story.runs = vec![Run { len: 1, style: CharStyle::standard() }, Run { len: 1, style: CharStyle { position: TextPosition::Superscript, ..CharStyle::standard() } }];
+        let l = layout(&doc, &f);
+        let two = l.runs.iter().flat_map(|r| r.glyphs.iter().map(move |g| (r.size, g.2))).nth(1).unwrap();
+        assert_eq!(two, (12.0, base), "the font's own superscript two");
+    }
+
+    #[test]
+    fn underline_strike_and_superscript_are_laid_out() {
+        let doc = Document::new();
+        let mut f = frame("Hello", TextSizing::AutoWidth, 50.0);
+        let plain = layout(&doc, &f).runs[0].glyphs[0];
+        f.story.runs[0].style = CharStyle { underline: true, strike: true, position: TextPosition::Superscript, ..CharStyle::standard() };
+        let l = layout(&doc, &f);
+        assert_eq!(l.lines.len(), 2, "an underline and a strike-through");
+        assert!(l.lines[0].0[1] > l.lines[1].0[1], "the underline is below the strike-through");
+        // Source Sans 3 has superscript letters of its own: other glyphs
+        // (else the letters would be made smaller and raised).
+        let g = l.runs[0].glyphs[0];
+        assert!(g.0 != plain.0 || (g.2 < plain.2 && l.runs[0].size < 12.0), "superscript");
+    }
 
     fn frame(text: &str, sizing: TextSizing, width_mm: f64) -> TextFrame {
         TextFrame {

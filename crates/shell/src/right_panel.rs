@@ -80,6 +80,11 @@ pub struct RightPanel {
     pub text_scrub_start: Option<f64>,
     /// The font list, open beside the panel.
     pub font_list: Option<crate::text_panel::FontList>,
+    /// The Typography list, open beside the panel.
+    pub typography: bool,
+    /// Where the Typography button was last placed (the list opens level
+    /// with it).
+    pub typography_y: std::cell::Cell<f64>,
     /// Auto layout padding: four fields instead of two; all four together.
     pub padding_open: bool,
     pub padding_linked: bool,
@@ -120,11 +125,12 @@ impl App {
 
     pub fn on_right_panel(&self, p: (f64, f64)) -> bool {
         let w = self.right_width();
-        w > 0.0 && p.1 >= TOOLBAR_H && p.0 >= self.right_left() - EDGE_GRAB_PX
+        (w > 0.0 && p.1 >= TOOLBAR_H && p.0 >= self.right_left() - EDGE_GRAB_PX) || self.on_typography(p)
     }
 
     fn on_right_edge(&self, p: (f64, f64)) -> bool {
-        self.right_width() > 0.0 && p.1 >= TOOLBAR_H && (p.0 - self.right_left()).abs() <= EDGE_GRAB_PX
+        !self.on_typography(p)
+            && self.right_width() > 0.0 && p.1 >= TOOLBAR_H && (p.0 - self.right_left()).abs() <= EDGE_GRAB_PX
     }
 
     /// The panel holds the mouse (its edge, a label drag, a picker drag).
@@ -256,6 +262,7 @@ impl App {
 
         // Text, then auto layout (or the button that adds it).
         y = self.text_controls(&mut c, y + 4.0, left, right);
+        self.typography_controls(&mut c);
         if !self.is_editing_text() {
             y = self.layout_controls(&mut c, y + 4.0, left, right);
         }
@@ -845,6 +852,9 @@ impl App {
         out.rects.push(([x0, TOOLBAR_H, x0 + 1.0, h], edge));
         let panel = self.right_controls();
         // Controls scrolled up under the toolbar are left out.
+        if let Some(r) = self.typography_rect() {
+            out.popups.push(r);
+        }
         let visible = Panel {
             controls: panel
                 .controls

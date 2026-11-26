@@ -1003,6 +1003,14 @@ fn draw_text(ctx: &mut RenderContext, doc: &Document, frame: &document::text::Te
         ctx.set_paint(color(run.color));
         ctx.fill_path(&path);
     }
+    // Underlines and strike-through lines.
+    for (r, c) in &layout.lines {
+        let place = |x: f32, y: f32| (view.left + (fx + x as f64) * view.scale, view.top + (fy + y as f64) * view.scale);
+        let (x0, y0) = place(r[0], r[1]);
+        let (x1, y1) = place(r[2], r[3]);
+        ctx.set_paint(color(*c));
+        ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
+    }
 }
 
 /// A pixel belongs to a straight-edged area when MORE than half of it is

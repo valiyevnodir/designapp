@@ -199,6 +199,7 @@ impl App {
     }
 
     fn draw(&mut self) {
+        self.forget_typography();
         // Things that move by themselves: edge scrolling, sliding items,
         // the page list while a page is dragged at its edge.
         self.edge_scroll_step();
@@ -479,6 +480,9 @@ impl ApplicationHandler for App {
                     self.right_press(self.mouse);
                     return;
                 }
+                if state == ElementState::Pressed && self.typography_press(self.mouse) {
+                    return;
+                }
                 if self.right_typing() && state == ElementState::Pressed && !self.on_right_panel(self.mouse) {
                     self.right_commit();
                 }
@@ -550,6 +554,7 @@ impl ApplicationHandler for App {
                 MouseScrollDelta::PixelDelta(p) => self.font_list_scroll(p.y / factor * 2.0),
                 _ => {}
             },
+            WindowEvent::MouseWheel { .. } if self.on_typography(self.mouse) => {}
             WindowEvent::MouseWheel { delta, .. } if self.on_right_panel(self.mouse) => match delta {
                 MouseScrollDelta::LineDelta(_, y) => self.right_scroll(Some(y as f64), None),
                 MouseScrollDelta::PixelDelta(p) => self.right_scroll(None, Some(p.y / factor)),
@@ -608,6 +613,10 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if key == Key::Named(winit::keyboard::NamedKey::Escape) && self.close_picker() {
+                    self.redraw();
+                    return;
+                }
+                if key == Key::Named(winit::keyboard::NamedKey::Escape) && !self.is_editing_text() && self.close_typography() {
                     self.redraw();
                     return;
                 }

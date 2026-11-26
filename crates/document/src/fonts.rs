@@ -273,3 +273,38 @@ mod tests {
         }
     }
 }
+
+/// The glyphs an OpenType feature of a face changes one for one (its simple
+/// substitutions), e.g. `smcp` (small capitals), `c2sc` (capitals to small
+/// capitals), `sups` / `subs` (real superscript / subscript shapes).
+pub fn feature_glyphs(data: &[u8], index: u32, tag: &[u8; 4]) -> std::collections::HashSet<u32> {
+    use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
+    let mut out = std::collections::HashSet::new();
+    let Ok(font) = FontRef::from_index(data, index) else { return out };
+    let Ok(gsub) = font.gsub() else { return out };
+    let (Ok(features), Ok(lookups)) = (gsub.feature_list(), gsub.lookup_list()) else { return out };
+    let tag = Tag::new(tag);
+    for record in features.feature_records().iter().filter(|r| r.feature_tag() == tag) {
+        let Ok(feature) = record.feature(features.offset_data()) else { continue };
+        for i in feature.lookup_list_indices() {
+            let Ok(lookup) = lookups.lookups().get(i.get() as usize) else { continue };
+            let Ok(SubstitutionSubtables::Single(subtables)) = lookup.subtables() else { continue };
+            for sub in subtables.iter().flatten() {
+                let coverage = match &sub {
+                    SingleSubst::Format1(t) => t.coverage(),
+                    SingleSubst::Format2(t) => t.coverage(),
+                    _ => continue,
+                };
+                if let Ok(c) = coverage {
+                    out.extend(c.iter().map(|g| g.to_u32()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The glyph a face uses for a character (0 when it has none).
+pub fn glyph_for(data: &[u8], index: u32, c: char) -> u32 {
+    FontRef::from_index(data, index).ok().and_then(|f| f.charmap().map(c)).map_or(0, |g| g.to_u32())
+}

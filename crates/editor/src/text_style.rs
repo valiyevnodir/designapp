@@ -13,7 +13,7 @@ use crate::text_edit::TextEdit;
 use document::edit::Command;
 use document::history::History;
 use document::model::{for_each_object, Color, Document, Id, Object, ObjectKind};
-use document::text::{CharStyle, LineSpacing, ParagraphStyle, TextAlign, TextFrame, TextSizing, VerticalAlign};
+use document::text::{CharStyle, LineSpacing, ParagraphStyle, TextAlign, TextCase, TextFrame, TextPosition, TextSizing, VerticalAlign};
 use document::units::Length;
 
 /// One value of the selection: the same everywhere, or different ("Mixed").
@@ -49,6 +49,14 @@ pub struct TextProps {
     pub tracking: Value<i32>,
     /// A variable font's other axis settings (tag, value).
     pub axes: Value<Vec<(String, f32)>>,
+    pub case: Value<TextCase>,
+    pub underline: Value<bool>,
+    pub strike: Value<bool>,
+    pub position: Value<TextPosition>,
+    /// Own underline / strikethrough settings (None = the font's), 1/1000 of the size.
+    pub lines: Value<[Option<i32>; 4]>,
+    /// The first character's whole style (e.g. for the font's own values).
+    pub first: CharStyle,
     pub align: Value<TextAlign>,
     pub spacing: Value<LineSpacing>,
     pub valign: Value<VerticalAlign>,
@@ -70,6 +78,13 @@ pub enum CharChange {
     Tracking(i32),
     /// One axis of a variable font (4-letter tag, value).
     Axis(String, f32),
+    Case(TextCase),
+    Underline(bool),
+    Strike(bool),
+    Position(TextPosition),
+    /// One of the line settings (0 underline offset, 1 underline thickness,
+    /// 2 strike height, 3 strike thickness); None = the font's own.
+    Line(usize, Option<i32>),
 }
 
 impl CharChange {
@@ -90,6 +105,16 @@ impl CharChange {
             CharChange::SizeBy(d) => s.size = (s.size + *d).max(Length::from_pt(1.0)),
             CharChange::Color(c) => s.color = *c,
             CharChange::Tracking(t) => s.tracking = *t,
+            CharChange::Case(c) => s.case = *c,
+            CharChange::Underline(on) => s.underline = *on,
+            CharChange::Strike(on) => s.strike = *on,
+            CharChange::Position(p) => s.position = *p,
+            CharChange::Line(i, v) => match i {
+                0 => s.underline_offset = *v,
+                1 => s.underline_thickness = *v,
+                2 => s.strike_offset = *v,
+                _ => s.strike_thickness = *v,
+            },
             CharChange::Axis(tag, v) => match s.axes.iter_mut().find(|(t, _)| t == tag) {
                 Some(a) => a.1 = *v,
                 None => s.axes.push((tag.clone(), *v)),
@@ -173,6 +198,12 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
         color: Value::of(chars.iter().map(|c| c.color))?,
         tracking: Value::of(chars.iter().map(|c| c.tracking))?,
         axes: Value::of(chars.iter().map(|c| c.axes.clone()))?,
+        case: Value::of(chars.iter().map(|c| c.case))?,
+        underline: Value::of(chars.iter().map(|c| c.underline))?,
+        strike: Value::of(chars.iter().map(|c| c.strike))?,
+        position: Value::of(chars.iter().map(|c| c.position))?,
+        lines: Value::of(chars.iter().map(|c| [c.underline_offset, c.underline_thickness, c.strike_offset, c.strike_thickness]))?,
+        first: chars.first()?.clone(),
         align: Value::of(paragraphs.iter().map(|p| p.align))?,
         spacing: Value::of(paragraphs.iter().map(|p| p.spacing))?,
         valign: Value::of(frames.iter().map(|f| f.valign))?,

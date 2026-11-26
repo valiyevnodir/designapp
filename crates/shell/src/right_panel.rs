@@ -82,6 +82,11 @@ pub struct RightPanel {
     pub font_list: Option<crate::text_panel::FontList>,
     /// The Typography list, open beside the panel.
     pub typography: bool,
+    /// Its page (0 Letters, 1 Paragraph), the paragraph spacing split into
+    /// Before / After, and the indents shown.
+    pub typo_page: usize,
+    pub space_custom: bool,
+    pub indents_open: bool,
     /// Where the Typography button was last placed (the list opens level
     /// with it).
     pub typography_y: std::cell::Cell<f64>,

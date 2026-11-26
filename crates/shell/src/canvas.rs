@@ -623,6 +623,10 @@ impl App {
                     let memory = self.canvas.duplicate_memory.take();
                     self.changed();
                     self.remember_move(memory);
+                    // Alt+drag made copies: Ctrl+D repeats that step.
+                    if let Some(copied) = self.canvas.tool.duplicated.take() {
+                        self.canvas.duplicate_memory = Some(copied);
+                    }
                 }
                 self.update_overlay();
             }

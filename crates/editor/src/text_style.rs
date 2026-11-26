@@ -57,6 +57,8 @@ pub struct TextProps {
     pub lines: Value<[Option<i32>; 4]>,
     /// The first character's whole style (e.g. for the font's own values).
     pub first: CharStyle,
+    /// Space before/after and indents (`PARA_*` order).
+    pub para: Value<[Length; 5]>,
     pub align: Value<TextAlign>,
     pub spacing: Value<LineSpacing>,
     pub valign: Value<VerticalAlign>,
@@ -128,6 +130,20 @@ impl CharChange {
 pub enum ParagraphChange {
     Align(TextAlign),
     Spacing(LineSpacing),
+    /// Space before, after; indent left, right, first line (`PARA_*`).
+    Length(usize, Length),
+}
+
+/// Which paragraph length `ParagraphChange::Length` sets.
+pub const PARA_BEFORE: usize = 0;
+pub const PARA_AFTER: usize = 1;
+pub const PARA_LEFT: usize = 2;
+pub const PARA_RIGHT: usize = 3;
+pub const PARA_FIRST: usize = 4;
+
+/// A paragraph's five lengths in `PARA_*` order.
+pub fn paragraph_lengths(p: &ParagraphStyle) -> [Length; 5] {
+    [p.space_before, p.space_after, p.indent_left, p.indent_right, p.indent_first]
 }
 
 impl ParagraphChange {
@@ -135,6 +151,13 @@ impl ParagraphChange {
         match self {
             ParagraphChange::Align(a) => p.align = *a,
             ParagraphChange::Spacing(s) => p.spacing = *s,
+            ParagraphChange::Length(i, l) => match *i {
+                PARA_BEFORE => p.space_before = *l,
+                PARA_AFTER => p.space_after = *l,
+                PARA_LEFT => p.indent_left = *l,
+                PARA_RIGHT => p.indent_right = *l,
+                _ => p.indent_first = *l,
+            },
         }
     }
 }
@@ -206,6 +229,7 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
         first: chars.first()?.clone(),
         align: Value::of(paragraphs.iter().map(|p| p.align))?,
         spacing: Value::of(paragraphs.iter().map(|p| p.spacing))?,
+        para: Value::of(paragraphs.iter().map(paragraph_lengths))?,
         valign: Value::of(frames.iter().map(|f| f.valign))?,
         sizing: Value::of(frames.iter().map(|f| f.sizing))?,
     })

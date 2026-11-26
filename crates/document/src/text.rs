@@ -209,6 +209,19 @@ fn is_zero(v: &i32) -> bool {
 pub struct ParagraphStyle {
     pub align: TextAlign,
     pub spacing: LineSpacing,
+    /// Space above and below the paragraph (none above the first paragraph
+    /// of a frame, none below the last), and its indents: left, right and
+    /// the first line (negative = a hanging first line). Step 14b.
+    #[serde(default, skip_serializing_if = "Length::is_zero")]
+    pub space_before: Length,
+    #[serde(default, skip_serializing_if = "Length::is_zero")]
+    pub space_after: Length,
+    #[serde(default, skip_serializing_if = "Length::is_zero")]
+    pub indent_left: Length,
+    #[serde(default, skip_serializing_if = "Length::is_zero")]
+    pub indent_right: Length,
+    #[serde(default, skip_serializing_if = "Length::is_zero")]
+    pub indent_first: Length,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,7 +271,15 @@ impl CharStyle {
 impl ParagraphStyle {
     /// New paragraphs: left aligned, 120% line spacing.
     pub fn standard() -> ParagraphStyle {
-        ParagraphStyle { align: TextAlign::Left, spacing: LineSpacing::Percent(1200) }
+        ParagraphStyle {
+            align: TextAlign::Left,
+            spacing: LineSpacing::Percent(1200),
+            space_before: Length::ZERO,
+            space_after: Length::ZERO,
+            indent_left: Length::ZERO,
+            indent_right: Length::ZERO,
+            indent_first: Length::ZERO,
+        }
     }
 }
 
@@ -648,6 +669,8 @@ struct ParagraphLayout {
     start: usize,
     len: usize,
     top: f32,
+    /// Where its lines start (the left indent; less for a hanging first line).
+    left: f32,
     layout: parley::Layout<Ink>,
 }
 
@@ -728,7 +751,7 @@ impl TextLayout {
     pub fn caret_line(&self, caret: Caret) -> Option<(f32, f32, f32)> {
         let p = &self.paragraphs[self.paragraph_of(caret.index)?];
         let b = self.cursor_in(p, caret).geometry(&p.layout, 1.0);
-        Some((b.x0 as f32, b.y0 as f32 + p.top, b.y1 as f32 + p.top))
+        Some((b.x0 as f32 + p.left, b.y0 as f32 + p.top, b.y1 as f32 + p.top))
     }
 
     /// The cursor position nearest to a point (points from the frame's top-left).
@@ -741,7 +764,7 @@ impl TextLayout {
         else {
             return Caret::default();
         };
-        self.caret_from(p, parley::Cursor::from_point(&p.layout, x, y - p.top))
+        self.caret_from(p, parley::Cursor::from_point(&p.layout, x - p.left, y - p.top))
     }
 
     /// Moves the cursor. `goal_x` keeps the column while going up and down
@@ -802,7 +825,7 @@ impl TextLayout {
                     parley::Cursor::from_byte_index(&p.layout, b - p.start, parley::Affinity::Upstream),
                 );
                 for (r, _) in s.geometry(&p.layout) {
-                    out.push((r.x0 as f32, r.y0 as f32 + p.top, r.x1 as f32, r.y1 as f32 + p.top));
+                    out.push((r.x0 as f32 + p.left, r.y0 as f32 + p.top, r.x1 as f32 + p.left, r.y1 as f32 + p.top));
                 }
             }
             // A selected paragraph break shows as a small block at the line's end.
@@ -810,7 +833,7 @@ impl TextLayout {
                 let c = parley::Cursor::from_byte_index(&p.layout, p.len, parley::Affinity::Upstream);
                 let g = c.geometry(&p.layout, 1.0);
                 let w = ((g.y1 - g.y0) * 0.25) as f32;
-                out.push((g.x0 as f32, g.y0 as f32 + p.top, g.x0 as f32 + w, g.y1 as f32 + p.top));
+                out.push((g.x0 as f32 + p.left, g.y0 as f32 + p.top, g.x0 as f32 + p.left + w, g.y1 as f32 + p.top));
             }
         }
         out
@@ -1185,10 +1208,33 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
         }
         laid.push(layout);
     }
-    // A hair wider than the widest line, so the line never breaks again.
-    let container = width.unwrap_or_else(|| laid.iter().map(|l| l.width()).fold(0.0, f32::max) + 0.001);
+    // Indents in points: where the lines start (a hanging first line starts
+    // further left), the first line's extra indent, and the right indent.
+    let indents = |style: &ParagraphStyle| {
+        let (l, r, f) = (style.indent_left.to_pt() as f32, style.indent_right.to_pt() as f32, style.indent_first.to_pt() as f32);
+        (l + f.min(0.0), f.abs(), r)
+    };
+    // Auto width: a hair wider than the widest line (with its indents), so
+    // the line never breaks again.
+    let auto_width = laid
+        .iter()
+        .zip(&paragraphs)
+        .map(|(l, (_, _, style))| {
+            let (left, first, right) = indents(style);
+            left + l.width() + if style.indent_first.units() > 0 { first } else { 0.0 } + right
+        })
+        .fold(0.0, f32::max);
+    let container = width.unwrap_or(auto_width + 0.001);
+    let count = paragraphs.len();
     let mut y = 0.0f32;
-    for (mut layout, (para_start, para_text, style)) in laid.into_iter().zip(paragraphs) {
+    for (i, (mut layout, (para_start, para_text, style))) in laid.into_iter().zip(paragraphs).enumerate() {
+        if i > 0 {
+            y += style.space_before.to_pt() as f32;
+        }
+        let (left, first, right) = indents(&style);
+        if first > 0.0 {
+            layout.set_text_indent(first, parley::IndentOptions { each_line: false, hanging: style.indent_first.units() < 0 });
+        }
         let alignment = match style.align {
             TextAlign::Left => Alignment::Left,
             TextAlign::Center => Alignment::Center,
@@ -1200,8 +1246,8 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
             ..AlignmentOptions::default()
         };
         layout.set_alignment(alignment, options);
-        layout.break_all_lines(Some(container));
-        out.width = out.width.max(layout.width());
+        layout.break_all_lines(Some((container - left - right).max(1.0)));
+        out.width = out.width.max(if width.is_none() { auto_width } else { left + layout.width() + right });
         for line in layout.lines() {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
@@ -1241,7 +1287,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                 // own settings come from the Typography list.)
                 let thick = |own: Option<f32>, font: f32| own.map_or((font * full * per).max(full * 0.02), |t| (t * full).max(0.0));
                 let base = glyph_run.baseline() + y;
-                let (x0, x1) = (glyph_run.offset(), glyph_run.offset() + glyph_run.advance());
+                let (x0, x1) = (glyph_run.offset() + left, glyph_run.offset() + glyph_run.advance() + left);
                 if underline {
                     let size = thick(lines[1], metrics.underline_size);
                     let top = base + lines[0].map_or(-metrics.underline_offset * full * per, |o| o * full);
@@ -1267,14 +1313,17 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                     variations,
                     size: run.font_size(),
                     color: Color { r, g, b },
-                    glyphs: glyph_run.positioned_glyphs().map(|g| (g.id, g.x, g.y + y + shift)).collect(),
+                    glyphs: glyph_run.positioned_glyphs().map(|g| (g.id, g.x + left, g.y + y + shift)).collect(),
                     texts,
                 });
             }
         }
         let height = layout.height();
-        out.paragraphs.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, layout });
+        out.paragraphs.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, left, layout });
         y += height;
+        if i + 1 < count {
+            y += style.space_after.to_pt() as f32;
+        }
     }
     out.height = y;
     out
@@ -1526,6 +1575,51 @@ mod tests {
         story.runs[0].style.case = TextCase::Title;
         assert_eq!(shown_case(&story, 0, &story.text.clone()), "Straße And The ﬁsh");
         assert_eq!(story.text, "straße and the ﬁsh", "typed letters kept");
+    }
+
+    #[test]
+    fn paragraph_spacing_and_indents() {
+        let doc = Document::new();
+        let lines_x = |l: &TextLayout| {
+            let mut ys: Vec<(f32, f32)> = Vec::new();
+            for r in &l.runs {
+                for g in &r.glyphs {
+                    if !ys.iter().any(|(y, _)| (y - g.2).abs() < 0.1) {
+                        ys.push((g.2, g.1));
+                    }
+                }
+            }
+            ys
+        };
+        // Spacing: none above the first paragraph or below the last.
+        let mut f = frame("One\nTwo", TextSizing::AutoWidth, 50.0);
+        let plain = layout(&doc, &f);
+        for p in &mut f.story.paragraphs {
+            p.space_before = Length::from_pt(6.0);
+            p.space_after = Length::from_pt(4.0);
+        }
+        let spaced = layout(&doc, &f);
+        assert!((spaced.height - plain.height - 10.0).abs() < 0.01, "{} {}", spaced.height, plain.height);
+        assert_eq!(lines_x(&spaced)[0].0, lines_x(&plain)[0].0, "the first paragraph stays at the top");
+        // Indents: left 10 pt, first line +5 pt; auto width grows with them.
+        let mut f = frame("Hello", TextSizing::AutoWidth, 50.0);
+        let plain = layout(&doc, &f);
+        f.story.paragraphs[0].indent_left = Length::from_pt(10.0);
+        f.story.paragraphs[0].indent_first = Length::from_pt(5.0);
+        f.story.paragraphs[0].indent_right = Length::from_pt(3.0);
+        let l = layout(&doc, &f);
+        assert!((lines_x(&l)[0].1 - 15.0).abs() < 0.01, "{:?}", lines_x(&l));
+        // The typing cursor and clicks follow the indents.
+        assert!((l.caret_line(Caret::at(0)).unwrap().0 - 15.0).abs() < 0.01);
+        assert_eq!(l.caret_at(15.5, 5.0).index, 0);
+        assert!((l.width - plain.width - 18.0).abs() < 0.01, "{} {}", l.width, plain.width);
+        // A hanging first line: it starts 5 pt left of the others.
+        let mut f = frame("word word word word word word word word", TextSizing::Fixed, 30.0);
+        f.story.paragraphs[0].indent_left = Length::from_pt(10.0);
+        f.story.paragraphs[0].indent_first = Length::from_pt(-5.0);
+        let xs = lines_x(&layout(&doc, &f));
+        assert!(xs.len() > 1);
+        assert!((xs[0].1 - 5.0).abs() < 0.01 && (xs[1].1 - 10.0).abs() < 0.01, "{xs:?}");
     }
 
     #[test]

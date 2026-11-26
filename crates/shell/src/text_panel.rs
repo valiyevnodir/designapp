@@ -13,7 +13,7 @@ use document::units::{Length, Unit};
 use editor::font_library::{FaceSource, FontLibrary};
 use editor::input::{hex_of, parse_hex_color, parse_length};
 use editor::text_fonts::{self, FamilyChoice, FontNote, StyleChoice};
-use editor::text_style::{self, CharChange, FrameChange, ParagraphChange, TextProps, Value};
+use editor::text_style::{self, CharChange, FrameChange, ParagraphChange, TextProps, Value, PARA_AFTER, PARA_BEFORE, PARA_FIRST, PARA_LEFT, PARA_RIGHT};
 use std::collections::HashMap;
 use std::sync::Arc;
 use ui::{icon, ChoiceOption, Control, Icon, Menu, MenuItem, TextField, Widgets};
@@ -42,6 +42,13 @@ const STRIKE: u32 = 519;
 const POSITION: u32 = 590;
 /// Underline offset, thickness, strike height, thickness: 591 + i.
 const LINE_FIELD: u32 = 591;
+/// The Typography window's pages (Letters, Paragraph).
+const TYPO_TAB: u32 = 600;
+const SPACING: u32 = 601;
+const SPACE_CUSTOM: u32 = 602;
+const INDENTS: u32 = 603;
+/// Space before, after, indent left, right, first line: 610 + `PARA_*`.
+const PARA_FIELD: u32 = 610;
 /// A variable font's other axes: sliders 520 + i, fields 540 + i.
 const AXIS_SLIDER: u32 = 520;
 const AXIS_FIELD: u32 = 540;
@@ -49,7 +56,7 @@ const AXIS_FIELD: u32 = 540;
 const MENU_STYLE: u32 = 2000;
 
 pub fn is_text_id(id: u32) -> bool {
-    (500..600).contains(&id)
+    (500..700).contains(&id)
 }
 
 pub fn is_text_menu(id: u32) -> bool {
@@ -176,45 +183,13 @@ impl App {
         };
         c.push(Control::Button { id: FONT, rect: row(y), text: family });
         y += ROW;
-        let (styles, range) = p.family.same().map_or((Vec::new(), None), |f| fonts.styles_of(f));
+        let (styles, _) = p.family.same().map_or((Vec::new(), None), |f| fonts.styles_of(f));
         let style = match (&p.weight, &p.italic) {
             (Value::Same(w), Value::Same(i)) => styles.iter().find(|s| s.weight == *w && s.italic == *i).map_or(format!("Weight {w}"), |s| s.label.clone()),
             _ => "Mixed styles".into(),
         };
         c.push(Control::Button { id: STYLE, rect: row(y), text: format!("{style} \u{25BE}") });
         y += ROW;
-        // A variable font: each axis with its 4-letter name, a slider and
-        // its number (the weight first).
-        let number = |v: f64| {
-            let s = format!("{v:.1}");
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
-        };
-        let axis_row = |slider: u32, field: u32, tag: &str, min: f64, max: f64, value: Option<f64>, y: f64, c: &mut Vec<Control>| {
-            let r = row(y);
-            c.push(Control::Slider { id: slider, rect: [r[0] + 44.0, r[1], r[2] - 70.0, r[3]], min, max, value });
-            c.push(Control::Field {
-                id: field,
-                rect: [r[2] - 60.0, r[1], r[2], r[3]],
-                text: value.map_or("Mixed".into(), number),
-                label: Some((tag.to_string(), [r[0], r[1], r[0] + 40.0, r[3]])),
-                scrub: true,
-            });
-        };
-        if let Some((low, high)) = range {
-            let weight = p.weight.same().map(|w| *w as f64);
-            axis_row(WEIGHT_SLIDER, WEIGHT, "wght", low as f64, high as f64, weight, y, c);
-            y += ROW;
-        }
-        if let Some(family) = p.family.same() {
-            for (i, (tag, min, default, max)) in fonts.axes_of(family).iter().enumerate().take(20) {
-                let value = match &p.axes {
-                    Value::Same(axes) => Some(axes.iter().find(|(t, _)| t == tag).map_or(*default, |a| a.1) as f64),
-                    Value::Mixed => None,
-                };
-                axis_row(AXIS_SLIDER + i as u32, AXIS_FIELD + i as u32, tag, *min as f64, *max as f64, value, y, c);
-                y += ROW;
-            }
-        }
         // Size, line spacing, letter spacing.
         let percent = |v: f64| {
             let s = format!("{v:.1}");
@@ -345,6 +320,13 @@ impl App {
             },
             LINE => text_style::parse_line_spacing(text).map(|s| TextWhat::Paragraphs(ParagraphChange::Spacing(s))),
             LETTERS => text_style::parse_tracking(text).map(|t| TextWhat::Chars(CharChange::Tracking(t))),
+            SPACING | PARA_FIELD..=614 => {
+                let i = if id == SPACING { PARA_AFTER } else { (id - PARA_FIELD) as usize };
+                match parse_length(text, Unit::Pt) {
+                    Ok(l) => Some(TextWhat::Paragraphs(ParagraphChange::Length(i, if i == PARA_FIRST { l } else { l.max(Length::ZERO) }))),
+                    Err(_) => None,
+                }
+            }
             _ if (LINE_FIELD..LINE_FIELD + 4).contains(&id) => {
                 let i = (id - LINE_FIELD) as usize;
                 let t = text.trim().to_lowercase();
@@ -374,6 +356,10 @@ impl App {
                 let (tag, min, _) = axis.clone().unwrap_or_default();
                 p.axes.same().and_then(|a| a.iter().find(|(t, _)| *t == tag).map(|a| a.1 as f64)).unwrap_or(min as f64)
             }
+            SPACING | PARA_FIELD..=614 => {
+                let i = if id == SPACING { PARA_AFTER } else { (id - PARA_FIELD) as usize };
+                p.para.same().map_or(0.0, |l| l[i].units() as f64)
+            }
             _ if (LINE_FIELD..LINE_FIELD + 4).contains(&id) => {
                 let i = (id - LINE_FIELD) as usize;
                 let own = p.lines.same().and_then(|l| l[i]);
@@ -393,6 +379,13 @@ impl App {
             _ if axis.is_some() => {
                 let (tag, min, max) = axis.unwrap_or_default();
                 TextWhat::Chars(CharChange::Axis(tag, ((start + steps * big) as f32).clamp(min, max)))
+            }
+            SPACING | PARA_FIELD..=614 => {
+                let i = if id == SPACING { PARA_AFTER } else { (id - PARA_FIELD) as usize };
+                let (fine, normal, large) = Unit::Pt.nudges();
+                let step = if self.canvas.shift { large } else if self.canvas.ctrl { fine } else { normal };
+                let l = Length::from_units(start as i64 + step.units() * (dx / 4.0).round() as i64);
+                TextWhat::Paragraphs(ParagraphChange::Length(i, if i == PARA_FIRST { l } else { l.max(Length::ZERO) }))
             }
             _ if (LINE_FIELD..LINE_FIELD + 4).contains(&id) => {
                 let i = (id - LINE_FIELD) as usize;
@@ -445,6 +438,19 @@ impl App {
                 self.right.font_list = None;
                 self.redraw();
             }
+            SPACE_CUSTOM => {
+                // Back to one value: Before goes away (After stays).
+                let custom = self.right.space_custom || self.text_props().is_some_and(|p| p.para.same().is_none_or(|l| !l[PARA_BEFORE].is_zero()));
+                self.right.space_custom = !custom;
+                if custom {
+                    self.style_text(TextWhat::Paragraphs(ParagraphChange::Length(PARA_BEFORE, Length::ZERO)), false);
+                }
+                self.redraw();
+            }
+            INDENTS => {
+                self.right.indents_open = !self.right.indents_open;
+                self.redraw();
+            }
             UNDERLINE | STRIKE => {
                 let Some(p) = self.text_props() else { return };
                 let change = if id == UNDERLINE {
@@ -482,6 +488,11 @@ impl App {
     }
 
     pub fn text_choose(&mut self, id: u32, i: usize) {
+        if id == TYPO_TAB {
+            self.right.typo_page = i;
+            self.redraw();
+            return;
+        }
         let what = match id {
             ALIGN => ALIGNS.get(i).map(|a| TextWhat::Paragraphs(ParagraphChange::Align(*a))),
             SIZING => SIZINGS.get(i).map(|s| TextWhat::Frames(FrameChange::Sizing(*s))),
@@ -535,16 +546,15 @@ impl App {
     // --- The Typography list -------------------------------------------------------------
 
     /// Where the Typography list is (window pixels), when it is open: left
-    /// of the panel, at the top.
+    /// of the panel, level with its button (always inside the window).
     pub fn typography_rect(&self) -> Option<[f64; 4]> {
-        if !self.right.typography || self.right_width() <= 0.0 || self.text_props().is_none() {
+        if !self.right.typography || self.right_width() <= 0.0 {
             return None;
         }
-        let x1 = self.window_size().0 - self.right_width() - 8.0;
-        // Level with the Typography button, but always inside the window.
         let p = self.text_props()?;
-        let extra = [p.underline == Value::Same(true), p.strike == Value::Same(true)].iter().filter(|on| **on).count();
-        let height = 12.0 + (7 + extra) as f64 * ROW + 16.0;
+        let x1 = self.window_size().0 - self.right_width() - 8.0;
+        let mut scratch = Vec::new();
+        let height = self.typography_rows(&p, &mut scratch, 0.0, 0.0, TYPO_W - 24.0) + 10.0;
         let (_, h) = self.window_size();
         let lowest = (h - 8.0 - height).max(crate::bars::TOOLBAR_H + 8.0);
         let top = (self.right.typography_y.get() - 6.0).clamp(crate::bars::TOOLBAR_H + 8.0, lowest);
@@ -585,16 +595,103 @@ impl App {
         }
     }
 
-    /// The list's controls (not scrolled with the panel): case, underline,
-    /// strikethrough, superscript / subscript.
+    /// The list's controls (not scrolled with the panel).
     pub fn typography_controls(&self, c: &mut Vec<Control>) {
         let (Some(r), Some(p)) = (self.typography_rect(), self.text_props()) else { return };
-        let (left, right) = (r[0] + 12.0, r[2] - 12.0);
-        let mut y = r[1] + 6.0;
+        self.typography_rows(&p, c, r[0] + 12.0, r[1] + 6.0, r[2] - 12.0);
+    }
+
+    /// The list's rows from `y` down; returns the bottom. Two pages like
+    /// Figma's type details: Letters (case, underline, strikethrough,
+    /// superscript / subscript) and Paragraph (spacing, indents).
+    fn typography_rows(&self, p: &TextProps, c: &mut Vec<Control>, left: f64, mut y: f64, right: f64) -> f64 {
         let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
-        c.push(Control::Heading { rect: [left, y, right, y + ROW], text: "Typography".into() });
-        y += ROW;
         let texts = |names: &[&str]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect::<Vec<_>>();
+        let half = (right - left - 8.0) / 2.0;
+        // A variable font gets a third page with its axes.
+        let fonts = &self.fonts;
+        let (_, range) = p.family.same().map_or((Vec::new(), None), |f| fonts.styles_of(f));
+        let variable = range.is_some() || p.family.same().is_some_and(|f| !fonts.axes_of(f).is_empty());
+        let page = if self.right.typo_page == 2 && !variable { 0 } else { self.right.typo_page };
+        let tabs: &[&str] = if variable { &["Letters", "Paragraph", "Variable"] } else { &["Letters", "Paragraph"] };
+        c.push(Control::Choice { id: TYPO_TAB, rect: row(y), options: texts(tabs), selected: Some(page) });
+        y += ROW + 6.0;
+        if page == 2 {
+        // A variable font: each axis with its 4-letter name, a slider and
+            // its number (the weight first).
+            let number = |v: f64| {
+                let s = format!("{v:.1}");
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            };
+            let axis_row = |slider: u32, field: u32, tag: &str, min: f64, max: f64, value: Option<f64>, y: f64, c: &mut Vec<Control>| {
+                let r = row(y);
+                c.push(Control::Slider { id: slider, rect: [r[0] + 44.0, r[1], r[2] - 70.0, r[3]], min, max, value });
+                c.push(Control::Field {
+                    id: field,
+                    rect: [r[2] - 60.0, r[1], r[2], r[3]],
+                    text: value.map_or("Mixed".into(), number),
+                    label: Some((tag.to_string(), [r[0], r[1], r[0] + 40.0, r[3]])),
+                    scrub: true,
+                });
+            };
+            if let Some((low, high)) = range {
+                let weight = p.weight.same().map(|w| *w as f64);
+                axis_row(WEIGHT_SLIDER, WEIGHT, "wght", low as f64, high as f64, weight, y, c);
+                y += ROW;
+            }
+            if let Some(family) = p.family.same() {
+                for (i, (tag, min, default, max)) in fonts.axes_of(family).iter().enumerate().take(20) {
+                    let value = match &p.axes {
+                        Value::Same(axes) => Some(axes.iter().find(|(t, _)| t == tag).map_or(*default, |a| a.1) as f64),
+                        Value::Mixed => None,
+                    };
+                    axis_row(AXIS_SLIDER + i as u32, AXIS_FIELD + i as u32, tag, *min as f64, *max as f64, value, y, c);
+                    y += ROW;
+                }
+            }
+            return y;
+        }
+        if page == 1 {
+            // Paragraph: one spacing between paragraphs (Figma's way), or
+            // Before / After; indents folded away until asked for.
+            // In points (the typographers' unit, like size and line
+            // spacing); other units can be typed.
+            let unit = Unit::Pt;
+            let para = p.para.same().copied();
+            let text = |i: usize| para.map_or("Mixed".to_string(), |l| format!("{} pt", unit.format(l[i])));
+            let field = |id: u32, label: &str, x0: f64, x1: f64, y: f64, text: String, c: &mut Vec<Control>| {
+                let r = row(y);
+                c.push(Control::Field { id, rect: [x0 + 50.0, r[1], x1, r[3]], text, label: Some((label.into(), [x0, r[1], x0 + 48.0, r[3]])), scrub: true });
+            };
+            let custom = self.right.space_custom || para.is_none_or(|l| !l[PARA_BEFORE].is_zero());
+            if custom {
+                field(PARA_FIELD + PARA_BEFORE as u32, "Before", left, left + half, y, text(PARA_BEFORE), c);
+                field(PARA_FIELD + PARA_AFTER as u32, "After", left + half + 8.0, right - FIELD_H - 6.0, y, text(PARA_AFTER), c);
+            } else {
+                field(SPACING, "Spacing", left, right - FIELD_H - 6.0, y, text(PARA_AFTER), c);
+            }
+            let r = row(y);
+            c.push(Control::IconButton { id: SPACE_CUSTOM, rect: [right - FIELD_H, r[1], right, r[3]], icon: icon(Icon::SlidersHorizontal), active: custom, tip: "Space before and after".into() });
+            y += ROW + 4.0;
+            let open = self.right.indents_open || para.is_none_or(|l| [PARA_LEFT, PARA_RIGHT, PARA_FIRST].iter().any(|i| !l[*i].is_zero()));
+            c.push(Control::Section { id: INDENTS, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: "Indents".into(), open });
+            y += ROW;
+            if open {
+                field(PARA_FIELD + PARA_LEFT as u32, "Left", left, left + half, y, text(PARA_LEFT), c);
+                field(PARA_FIELD + PARA_RIGHT as u32, "Right", left + half + 8.0, right, y, text(PARA_RIGHT), c);
+                y += ROW;
+                let r = row(y);
+                c.push(Control::Field {
+                    id: PARA_FIELD + PARA_FIRST as u32,
+                    rect: [left + 70.0, r[1], left + half, r[3]],
+                    text: text(PARA_FIRST),
+                    label: Some(("First line".into(), [left, r[1], left + 68.0, r[3]])),
+                    scrub: true,
+                });
+                y += ROW;
+            }
+            return y;
+        }
         // Case: how the typed letters are shown (they stay as typed).
         c.push(Control::Note { rect: [left, y, right, y + ROW], text: "Case (the typed letters stay)".into(), dim: true });
         y += ROW;
@@ -605,11 +702,12 @@ impl App {
         y += ROW + 4.0;
         // Underline and strikethrough, each with its place and thickness
         // (Auto = the font's own) when it is on.
-        let half = (right - left - 8.0) / 2.0;
-        let percent = |v: Option<i32>| v.map_or("Auto".to_string(), |v| {
-            let t = format!("{:.1}", v as f64 / 10.0);
-            format!("{}%", t.trim_end_matches('0').trim_end_matches('.'))
-        });
+        let percent = |v: Option<i32>| {
+            v.map_or("Auto".to_string(), |v| {
+                let t = format!("{:.1}", v as f64 / 10.0);
+                format!("{}%", t.trim_end_matches('0').trim_end_matches('.'))
+            })
+        };
         let lines = p.lines.same().copied();
         for (k, (id, label, on, place)) in [(UNDERLINE, "Underline", p.underline == Value::Same(true), "Offset"), (STRIKE, "Strikethrough", p.strike == Value::Same(true), "Height")].into_iter().enumerate() {
             c.push(Control::Toggle { id, rect: row(y), label: label.into(), on });
@@ -637,6 +735,7 @@ impl App {
             options: texts(&["Normal", "Superscript", "Subscript"]),
             selected: p.position.same().and_then(|k| POSITIONS.iter().position(|x| x == k)),
         });
+        y + ROW
     }
 
     // --- The font list ------------------------------------------------------------------

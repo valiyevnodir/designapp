@@ -17,6 +17,13 @@ impl Length {
     pub const UNITS_PER_POINT: i64 = 127_000;
     pub const UNITS_PER_INCH: i64 = 9_144_000;
 
+    pub const ZERO: Length = Length(0);
+
+    /// For leaving zero values out of the saved data.
+    pub fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
+
     pub const fn from_units(units: i64) -> Self {
         Length(units)
     }

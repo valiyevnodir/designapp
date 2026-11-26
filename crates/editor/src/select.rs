@@ -52,6 +52,9 @@ enum Gesture {
         guides: Vec<Guide>,
         /// The diagonal guide it is snapped onto right now, if any.
         slant: Option<document::model::Slant>,
+        /// Alt+drag: copies are moved and the originals stay; the command
+        /// that takes the copies away again, and the originals.
+        copy: Option<Box<(Command, Vec<Id>)>>,
     },
     SelectionBox {
         start: (f64, f64),
@@ -198,6 +201,9 @@ pub struct SelectTool {
     /// How far the last drag or arrow key moved the selection (for Ctrl+D,
     /// which repeats the move of a duplicate).
     pub last_move: Option<(Length, Length)>,
+    /// After an Alt+drag: the copies and how far from the originals (so
+    /// Ctrl+D repeats it).
+    pub duplicated: Option<(Vec<Id>, Length, Length)>,
     /// Which layout aids (margins, bleed, guides) it snaps to: the shown ones.
     pub aids: snap::AidSnap,
 }
@@ -211,6 +217,7 @@ impl Default for SelectTool {
             snapping: true,
             step: Length::from_units(Length::UNITS_PER_MM),
             last_move: None,
+            duplicated: None,
             aids: snap::AidSnap::default(),
         }
     }
@@ -469,13 +476,14 @@ impl SelectTool {
                         moved: (Length::default(), Length::default()),
                         guides: Vec::new(),
                         slant: None,
+                        copy: None,
                     };
                 }
             }
         }
         // Moving one object over an auto layout frame (not its own): it floats
         // into the frame instead, and the frame makes room for it.
-        if let (Gesture::Moving { start, moved, .. }, [id]) = (&self.gesture, self.selection.ids.as_slice()) {
+        if let (Gesture::Moving { start, moved, copy: None, .. }, [id]) = (&self.gesture, self.selection.ids.as_slice()) {
             let (start, moved, id) = (*start, *moved, *id);
             let objects = doc.pages.get(page).map_or(&[][..], |p| &p.objects);
             let target = crate::reorder::frame_near_at(objects, at, margin);
@@ -508,6 +516,17 @@ impl SelectTool {
             if (at.0 - start.0).hypot(at.1 - start.1) < threshold {
                 return false;
             }
+            // Alt+drag (Figma): copies right above the originals are moved;
+            // the originals stay. (Not for items of auto layout frames.)
+            let mut copy = None;
+            let in_frame = matches!(self.selection.ids.as_slice(), [id] if crate::reorder::layout_parent(doc, *id).is_some());
+            if keys.alt && on_selected_object && !in_frame {
+                if let Some((command, copies)) = crate::clipboard::duplicate(doc, &self.selection.ids, (Length::default(), Length::default())) {
+                    if let Ok(undo) = command.apply(doc) {
+                        copy = Some(Box::new((undo, std::mem::replace(&mut self.selection.ids, copies))));
+                    }
+                }
+            }
             let single = match self.selection.ids.as_slice() {
                 [id] => Some(*id),
                 _ => None,
@@ -528,6 +547,7 @@ impl SelectTool {
                         moved: (Length::from_units(0), Length::from_units(0)),
                         guides: Vec::new(),
                         slant: None,
+                        copy,
                     },
                     None => Gesture::Idle,
                 }
@@ -555,6 +575,7 @@ impl SelectTool {
                 moved,
                 guides,
                 slant,
+                ..
             } => {
                 let (ref_x, ref_y) = reference.of(b);
                 let mid = |lo: Length, hi: Length| {
@@ -784,6 +805,17 @@ impl SelectTool {
     pub fn release(&mut self, history: &mut History) -> bool {
         let gesture = std::mem::replace(&mut self.gesture, Gesture::Idle);
         match gesture {
+            // Alt+drag: the copies and their move are one undo step.
+            Gesture::Moving { moved, copy: Some(copy), .. } => {
+                let (remove, _) = *copy;
+                self.last_move = Some(moved);
+                self.duplicated = Some((self.selection.ids.clone(), moved.0, moved.1));
+                history.record_done(Command::Batch(vec![
+                    Command::Move { ids: self.selection.ids.clone(), dx: -moved.0, dy: -moved.1 },
+                    remove,
+                ]));
+                true
+            }
             Gesture::Moving { moved, .. } if moved != (Length::from_units(0), Length::from_units(0)) => {
                 self.last_move = Some(moved);
                 history.record_done(Command::Move {
@@ -825,13 +857,23 @@ impl SelectTool {
                 }
                 changed
             }
-            Gesture::Moving { moved, .. } => {
+            Gesture::Moving { moved, copy, .. } => {
                 let back = Command::Move {
                     ids: self.selection.ids.clone(),
                     dx: -moved.0,
                     dy: -moved.1,
                 };
-                back.apply(doc).is_ok() && moved != (Length::from_units(0), Length::from_units(0))
+                let moved_back = back.apply(doc).is_ok() && moved != (Length::from_units(0), Length::from_units(0));
+                match copy {
+                    // Alt+drag: the copies go away, the originals are selected again.
+                    Some(copy) => {
+                        let (remove, originals) = *copy;
+                        let _ = remove.apply(doc);
+                        self.selection.ids = originals;
+                        true
+                    }
+                    None => moved_back,
+                }
             }
             Gesture::SelectionBox { before, .. } => {
                 self.selection.ids = before;
@@ -1126,6 +1168,32 @@ mod tests {
         h.undo(&mut doc).unwrap();
         assert_eq!(doc, start, "one undo puts it back");
         assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn alt_drag_moves_a_copy_and_the_original_stays() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        tool.snapping = false;
+        let start = doc.clone();
+        let alt = Keys { alt: true, ..Keys::default() };
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false, false);
+        tool.drag_with(&mut doc, 0, p(80.0, 240.0), THRESHOLD, SNAP, alt);
+        assert!(tool.drag_with(&mut doc, 0, p(90.0, 250.0), THRESHOLD, SNAP, alt));
+        assert!(tool.release(&mut h));
+        let copy = tool.selection.ids[0];
+        assert_ne!(copy, ids[0], "the copy is selected");
+        assert_eq!(rect_x(&doc, ids[0]), Length::from_mm(20.0), "the original stays");
+        assert_eq!(rect_x(&doc, copy), Length::from_mm(40.0));
+        assert_eq!(tool.duplicated, Some((vec![copy], Length::from_mm(20.0), Length::from_mm(10.0))));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc.pages, start.pages, "one undo takes the copy away");
+        assert!(!h.can_undo());
+        // Esc during an Alt+drag: no copy, the original selected again.
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false, false);
+        tool.drag_with(&mut doc, 0, p(90.0, 250.0), THRESHOLD, SNAP, alt);
+        assert!(tool.escape(&mut doc));
+        assert_eq!(doc.pages, start.pages);
+        assert_eq!(tool.selection.ids, vec![ids[0]]);
     }
 
     #[test]

@@ -74,6 +74,12 @@ pub struct RightPanel {
     fake_pointer: Option<(f64, f64)>,
     /// Margins / bleed: all four sides together.
     pub margins_linked: bool,
+    /// A text drag (weight slider, size label): its last undo step, and the
+    /// value it started from.
+    pub text_step: Option<u64>,
+    pub text_scrub_start: Option<f64>,
+    /// The font list, open beside the panel.
+    pub font_list: Option<crate::text_panel::FontList>,
     /// Auto layout padding: four fields instead of two; all four together.
     pub padding_open: bool,
     pub padding_linked: bool,
@@ -248,10 +254,14 @@ impl App {
             }
         }
 
-        // Auto layout (or the button that adds it).
-        y = self.layout_controls(&mut c, y + 4.0, left, right);
+        // Text, then auto layout (or the button that adds it).
+        y = self.text_controls(&mut c, y + 4.0, left, right);
+        if !self.is_editing_text() {
+            y = self.layout_controls(&mut c, y + 4.0, left, right);
+        }
 
-        if self.has_shapes() {
+        // Fill, outline and corners (not while typing).
+        if self.has_shapes() && !self.is_editing_text() {
             // Fill and outline: a switch, the color square and its hex.
             let color_row = |on_id: u32, swatch_id: u32, hex_id: u32, label: &str, value: Shared<Option<Color>>, y: f64, c: &mut Vec<Control>| {
                 let r = row(y);
@@ -316,7 +326,7 @@ impl App {
     // --- The mouse -------------------------------------------------------------------
 
     pub fn right_press(&mut self, p: (f64, f64)) {
-        self.finish_text_edit();
+        // (Typing goes on: the text section styles the text being typed.)
         if self.on_right_edge(p) && !self.picker_open() {
             self.right.resizing = Some((p.0, self.right_width()));
             return;
@@ -603,6 +613,31 @@ impl App {
                         self.right.live_step = true;
                     }
                     self.changed();
+                }
+                PanelEvent::Commit(id, text) if crate::text_panel::is_text_id(id) => self.text_commit(id, &text),
+                PanelEvent::ScrubStart(id) if crate::text_panel::is_text_id(id) => {
+                    self.right.text_scrub_start = None;
+                    self.right.text_step = None;
+                    self.begin_endless_drag();
+                }
+                PanelEvent::Scrub(id, dx) if crate::text_panel::is_text_id(id) => self.text_scrub(id, dx),
+                PanelEvent::ScrubEnd(id) if crate::text_panel::is_text_id(id) => {
+                    self.text_scrub_end();
+                    self.end_endless_drag();
+                }
+                PanelEvent::Slide(id, v) => self.text_slide(id, v),
+                PanelEvent::SlideEnd(_) => self.right.text_step = None,
+                PanelEvent::Click(id) if crate::text_panel::is_text_id(id) => self.text_panel_click(id),
+                PanelEvent::Choose(id, i) if crate::text_panel::is_text_id(id) => self.text_choose(id, i),
+                PanelEvent::Color(crate::text_panel::TEXT_SWATCH, rgb) => self.text_color(rgb, true),
+                PanelEvent::ColorDone(crate::text_panel::TEXT_SWATCH) => self.right.text_step = None,
+                PanelEvent::PickerHex(crate::text_panel::TEXT_SWATCH, text) => {
+                    if let Some(c) = parse_hex_color(&text) {
+                        if let Some(picker) = self.right.state.picker.as_mut() {
+                            picker.set_rgb([c.r, c.g, c.b]);
+                        }
+                        self.text_color([c.r, c.g, c.b], false);
+                    }
                 }
                 PanelEvent::Click(id) if crate::layout_panel::is_layout_id(id) => self.layout_click(id),
                 PanelEvent::Choose(id, i) if crate::layout_panel::is_layout_id(id) => self.layout_choose(id, i),

@@ -40,6 +40,8 @@ pub enum Control {
     Section { id: u32, rect: [f64; 4], text: String, open: bool },
     /// A button with a short text (also a list opener: "A4 · 210 × 297 mm ▾").
     Button { id: u32, rect: [f64; 4], text: String },
+    /// A slider from `min` to `max` (None = mixed values: no knob).
+    Slider { id: u32, rect: [f64; 4], min: f64, max: f64, value: Option<f64> },
 }
 
 impl Control {
@@ -51,7 +53,8 @@ impl Control {
             | Control::Swatch { id, .. }
             | Control::IconButton { id, .. }
             | Control::Section { id, .. }
-            | Control::Button { id, .. } => Some(*id),
+            | Control::Button { id, .. }
+            | Control::Slider { id, .. } => Some(*id),
             _ => None,
         }
     }
@@ -66,7 +69,8 @@ impl Control {
             | Control::Swatch { rect, .. }
             | Control::IconButton { rect, .. }
             | Control::Section { rect, .. }
-            | Control::Button { rect, .. } => *rect,
+            | Control::Button { rect, .. }
+            | Control::Slider { rect, .. } => *rect,
         }
     }
 }
@@ -91,6 +95,9 @@ pub enum PanelEvent {
     ColorDone(u32),
     /// Text typed into the picker's hex field (Enter): for swatch `u32`.
     PickerHex(u32, String),
+    /// A slider moved to a value (while dragging, many of these), and let go.
+    Slide(u32, f64),
+    SlideEnd(u32),
 }
 
 /// The color picker, open next to a swatch.
@@ -178,6 +185,12 @@ impl Picker {
     }
 }
 
+/// The value of a slider at window x.
+fn slider_value(rect: &[f64; 4], min: f64, max: f64, x: f64) -> f64 {
+    let t = ((x - rect[0]) / (rect[2] - rect[0]).max(1.0)).clamp(0.0, 1.0);
+    min + t * (max - min)
+}
+
 /// A color as #RRGGBB.
 pub fn hex_text(c: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
@@ -218,6 +231,8 @@ pub struct PanelState {
     pub scrub: Option<(u32, f64)>,
     /// The open color picker.
     pub picker: Option<Picker>,
+    /// A slider being dragged.
+    pub slide: Option<u32>,
     /// The control the mouse is over.
     pub hot: Option<u32>,
 }
@@ -344,6 +359,11 @@ impl Panel {
                     out.push(PanelEvent::Click(*id));
                     return out;
                 }
+                Control::Slider { id, rect, min, max, .. } if inside(rect, p) => {
+                    state.slide = Some(*id);
+                    out.push(PanelEvent::Slide(*id, slider_value(rect, *min, *max, p.0)));
+                    return out;
+                }
                 Control::Choice { id, rect, options, .. } if inside(rect, p) && !options.is_empty() => {
                     let w = (rect[2] - rect[0]) / options.len() as f64;
                     let i = (((p.0 - rect[0]) / w).floor() as usize).min(options.len() - 1);
@@ -372,6 +392,12 @@ impl Panel {
             out.push(PanelEvent::Scrub(id, p.0 - start));
             return out;
         }
+        if let Some(id) = state.slide {
+            if let Some(Control::Slider { rect, min, max, .. }) = self.controls.iter().find(|c| c.id() == Some(id)) {
+                out.push(PanelEvent::Slide(id, slider_value(rect, *min, *max, p.0)));
+            }
+            return out;
+        }
         if let Some(picker) = state.picker.as_mut().filter(|k| k.dragging.is_some()) {
             picker.drag_to(p);
             picker.hex = TextField::new(hex_text(picker.rgb()));
@@ -388,6 +414,9 @@ impl Panel {
         if let Some((id, _)) = state.scrub.take() {
             out.push(PanelEvent::ScrubEnd(id));
         }
+        if let Some(id) = state.slide.take() {
+            out.push(PanelEvent::SlideEnd(id));
+        }
         if let Some(picker) = state.picker.as_mut().filter(|k| k.dragging.is_some()) {
             picker.dragging = None;
             out.push(PanelEvent::ColorDone(picker.id));
@@ -397,7 +426,7 @@ impl Panel {
 
     /// Something holds the mouse (a label drag, a picker drag).
     pub fn holding(&self, state: &PanelState) -> bool {
-        state.scrub.is_some() || state.picker.as_ref().is_some_and(|k| k.dragging.is_some())
+        state.scrub.is_some() || state.slide.is_some() || state.picker.as_ref().is_some_and(|k| k.dragging.is_some())
     }
 
     /// Is a point over a draggable label (for the pointer shape)?
@@ -486,6 +515,17 @@ impl Panel {
                     out.push(UiItem::Rect { rect: [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 1.0, rect[3] - 1.0], color: theme.field, radius: 4.0 });
                     out.push(UiItem::Rect { rect: [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 1.0, rect[3] - 1.0], color: fill, radius: 4.0 });
                     out.push(UiItem::Text { x: rect[0] + FIELD_PAD + 2.0, y: text_y(rect), size: TEXT_SIZE, weight: 400, color: theme.text, text: text.clone() });
+                }
+                Control::Slider { rect, min, max, value, .. } => {
+                    let cy = (rect[1] + rect[3]) / 2.0;
+                    out.push(UiItem::Rect { rect: [rect[0], cy - 2.0, rect[2], cy + 2.0], color: theme.divider, radius: 2.0 });
+                    if let Some(v) = value {
+                        let t = ((v - min) / (max - min).max(1e-9)).clamp(0.0, 1.0);
+                        let kx = rect[0] + t * (rect[2] - rect[0]);
+                        out.push(UiItem::Rect { rect: [rect[0], cy - 2.0, kx, cy + 2.0], color: theme.active, radius: 2.0 });
+                        out.push(UiItem::Rect { rect: [kx - 7.0, cy - 7.0, kx + 7.0, cy + 7.0], color: theme.active_text, radius: 7.0 });
+                        out.push(UiItem::Rect { rect: [kx - 5.0, cy - 5.0, kx + 5.0, cy + 5.0], color: theme.active, radius: 5.0 });
+                    }
                 }
                 Control::IconButton { rect, icon, active, .. } => {
                     if *active {

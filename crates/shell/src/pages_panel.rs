@@ -904,6 +904,7 @@ impl App {
             DUPLICATE => self.add_page(true),
             DELETE => self.delete_page(),
             _ if crate::page_panel::is_page_menu(id) => self.page_menu_choose(id),
+            _ if crate::text_panel::is_text_menu(id) => self.text_menu_choose(id),
             _ => {}
         }
         self.update_overlay();

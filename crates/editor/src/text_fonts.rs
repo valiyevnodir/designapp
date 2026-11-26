@@ -120,6 +120,36 @@ pub fn weight_range(library: &FontLibrary, family: &str) -> Option<(f32, f32)> {
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
+/// A variable family's axes other than the weight (which has its own
+/// slider): (4-letter tag, lightest, default, heaviest), each once, in the
+/// order the font lists them. Empty for fixed fonts.
+pub fn axes(library: &FontLibrary, family: &str) -> Vec<(String, f32, f32, f32)> {
+    use skrifa::MetadataProvider;
+    let mut out: Vec<(String, f32, f32, f32)> = Vec::new();
+    for face in faces(library, family).filter(|f| f.info.variable) {
+        let Some(bytes) = face_bytes(face) else { continue };
+        let index = match &face.source {
+            crate::font_library::FaceSource::File { index, .. } => *index,
+            crate::font_library::FaceSource::Builtin(..) => 0,
+        };
+        let Ok(font) = skrifa::FontRef::from_index(&bytes, index) else { continue };
+        for axis in font.axes().iter() {
+            let tag = axis.tag().to_string();
+            if tag == "wght" {
+                continue;
+            }
+            match out.iter_mut().find(|a| a.0 == tag) {
+                Some(a) => {
+                    a.1 = a.1.min(axis.min_value());
+                    a.3 = a.3.max(axis.max_value());
+                }
+                None => out.push((tag, axis.min_value(), axis.default_value(), axis.max_value())),
+            }
+        }
+    }
+    out
+}
+
 /// The faces that belong in the document for text in `family` at this
 /// weight and slant: a variable font with all its files (upright and
 /// italic); a static family's face nearest the weight, and the same weight's

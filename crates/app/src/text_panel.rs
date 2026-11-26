@@ -5,7 +5,7 @@
 
 use document::model::Color;
 use document::text::{LineSpacing, TextAlign, TextSizing, VerticalAlign};
-use document::units::{Length, Unit};
+use document::units::Unit;
 use editor::input::hex_of;
 use editor::text_fonts::{FamilyChoice, FontNote, StyleChoice};
 use editor::text_style::{TextProps, Value};
@@ -590,43 +590,5 @@ impl TextPanel {
     }
 }
 
-/// Typed line spacing: a plain number or one with % is a percentage of the
-/// size; a distance with a unit is exact.
-pub fn parse_line_spacing(text: &str) -> Option<LineSpacing> {
-    let t = text.trim();
-    let number = |s: &str| editor::input::parse_length(s.trim(), Unit::Pt).ok().map(|l| l.to_pt());
-    if let Some(p) = t.strip_suffix('%') {
-        let v = number(p)?;
-        return (v > 0.0).then(|| LineSpacing::Percent((v * 10.0).round() as u32));
-    }
-    if t.chars().any(|c| c.is_alphabetic()) {
-        let l = editor::input::parse_length(t, Unit::Pt).ok()?;
-        return (l > Length::from_units(0)).then_some(LineSpacing::Exact(l));
-    }
-    let v = number(t)?;
-    (v > 0.0).then(|| LineSpacing::Percent((v * 10.0).round() as u32))
-}
+pub use editor::text_style::{parse_line_spacing, parse_tracking};
 
-/// Typed letter spacing in % (with or without the sign), as 1/1000 of the size.
-pub fn parse_tracking(text: &str) -> Option<i32> {
-    let t = text.trim().trim_end_matches('%');
-    let v = editor::input::parse_length(t.trim(), Unit::Pt).ok()?.to_pt();
-    Some((v * 10.0).round() as i32)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn typed_spacing() {
-        assert_eq!(parse_line_spacing("120"), Some(LineSpacing::Percent(1200)));
-        assert_eq!(parse_line_spacing("115.5%"), Some(LineSpacing::Percent(1155)));
-        assert_eq!(parse_line_spacing("14pt"), Some(LineSpacing::Exact(Length::from_pt(14.0))));
-        assert_eq!(parse_line_spacing("5mm"), Some(LineSpacing::Exact(Length::from_mm(5.0))));
-        assert_eq!(parse_line_spacing("x"), None);
-        assert_eq!(parse_tracking("2%"), Some(20));
-        assert_eq!(parse_tracking("0.1"), Some(1));
-        assert_eq!(parse_tracking("-1.5"), Some(-15));
-    }
-}

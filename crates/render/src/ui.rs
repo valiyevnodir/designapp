@@ -38,6 +38,10 @@ pub enum UiItem {
     /// A strip of all hues, left to right (red, yellow, green, cyan, blue,
     /// magenta, red).
     HueStrip { rect: [f64; 4] },
+    /// A line of text in a font of its own (a font preview); `y` is the
+    /// top of the line. Falls back to the interface font when the font lacks
+    /// a letter.
+    FontText { x: f64, y: f64, size: f64, max_width: f64, color: Rgba, text: String, font: std::sync::Arc<Vec<u8>>, index: u32 },
     /// An icon (a character of an icon font) centered in a square box.
     Icon { x: f64, y: f64, size: f64, color: Rgba, ch: char, font: &'static [u8] },
 }
@@ -141,6 +145,18 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                         ctx.fill_path(&path);
                     }
                 });
+            }
+            UiItem::FontText { x, y, size, max_width, color, text, font, index } => {
+                // Fonts without drawable outlines (bitmap only) fall back too.
+                let path = document::text::line_outline(font, *index, text, *size, *max_width).filter(|p| p.elements().len() > 2);
+                match path {
+                    Some(path) => {
+                        ctx.set_fill_rule(Fill::NonZero);
+                        ctx.set_paint(color.paint());
+                        ctx.fill_path(&(Affine::scale(factor) * Affine::translate((*x, y + size * 0.95)) * path));
+                    }
+                    None => draw(ctx, doc, &[UiItem::Text { x: *x, y: *y, size: *size * 0.85, weight: 400, color: *color, text: text.clone() }], factor),
+                }
             }
             UiItem::Icon { x, y, size, color, ch, font } => {
                 let Some(outline) = document::text::char_outline(font, *ch, *size) else { continue };

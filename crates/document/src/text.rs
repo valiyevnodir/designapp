@@ -92,6 +92,11 @@ pub struct CharStyle {
     /// Letter spacing in 1/1000 of the type size (InDesign's tracking).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tracking: i32,
+    /// A variable font's other settings (width, optical size, slant, its
+    /// own axes): the 4-letter axis tag and its value. The weight stays in
+    /// `weight`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub axes: Vec<(String, f32)>,
 }
 
 fn is_zero(v: &i32) -> bool {
@@ -136,6 +141,7 @@ impl CharStyle {
             size: Length::from_pt(12.0),
             color: Color { r: 0, g: 0, b: 0 },
             tracking: 0,
+            axes: Vec::new(),
         }
     }
 }
@@ -431,6 +437,37 @@ pub fn char_outline(bytes: &[u8], ch: char, size: f64) -> Option<kurbo::BezPath>
     let mut pen = Pen(kurbo::BezPath::new());
     outline.draw(DrawSettings::unhinted(Size::new(size as f32), LocationRef::default()), &mut pen).ok()?;
     Some(pen.0)
+}
+
+/// A line of text in one font, glyph after glyph with their own advances
+/// (no shaping: for font previews in the font list), baseline at y = 0, at
+/// most `max_width` wide. None if the font lacks one of the characters (a
+/// symbol font: the list then shows the name in the interface font).
+pub fn line_outline(bytes: &[u8], index: u32, text: &str, size: f64, max_width: f64) -> Option<kurbo::BezPath> {
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::DrawSettings;
+    use skrifa::MetadataProvider;
+    let font = skrifa::FontRef::from_index(bytes, index).ok()?;
+    let charmap = font.charmap();
+    let metrics = font.glyph_metrics(Size::new(size as f32), LocationRef::default());
+    let outlines = font.outline_glyphs();
+    let mut path = kurbo::BezPath::new();
+    let mut x = 0.0;
+    for ch in text.chars() {
+        let glyph = charmap.map(ch)?;
+        let advance = metrics.advance_width(glyph).unwrap_or(0.0) as f64;
+        if x + advance > max_width {
+            break;
+        }
+        if let Some(outline) = outlines.get(glyph) {
+            let mut pen = Pen(kurbo::BezPath::new());
+            if outline.draw(DrawSettings::unhinted(Size::new(size as f32), LocationRef::default()), &mut pen).is_ok() {
+                path.extend(kurbo::Affine::translate((x, 0.0)) * pen.0);
+            }
+        }
+        x += advance;
+    }
+    Some(path)
 }
 
 /// A glyph's true outline in points at the run's size and variable
@@ -861,9 +898,10 @@ impl Story {
 }
 
 
-/// The brush parley carries per character: our color.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-struct Ink(u8, u8, u8);
+/// The brush parley carries per character: our color, and the variable
+/// font settings (axes) asked for (so the PDF fixes the font there too).
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Ink(u8, u8, u8, Vec<([u8; 4], f32)>);
 
 /// The text engine of this thread: parley's font and layout contexts with
 /// the fonts registered so far, and the layouts made so far.
@@ -1057,12 +1095,20 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                 }
                 let font = run.font();
                 let Some(font_key) = engine.keys.get(&font.data.id()).cloned() else { continue };
-                let Ink(r, g, b) = glyph_run.style().brush;
+                let Ink(r, g, b, axes) = glyph_run.style().brush.clone();
+                // The settings used: parley's own (weight, slant), then ours.
+                let mut variations: Vec<([u8; 4], f32)> = run.synthesis().variation_settings().iter().map(|(t, v)| (t.to_be_bytes(), *v)).collect();
+                for (tag, value) in axes {
+                    match variations.iter_mut().find(|(t, _)| *t == tag) {
+                        Some(v) => v.1 = value,
+                        None => variations.push((tag, value)),
+                    }
+                }
                 out.runs.push(GlyphRun {
                     font_key,
                     font_index: font.index,
                     coords: run.normalized_coords().iter().map(|c| c.to_bits()).collect(),
-                    variations: run.synthesis().variation_settings().iter().map(|(t, v)| (t.to_be_bytes(), *v)).collect(),
+                    variations,
                     size: run.font_size(),
                     color: Color { r, g, b },
                     glyphs: glyph_run.positioned_glyphs().map(|g| (g.id, g.x, g.y + y)).collect(),
@@ -1130,6 +1176,13 @@ fn lay_out_paragraph(
     builder.build(shown)
 }
 
+/// Axis tags as the 4 bytes fonts use.
+fn axis_tags(axes: &[(String, f32)]) -> Vec<([u8; 4], f32)> {
+    axes.iter()
+        .filter_map(|(t, v)| <[u8; 4]>::try_from(t.as_bytes()).ok().map(|b| (b, *v)))
+        .collect()
+}
+
 fn push_style(builder: &mut parley::RangedBuilder<'_, Ink>, style: &CharStyle, range: Option<std::ops::Range<usize>>) {
     let size = style.size.to_pt() as f32;
     let properties = [
@@ -1137,10 +1190,19 @@ fn push_style(builder: &mut parley::RangedBuilder<'_, Ink>, style: &CharStyle, r
         StyleProperty::FontSize(size),
         StyleProperty::FontWeight(FontWeight::new(style.weight as f32)),
         StyleProperty::FontStyle(if style.italic { FontStyle::Italic } else { FontStyle::Normal }),
-        StyleProperty::Brush(Ink(style.color.r, style.color.g, style.color.b)),
+        StyleProperty::Brush(Ink(style.color.r, style.color.g, style.color.b, axis_tags(&style.axes))),
         StyleProperty::LetterSpacing(size * style.tracking as f32 / 1000.0),
     ];
     for p in properties {
+        match &range {
+            Some(r) => builder.push(p, r.clone()),
+            None => builder.push_default(p),
+        }
+    }
+    // A variable font's other axes, as CSS-style settings ("wdth" 75).
+    if !style.axes.is_empty() {
+        let css: Vec<String> = style.axes.iter().filter(|(t, _)| t.len() == 4).map(|(t, v)| format!("\"{t}\" {v}")).collect();
+        let p = StyleProperty::FontVariations(parley::style::FontVariations::Source(std::borrow::Cow::Owned(css.join(", "))));
         match &range {
             Some(r) => builder.push(p, r.clone()),
             None => builder.push_default(p),

@@ -47,6 +47,8 @@ pub struct TextProps {
     pub color: Value<Color>,
     /// Letter spacing in 1/1000 of the size (shown as %: 10 = 1%).
     pub tracking: Value<i32>,
+    /// A variable font's other axis settings (tag, value).
+    pub axes: Value<Vec<(String, f32)>>,
     pub align: Value<TextAlign>,
     pub spacing: Value<LineSpacing>,
     pub valign: Value<VerticalAlign>,
@@ -66,12 +68,18 @@ pub enum CharChange {
     SizeBy(Length),
     Color(Color),
     Tracking(i32),
+    /// One axis of a variable font (4-letter tag, value).
+    Axis(String, f32),
 }
 
 impl CharChange {
     fn apply(&self, s: &mut CharStyle) {
         match self {
-            CharChange::Family(f) => s.family = f.clone(),
+            CharChange::Family(f) => {
+                // Another font: its own axes start fresh.
+                s.family = f.clone();
+                s.axes.clear();
+            }
             CharChange::Weight(w) => s.weight = *w,
             CharChange::Italic(i) => s.italic = *i,
             CharChange::Face { weight, italic } => {
@@ -82,6 +90,10 @@ impl CharChange {
             CharChange::SizeBy(d) => s.size = (s.size + *d).max(Length::from_pt(1.0)),
             CharChange::Color(c) => s.color = *c,
             CharChange::Tracking(t) => s.tracking = *t,
+            CharChange::Axis(tag, v) => match s.axes.iter_mut().find(|(t, _)| t == tag) {
+                Some(a) => a.1 = *v,
+                None => s.axes.push((tag.clone(), *v)),
+            },
         }
     }
 }
@@ -160,6 +172,7 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
         size: Value::of(chars.iter().map(|c| c.size))?,
         color: Value::of(chars.iter().map(|c| c.color))?,
         tracking: Value::of(chars.iter().map(|c| c.tracking))?,
+        axes: Value::of(chars.iter().map(|c| c.axes.clone()))?,
         align: Value::of(paragraphs.iter().map(|p| p.align))?,
         spacing: Value::of(paragraphs.iter().map(|p| p.spacing))?,
         valign: Value::of(frames.iter().map(|f| f.valign))?,
@@ -288,9 +301,46 @@ pub fn toggle_italic(doc: &mut Document, history: &mut History, ids: &[Id], edit
     change_chars(doc, history, ids, edit, &CharChange::Italic(!italic))
 }
 
+/// Typed line spacing: a plain number or one with % is a percentage of the
+/// size; a distance with a unit is exact.
+pub fn parse_line_spacing(text: &str) -> Option<LineSpacing> {
+    let t = text.trim();
+    let number = |s: &str| crate::input::parse_length(s.trim(), document::units::Unit::Pt).ok().map(|l| l.to_pt());
+    if let Some(p) = t.strip_suffix('%') {
+        let v = number(p)?;
+        return (v > 0.0).then(|| LineSpacing::Percent((v * 10.0).round() as u32));
+    }
+    if t.chars().any(|c| c.is_alphabetic()) {
+        let l = crate::input::parse_length(t, document::units::Unit::Pt).ok()?;
+        return (l > Length::from_units(0)).then_some(LineSpacing::Exact(l));
+    }
+    let v = number(t)?;
+    (v > 0.0).then(|| LineSpacing::Percent((v * 10.0).round() as u32))
+}
+
+/// Typed letter spacing in % (with or without the sign), as 1/1000 of the size.
+pub fn parse_tracking(text: &str) -> Option<i32> {
+    let t = text.trim().trim_end_matches('%');
+    let v = crate::input::parse_length(t.trim(), document::units::Unit::Pt).ok()?.to_pt();
+    Some((v * 10.0).round() as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_spacing() {
+        use document::text::LineSpacing;
+        assert_eq!(parse_line_spacing("120"), Some(LineSpacing::Percent(1200)));
+        assert_eq!(parse_line_spacing("115.5%"), Some(LineSpacing::Percent(1155)));
+        assert_eq!(parse_line_spacing("14pt"), Some(LineSpacing::Exact(Length::from_pt(14.0))));
+        assert_eq!(parse_line_spacing("5mm"), Some(LineSpacing::Exact(Length::from_mm(5.0))));
+        assert_eq!(parse_line_spacing("x"), None);
+        assert_eq!(parse_tracking("2%"), Some(20));
+        assert_eq!(parse_tracking("0.1"), Some(1));
+        assert_eq!(parse_tracking("-1.5"), Some(-15));
+    }
     use document::text::{Caret, Story};
 
     fn setup(text: &str) -> (Document, History, Id) {

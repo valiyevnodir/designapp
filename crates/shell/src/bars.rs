@@ -159,6 +159,7 @@ impl App {
         // The left panel; a guide's position box, over the canvas.
         self.panel_widgets(&mut out);
         self.right_widgets(&mut out);
+        self.font_list_widgets(&mut out);
         self.guide_widgets(&mut out);
         out
     }

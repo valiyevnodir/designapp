@@ -14,6 +14,7 @@ mod page_panel;
 mod pages_panel;
 mod right_panel;
 mod spacing;
+mod text_panel;
 mod text;
 
 use document::model::Document;
@@ -78,6 +79,10 @@ struct App {
     pages: pages_panel::PagesPanel,
     /// The right panel: the selection's properties.
     right: right_panel::RightPanel,
+    /// The fonts of this computer (scanned in the background).
+    fonts: text_panel::Fonts,
+    /// The scanned fonts, handed over by the scanning thread.
+    fonts_found: Arc<std::sync::Mutex<Option<editor::font_library::FontLibrary>>>,
     meter: FrameMeter,
     /// When the window last changed size and no picture of the new size has
     /// been shown yet (to measure how long that takes).
@@ -293,6 +298,13 @@ impl ApplicationHandler for App {
                 proxy.wake_up();
             }
         });
+        // The fonts of this computer, looked for in the background.
+        let (found, proxy) = (self.fonts_found.clone(), event_loop.create_proxy());
+        std::thread::spawn(move || {
+            let library = editor::font_library::FontLibrary::scan(&editor::font_library::system_font_dirs());
+            *found.lock().unwrap_or_else(|e| e.into_inner()) = Some(library);
+            proxy.wake_up();
+        });
         let display = event_loop.owned_display_handle();
         // The graphics card when there is a real one, otherwise shared memory
         // (DESIGNAPP_CPU=1 forces shared memory).
@@ -334,6 +346,15 @@ impl ApplicationHandler for App {
 
     /// The desktop's light/dark setting changed (see `can_create_surfaces`).
     fn proxy_wake_up(&mut self, _: &dyn ActiveEventLoop) {
+        // The fonts of this computer are found: fonts the text needs come back.
+        let found = self.fonts_found.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(library) = found {
+            editor::text_fonts::find_missing(&mut self.session.doc, &library);
+            document::layout::relayout(&mut self.session.doc);
+            self.fonts.families = editor::text_fonts::families(&library);
+            self.fonts.library = Some(Arc::new(library));
+            self.update_overlay();
+        }
         if let Some(dark) = self.theme_change.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.theme = if dark { ui::Theme::dark() } else { ui::Theme::light() };
             self.redraw();
@@ -372,6 +393,13 @@ impl ApplicationHandler for App {
                 let holding = self.canvas.held.is_some() || self.typing.dragging;
                 if self.menu_open() {
                     self.menu_hover(self.mouse);
+                    return;
+                }
+                if self.font_list_open() && self.on_font_list(self.mouse) {
+                    self.font_list_hover(self.mouse);
+                    if let Some(w) = self.window() {
+                        w.set_cursor(winit::cursor::CursorIcon::Default.into());
+                    }
                     return;
                 }
                 // The right panel: its edge, a label or picker drag held, or
@@ -427,6 +455,13 @@ impl ApplicationHandler for App {
                 self.set_mouse(position.x / factor, position.y / factor);
                 let on_bar = self.canvas.held.is_none() && self.widgets.on_bar(self.mouse);
                 // An open menu takes the clicks (outside, it closes).
+                // The font list takes the next press (outside, it closes).
+                if self.font_list_open() && !self.menu_open() {
+                    if state == ElementState::Pressed {
+                        self.font_list_press(self.mouse);
+                    }
+                    return;
+                }
                 if self.menu_open() {
                     match state {
                         ElementState::Pressed => self.menu_press(self.mouse),
@@ -510,6 +545,11 @@ impl ApplicationHandler for App {
             // (a touchpad could move the page under a held object).
             WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if self.canvas.held.is_some() || self.panel_holding() || self.right_holding() => {}
             // Over the right panel: it scrolls.
+            WindowEvent::MouseWheel { delta, .. } if self.on_font_list(self.mouse) => match delta {
+                MouseScrollDelta::LineDelta(_, y) => self.font_list_scroll(y as f64 * 60.0),
+                MouseScrollDelta::PixelDelta(p) => self.font_list_scroll(p.y / factor * 2.0),
+                _ => {}
+            },
             WindowEvent::MouseWheel { delta, .. } if self.on_right_panel(self.mouse) => match delta {
                 MouseScrollDelta::LineDelta(_, y) => self.right_scroll(Some(y as f64), None),
                 MouseScrollDelta::PixelDelta(p) => self.right_scroll(None, Some(p.y / factor)),
@@ -557,6 +597,10 @@ impl ApplicationHandler for App {
                 }
                 if self.guide_box_open() {
                     self.guide_box_key(&key, letter, event.text.as_deref());
+                    return;
+                }
+                if self.font_list_open() {
+                    self.font_list_key(&key, letter, event.text.as_deref());
                     return;
                 }
                 if self.right_typing() {
@@ -638,6 +682,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         guides: guides::GuideState::default(),
         pages: pages_panel::PagesPanel::default(),
         right: right_panel::RightPanel::default(),
+        fonts: text_panel::Fonts::default(),
+        fonts_found: Default::default(),
         meter: FrameMeter::default(),
         resized_at: None,
     };

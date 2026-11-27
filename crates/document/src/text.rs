@@ -222,6 +222,114 @@ pub struct ParagraphStyle {
     pub indent_right: Length,
     #[serde(default, skip_serializing_if = "Length::is_zero")]
     pub indent_first: Length,
+    /// A list item: a bullet or a number in front, made by the app (not
+    /// typed); the text hangs beside it. Step 14c.
+    #[serde(default, skip_serializing_if = "ListStyle::is_none")]
+    pub list: ListStyle,
+    /// Numbering starts again here (else it goes on from the list item
+    /// above, or 1 after other paragraphs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_start: Option<u32>,
+}
+
+/// A paragraph's list marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ListStyle {
+    #[default]
+    None,
+    Bullet(Bullet),
+    Number(Numbering),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Bullet {
+    /// •
+    Disc,
+    /// ◦
+    Circle,
+    /// ▪
+    Square,
+    /// –
+    Dash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Numbering {
+    /// 1.
+    Decimal,
+    /// 1)
+    DecimalParen,
+    /// a.
+    LowerAlpha,
+    /// A.
+    UpperAlpha,
+    /// i.
+    LowerRoman,
+    /// I.
+    UpperRoman,
+}
+
+impl ListStyle {
+    pub fn is_none(&self) -> bool {
+        *self == ListStyle::None
+    }
+}
+
+/// The marker shown for list item number `n` (counted from 1).
+pub fn list_marker(list: ListStyle, n: u32) -> String {
+    fn alpha(mut n: u32) -> String {
+        let mut out = Vec::new();
+        while n > 0 {
+            n -= 1;
+            out.push((b'a' + (n % 26) as u8) as char);
+            n /= 26;
+        }
+        out.iter().rev().collect()
+    }
+    fn roman(mut n: u32) -> String {
+        let table = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")];
+        let mut out = String::new();
+        for (v, t) in table {
+            while n >= v {
+                out.push_str(t);
+                n -= v;
+            }
+        }
+        out
+    }
+    let n = n.max(1);
+    match list {
+        ListStyle::None => String::new(),
+        ListStyle::Bullet(Bullet::Disc) => "\u{2022}".into(),
+        ListStyle::Bullet(Bullet::Circle) => "\u{25E6}".into(),
+        ListStyle::Bullet(Bullet::Square) => "\u{25AA}".into(),
+        ListStyle::Bullet(Bullet::Dash) => "\u{2013}".into(),
+        ListStyle::Number(Numbering::Decimal) => format!("{n}."),
+        ListStyle::Number(Numbering::DecimalParen) => format!("{n})"),
+        ListStyle::Number(Numbering::LowerAlpha) => format!("{}.", alpha(n)),
+        ListStyle::Number(Numbering::UpperAlpha) => format!("{}.", alpha(n).to_uppercase()),
+        ListStyle::Number(Numbering::LowerRoman) => format!("{}.", roman(n)),
+        ListStyle::Number(Numbering::UpperRoman) => format!("{}.", roman(n).to_uppercase()),
+    }
+}
+
+/// The numbers of a story's list items (0 for paragraphs that are not
+/// numbered): a numbered item goes on from a numbered item of the same kind
+/// right above it; anything else starts again at 1; `list_start` sets it.
+pub fn list_numbers(paragraphs: &[ParagraphStyle]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(paragraphs.len());
+    for (i, p) in paragraphs.iter().enumerate() {
+        let n = match p.list {
+            ListStyle::Number(_) => match (p.list_start, i.checked_sub(1)) {
+                (Some(start), _) => start,
+                (None, Some(prev)) if paragraphs[prev].list == p.list => out[prev] + 1,
+                _ => 1,
+            },
+            _ => 0,
+        };
+        out.push(n);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +387,8 @@ impl ParagraphStyle {
             indent_left: Length::ZERO,
             indent_right: Length::ZERO,
             indent_first: Length::ZERO,
+            list: ListStyle::None,
+            list_start: None,
         }
     }
 }
@@ -978,7 +1088,13 @@ impl Story {
         let piece = Story {
             text: text.to_string(),
             runs: if text.is_empty() { Vec::new() } else { vec![Run { len: text.len(), style: style.clone() }] },
-            paragraphs: vec![paragraph; text.split('\n').count()],
+            paragraphs: {
+                // New paragraphs keep the list but never its restart.
+                let next = ParagraphStyle { list_start: None, ..paragraph };
+                let mut v = vec![next; text.split('\n').count()];
+                v[0] = paragraph;
+                v
+            },
         };
         self.replace_with(range, &piece)
     }
@@ -1208,20 +1324,58 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
         }
         laid.push(layout);
     }
+    // List markers: laid out on their own in the style at the paragraph's
+    // start; the text hangs beside them (1.5 em, or the marker and half an em).
+    let numbers = list_numbers(&paragraphs.iter().map(|p| p.2).collect::<Vec<_>>());
+    let mut markers: Vec<Option<(parley::Layout<Ink>, f32)>> = Vec::new();
+    for (i, (start, _, style)) in paragraphs.iter().enumerate() {
+        if style.list.is_none() {
+            markers.push(None);
+            continue;
+        }
+        let text = list_marker(style.list, numbers[i]);
+        let mut st = story.style_at(*start).cloned().unwrap_or_else(CharStyle::standard);
+        st.underline = false;
+        st.strike = false;
+        st.position = TextPosition::Normal;
+        st.case = TextCase::AsTyped;
+        if engine.fonts.collection.family_id(&st.family).is_none() {
+            st.family = BUILTIN_FILE_FAMILY.to_string();
+        }
+        // A font without the bullet's shape: the built-in font draws it.
+        let has_all = face_of(engine, &st).is_some_and(|(blob, index)| text.chars().all(|c| fonts::glyph_for(blob.data(), index, c) != 0));
+        if !has_all {
+            st.family = BUILTIN_FILE_FAMILY.to_string();
+            st.axes.clear();
+        }
+        let size = st.size.to_pt() as f32;
+        let mut builder = engine.layout.ranged_builder(&mut engine.fonts, &text, 1.0, false);
+        push_style(&mut builder, &st, None);
+        let mut layout = builder.build(&text);
+        layout.break_all_lines(None);
+        let hang = (1.5 * size).max(layout.width() + 0.5 * size);
+        markers.push(Some((layout, hang)));
+    }
     // Indents in points: where the lines start (a hanging first line starts
     // further left), the first line's extra indent, and the right indent.
-    let indents = |style: &ParagraphStyle| {
+    // A list item's lines all start beside its marker.
+    let indents = |style: &ParagraphStyle, hang: Option<f32>| {
         let (l, r, f) = (style.indent_left.to_pt() as f32, style.indent_right.to_pt() as f32, style.indent_first.to_pt() as f32);
-        (l + f.min(0.0), f.abs(), r)
+        match hang {
+            Some(h) => (l + h, 0.0, r),
+            None => (l + f.min(0.0), f.abs(), r),
+        }
     };
+    let hang_of = |i: usize| markers[i].as_ref().map(|m| m.1);
     // Auto width: a hair wider than the widest line (with its indents), so
     // the line never breaks again.
     let auto_width = laid
         .iter()
         .zip(&paragraphs)
-        .map(|(l, (_, _, style))| {
-            let (left, first, right) = indents(style);
-            left + l.width() + if style.indent_first.units() > 0 { first } else { 0.0 } + right
+        .enumerate()
+        .map(|(i, (l, (_, _, style)))| {
+            let (left, first, right) = indents(style, hang_of(i));
+            left + l.width() + if style.indent_first.units() > 0 && hang_of(i).is_none() { first } else { 0.0 } + right
         })
         .fold(0.0, f32::max);
     let container = width.unwrap_or(auto_width + 0.001);
@@ -1231,7 +1385,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
         if i > 0 {
             y += style.space_before.to_pt() as f32;
         }
-        let (left, first, right) = indents(&style);
+        let (left, first, right) = indents(&style, hang_of(i));
         if first > 0.0 {
             layout.set_text_indent(first, parley::IndentOptions { each_line: false, hanging: style.indent_first.units() < 0 });
         }
@@ -1318,6 +1472,12 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                 });
             }
         }
+        // The marker on the first line's baseline, at the left indent.
+        if let Some((marker, _)) = &markers[i] {
+            let base = |l: &parley::Layout<Ink>| l.lines().next().map_or(0.0, |line| line.metrics().baseline);
+            let dy = y + base(&layout) - base(marker);
+            out.runs.extend(marker_runs(engine, marker, style.indent_left.to_pt() as f32, dy));
+        }
         let height = layout.height();
         out.paragraphs.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, left, layout });
         y += height;
@@ -1326,6 +1486,50 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
         }
     }
     out.height = y;
+    out
+}
+
+/// A list marker's glyphs, moved to its place.
+fn marker_runs(engine: &Engine, marker: &parley::Layout<Ink>, dx: f32, dy: f32) -> Vec<GlyphRun> {
+    let mut out = Vec::new();
+    for line in marker.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let run = glyph_run.run();
+            let font = run.font();
+            let Some(font_key) = engine.keys.get(&font.data.id()).cloned() else { continue };
+            let ink = glyph_run.style().brush.clone();
+            let mut variations: Vec<([u8; 4], f32)> = run.synthesis().variation_settings().iter().map(|(t, v)| (t.to_be_bytes(), *v)).collect();
+            for (tag, value) in ink.axes {
+                match variations.iter_mut().find(|(t, _)| *t == tag) {
+                    Some(v) => v.1 = value,
+                    None => variations.push((tag, value)),
+                }
+            }
+            // The marker's characters (for copying out of the PDF).
+            let glyphs: Vec<(u32, f32, f32)> = glyph_run.positioned_glyphs().map(|g| (g.id, g.x + dx, g.y + dy)).collect();
+            let mut texts = Vec::new();
+            for cluster in run.visual_clusters() {
+                let mut gs = cluster.glyphs();
+                if let Some(first) = gs.next() {
+                    texts.push((first.id, String::new()));
+                }
+                for other in gs {
+                    texts.push((other.id, String::new()));
+                }
+            }
+            out.push(GlyphRun {
+                font_key,
+                font_index: font.index,
+                coords: run.normalized_coords().iter().map(|c| c.to_bits()).collect(),
+                variations,
+                size: run.font_size(),
+                color: Color { r: ink.color.0, g: ink.color.1, b: ink.color.2 },
+                glyphs,
+                texts,
+            });
+        }
+    }
     out
 }
 
@@ -1575,6 +1779,38 @@ mod tests {
         story.runs[0].style.case = TextCase::Title;
         assert_eq!(shown_case(&story, 0, &story.text.clone()), "Straße And The ﬁsh");
         assert_eq!(story.text, "straße and the ﬁsh", "typed letters kept");
+    }
+
+    #[test]
+    fn list_markers_and_numbers() {
+        assert_eq!(list_marker(ListStyle::Number(Numbering::LowerAlpha), 28), "ab.");
+        assert_eq!(list_marker(ListStyle::Number(Numbering::UpperRoman), 1994), "MCMXCIV.");
+        assert_eq!(list_marker(ListStyle::Number(Numbering::DecimalParen), 3), "3)");
+        let num = ParagraphStyle { list: ListStyle::Number(Numbering::Decimal), ..ParagraphStyle::standard() };
+        let plain = ParagraphStyle::standard();
+        let restart = ParagraphStyle { list_start: Some(7), ..num };
+        assert_eq!(list_numbers(&[num, num, plain, num, restart, num]), vec![1, 2, 0, 1, 7, 8]);
+        // Enter in a list item: the new item is in the list, without the restart.
+        let story = Story::plain("One", CharStyle::standard(), restart);
+        let next = story.replace(3..3, "\n", &CharStyle::standard());
+        assert_eq!(next.paragraphs[1], num);
+    }
+
+    #[test]
+    fn list_items_hang_beside_their_marker() {
+        let doc = Document::new();
+        let mut f = frame("Apples", TextSizing::AutoWidth, 50.0);
+        let plain = layout(&doc, &f);
+        f.story.paragraphs[0].list = ListStyle::Bullet(Bullet::Disc);
+        let l = layout(&doc, &f);
+        // A marker glyph at x 0, the text 1.5 em (18 pt) in, on the same baseline.
+        assert_eq!(l.runs.iter().map(|r| r.glyphs.len()).sum::<usize>(), plain.runs.iter().map(|r| r.glyphs.len()).sum::<usize>() + 1);
+        let text_run = l.runs.iter().find(|r| r.glyphs.len() > 1).unwrap();
+        let marker = l.runs.iter().find(|r| r.glyphs.len() == 1).unwrap();
+        assert!(marker.glyphs[0].1.abs() < 0.01);
+        assert!((text_run.glyphs[0].1 - 18.0).abs() < 0.01, "{:?}", text_run.glyphs[0]);
+        assert!((text_run.glyphs[0].2 - marker.glyphs[0].2).abs() < 0.01);
+        assert!((l.width - plain.width - 18.0).abs() < 0.01);
     }
 
     #[test]

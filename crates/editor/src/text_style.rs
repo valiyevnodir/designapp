@@ -13,7 +13,7 @@ use crate::text_edit::TextEdit;
 use document::edit::Command;
 use document::history::History;
 use document::model::{for_each_object, Color, Document, Id, Object, ObjectKind};
-use document::text::{CharStyle, LineSpacing, ParagraphStyle, TextAlign, TextCase, TextFrame, TextPosition, TextSizing, VerticalAlign};
+use document::text::{CharStyle, ListStyle, LineSpacing, ParagraphStyle, TextAlign, TextCase, TextFrame, TextPosition, TextSizing, VerticalAlign};
 use document::units::Length;
 
 /// One value of the selection: the same everywhere, or different ("Mixed").
@@ -59,6 +59,8 @@ pub struct TextProps {
     pub first: CharStyle,
     /// Space before/after and indents (`PARA_*` order).
     pub para: Value<[Length; 5]>,
+    pub list: Value<ListStyle>,
+    pub list_start: Value<Option<u32>>,
     pub align: Value<TextAlign>,
     pub spacing: Value<LineSpacing>,
     pub valign: Value<VerticalAlign>,
@@ -132,6 +134,8 @@ pub enum ParagraphChange {
     Spacing(LineSpacing),
     /// Space before, after; indent left, right, first line (`PARA_*`).
     Length(usize, Length),
+    List(ListStyle),
+    ListStart(Option<u32>),
 }
 
 /// Which paragraph length `ParagraphChange::Length` sets.
@@ -151,6 +155,8 @@ impl ParagraphChange {
         match self {
             ParagraphChange::Align(a) => p.align = *a,
             ParagraphChange::Spacing(s) => p.spacing = *s,
+            ParagraphChange::List(l) => p.list = *l,
+            ParagraphChange::ListStart(n) => p.list_start = *n,
             ParagraphChange::Length(i, l) => match *i {
                 PARA_BEFORE => p.space_before = *l,
                 PARA_AFTER => p.space_after = *l,
@@ -230,6 +236,8 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
         align: Value::of(paragraphs.iter().map(|p| p.align))?,
         spacing: Value::of(paragraphs.iter().map(|p| p.spacing))?,
         para: Value::of(paragraphs.iter().map(paragraph_lengths))?,
+        list: Value::of(paragraphs.iter().map(|p| p.list))?,
+        list_start: Value::of(paragraphs.iter().map(|p| p.list_start))?,
         valign: Value::of(frames.iter().map(|f| f.valign))?,
         sizing: Value::of(frames.iter().map(|f| f.sizing))?,
     })
@@ -322,6 +330,20 @@ pub fn change_paragraphs(doc: &mut Document, history: &mut History, ids: &[Id], 
             Some(r) => t.story.paragraphs_in(r.clone()),
             None => 0..=t.story.paragraphs.len().saturating_sub(1),
         };
+        // "Start at" restarts the numbering once: at the first numbered
+        // paragraph (the others go on from it); the rest lose their restarts.
+        if let ParagraphChange::ListStart(n) = change {
+            let mut first = true;
+            for i in which {
+                if let Some(p) = t.story.paragraphs.get_mut(i) {
+                    if matches!(p.list, ListStyle::Number(_)) {
+                        p.list_start = if first { n } else { None };
+                        first = false;
+                    }
+                }
+            }
+            return;
+        }
         for i in which {
             if let Some(p) = t.story.paragraphs.get_mut(i) {
                 change.apply(p);

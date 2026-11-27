@@ -8,7 +8,7 @@
 //! notes about the font. Every change is one undo step (a drag too).
 
 use crate::App;
-use document::text::{LineSpacing, TextAlign, TextCase, TextPosition, TextSizing, VerticalAlign, BUILTIN_FILE_FAMILY};
+use document::text::{Bullet, LineSpacing, ListStyle, Numbering, TextAlign, TextCase, TextPosition, TextSizing, VerticalAlign, BUILTIN_FILE_FAMILY};
 use document::units::{Length, Unit};
 use editor::font_library::{FaceSource, FontLibrary};
 use editor::input::{hex_of, parse_hex_color, parse_length};
@@ -47,6 +47,12 @@ const TYPO_TAB: u32 = 600;
 const SPACING: u32 = 601;
 const SPACE_CUSTOM: u32 = 602;
 const INDENTS: u32 = 603;
+const LIST: u32 = 604;
+const LIST_BULLET: u32 = 605;
+const LIST_NUMBER: u32 = 606;
+const LIST_START: u32 = 607;
+const BULLETS: [Bullet; 4] = [Bullet::Disc, Bullet::Circle, Bullet::Square, Bullet::Dash];
+const NUMBERINGS: [Numbering; 6] = [Numbering::Decimal, Numbering::DecimalParen, Numbering::LowerAlpha, Numbering::UpperAlpha, Numbering::LowerRoman, Numbering::UpperRoman];
 /// Space before, after, indent left, right, first line: 610 + `PARA_*`.
 const PARA_FIELD: u32 = 610;
 /// A variable font's other axes: sliders 520 + i, fields 540 + i.
@@ -320,6 +326,14 @@ impl App {
             },
             LINE => text_style::parse_line_spacing(text).map(|s| TextWhat::Paragraphs(ParagraphChange::Spacing(s))),
             LETTERS => text_style::parse_tracking(text).map(|t| TextWhat::Chars(CharChange::Tracking(t))),
+            LIST_START => {
+                let t = text.trim().to_lowercase();
+                if t.is_empty() || t.starts_with('a') {
+                    Some(TextWhat::Paragraphs(ParagraphChange::ListStart(None)))
+                } else {
+                    t.parse::<u32>().ok().map(|n| TextWhat::Paragraphs(ParagraphChange::ListStart(Some(n.max(1)))))
+                }
+            }
             SPACING | PARA_FIELD..=614 => {
                 let i = if id == SPACING { PARA_AFTER } else { (id - PARA_FIELD) as usize };
                 match parse_length(text, Unit::Pt) {
@@ -497,6 +511,18 @@ impl App {
             ALIGN => ALIGNS.get(i).map(|a| TextWhat::Paragraphs(ParagraphChange::Align(*a))),
             SIZING => SIZINGS.get(i).map(|s| TextWhat::Frames(FrameChange::Sizing(*s))),
             VALIGN => VALIGNS.get(i).map(|v| TextWhat::Frames(FrameChange::VAlign(*v))),
+            LIST => {
+                let now = self.text_props().and_then(|p| p.list.same().copied());
+                let list = match (i, now) {
+                    (1, Some(l @ ListStyle::Bullet(_))) | (2, Some(l @ ListStyle::Number(_))) => l,
+                    (1, _) => ListStyle::Bullet(Bullet::Disc),
+                    (2, _) => ListStyle::Number(Numbering::Decimal),
+                    _ => ListStyle::None,
+                };
+                Some(TextWhat::Paragraphs(ParagraphChange::List(list)))
+            }
+            LIST_BULLET => BULLETS.get(i).map(|b| TextWhat::Paragraphs(ParagraphChange::List(ListStyle::Bullet(*b)))),
+            LIST_NUMBER => NUMBERINGS.get(i).map(|n| TextWhat::Paragraphs(ParagraphChange::List(ListStyle::Number(*n)))),
             CASE_A => CASES_A.get(i).map(|c| TextWhat::Chars(CharChange::Case(*c))),
             CASE_B => CASES_B.get(i).map(|c| TextWhat::Chars(CharChange::Case(*c))),
             POSITION => POSITIONS.get(i).map(|p| TextWhat::Chars(CharChange::Position(*p))),
@@ -673,6 +699,33 @@ impl App {
             let r = row(y);
             c.push(Control::IconButton { id: SPACE_CUSTOM, rect: [right - FIELD_H, r[1], right, r[3]], icon: icon(Icon::SlidersHorizontal), active: custom, tip: "Space before and after".into() });
             y += ROW + 4.0;
+            // A list: bullets or numbers (made by the app), and their style.
+            let list = p.list.same().copied();
+            let kind = list.map(|l| match l {
+                ListStyle::None => 0,
+                ListStyle::Bullet(_) => 1,
+                ListStyle::Number(_) => 2,
+            });
+            c.push(Control::Choice { id: LIST, rect: row(y), options: texts(&["No list", "\u{2022} Bullets", "1. Numbers"]), selected: kind });
+            y += ROW;
+            match list {
+                Some(ListStyle::Bullet(b)) => {
+                    let options = texts(&["\u{2022}", "\u{25E6}", "\u{25AA}", "\u{2013}"]);
+                    c.push(Control::Choice { id: LIST_BULLET, rect: row(y), options, selected: BULLETS.iter().position(|x| *x == b) });
+                    y += ROW;
+                }
+                Some(ListStyle::Number(n)) => {
+                    let options = texts(&["1.", "1)", "a.", "A.", "i.", "I."]);
+                    c.push(Control::Choice { id: LIST_NUMBER, rect: row(y), options, selected: NUMBERINGS.iter().position(|x| *x == n) });
+                    y += ROW;
+                    let r = row(y);
+                    let start = p.list_start.same().map_or("Mixed".to_string(), |s| s.map_or("Auto".into(), |n| n.to_string()));
+                    c.push(Control::Field { id: LIST_START, rect: [left + 70.0, r[1], left + half, r[3]], text: start, label: Some(("Start at".into(), [left, r[1], left + 68.0, r[3]])), scrub: false });
+                    y += ROW;
+                }
+                _ => {}
+            }
+            y += 4.0;
             let open = self.right.indents_open || para.is_none_or(|l| [PARA_LEFT, PARA_RIGHT, PARA_FIRST].iter().any(|i| !l[*i].is_zero()));
             c.push(Control::Section { id: INDENTS, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: "Indents".into(), open });
             y += ROW;

@@ -9,7 +9,7 @@
 use document::edit::Command;
 use document::history::History;
 use document::model::{Document, Id, Object, ObjectKind};
-use document::text::{self, Caret, CaretMove, CharStyle, Story, TextFrame};
+use document::text::{self, Caret, CaretMove, CharStyle, ListStyle, Story, TextFrame};
 use std::ops::Range;
 
 /// The clipboard type for text with its styles (our own JSON: a `Story`).
@@ -193,8 +193,53 @@ impl TextEdit {
         true
     }
 
-    /// Typed text replaces the selection (or goes in at the cursor).
+    /// The paragraph the cursor is in (no selection): its number and where it starts.
+    fn caret_paragraph(&self, doc: &Document) -> Option<(usize, usize)> {
+        if self.has_selection() {
+            return None;
+        }
+        let story = &self.frame(doc)?.story;
+        let i = story.paragraph_index(self.caret.index);
+        let start = story.text[..self.caret.index].rfind('\n').map_or(0, |n| n + 1);
+        Some((i, start))
+    }
+
+    /// Changes one paragraph's list as its own undo step; the cursor goes to `caret`.
+    fn set_list(&mut self, doc: &mut Document, history: &mut History, story: Story, i: usize, list: ListStyle, caret: usize) -> bool {
+        let mut story = story;
+        if let Some(p) = story.paragraphs.get_mut(i) {
+            p.list = list;
+            p.list_start = None;
+        }
+        self.burst = None;
+        self.change(doc, history, story, caret, None)
+    }
+
+    /// Typed text replaces the selection (or goes in at the cursor). A
+    /// space after "-", "*", "1." or "1)" at the start of a paragraph makes
+    /// it a list item (a second undo step: Ctrl+Z gives the typed text back).
     pub fn insert(&mut self, doc: &mut Document, history: &mut History, typed: &str) -> bool {
+        let changed = self.insert_text(doc, history, typed);
+        if changed && typed == " " {
+            if let (Some((i, start)), Some(frame)) = (self.caret_paragraph(doc), self.frame(doc)) {
+                let story = &frame.story;
+                let list = match &story.text[start..self.caret.index] {
+                    "- " | "* " => Some(ListStyle::Bullet(document::text::Bullet::Disc)),
+                    "1. " => Some(ListStyle::Number(document::text::Numbering::Decimal)),
+                    "1) " => Some(ListStyle::Number(document::text::Numbering::DecimalParen)),
+                    _ => None,
+                };
+                if let Some(list) = list.filter(|_| story.paragraphs.get(i).is_some_and(|p| p.list.is_none())) {
+                    let style = self.typing_style(doc);
+                    let cut = story.replace(start..self.caret.index, "", &style);
+                    return self.set_list(doc, history, cut, i, list, start);
+                }
+            }
+        }
+        changed
+    }
+
+    fn insert_text(&mut self, doc: &mut Document, history: &mut History, typed: &str) -> bool {
         let Some(frame) = self.frame(doc) else { return false };
         let range = self.selection();
         let style = self.typing_style(doc);
@@ -212,8 +257,16 @@ impl TextEdit {
         changed
     }
 
-    /// Enter: a new paragraph.
+    /// Enter: a new paragraph. In an empty list item it ends the list instead.
     pub fn new_paragraph(&mut self, doc: &mut Document, history: &mut History) -> bool {
+        if let (Some((i, start)), Some(frame)) = (self.caret_paragraph(doc), self.frame(doc)) {
+            let story = &frame.story;
+            let empty = story.text[start..].split('\n').next().is_some_and(|t| t.is_empty());
+            if empty && story.paragraphs.get(i).is_some_and(|p| !p.list.is_none()) {
+                let story = story.clone();
+                return self.set_list(doc, history, story, i, ListStyle::None, start);
+            }
+        }
         self.insert(doc, history, "\n")
     }
 
@@ -224,6 +277,13 @@ impl TextEdit {
 
     /// Backspace (Ctrl: a whole word): the selection, or what is before the cursor.
     pub fn backspace(&mut self, doc: &mut Document, history: &mut History, word: bool) -> bool {
+        // At the start of a list item: its marker goes (Word's way), the text stays.
+        if let (Some((i, start)), Some(frame)) = (self.caret_paragraph(doc), self.frame(doc)) {
+            if start == self.caret.index && frame.story.paragraphs.get(i).is_some_and(|p| !p.list.is_none()) {
+                let story = frame.story.clone();
+                return self.set_list(doc, history, story, i, ListStyle::None, start);
+            }
+        }
         let Some(frame) = self.frame(doc) else { return false };
         let text = &frame.story.text;
         let mut range = self.selection();
@@ -414,6 +474,39 @@ mod tests {
 
     fn text_of(doc: &Document, e: &TextEdit) -> String {
         e.frame(doc).unwrap().story.text.clone()
+    }
+
+    #[test]
+    fn lists_start_by_typing_and_end_with_enter_or_backspace() {
+        use document::text::{Bullet, Numbering};
+        let list_of = |doc: &Document, e: &TextEdit, i: usize| e.frame(doc).unwrap().story.paragraphs[i].list;
+        let (mut doc, mut h, mut e) = setup("");
+        // "- " starts a bulleted item; Ctrl+Z gives the typed "- " back.
+        e.insert(&mut doc, &mut h, "-");
+        e.insert(&mut doc, &mut h, " ");
+        assert_eq!((text_of(&doc, &e), list_of(&doc, &e, 0)), (String::new(), ListStyle::Bullet(Bullet::Disc)));
+        h.undo(&mut doc).unwrap();
+        e.refresh(&doc);
+        assert_eq!((text_of(&doc, &e), list_of(&doc, &e, 0)), ("- ".to_string(), ListStyle::None));
+        h.redo(&mut doc).unwrap();
+        e.refresh(&doc);
+        e.caret = Caret::at(0);
+        e.anchor = 0;
+        // Typing, Enter: the next item; Enter on the empty item ends the list.
+        e.insert(&mut doc, &mut h, "Milk");
+        e.new_paragraph(&mut doc, &mut h);
+        assert_eq!(list_of(&doc, &e, 1), ListStyle::Bullet(Bullet::Disc));
+        e.new_paragraph(&mut doc, &mut h);
+        assert_eq!((text_of(&doc, &e), list_of(&doc, &e, 1)), ("Milk\n".to_string(), ListStyle::None));
+        // "1. " numbers; Backspace at an item's start takes only the marker away.
+        e.insert(&mut doc, &mut h, "1.");
+        e.insert(&mut doc, &mut h, " ");
+        assert_eq!(list_of(&doc, &e, 1), ListStyle::Number(Numbering::Decimal));
+        e.insert(&mut doc, &mut h, "Eggs");
+        e.caret = Caret::at(5);
+        e.anchor = 5;
+        e.backspace(&mut doc, &mut h, false);
+        assert_eq!((text_of(&doc, &e), list_of(&doc, &e, 1)), ("Milk\nEggs".to_string(), ListStyle::None));
     }
 
     #[test]

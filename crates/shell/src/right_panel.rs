@@ -58,7 +58,7 @@ const CORNER_SIZE: u32 = 51;
 pub struct RightPanel {
     pub state: PanelState,
     /// How far the panel is scrolled down (window pixels).
-    scroll: f64,
+    pub scroll: f64,
     /// Dragging the panel's edge: where it started and the width then.
     resizing: Option<(f64, f64)>,
     /// Width and height change together (in proportion).

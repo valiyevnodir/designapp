@@ -107,6 +107,9 @@ fn center(r: [f64; 4]) -> (f64, f64) {
 /// A node with a role, a name and a place.
 fn node(role: Role, label: &str, r: [f64; 4], f: f64) -> Node {
     let mut n = Node::new(role);
+    if !matches!(role, Role::Label | Role::Heading | Role::Window | Role::Group | Role::MenuBar | Role::Toolbar | Role::List | Role::Canvas | Role::Menu | Role::Dialog) {
+        n.add_action(Action::Focus);
+    }
     if !label.is_empty() {
         n.set_label(label);
         // Plain text is read from its value.
@@ -535,7 +538,19 @@ impl App {
         let mut root = node(Role::Window, &tr!("window-title", name = self.session.name()), [0.0, 0.0, w, h], f);
         root.set_children(root_children);
         nodes.push((id(ROOT), root));
-        let tree = TreeUpdate { nodes, tree: Some(TreeInfo::new(id(ROOT))), tree_id: TreeId::ROOT, focus: id(ROOT) };
+        // The keyboard focus (13f-3), when it is on a control that is described.
+        let focused = match self.focus_target() {
+            Some(crate::focus::Target::Button(b, _)) => Some(id(BUTTONS + b as u64)),
+            Some(crate::focus::Target::Page(i, _)) => Some(id(PAGE_ITEMS + i as u64)),
+            Some(crate::focus::Target::Layer(page, _, k, _)) => Some(id(LAYERS + (page as u64) * 10_000 + k as u64)),
+            Some(crate::focus::Target::Control(k, _)) => match self.right_controls().controls.get(k) {
+                Some(Control::Choice { selected: Some(i), .. }) => Some(id(OPTIONS + (k as u64) * 32 + *i as u64)),
+                _ => Some(id(CONTROLS + k as u64)),
+            },
+            None => None,
+        }
+        .filter(|f| self.dialogs.message.is_none() && self.main_menu.is_none() && nodes.iter().any(|(n, _)| n == f));
+        let tree = TreeUpdate { nodes, tree: Some(TreeInfo::new(id(ROOT))), tree_id: TreeId::ROOT, focus: focused.unwrap_or(id(ROOT)) };
         (tree, acts)
     }
 }

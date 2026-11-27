@@ -161,6 +161,7 @@ impl App {
         self.panel_widgets(&mut out);
         self.right_widgets(&mut out);
         self.font_list_widgets(&mut out);
+        self.focus_widgets(&mut out);
         self.guide_widgets(&mut out);
         out
     }

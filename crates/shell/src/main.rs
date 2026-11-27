@@ -12,6 +12,7 @@ mod clipboard;
 mod gpu;
 mod guides;
 mod dialogs;
+mod focus;
 mod layout_panel;
 mod main_menu;
 mod page_panel;
@@ -103,6 +104,8 @@ struct App {
     dialogs: dialogs::Dialogs,
     /// The description for screen readers.
     access: access::Access,
+    /// Where the keyboard is (an area and a control in it).
+    focus: focus::Focus,
 }
 
 /// Prints frames per second to the terminal once a second while drawing,
@@ -518,6 +521,11 @@ impl ApplicationHandler for App {
                 let which = button.clone().mouse_button();
                 self.set_mouse(position.x / factor, position.y / factor);
                 let on_bar = self.canvas.held.is_none() && self.widgets.on_bar(self.mouse);
+                // A press hides the focus ring; on the page it gives the page the keys.
+                if state == ElementState::Pressed {
+                    let on_canvas = !on_bar && !self.on_right_panel(self.mouse) && !self.on_left_panel(self.mouse);
+                    self.focus_mouse(on_canvas);
+                }
                 // A message box: only its buttons react (the window waits).
                 if self.message_open() {
                     if state == ElementState::Pressed && which == Some(MouseButton::Left) {
@@ -744,6 +752,7 @@ impl ApplicationHandler for App {
                 }
                 if self.right_typing() {
                     self.right_key(&key, letter, event.text.as_deref());
+                    self.focus_follow_typing();
                     return;
                 }
                 if key == Key::Named(winit::keyboard::NamedKey::Escape) && self.close_picker() {
@@ -756,6 +765,10 @@ impl ApplicationHandler for App {
                 }
                 if self.renaming_layer() {
                     self.rename_key(&key, letter, event.text.as_deref());
+                    return;
+                }
+                // Moving the keyboard focus (F6, Tab, arrows and Enter in the panels).
+                if self.focus_key(&key) {
                     return;
                 }
                 let handled = self.key(key, letter);
@@ -843,6 +856,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         quit_ready: false,
         dialogs: dialogs::Dialogs::starting_with(startup_opened),
         access: Default::default(),
+        focus: Default::default(),
     };
     let event_loop = EventLoop::new()?;
     // Testing only: the clipboard on another Wayland display than the window

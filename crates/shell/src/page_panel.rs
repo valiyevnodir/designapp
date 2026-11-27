@@ -318,7 +318,7 @@ impl App {
     }
 
     /// Run a page command as one undo step.
-    fn run_page_command(&mut self, command: Option<Command>) {
+    pub fn run_page_command(&mut self, command: Option<Command>) {
         // Guides made while they are hidden: show them (and the rulers).
         if command.as_ref().is_some_and(|c| matches!(c, Command::SetGuideGrid { grid: Some(_), .. })) {
             self.show_guides_and_rulers();

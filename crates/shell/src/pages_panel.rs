@@ -1053,6 +1053,7 @@ impl App {
         let count = format!("{}", doc.pages.len());
         out.labels.push(Label { x: width - 12.0 - ui::label_width(&count), y: ty, text: count, dim: true });
         out.menu = self.pages.menu.clone();
+        out.main_menu = self.main_menu.clone();
     }
 }
 

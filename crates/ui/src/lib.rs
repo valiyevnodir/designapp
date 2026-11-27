@@ -7,9 +7,11 @@
 
 pub use lucide_icons::Icon;
 mod field;
+mod main_menu;
 mod menu;
 mod panel;
-pub use panel::{hex_text, hsv_to_rgb, rgb_to_hsv, ChoiceOption, Control, Panel, PanelEvent, PanelState, Picker};
+pub use panel::{fit, hex_text, hsv_to_rgb, rgb_to_hsv, ChoiceOption, Control, Panel, PanelEvent, PanelState, Picker};
+pub use main_menu::{MainMenu, MenuEntry, MenuMode};
 pub use menu::{Menu, MenuItem};
 pub use field::{FieldKey, TextField, PAD as FIELD_PAD};
 use render::ui::{text_width, Rgba, UiItem};
@@ -42,6 +44,8 @@ pub struct Theme {
     pub field: Rgba,
     pub selection: Rgba,
     pub popup: Rgba,
+    /// Greyed-out entries (can't be used now): readable, but clearly grey.
+    pub disabled: Rgba,
 }
 
 impl Theme {
@@ -60,6 +64,7 @@ impl Theme {
             field: Rgba(255, 255, 255, 255),
             selection: Rgba(13, 153, 255, 80),
             popup: Rgba(250, 250, 250, 255),
+            disabled: Rgba(125, 125, 125, 255),
         }
     }
 
@@ -78,6 +83,7 @@ impl Theme {
             field: Rgba(30, 30, 30, 255),
             selection: Rgba(13, 153, 255, 110),
             popup: Rgba(52, 52, 52, 255),
+            disabled: Rgba(150, 150, 150, 255),
         }
     }
 }
@@ -142,6 +148,8 @@ pub struct Widgets {
     pub icons: Vec<(char, f64, f64, f64, bool)>,
     /// An open menu, drawn over everything.
     pub menu: Option<Menu>,
+    /// The open main menu, drawn over everything.
+    pub main_menu: Option<MainMenu>,
 }
 
 fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
@@ -154,6 +162,7 @@ impl Widgets {
         self.bars.iter().any(|(r, _)| inside(r, p))
             || self.popups.iter().any(|r| inside(r, p))
             || self.menu.as_ref().is_some_and(|m| m.contains(p))
+            || self.main_menu.as_ref().is_some_and(|m| m.contains(p))
     }
 
     /// The text field under a window point (its place in `fields`).
@@ -246,6 +255,10 @@ impl Widgets {
             out.extend(field.draw(*rect, *focused, theme));
         }
         out.extend(self.panel.iter().cloned());
+        if let Some(menu) = &self.main_menu {
+            out.extend(menu.draw(theme));
+            return out;
+        }
         if let Some(menu) = &self.menu {
             out.extend(menu.draw(theme));
             return out;

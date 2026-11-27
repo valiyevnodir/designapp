@@ -11,6 +11,7 @@ mod clipboard;
 mod gpu;
 mod guides;
 mod layout_panel;
+mod main_menu;
 mod page_panel;
 mod pages_panel;
 mod right_panel;
@@ -88,6 +89,15 @@ struct App {
     /// When the window last changed size and no picture of the new size has
     /// been shown yet (to measure how long that takes).
     resized_at: Option<std::time::Instant>,
+    /// The main menu, open (and which menu bar title it belongs to).
+    main_menu: Option<ui::MainMenu>,
+    menu_title_open: Option<usize>,
+    /// The last press on the title row (a second one soon after = maximize).
+    title_press: Option<std::time::Instant>,
+    /// The pointer shows a window-resize arrow (put back when leaving the edge).
+    edge_cursor: bool,
+    /// Quit was chosen (the event loop ends at the next chance).
+    quit_requested: bool,
 }
 
 /// Prints frames per second to the terminal once a second while drawing,
@@ -276,6 +286,8 @@ impl ApplicationHandler for App {
     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
         let attributes = WindowAttributes::default()
             .with_title("DesignApp (new window)")
+            // Our own title row (menus, name, window buttons) instead of the desktop's.
+            .with_decorations(false)
             .with_surface_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
         let window = match event_loop.create_window(attributes) {
             Ok(w) => w,
@@ -364,6 +376,14 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        // Quit (menu or Ctrl+Q): saves first, like closing the window.
+        if self.quit_requested {
+            if self.session.has_unsaved_changes() {
+                self.save_now();
+            }
+            event_loop.exit();
+            return;
+        }
         let next = self.run_timers();
         if self.animating() {
             self.redraw();
@@ -393,6 +413,21 @@ impl ApplicationHandler for App {
             WindowEvent::PointerMoved { position, .. } => {
                 self.set_mouse(position.x / factor, position.y / factor);
                 let holding = self.canvas.held.is_some() || self.typing.dragging;
+                // Near the window's edges: the pointer shows it can resize.
+                if !holding && !self.right_holding() && !self.panel_holding() {
+                    if let Some(dir) = self.resize_edge(self.mouse) {
+                        self.set_cursor(resize_cursor(dir));
+                        self.edge_cursor = true;
+                        return;
+                    }
+                    if std::mem::take(&mut self.edge_cursor) {
+                        self.set_cursor(winit::cursor::CursorIcon::Default);
+                    }
+                }
+                if self.main_menu_open() {
+                    self.main_menu_hover(self.mouse);
+                    return;
+                }
                 if self.menu_open() {
                     self.menu_hover(self.mouse);
                     return;
@@ -456,7 +491,50 @@ impl ApplicationHandler for App {
                 let which = button.clone().mouse_button();
                 self.set_mouse(position.x / factor, position.y / factor);
                 let on_bar = self.canvas.held.is_none() && self.widgets.on_bar(self.mouse);
+                // The title row and the window's edges (when no menu is open):
+                // a menu title opens its menu; the empty part moves the window
+                // (double-click: maximize; right-click: the desktop's window
+                // menu); the edges resize it.
+                if state == ElementState::Pressed && !self.main_menu_open() && self.canvas.held.is_none() {
+                    let left = which == Some(MouseButton::Left);
+                    if let (true, Some(dir)) = (left, self.resize_edge(self.mouse)) {
+                        if let Some(w) = self.window() {
+                            let _ = w.drag_resize_window(dir);
+                        }
+                        return;
+                    }
+                    if let (true, Some(i)) = (left, self.menu_title_at(self.mouse)) {
+                        self.open_bar_menu(i);
+                        return;
+                    }
+                    if self.on_title_space(self.mouse) {
+                        if left {
+                            let now = std::time::Instant::now();
+                            if self.title_press.is_some_and(|t| now.duration_since(t).as_secs_f64() < 0.4) {
+                                self.title_press = None;
+                                self.toggle_maximized();
+                            } else {
+                                self.title_press = Some(now);
+                                if let Some(w) = self.window() {
+                                    let _ = w.drag_window();
+                                }
+                            }
+                        } else if which == Some(MouseButton::Right) {
+                            if let Some(w) = self.window() {
+                                w.show_window_menu(winit::dpi::LogicalPosition::new(self.mouse.0, self.mouse.1).into());
+                            }
+                        }
+                        return;
+                    }
+                }
                 // An open menu takes the clicks (outside, it closes).
+                if self.main_menu_open() {
+                    match state {
+                        ElementState::Pressed => self.main_menu_press(self.mouse),
+                        ElementState::Released => self.main_menu_release(self.mouse),
+                    }
+                    return;
+                }
                 // The font list takes the next press (outside, it closes).
                 if self.font_list_open() && !self.menu_open() {
                     if state == ElementState::Pressed {
@@ -601,6 +679,19 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 let key = event.logical_key.as_ref();
                 let letter = canvas::shortcut_letter(&key, event.physical_key);
+                if self.main_menu_open() {
+                    self.main_menu_key(&key, event.text.as_deref());
+                    return;
+                }
+                // F10 opens the File menu; Ctrl+/ the command search.
+                if key == Key::Named(winit::keyboard::NamedKey::F10) {
+                    self.open_bar_menu(0);
+                    return;
+                }
+                if self.canvas.ctrl && letter == Some('/') {
+                    self.open_command_search();
+                    return;
+                }
                 if self.menu_open() {
                     self.menu_key(&key);
                     return;
@@ -700,6 +791,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         fonts_found: Default::default(),
         meter: FrameMeter::default(),
         resized_at: None,
+        main_menu: None,
+        menu_title_open: None,
+        title_press: None,
+        edge_cursor: false,
+        quit_requested: false,
     };
     let event_loop = EventLoop::new()?;
     // Testing only: the clipboard on another Wayland display than the window
@@ -711,4 +807,43 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     event_loop.run_app(app)?;
     Ok(())
+}
+
+/// The pointer for resizing the window in a direction.
+fn resize_cursor(dir: winit::window::ResizeDirection) -> winit::cursor::CursorIcon {
+    use winit::cursor::CursorIcon;
+    use winit::window::ResizeDirection as D;
+    match dir {
+        D::North | D::South => CursorIcon::NsResize,
+        D::East | D::West => CursorIcon::EwResize,
+        D::NorthEast | D::SouthWest => CursorIcon::NeswResize,
+        D::NorthWest | D::SouthEast => CursorIcon::NwseResize,
+    }
+}
+
+impl App {
+    /// Which window edge (or corner) a point is on, for resizing (none when
+    /// the window is maximized). Corners are a little bigger.
+    pub fn resize_edge(&self, p: (f64, f64)) -> Option<winit::window::ResizeDirection> {
+        use winit::window::ResizeDirection as D;
+        const EDGE: f64 = 5.0;
+        const CORNER: f64 = 14.0;
+        if self.window().is_none_or(|w| w.is_maximized()) {
+            return None;
+        }
+        let (w, h) = self.window_size();
+        let (left, right, top, bottom) = (p.0 < EDGE, p.0 > w - EDGE, p.1 < EDGE, p.1 > h - EDGE);
+        let (near_l, near_r, near_t, near_b) = (p.0 < CORNER, p.0 > w - CORNER, p.1 < CORNER, p.1 > h - CORNER);
+        Some(match () {
+            _ if (top && near_l) || (left && near_t) => D::NorthWest,
+            _ if (top && near_r) || (right && near_t) => D::NorthEast,
+            _ if (bottom && near_l) || (left && near_b) => D::SouthWest,
+            _ if (bottom && near_r) || (right && near_b) => D::SouthEast,
+            _ if top => D::North,
+            _ if bottom => D::South,
+            _ if left => D::West,
+            _ if right => D::East,
+            _ => return None,
+        })
+    }
 }

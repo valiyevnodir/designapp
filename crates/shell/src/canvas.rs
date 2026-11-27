@@ -96,6 +96,10 @@ pub fn shortcut_letter(key: &Key<&str>, physical: PhysicalKey) -> Option<char> {
     if physical == PhysicalKey::Code(winit::keyboard::KeyCode::Backslash) {
         return Some('\\');
     }
+    // The slash key, also where it types something else (Russian: ".").
+    if physical == PhysicalKey::Code(winit::keyboard::KeyCode::Slash) {
+        return Some('/');
+    }
     if let Key::Character(c) = key {
         if let Some(ch) = c.chars().next().filter(char::is_ascii) {
             return Some(ch.to_ascii_lowercase());
@@ -108,6 +112,9 @@ pub fn shortcut_letter(key: &Key<&str>, physical: PhysicalKey) -> Option<char> {
         "Semicolon" => Some(';'),
         "Backslash" => Some('\\'),
         "Comma" => Some(','),
+        "Slash" => Some('/'),
+        "Equal" => Some('='),
+        "Minus" => Some('-'),
         _ => name
             .strip_prefix("Key")
             .or_else(|| name.strip_prefix("Digit"))
@@ -145,7 +152,7 @@ impl App {
         self.viewport.page_point(&self.session.doc, wx, wy)
     }
 
-    fn set_cursor(&self, icon: CursorIcon) {
+    pub fn set_cursor(&self, icon: CursorIcon) {
         if let Some(w) = self.window() {
             w.set_cursor(icon.into());
         }
@@ -897,9 +904,12 @@ impl App {
                 }
                 Some('x') if !shift => self.cut_selection(),
                 Some('v') if !shift => self.paste_clipboard(),
+                Some('q') if !shift => self.quit_requested = true,
+                Some('=' | '+') => self.zoom_step(true),
+                Some('-') => self.zoom_step(false),
                 _ => {}
             }
-            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v')) || (shift && letter == Some('n')) {
+            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v' | 'q' | '=' | '+' | '-')) || (shift && letter == Some('n')) {
                 return true;
             }
         }
@@ -945,6 +955,9 @@ impl App {
             Key::Named(NamedKey::End) => self.viewport.go_to_page(doc, last),
             _ => match letter {
                 Some('0') => self.viewport.fit(),
+                // + and - zoom (Figma), also with Ctrl.
+                Some('=' | '+') if !alt => self.zoom_step(true),
+                Some('-') if !alt => self.zoom_step(false),
                 Some('v') => self.set_tool(None),
                 Some('r') => self.set_tool(Some(Shape::Rectangle)),
                 Some('o') => self.set_tool(Some(Shape::Ellipse)),
@@ -1119,6 +1132,8 @@ mod tests {
         // Russian: the key's place on an English keyboard.
         assert_eq!(shortcut_letter(&Key::Character("я"), PhysicalKey::Code(KeyCode::KeyZ)), Some('z'));
         assert_eq!(shortcut_letter(&Key::Character("ю"), PhysicalKey::Code(KeyCode::Period)), Some('.'));
+        // Russian: the slash key types "." but Ctrl+/ still searches.
+        assert_eq!(shortcut_letter(&Key::Character("."), PhysicalKey::Code(KeyCode::Slash)), Some('/'));
         assert_eq!(shortcut_letter(&Key::Character("0"), PhysicalKey::Code(KeyCode::Digit0)), Some('0'));
     }
 }

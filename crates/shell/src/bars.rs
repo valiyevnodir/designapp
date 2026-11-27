@@ -8,9 +8,20 @@ use editor::session::SaveState;
 use editor::snap::RefPoint;
 use ui::{icon, Button, Icon, Label, Widgets};
 
-/// The toolbar's height, in window pixels.
-pub const TOOLBAR_H: f64 = 44.0;
+/// The title row (menus, the document's name, the window buttons; Step
+/// 13e-2: our own, instead of the desktop's title bar) and the toolbar
+/// below it, in window pixels. `TOOLBAR_H` is the whole top area.
+pub const TITLE_H: f64 = 34.0;
+const BAR_H: f64 = 44.0;
+pub const TOOLBAR_H: f64 = TITLE_H + BAR_H;
 const BUTTON: f64 = 32.0;
+/// The title row's buttons: the menu titles (40 + i), the window's buttons.
+pub const MENU_TITLE: u32 = 40;
+const MINIMIZE: u32 = 50;
+const MAXIMIZE: u32 = 51;
+const CLOSE: u32 = 52;
+const TITLE_BUTTON: f64 = 28.0;
+const WINDOW_BUTTON_W: f64 = 40.0;
 
 /// What the buttons do (their ids).
 const SELECT: u32 = 1;
@@ -52,8 +63,8 @@ impl App {
     pub fn build_widgets(&self) -> Widgets {
         let (w, _) = self.window_size();
         let mut out = Widgets { bars: vec![([0.0, 0.0, w, TOOLBAR_H], false)], ..Widgets::default() };
-        let top = (TOOLBAR_H - BUTTON) / 2.0;
-        let text_y = (TOOLBAR_H - ui::TEXT_SIZE * 1.2) / 2.0;
+        let top = TITLE_H + (BAR_H - BUTTON) / 2.0;
+        let text_y = TITLE_H + (BAR_H - ui::TEXT_SIZE * 1.2) / 2.0;
         let button = |id, x: f64, icon_char, tip: &str, active| Button {
             id,
             rect: [x, top, x + BUTTON, top + BUTTON],
@@ -74,6 +85,7 @@ impl App {
             (LINE, icon(Icon::Slash), "Line (L)", Some(Shape::Line)),
             (TEXT, icon(Icon::Type), "Text (T)", Some(Shape::Text)),
         ];
+        self.title_widgets(&mut out);
         let mut left = 8.0;
         for (id, ch, tip, shape) in tools {
             out.buttons.push(button(id, left, ch, tip, current == shape));
@@ -95,7 +107,7 @@ impl App {
         let gap = 2.0;
         let grid = 3.0 * cell + 2.0 * gap;
         right -= GROUP_GAP + grid;
-        let grid_top = (TOOLBAR_H - grid) / 2.0;
+        let grid_top = TITLE_H + (BAR_H - grid) / 2.0;
         for (i, point) in REF_POINTS.iter().enumerate() {
             let (cx, cy) = (right + (i % 3) as f64 * (cell + gap), grid_top + (i / 3) as f64 * (cell + gap));
             out.buttons.push(Button {
@@ -108,15 +120,6 @@ impl App {
             });
         }
 
-        // The name and save state.
-        let (state_icon, state_tip) = match self.session.state() {
-            SaveState::Untouched => (Icon::Circle, "New document: saved as soon as you change something".to_string()),
-            SaveState::Pending => (Icon::CircleDot, "Changes not saved yet: saving in a moment (click to save now)".to_string()),
-            SaveState::Saved => (Icon::Check, "Saved and checked by reading the file back".to_string()),
-            SaveState::Failed(problem) => (Icon::TriangleAlert, format!("Not saved: {problem} (click to try again)")),
-        };
-        let name = self.session.name().to_string();
-        let name_w = ui::label_width(&name) + GAP;
 
         // The numbers, most important first: selection, page, mouse.
         let doc = &self.session.doc;
@@ -135,33 +138,101 @@ impl App {
         let widths: Vec<f64> = numbers.iter().map(|(t, _)| ui::label_width(t)).collect();
         // Drop numbers from the end until the name fits between the tools
         // and the right side; then, if needed, the name itself.
-        let fits = |n: usize, name_w: f64| {
+        let fits = |n: usize| {
             let used: f64 = widths[..n].iter().map(|w| w + GROUP_GAP).sum();
-            left + GROUP_GAP + name_w + BUTTON + GROUP_GAP + used <= right
+            left + GROUP_GAP + used <= right
         };
         let mut keep = numbers.len();
-        while keep > 0 && !fits(keep, name_w) {
+        while keep > 0 && !fits(keep) {
             keep -= 1;
         }
-        let show_name = fits(keep, name_w);
         for ((text, dim), width) in numbers.into_iter().zip(&widths).take(keep) {
             right -= GROUP_GAP + width;
             out.labels.push(Label { x: right, y: text_y, text, dim });
         }
-        // The name in the middle of the window when there is room, else as
-        // far towards it as the neighbours allow.
-        let block = if show_name { name_w } else { 0.0 } + BUTTON;
-        let x = ((w - block) / 2.0).min(right - GROUP_GAP - block).max(left + GROUP_GAP);
-        if show_name {
-            out.labels.push(Label { x, y: text_y, text: name, dim: false });
-        }
-        out.buttons.push(button(SAVE, x + block - BUTTON, icon(state_icon), &state_tip, false));
         // The left panel; a guide's position box, over the canvas.
         self.panel_widgets(&mut out);
         self.right_widgets(&mut out);
         self.font_list_widgets(&mut out);
         self.guide_widgets(&mut out);
         out
+    }
+
+    /// The menu titles' rectangles (window pixels), left to right.
+    pub fn menu_title_rects(&self) -> Vec<[f64; 4]> {
+        let top = (TITLE_H - TITLE_BUTTON) / 2.0;
+        let mut x = 6.0;
+        crate::main_menu::MENU_TITLES
+            .iter()
+            .map(|t| {
+                let w = ui::label_width(t) + 16.0;
+                let r = [x, top, x + w, top + TITLE_BUTTON];
+                x += w;
+                r
+            })
+            .collect()
+    }
+
+    /// The menu title under a window point.
+    pub fn menu_title_at(&self, p: (f64, f64)) -> Option<usize> {
+        self.menu_title_rects().iter().position(|r| p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3])
+    }
+
+    /// Is a window point on the title row's empty part (where it moves the window)?
+    pub fn on_title_space(&self, p: (f64, f64)) -> bool {
+        p.1 >= 0.0 && p.1 < TITLE_H && self.menu_title_at(p).is_none() && self.widgets.button_at(p).is_none()
+    }
+
+    /// The title row: menu titles on the left, the document's name and save
+    /// state in the middle, minimize / maximize / close on the right.
+    fn title_widgets(&self, out: &mut Widgets) {
+        let (w, _) = self.window_size();
+        let text_y = (TITLE_H - ui::TEXT_SIZE * 1.2) / 2.0;
+        let rects = self.menu_title_rects();
+        let open = self.menu_title_open;
+        for (i, (r, t)) in rects.iter().zip(crate::main_menu::MENU_TITLES).enumerate() {
+            out.buttons.push(Button { id: MENU_TITLE + i as u32, rect: *r, icon: None, label: Some(t.to_string()), active: open == Some(i), tip: String::new() });
+        }
+        // The window's buttons.
+        let maximized = self.window().is_some_and(|win| win.is_maximized());
+        let mut x = w - WINDOW_BUTTON_W;
+        for (id, ch, tip) in [
+            (CLOSE, icon(Icon::X), "Close"),
+            (MAXIMIZE, icon(if maximized { Icon::Copy } else { Icon::Square }), if maximized { "Restore" } else { "Maximize" }),
+            (MINIMIZE, icon(Icon::Minus), "Minimize"),
+        ] {
+            out.buttons.push(Button { id, rect: [x, 0.0, x + WINDOW_BUTTON_W, TITLE_H], icon: Some(ch), label: None, active: false, tip: tip.into() });
+            x -= WINDOW_BUTTON_W;
+        }
+        // The name and save state, in the middle (between the menus and the buttons).
+        let (state_icon, state_tip) = match self.session.state() {
+            SaveState::Untouched => (Icon::Circle, "New document: saved as soon as you change something".to_string()),
+            SaveState::Pending => (Icon::CircleDot, "Changes not saved yet: saving in a moment (click to save now)".to_string()),
+            SaveState::Saved => (Icon::Check, "Saved and checked by reading the file back".to_string()),
+            SaveState::Failed(problem) => (Icon::TriangleAlert, format!("Not saved: {problem} (click to try again)")),
+        };
+        let name = format!("{} \u{2014} DesignApp", self.session.name());
+        let menus_end = rects.last().map_or(0.0, |r| r[2]) + 12.0;
+        let buttons_start = x + WINDOW_BUTTON_W - 12.0;
+        let room = (buttons_start - menus_end - TITLE_BUTTON - 4.0).max(0.0);
+        let shown = ui::fit(&name, room, ui::TEXT_SIZE, 400);
+        let block = ui::label_width(&shown) + 4.0 + TITLE_BUTTON;
+        let nx = ((w - block) / 2.0).min(buttons_start - block).max(menus_end);
+        if room > 30.0 {
+            out.labels.push(Label { x: nx, y: text_y, text: shown, dim: false });
+        }
+        let sx = nx + block - TITLE_BUTTON;
+        let st = (TITLE_H - TITLE_BUTTON) / 2.0;
+        out.buttons.push(Button { id: SAVE, rect: [sx, st, sx + TITLE_BUTTON, st + TITLE_BUTTON], icon: Some(icon(state_icon)), label: None, active: false, tip: state_tip });
+        // A thin line between the title row and the toolbar.
+        out.rects.push(([0.0, TITLE_H - 1.0, w, TITLE_H], self.theme.divider));
+    }
+
+    /// The window's maximize button (and a double-click on the title row).
+    pub fn toggle_maximized(&mut self) {
+        if let Some(w) = self.window() {
+            w.set_maximized(!w.is_maximized());
+        }
     }
 
     /// The mouse's position on the current page (points), if it is over the canvas.
@@ -183,6 +254,13 @@ impl App {
             LINE => self.set_tool(Some(Shape::Line)),
             TEXT => self.set_tool(Some(Shape::Text)),
             SAVE => self.save_now(),
+            MINIMIZE => {
+                if let Some(w) = self.window() {
+                    w.set_minimized(true);
+                }
+            }
+            MAXIMIZE => self.toggle_maximized(),
+            CLOSE => self.quit_requested = true,
             UNDO => self.undo(false),
             REDO => self.undo(true),
             ZOOM => self.viewport.fit(),

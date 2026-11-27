@@ -401,6 +401,32 @@ impl Renderer {
     }
 }
 
+/// Objects on their own (no paper, no aids), for the clipboard picture:
+/// the box `b` (points from the page's top-left: left, top, right, bottom)
+/// drawn at `scale` pixels per point, see-through around them. Returns the
+/// width, height and pixels (red, green, blue, alpha; NOT multiplied by
+/// alpha, ready for PNG). The document gives the fonts.
+pub fn render_objects(doc: &Document, objects: &[Object], b: [f64; 4], scale: f64) -> (u32, u32, Vec<u8>) {
+    let w = ((b[2] - b[0]) * scale).ceil().clamp(1.0, 8000.0) as u16;
+    let h = ((b[3] - b[1]) * scale).ceil().clamp(1.0, 8000.0) as u16;
+    let mut ctx = RenderContext::new_with(w, h, RenderSettings::default());
+    let view = View { scale, left: -b[0] * scale, top: -b[1] * scale };
+    draw_objects(&mut ctx, doc, objects, &view);
+    ctx.flush();
+    let mut pixmap = Pixmap::new(w, h);
+    ctx.render(&mut pixmap, &mut Resources::new());
+    let mut data = pixmap.data_as_u8_slice().to_vec();
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    (w as u32, h as u32, data)
+}
+
 /// A box in points as a window rectangle.
 fn window_rect(view: &View, b: [f64; 4]) -> Rect {
     Rect::new(

@@ -18,3 +18,10 @@ softbuffer = "0.4.8"
 wgpu = "30.0.2"
 pollster = "1.0.3"
 dark-light = "3.0.0"
+# The system clipboard on Wayland, with several formats at once (our own
+# data, SVG, PNG, HTML, plain text) (MIT OR Apache-2.0, pure Rust).
+wl-clipboard-rs = "0.9.5"
+# PNG pictures of copied objects for other programs (MIT OR Apache-2.0).
+png = "0.18.1"
+# Reading our styled text from the clipboard (MIT OR Apache-2.0).
+serde_json = { version = "1.0.154", features = ["preserve_order"] }

@@ -70,6 +70,8 @@ pub struct CanvasState {
     last_click: Option<(Instant, (f64, f64), u32)>,
     /// The copies of the last Ctrl+D and how far they were moved since.
     duplicate_memory: Option<(Vec<Id>, Length, Length)>,
+    /// The last paste (a repeated paste after a move repeats the move).
+    pub paste_memory: Option<crate::clipboard::PasteMemory>,
     /// Auto layout items sliding to their new place.
     layout_positions: HashMap<Id, (f64, f64)>,
     slides: HashMap<Id, ((f64, f64), Instant)>,
@@ -657,9 +659,23 @@ impl App {
         self.update_overlay();
     }
 
+    /// Delete the selected objects (one undo step).
+    pub fn delete_selection(&mut self) {
+        let session = &mut self.session;
+        if self.canvas.tool.delete(&mut session.doc, &mut session.history) {
+            self.changed();
+        }
+        self.update_overlay();
+    }
+
     /// The copies of the last Ctrl+D were just moved: remember by how much.
     fn remember_move(&mut self, memory: Option<(Vec<Id>, Length, Length)>) {
         let Some((dx, dy)) = self.canvas.tool.last_move else { return };
+        if let Some(p) = self.canvas.paste_memory.as_mut() {
+            if p.ids == self.canvas.tool.selection.ids {
+                p.moved = (p.moved.0 + dx, p.moved.1 + dy);
+            }
+        }
         if let Some((ids, x, y)) = memory {
             if ids == self.canvas.tool.selection.ids {
                 self.canvas.duplicate_memory = Some((ids, x + dx, y + dy));
@@ -876,9 +892,14 @@ impl App {
                 Some('a') if !shift => self.select_all(),
                 Some('n') if shift => self.add_page(false),
                 Some('d') if shift => self.add_page(true),
+                Some('c') if !shift => {
+                    self.copy_selection();
+                }
+                Some('x') if !shift => self.cut_selection(),
+                Some('v') if !shift => self.paste_clipboard(),
                 _ => {}
             }
-            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a')) || (shift && letter == Some('n')) {
+            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v')) || (shift && letter == Some('n')) {
                 return true;
             }
         }
@@ -916,12 +937,7 @@ impl App {
             }
             // In the page list, Delete deletes the current page.
             Key::Named(NamedKey::Delete | NamedKey::Backspace) if self.pages.focused => self.delete_page(),
-            Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
-                let session = &mut self.session;
-                if self.canvas.tool.delete(&mut session.doc, &mut session.history) {
-                    self.changed();
-                }
-            }
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) => self.delete_selection(),
             Key::Character(" ") => self.canvas.space = true,
             Key::Named(NamedKey::PageDown) => self.viewport.go_to_page(doc, self.viewport.page + 1),
             Key::Named(NamedKey::PageUp) => self.viewport.go_to_page(doc, self.viewport.page.saturating_sub(1)),

@@ -33,7 +33,7 @@ impl App {
     }
 
     /// The cursor shows again and the blinking starts over (after any action).
-    fn wake_caret(&mut self) {
+    pub fn wake_caret(&mut self) {
         self.typing.caret_on = true;
         self.typing.blink_at = Some(Instant::now() + BLINK);
     }
@@ -73,6 +73,11 @@ impl App {
     }
 
     /// Run a change on the text being edited; save and redraw if it changed.
+    /// Backspace: the selection (or the letter before the cursor) goes.
+    pub fn text_backspace(&mut self) {
+        self.text_change(|e, d, h| e.backspace(d, h, false));
+    }
+
     fn text_change(&mut self, f: impl FnOnce(&mut TextEdit, &mut Document, &mut document::history::History) -> bool) {
         let Some(edit) = self.typing.edit.as_mut() else { return };
         let session = &mut self.session;
@@ -209,6 +214,11 @@ impl App {
                     self.update_overlay();
                 }
                 (Some('z'), _) => self.undo(shift),
+                (Some('c'), _) if !shift => {
+                    self.copy_selection();
+                }
+                (Some('x'), _) if !shift => self.cut_selection(),
+                (Some('v'), _) if !shift => self.paste_clipboard(),
                 (_, Key::Named(NamedKey::ArrowLeft)) => self.text_move(CaretMove::WordLeft, shift),
                 (_, Key::Named(NamedKey::ArrowRight)) => self.text_move(CaretMove::WordRight, shift),
                 (_, Key::Named(NamedKey::Home)) => self.text_move(CaretMove::TextStart, shift),

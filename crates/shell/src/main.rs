@@ -7,6 +7,7 @@
 
 mod bars;
 mod canvas;
+mod clipboard;
 mod gpu;
 mod guides;
 mod layout_panel;
@@ -700,6 +701,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         meter: FrameMeter::default(),
         resized_at: None,
     };
-    EventLoop::new()?.run_app(app)?;
+    let event_loop = EventLoop::new()?;
+    // Testing only: the clipboard on another Wayland display than the window
+    // (the window on a test X display, the clipboard on its Wayland socket).
+    // Set before any thread starts.
+    if let Some(socket) = std::env::var_os("DESIGNAPP_CLIPBOARD_SOCKET") {
+        // SAFETY: no other thread exists yet.
+        unsafe { std::env::set_var("WAYLAND_DISPLAY", socket) };
+    }
+    event_loop.run_app(app)?;
     Ok(())
 }

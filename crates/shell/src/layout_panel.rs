@@ -12,7 +12,7 @@ use document::model::{Direction, ItemAlign, Layout, ObjectKind, Sizing};
 use document::units::Length;
 use editor::input::parse_length;
 use editor::props::{Change, LayoutChange};
-use ui::{icon, ChoiceOption, Control, Icon};
+use ui::{icon, tr, ChoiceOption, Control, Icon};
 
 // Control ids (400 and up).
 const SECTION: u32 = 400;
@@ -63,16 +63,16 @@ impl App {
         let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
         let Some(l) = self.selected_layout() else {
             // Anything else selected: one button.
-            c.push(Control::Button { id: ADD, rect: row(y), text: "Add auto layout (Shift+A)".into() });
+            c.push(Control::Button { id: ADD, rect: row(y), text: tr!("layout-add") });
             return y + ROW + 4.0;
         };
         let open = !self.settings.folded_sections.iter().any(|s| s == "layout");
-        c.push(Control::Section { id: SECTION, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: "Auto layout".into(), open });
+        c.push(Control::Section { id: SECTION, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: tr!("layout-section"), open });
         y += ROW;
         if !open {
             return y + 4.0;
         }
-        let text_options = |names: &[&str]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect::<Vec<_>>();
+        let text_options = |names: &[String]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.clone()), tip: String::new() }).collect::<Vec<_>>();
         // Two labelled fields side by side, room for buttons at the end.
         let pair = |a: (u32, &str, String), b: (u32, &str, String), y: f64, end: f64, label_w: f64, c: &mut Vec<Control>| {
             let r = row(y);
@@ -89,16 +89,16 @@ impl App {
             Direction::Column => 1,
             Direction::Grid { .. } => 2,
         };
-        c.push(Control::Choice { id: DIRECTION, rect: row(y), options: text_options(&["Row", "Column", "Grid"]), selected: Some(selected) });
+        c.push(Control::Choice { id: DIRECTION, rect: row(y), options: text_options(&[tr!("layout-row"), tr!("layout-column"), tr!("layout-grid")]), selected: Some(selected) });
         y += ROW;
         match l.direction {
             Direction::Grid { columns } => {
                 let r = row(y);
-                c.push(Control::Field { id: COLUMNS, rect: [r[0] + 64.0, r[1], r[0] + 130.0, r[3]], text: columns.to_string(), label: Some(("Columns".into(), [r[0], r[1], r[0] + 62.0, r[3]])), scrub: true });
+                c.push(Control::Field { id: COLUMNS, rect: [r[0] + 64.0, r[1], r[0] + 130.0, r[3]], text: columns.to_string(), label: Some((tr!("grid-columns"), [r[0], r[1], r[0] + 62.0, r[3]])), scrub: true });
             }
             _ => {
                 let r = row(y);
-                c.push(Control::Toggle { id: WRAP, rect: r, label: "Wrap onto new lines".into(), on: l.wrap });
+                c.push(Control::Toggle { id: WRAP, rect: r, label: tr!("layout-wrap"), on: l.wrap });
             }
         }
         y += ROW;
@@ -114,39 +114,39 @@ impl App {
             Direction::Grid { .. } => (true, true),
         };
         let (h_auto, v_auto) = (l.auto_gap && h_main && l.width != Sizing::Hug, l.auto_gap && v_main && l.height != Sizing::Hug);
-        let shown = |auto: bool, v: Length| if auto { "Auto".to_string() } else { unit.format(v) };
-        pair((GAP_H, "Gap ↔", shown(h_auto, h)), (GAP_V, "Gap ↕", shown(v_auto, v)), y, 64.0, 50.0, c);
+        let shown = |auto: bool, v: Length| if auto { tr!("auto") } else { unit.format(v) };
+        pair((GAP_H, &tr!("layout-gap-across"), shown(h_auto, h)), (GAP_V, &tr!("layout-gap-down"), shown(v_auto, v)), y, 64.0, 50.0, c);
         let r = row(y);
-        c.push(Control::Toggle { id: AUTO, rect: [r[2] - 60.0, r[1], r[2], r[3]], label: "Auto".into(), on: l.auto_gap });
+        c.push(Control::Toggle { id: AUTO, rect: [r[2] - 60.0, r[1], r[2], r[3]], label: tr!("auto"), on: l.auto_gap });
         y += ROW;
 
         // Padding: two fields that open into four; the link sets all four.
         let p = l.padding;
-        let both = |a: Length, b: Length| if a == b { unit.format(a) } else { "Mixed".to_string() };
+        let both = |a: Length, b: Length| if a == b { unit.format(a) } else { tr!("mixed") };
         if self.right.padding_open {
-            pair((PAD, "Pad ↑", unit.format(p.top)), (PAD + 1, "Pad →", unit.format(p.right)), y, 60.0, 50.0, c);
+            pair((PAD, &tr!("layout-pad-top"), unit.format(p.top)), (PAD + 1, &tr!("layout-pad-right"), unit.format(p.right)), y, 60.0, 50.0, c);
             y += ROW;
-            pair((PAD + 2, "Pad ↓", unit.format(p.bottom)), (PAD + 3, "Pad ←", unit.format(p.left)), y, 60.0, 50.0, c);
+            pair((PAD + 2, &tr!("layout-pad-bottom"), unit.format(p.bottom)), (PAD + 3, &tr!("layout-pad-left"), unit.format(p.left)), y, 60.0, 50.0, c);
         } else {
-            pair((PAD_SIDES, "Pad ↔", both(p.left, p.right)), (PAD_ENDS, "Pad ↕", both(p.top, p.bottom)), y, 60.0, 50.0, c);
+            pair((PAD_SIDES, &tr!("layout-pad-sides"), both(p.left, p.right)), (PAD_ENDS, &tr!("layout-pad-ends"), both(p.top, p.bottom)), y, 60.0, 50.0, c);
         }
         let r = row(y);
-        c.push(Control::IconButton { id: PAD_OPEN, rect: [r[2] - 56.0, r[1], r[2] - 30.0, r[3]], icon: icon(Icon::Scan), active: self.right.padding_open, tip: "Each side on its own".into() });
+        c.push(Control::IconButton { id: PAD_OPEN, rect: [r[2] - 56.0, r[1], r[2] - 30.0, r[3]], icon: icon(Icon::Scan), active: self.right.padding_open, tip: tr!("layout-pad-each") });
         c.push(Control::IconButton {
             id: PAD_LINK,
             rect: [r[2] - 26.0, r[1], r[2], r[3]],
             icon: icon(if self.right.padding_linked { Icon::Link } else { Icon::Unlink }),
             active: self.right.padding_linked,
-            tip: "All four the same".into(),
+            tip: tr!("link-all-four"),
         });
         y += ROW;
 
         // Sizes.
         let sizing = |s: Sizing| SIZINGS.iter().position(|x| *x == s);
-        for (id, label, s) in [(WIDTH, "Width", l.width), (HEIGHT, "Height", l.height)] {
+        for (id, label, s) in [(WIDTH, tr!("layout-width"), l.width), (HEIGHT, tr!("layout-height"), l.height)] {
             let r = row(y);
-            c.push(Control::Note { rect: [r[0], y, r[0] + 60.0, y + ROW], text: label.into(), dim: true });
-            c.push(Control::Choice { id, rect: [r[0] + 64.0, r[1], r[2], r[3]], options: text_options(&["Hug", "Fixed", "Fill"]), selected: sizing(s) });
+            c.push(Control::Note { rect: [r[0], y, r[0] + 60.0, y + ROW], text: label, dim: true });
+            c.push(Control::Choice { id, rect: [r[0] + 64.0, r[1], r[2], r[3]], options: text_options(&[tr!("layout-hug"), tr!("layout-fixed"), tr!("layout-fill")]), selected: sizing(s) });
             y += ROW;
         }
 
@@ -156,9 +156,9 @@ impl App {
         for (i, (ay, ax)) in ALIGNS.iter().flat_map(|ay| ALIGNS.iter().map(move |ax| (ay, ax))).enumerate() {
             let (cx, cy) = (left + (i % 3) as f64 * cell, top + (i / 3) as f64 * cell);
             let active = l.align_x == *ax && l.align_y == *ay;
-            c.push(Control::IconButton { id: ALIGN + i as u32, rect: [cx, cy, cx + cell - 2.0, cy + cell - 2.0], icon: icon(Icon::Dot), active, tip: "Where the contents sit".into() });
+            c.push(Control::IconButton { id: ALIGN + i as u32, rect: [cx, cy, cx + cell - 2.0, cy + cell - 2.0], icon: icon(Icon::Dot), active, tip: tr!("layout-place") });
         }
-        c.push(Control::Button { id: REMOVE, rect: [left + 3.0 * cell + 16.0, top, right, top + FIELD_H], text: "Remove auto layout".into() });
+        c.push(Control::Button { id: REMOVE, rect: [left + 3.0 * cell + 16.0, top, right, top + FIELD_H], text: tr!("layout-remove") });
         y = top + 3.0 * cell + 8.0;
         y
     }

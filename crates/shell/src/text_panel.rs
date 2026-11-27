@@ -16,7 +16,7 @@ use editor::text_fonts::{self, FamilyChoice, FontNote, StyleChoice};
 use editor::text_style::{self, CharChange, FrameChange, ParagraphChange, TextProps, Value, PARA_AFTER, PARA_BEFORE, PARA_FIRST, PARA_LEFT, PARA_RIGHT};
 use std::collections::HashMap;
 use std::sync::Arc;
-use ui::{icon, ChoiceOption, Control, Icon, Menu, MenuItem, TextField, Widgets};
+use ui::{icon, tr, ChoiceOption, Control, Icon, Menu, MenuItem, TextField, Widgets};
 use winit::keyboard::{Key, NamedKey};
 
 // Control ids (500 and up).
@@ -56,13 +56,13 @@ const FEATURES_ALL: u32 = 609;
 /// Details page: switches for these options (620 + i), numbers' style and
 /// spacing, stylistic sets (640 + i), every option of the font (700 + i).
 const FEATURE_SWITCHES: [(&str, &str); 7] = [
-    ("liga", "Standard ligatures"),
-    ("dlig", "Extra ligatures"),
-    ("calt", "Contextual alternates"),
-    ("frac", "Fractions"),
-    ("zero", "Slashed zero"),
-    ("ordn", "Ordinals"),
-    ("kern", "Kerning"),
+    ("liga", "feature-liga"),
+    ("dlig", "feature-dlig"),
+    ("calt", "feature-calt"),
+    ("frac", "feature-frac"),
+    ("zero", "feature-zero"),
+    ("ordn", "feature-ordn"),
+    ("kern", "feature-kern"),
 ];
 const FEATURE_SWITCH: u32 = 620;
 const NUM_STYLE: u32 = 627;
@@ -130,7 +130,7 @@ pub struct FontList {
 
 /// One row of the font list.
 enum ListRow {
-    Heading(&'static str),
+    Heading(String),
     Family(FamilyChoice),
 }
 
@@ -196,7 +196,7 @@ impl App {
         let Some(p) = self.text_props() else { return y };
         let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
         let open = !self.settings.folded_sections.iter().any(|s| s == "text");
-        c.push(Control::Section { id: SECTION, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: "Text".into(), open });
+        c.push(Control::Section { id: SECTION, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: tr!("text-section"), open });
         y += ROW;
         if !open {
             return y + 4.0;
@@ -206,14 +206,14 @@ impl App {
         // The font and its style.
         let family = match &p.family {
             Value::Same(f) => format!("{} \u{25BE}", fonts.label_of(f)),
-            Value::Mixed => "Mixed fonts \u{25BE}".into(),
+            Value::Mixed => format!("{} \u{25BE}", tr!("text-mixed-fonts")),
         };
         c.push(Control::Button { id: FONT, rect: row(y), text: family });
         y += ROW;
         let (styles, _) = p.family.same().map_or((Vec::new(), None), |f| fonts.styles_of(f));
         let style = match (&p.weight, &p.italic) {
-            (Value::Same(w), Value::Same(i)) => styles.iter().find(|s| s.weight == *w && s.italic == *i).map_or(format!("Weight {w}"), |s| s.label.clone()),
-            _ => "Mixed styles".into(),
+            (Value::Same(w), Value::Same(i)) => styles.iter().find(|s| s.weight == *w && s.italic == *i).map_or(tr!("text-weight", weight = *w), |s| s.label.clone()),
+            _ => tr!("text-mixed-styles"),
         };
         c.push(Control::Button { id: STYLE, rect: row(y), text: format!("{style} \u{25BE}") });
         y += ROW;
@@ -222,7 +222,7 @@ impl App {
             let s = format!("{v:.1}");
             s.trim_end_matches('0').trim_end_matches('.').to_string()
         };
-        let mixed = || "Mixed".to_string();
+        let mixed = || tr!("mixed");
         let size = p.size.same().map_or_else(mixed, |l| format!("{} pt", pt.format(*l)));
         let line = p.spacing.same().map_or_else(mixed, |s| match s {
             LineSpacing::Percent(v) => format!("{}%", percent(*v as f64 / 10.0)),
@@ -231,45 +231,45 @@ impl App {
         let letters = p.tracking.same().map_or_else(mixed, |t| format!("{}%", percent(*t as f64 / 10.0)));
         let r = row(y);
         let third = (r[2] - r[0] - 16.0) / 3.0;
-        for (k, (id, label, text)) in [(SIZE, "Size", size), (LINE, "Line", line), (LETTERS, "Letters", letters)].into_iter().enumerate() {
+        for (k, (id, label, text)) in [(SIZE, tr!("text-size"), size), (LINE, tr!("text-line"), line), (LETTERS, tr!("text-letters"), letters)].into_iter().enumerate() {
             let x0 = r[0] + k as f64 * (third + 8.0);
-            c.push(Control::Field { id, rect: [x0, r[1] + 12.0, x0 + third, r[3] + 12.0], text, label: Some((label.into(), [x0, y, x0 + third, y + 12.0])), scrub: true });
+            c.push(Control::Field { id, rect: [x0, r[1] + 12.0, x0 + third, r[3] + 12.0], text, label: Some((label, [x0, y, x0 + third, y + 12.0])), scrub: true });
         }
         y += ROW + 14.0;
         // Color.
         let r = row(y);
         let (color, hex) = match p.color {
             Value::Same(k) => (Some([k.r, k.g, k.b]), hex_of(k)),
-            Value::Mixed => (None, "Mixed".into()),
+            Value::Mixed => (None, tr!("mixed")),
         };
-        c.push(Control::Note { rect: [r[0], y, r[0] + 60.0, y + ROW], text: "Color".into(), dim: true });
+        c.push(Control::Note { rect: [r[0], y, r[0] + 60.0, y + ROW], text: tr!("text-color"), dim: true });
         c.push(Control::Swatch { id: TEXT_SWATCH, rect: [r[0] + 64.0, r[1], r[0] + 64.0 + FIELD_H, r[3]], color, mixed: color.is_none() });
         c.push(Control::Field { id: HEX, rect: [r[0] + 64.0 + FIELD_H + 6.0, r[1], r[2], r[3]], text: hex, label: None, scrub: false });
         y += ROW;
         // Alignment, box sizing, vertical alignment.
         let icons = [Icon::AlignLeft, Icon::AlignCenter, Icon::AlignRight, Icon::AlignJustify];
         let mut options: Vec<ChoiceOption> = icons.iter().map(|i| ChoiceOption { icon: Some(icon(*i)), text: None, tip: String::new() }).collect();
-        options.push(ChoiceOption { icon: None, text: Some("All".into()), tip: "Justify all lines".into() });
+        options.push(ChoiceOption { icon: None, text: Some(tr!("text-justify-all")), tip: tr!("text-justify-all-tip") });
         c.push(Control::Choice { id: ALIGN, rect: row(y), options, selected: p.align.same().and_then(|a| ALIGNS.iter().position(|x| x == a)) });
         y += ROW;
-        let text_options = |names: &[&str]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect::<Vec<_>>();
-        c.push(Control::Choice { id: SIZING, rect: row(y), options: text_options(&["Auto W", "Auto H", "Fixed"]), selected: p.sizing.same().and_then(|s| SIZINGS.iter().position(|x| x == s)) });
+        let text_options = |names: &[String]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.clone()), tip: String::new() }).collect::<Vec<_>>();
+        c.push(Control::Choice { id: SIZING, rect: row(y), options: text_options(&[tr!("text-auto-w"), tr!("text-auto-h"), tr!("text-fixed")]), selected: p.sizing.same().and_then(|s| SIZINGS.iter().position(|x| x == s)) });
         y += ROW;
         if p.sizing == Value::Same(TextSizing::Fixed) {
-            c.push(Control::Choice { id: VALIGN, rect: row(y), options: text_options(&["Top", "Middle", "Bottom"]), selected: p.valign.same().and_then(|v| VALIGNS.iter().position(|x| x == v)) });
+            c.push(Control::Choice { id: VALIGN, rect: row(y), options: text_options(&[tr!("text-top"), tr!("text-middle"), tr!("text-bottom")]), selected: p.valign.same().and_then(|v| VALIGNS.iter().position(|x| x == v)) });
             y += ROW;
         }
-        c.push(Control::Button { id: TYPOGRAPHY, rect: row(y), text: "Typography…".into() });
+        c.push(Control::Button { id: TYPOGRAPHY, rect: row(y), text: tr!("text-typography") });
         self.right.typography_y.set(row(y)[1]);
         y += ROW;
         // Notes about the font.
         let note = p.family.same().and_then(|f| text_fonts::note(&self.session.doc, f));
         let (text, switch) = match &note {
             None => (String::new(), None),
-            Some(FontNote::Missing) => ("⚠ This font is not on this computer: it is shown in Source Sans 3. Install it to see it.".to_string(), None),
-            Some(FontNote::PrintedAsShapes) => ("⚠ This font forbids embedding: its letters are printed as shapes.".to_string(), None),
+            Some(FontNote::Missing) => (tr!("font-note-missing"), None),
+            Some(FontNote::PrintedAsShapes) => (tr!("font-note-shapes"), None),
             Some(FontNote::NotShared { license, stored_anyway }) => {
-                (format!("ⓘ Only the letters used go into the pages; the whole font is not stored (license: {license})."), Some(*stored_anyway))
+                (tr!("font-note-not-shared", license = license.to_string()), Some(*stored_anyway))
             }
         };
         for line in wrap(&text, right - left) {
@@ -277,7 +277,7 @@ impl App {
             y += 20.0;
         }
         if let Some(on) = switch {
-            c.push(Control::Toggle { id: STORE_WHOLE, rect: row(y), label: "Store the whole font anyway".into(), on });
+            c.push(Control::Toggle { id: STORE_WHOLE, rect: row(y), label: tr!("font-store-whole"), on });
             y += ROW;
         }
         y + 4.0
@@ -695,7 +695,7 @@ impl App {
     /// superscript / subscript) and Paragraph (spacing, indents).
     fn typography_rows(&self, p: &TextProps, c: &mut Vec<Control>, left: f64, mut y: f64, right: f64) -> f64 {
         let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
-        let texts = |names: &[&str]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect::<Vec<_>>();
+        let texts = |names: &[String]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.clone()), tip: String::new() }).collect::<Vec<_>>();
         let half = (right - left - 8.0) / 2.0;
         // A variable font gets a third page with its axes.
         let fonts = &self.fonts;
@@ -704,9 +704,9 @@ impl App {
         let page = if self.right.typo_page == 3 && !variable { 0 } else { self.right.typo_page };
         // Pages: 0 Letters, 1 Paragraph, 2 Advanced, 3 Variable; shown with
         // Advanced last.
-        let tabs: &[&str] = if variable { &["Letters", "Paragraph", "Variable", "Advanced"] } else { &["Letters", "Paragraph", "Advanced"] };
+        let tabs: Vec<String> = if variable { vec![tr!("tab-letters"), tr!("tab-paragraph"), tr!("tab-variable"), tr!("tab-advanced")] } else { vec![tr!("tab-letters"), tr!("tab-paragraph"), tr!("tab-advanced")] };
         let order = typo_order(variable);
-        c.push(Control::Choice { id: TYPO_TAB, rect: row(y), options: texts(tabs), selected: order.iter().position(|x| *x == page) });
+        c.push(Control::Choice { id: TYPO_TAB, rect: row(y), options: texts(&tabs), selected: order.iter().position(|x| *x == page) });
         y += ROW + 6.0;
         if page == 2 {
             return self.details_rows(p, c, left, y, right);
@@ -724,7 +724,7 @@ impl App {
                 c.push(Control::Field {
                     id: field,
                     rect: [r[2] - 60.0, r[1], r[2], r[3]],
-                    text: value.map_or("Mixed".into(), number),
+                    text: value.map_or(tr!("mixed"), number),
                     label: Some((tag.to_string(), [r[0], r[1], r[0] + 40.0, r[3]])),
                     scrub: true,
                 });
@@ -753,20 +753,20 @@ impl App {
             // spacing); other units can be typed.
             let unit = Unit::Pt;
             let para = p.para.same().copied();
-            let text = |i: usize| para.map_or("Mixed".to_string(), |l| format!("{} pt", unit.format(l[i])));
+            let text = |i: usize| para.map_or(tr!("mixed"), |l| format!("{} pt", unit.format(l[i])));
             let field = |id: u32, label: &str, x0: f64, x1: f64, y: f64, text: String, c: &mut Vec<Control>| {
                 let r = row(y);
                 c.push(Control::Field { id, rect: [x0 + 50.0, r[1], x1, r[3]], text, label: Some((label.into(), [x0, r[1], x0 + 48.0, r[3]])), scrub: true });
             };
             let custom = self.right.space_custom || para.is_none_or(|l| !l[PARA_BEFORE].is_zero());
             if custom {
-                field(PARA_FIELD + PARA_BEFORE as u32, "Before", left, left + half, y, text(PARA_BEFORE), c);
-                field(PARA_FIELD + PARA_AFTER as u32, "After", left + half + 8.0, right - FIELD_H - 6.0, y, text(PARA_AFTER), c);
+                field(PARA_FIELD + PARA_BEFORE as u32, &tr!("para-before"), left, left + half, y, text(PARA_BEFORE), c);
+                field(PARA_FIELD + PARA_AFTER as u32, &tr!("para-after"), left + half + 8.0, right - FIELD_H - 6.0, y, text(PARA_AFTER), c);
             } else {
-                field(SPACING, "Spacing", left, right - FIELD_H - 6.0, y, text(PARA_AFTER), c);
+                field(SPACING, &tr!("para-spacing"), left, right - FIELD_H - 6.0, y, text(PARA_AFTER), c);
             }
             let r = row(y);
-            c.push(Control::IconButton { id: SPACE_CUSTOM, rect: [right - FIELD_H, r[1], right, r[3]], icon: icon(Icon::SlidersHorizontal), active: custom, tip: "Space before and after".into() });
+            c.push(Control::IconButton { id: SPACE_CUSTOM, rect: [right - FIELD_H, r[1], right, r[3]], icon: icon(Icon::SlidersHorizontal), active: custom, tip: tr!("para-spacing-split") });
             y += ROW + 4.0;
             // A list: bullets or numbers (made by the app), and their style.
             let list = p.list.same().copied();
@@ -775,39 +775,39 @@ impl App {
                 ListStyle::Bullet(_) => 1,
                 ListStyle::Number(_) => 2,
             });
-            c.push(Control::Choice { id: LIST, rect: row(y), options: texts(&["No list", "\u{2022} Bullets", "1. Numbers"]), selected: kind });
+            c.push(Control::Choice { id: LIST, rect: row(y), options: texts(&[tr!("text-no-list"), tr!("text-bullets"), tr!("text-numbers")]), selected: kind });
             y += ROW;
             match list {
                 Some(ListStyle::Bullet(b)) => {
-                    let options = texts(&["\u{2022}", "\u{25E6}", "\u{25AA}", "\u{2013}"]);
+                    let options = texts(&["\u{2022}", "\u{25E6}", "\u{25AA}", "\u{2013}"].map(String::from));
                     c.push(Control::Choice { id: LIST_BULLET, rect: row(y), options, selected: BULLETS.iter().position(|x| *x == b) });
                     y += ROW;
                 }
                 Some(ListStyle::Number(n)) => {
-                    let options = texts(&["1.", "1)", "a.", "A.", "i.", "I."]);
+                    let options = texts(&["1.", "1)", "a.", "A.", "i.", "I."].map(String::from));
                     c.push(Control::Choice { id: LIST_NUMBER, rect: row(y), options, selected: NUMBERINGS.iter().position(|x| *x == n) });
                     y += ROW;
                     let r = row(y);
-                    let start = p.list_start.same().map_or("Mixed".to_string(), |s| s.map_or("Auto".into(), |n| n.to_string()));
-                    c.push(Control::Field { id: LIST_START, rect: [left + 70.0, r[1], left + half, r[3]], text: start, label: Some(("Start at".into(), [left, r[1], left + 68.0, r[3]])), scrub: false });
+                    let start = p.list_start.same().map_or(tr!("mixed"), |s| s.map_or(tr!("auto"), |n| n.to_string()));
+                    c.push(Control::Field { id: LIST_START, rect: [left + 70.0, r[1], left + half, r[3]], text: start, label: Some((tr!("para-start-at"), [left, r[1], left + 68.0, r[3]])), scrub: false });
                     y += ROW;
                 }
                 _ => {}
             }
             y += 4.0;
             let open = self.right.indents_open || para.is_none_or(|l| [PARA_LEFT, PARA_RIGHT, PARA_FIRST].iter().any(|i| !l[*i].is_zero()));
-            c.push(Control::Section { id: INDENTS, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: "Indents".into(), open });
+            c.push(Control::Section { id: INDENTS, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: tr!("para-indents"), open });
             y += ROW;
             if open {
-                field(PARA_FIELD + PARA_LEFT as u32, "Left", left, left + half, y, text(PARA_LEFT), c);
-                field(PARA_FIELD + PARA_RIGHT as u32, "Right", left + half + 8.0, right, y, text(PARA_RIGHT), c);
+                field(PARA_FIELD + PARA_LEFT as u32, &tr!("para-left"), left, left + half, y, text(PARA_LEFT), c);
+                field(PARA_FIELD + PARA_RIGHT as u32, &tr!("para-right"), left + half + 8.0, right, y, text(PARA_RIGHT), c);
                 y += ROW;
                 let r = row(y);
                 c.push(Control::Field {
                     id: PARA_FIELD + PARA_FIRST as u32,
                     rect: [left + 70.0, r[1], left + half, r[3]],
                     text: text(PARA_FIRST),
-                    label: Some(("First line".into(), [left, r[1], left + 68.0, r[3]])),
+                    label: Some((tr!("para-first-line"), [left, r[1], left + 68.0, r[3]])),
                     scrub: true,
                 });
                 y += ROW;
@@ -815,46 +815,46 @@ impl App {
             // Vertical trim (the box from the capitals to the last baseline).
             y += 4.0;
             let r = row(y);
-            c.push(Control::Note { rect: [left, y, left + 44.0, y + ROW], text: "Trim".into(), dim: true });
+            c.push(Control::Note { rect: [left, y, left + 44.0, y + ROW], text: tr!("para-trim"), dim: true });
             c.push(Control::Choice {
                 id: TRIM,
                 rect: [left + 46.0, r[1], right, r[3]],
-                options: texts(&["Standard", "Cap to baseline"]),
+                options: texts(&[tr!("text-standard"), tr!("text-cap-to-baseline")]),
                 selected: p.trim.same().and_then(|t| TRIMS.iter().position(|x| x == t)),
             });
             y += ROW;
             return y;
         }
         // Case: how the typed letters are shown (they stay as typed).
-        c.push(Control::Note { rect: [left, y, right, y + ROW], text: "Case (the typed letters stay)".into(), dim: true });
+        c.push(Control::Note { rect: [left, y, right, y + ROW], text: tr!("letters-case"), dim: true });
         y += ROW;
         let case = p.case.same().copied();
-        c.push(Control::Choice { id: CASE_A, rect: row(y), options: texts(&["As typed", "UPPER", "lower"]), selected: case.and_then(|k| CASES_A.iter().position(|x| *x == k)) });
+        c.push(Control::Choice { id: CASE_A, rect: row(y), options: texts(&[tr!("text-as-typed"), tr!("text-upper"), tr!("text-lower")]), selected: case.and_then(|k| CASES_A.iter().position(|x| *x == k)) });
         y += ROW;
-        c.push(Control::Choice { id: CASE_B, rect: row(y), options: texts(&["Title Case", "Small Caps"]), selected: case.and_then(|k| CASES_B.iter().position(|x| *x == k)) });
+        c.push(Control::Choice { id: CASE_B, rect: row(y), options: texts(&[tr!("text-title-case"), tr!("text-small-caps")]), selected: case.and_then(|k| CASES_B.iter().position(|x| *x == k)) });
         y += ROW + 4.0;
         // Underline and strikethrough, each with its place and thickness
         // (Auto = the font's own) when it is on.
         let percent = |v: Option<i32>| {
-            v.map_or("Auto".to_string(), |v| {
+            v.map_or(tr!("auto"), |v| {
                 let t = format!("{:.1}", v as f64 / 10.0);
                 format!("{}%", t.trim_end_matches('0').trim_end_matches('.'))
             })
         };
         let lines = p.lines.same().copied();
-        for (k, (id, label, on, place)) in [(UNDERLINE, "Underline", p.underline == Value::Same(true), "Offset"), (STRIKE, "Strikethrough", p.strike == Value::Same(true), "Height")].into_iter().enumerate() {
-            c.push(Control::Toggle { id, rect: row(y), label: label.into(), on });
+        for (k, (id, label, on, place)) in [(UNDERLINE, tr!("letters-underline"), p.underline == Value::Same(true), tr!("letters-offset")), (STRIKE, tr!("letters-strike"), p.strike == Value::Same(true), tr!("letters-height"))].into_iter().enumerate() {
+            c.push(Control::Toggle { id, rect: row(y), label, on });
             y += ROW;
             if on {
                 let r = row(y);
-                for (j, name) in [place, "Thick"].into_iter().enumerate() {
+                for (j, name) in [place.clone(), tr!("letters-thick")].into_iter().enumerate() {
                     let i = k * 2 + j;
                     let x0 = left + j as f64 * (half + 8.0);
                     c.push(Control::Field {
                         id: LINE_FIELD + i as u32,
                         rect: [x0 + 50.0, r[1], x0 + half, r[3]],
-                        text: lines.map_or("Mixed".into(), |l| percent(l[i])),
-                        label: Some((name.into(), [x0, r[1], x0 + 48.0, r[3]])),
+                        text: lines.map_or(tr!("mixed"), |l| percent(l[i])),
+                        label: Some((name, [x0, r[1], x0 + 48.0, r[3]])),
                         scrub: true,
                     });
                 }
@@ -865,7 +865,7 @@ impl App {
         c.push(Control::Choice {
             id: POSITION,
             rect: row(y),
-            options: texts(&["Normal", "Superscript", "Subscript"]),
+            options: texts(&[tr!("text-normal"), tr!("text-superscript"), tr!("text-subscript")]),
             selected: p.position.same().and_then(|k| POSITIONS.iter().position(|x| x == k)),
         });
         y + ROW
@@ -889,22 +889,22 @@ impl App {
     /// everything else in a folded list at the bottom.
     fn details_rows(&self, p: &TextProps, c: &mut Vec<Control>, left: f64, mut y: f64, right: f64) -> f64 {
         let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
-        let texts = |names: &[&str]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect::<Vec<_>>();
+        let texts = |names: &[String]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.clone()), tip: String::new() }).collect::<Vec<_>>();
         let list = self.font_features(p);
         let has = |tag: &str| list.iter().any(|(t, _)| t == tag);
         let note = |text: &str, y: f64, c: &mut Vec<Control>| c.push(Control::Note { rect: [left, y, right, y + ROW], text: text.into(), dim: true });
         if list.is_empty() {
-            note("This font has no options of its own.", y, c);
+            note(&tr!("advanced-none"), y, c);
             return y + ROW;
         }
         // Ligatures, then numbers, then kerning.
         let switch = |i: usize, y: &mut f64, c: &mut Vec<Control>| {
             let (tag, label) = FEATURE_SWITCHES[i];
-            c.push(Control::Toggle { id: FEATURE_SWITCH + i as u32, rect: row(*y), label: label.into(), on: Self::feature_on(p, tag) });
+            c.push(Control::Toggle { id: FEATURE_SWITCH + i as u32, rect: row(*y), label: ui::i18n::tr(label), on: Self::feature_on(p, tag) });
             *y += ROW;
         };
         if ["liga", "dlig", "calt"].iter().any(|t| has(t)) {
-            note("Ligatures", y, c);
+            note(&tr!("advanced-ligatures"), y, c);
             y += ROW;
             for (i, (tag, _)) in FEATURE_SWITCHES.iter().enumerate().take(3) {
                 if has(tag) {
@@ -913,16 +913,16 @@ impl App {
             }
         }
         if ["lnum", "onum", "pnum", "tnum", "frac", "zero", "ordn"].iter().any(|t| has(t)) {
-            note("Numbers", y, c);
+            note(&tr!("advanced-numbers"), y, c);
             y += ROW;
             if has("lnum") || has("onum") {
                 let selected = if Self::feature_on(p, "onum") { 2 } else if Self::feature_on(p, "lnum") { 1 } else { 0 };
-                c.push(Control::Choice { id: NUM_STYLE, rect: row(y), options: texts(&["Default", "Lining", "Old-style"]), selected: Some(selected) });
+                c.push(Control::Choice { id: NUM_STYLE, rect: row(y), options: texts(&[tr!("text-default"), tr!("text-lining"), tr!("text-old-style")]), selected: Some(selected) });
                 y += ROW;
             }
             if has("pnum") || has("tnum") {
                 let selected = if Self::feature_on(p, "tnum") { 2 } else if Self::feature_on(p, "pnum") { 1 } else { 0 };
-                c.push(Control::Choice { id: NUM_SPACING, rect: row(y), options: texts(&["Default", "Proportional", "Tabular"]), selected: Some(selected) });
+                c.push(Control::Choice { id: NUM_SPACING, rect: row(y), options: texts(&[tr!("text-default"), tr!("text-proportional"), tr!("text-tabular")]), selected: Some(selected) });
                 y += ROW;
             }
             for (i, (tag, _)) in FEATURE_SWITCHES.iter().enumerate().skip(3).take(3) {
@@ -937,10 +937,10 @@ impl App {
         // Stylistic sets, with the font's names for them.
         let sets: Vec<&(String, Option<String>)> = list.iter().filter(|(t, _)| t.starts_with("ss") && t[2..].parse::<u8>().is_ok()).collect();
         if !sets.is_empty() {
-            note("Stylistic sets", y, c);
+            note(&tr!("advanced-sets"), y, c);
             y += ROW;
             for (i, (tag, name)) in sets.iter().enumerate() {
-                let label = name.clone().unwrap_or_else(|| format!("Set {}", tag[2..].trim_start_matches('0')));
+                let label = name.clone().unwrap_or_else(|| tr!("advanced-set", number = tag[2..].trim_start_matches('0')));
                 c.push(Control::Toggle { id: STYLISTIC_SET + i as u32, rect: row(y), label, on: Self::feature_on(p, tag) });
                 y += ROW;
             }
@@ -948,11 +948,11 @@ impl App {
         // Every option of the font, by its 4-letter tag (for experts; folded).
         y += 4.0;
         let open = self.right.features_open;
-        c.push(Control::Section { id: FEATURES_ALL, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: format!("All options ({})", list.len()), open });
+        c.push(Control::Section { id: FEATURES_ALL, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: tr!("advanced-all", count = list.len()), open });
         y += ROW;
         if open {
             for (i, (tag, name)) in list.iter().enumerate().take(99) {
-                let label = match name.clone().or_else(|| feature_description(tag).map(str::to_string)) {
+                let label = match name.clone().or_else(|| feature_description(tag)) {
                     Some(n) => format!("{tag} · {n}"),
                     None => tag.clone(),
                 };
@@ -1007,9 +1007,9 @@ impl App {
                 .filter_map(|f| self.fonts.families.iter().find(|c| &c.family == f).cloned())
                 .collect();
             if !recent.is_empty() {
-                out.push(ListRow::Heading("Recently used"));
+                out.push(ListRow::Heading(tr!("fonts-recent")));
                 out.extend(recent.into_iter().map(ListRow::Family));
-                out.push(ListRow::Heading("All fonts"));
+                out.push(ListRow::Heading(tr!("fonts-all")));
             }
         }
         out.extend(self.fonts.families.iter().filter(|c| search.is_empty() || c.label.to_lowercase().contains(&search)).cloned().map(ListRow::Family));
@@ -1116,11 +1116,11 @@ impl App {
         let field = [r[0] + 8.0, r[1] + 8.0, r[2] - 8.0, r[1] + 8.0 + FIELD_H];
         out.fields.push((field, list.search.clone(), true));
         if list.search.text.is_empty() {
-            out.labels.push(ui::Label { x: field[0] + 8.0, y: field[1] + 5.0, text: "Search fonts".into(), dim: true });
+            out.labels.push(ui::Label { x: field[0] + 8.0, y: field[1] + 5.0, text: tr!("fonts-search"), dim: true });
         }
         let top = field[3] + 8.0;
         if self.fonts.library.is_none() {
-            out.labels.push(ui::Label { x: r[0] + 12.0, y: top + 6.0, text: "Looking for fonts…".into(), dim: true });
+            out.labels.push(ui::Label { x: r[0] + 12.0, y: top + 6.0, text: tr!("fonts-looking"), dim: true });
             return;
         }
         let mut items = Vec::new();
@@ -1184,42 +1184,43 @@ fn wrap(text: &str, width: f64) -> Vec<String> {
 }
 
 /// A short plain description of common font options.
-fn feature_description(tag: &str) -> Option<&'static str> {
-    Some(match tag {
-        "aalt" => "All alternates",
-        "c2sc" => "Capitals to small capitals",
-        "calt" => "Contextual alternates",
-        "case" => "Forms for capitals",
-        "ccmp" => "Accents (always on)",
-        "clig" => "Contextual ligatures",
-        "cpsp" => "Capital spacing",
-        "dlig" => "Extra ligatures",
-        "dnom" => "Denominators",
-        "frac" => "Fractions",
-        "hist" => "Historical forms",
-        "hlig" => "Historical ligatures",
-        "kern" => "Kerning",
-        "liga" => "Standard ligatures",
-        "lnum" => "Lining numbers",
-        "locl" => "Local forms (always on)",
-        "mark" | "mkmk" => "Accent placing (always on)",
-        "numr" => "Numerators",
-        "onum" => "Old-style numbers",
-        "ordn" => "Ordinals",
-        "pnum" => "Proportional numbers",
-        "salt" => "Stylistic alternates",
-        "sinf" => "Scientific inferiors",
-        "smcp" => "Small capitals",
-        "subs" => "Subscript",
-        "sups" => "Superscript",
-        "swsh" => "Swashes",
-        "titl" => "Titling",
-        "tnum" => "Tabular numbers",
-        "zero" => "Slashed zero",
-        _ if tag.starts_with("ss") => "Stylistic set",
-        _ if tag.starts_with("cv") => "Character variant",
+fn feature_description(tag: &str) -> Option<String> {
+    let id = match tag {
+        "aalt" => "feature-aalt",
+        "c2sc" => "feature-c2sc",
+        "calt" => "feature-calt",
+        "case" => "feature-case",
+        "ccmp" => "feature-ccmp",
+        "clig" => "feature-clig",
+        "cpsp" => "feature-cpsp",
+        "dlig" => "feature-dlig",
+        "dnom" => "feature-dnom",
+        "frac" => "feature-frac",
+        "hist" => "feature-hist",
+        "hlig" => "feature-hlig",
+        "kern" => "feature-kern",
+        "liga" => "feature-liga",
+        "lnum" => "feature-lnum",
+        "locl" => "feature-locl",
+        "mark" | "mkmk" => "feature-mark",
+        "numr" => "feature-numr",
+        "onum" => "feature-onum",
+        "ordn" => "feature-ordn",
+        "pnum" => "feature-pnum",
+        "salt" => "feature-salt",
+        "sinf" => "feature-sinf",
+        "smcp" => "feature-smcp",
+        "subs" => "feature-subs",
+        "sups" => "feature-sups",
+        "swsh" => "feature-swsh",
+        "titl" => "feature-titl",
+        "tnum" => "feature-tnum",
+        "zero" => "feature-zero",
+        _ if tag.starts_with("ss") => "feature-ss",
+        _ if tag.starts_with("cv") => "feature-cv",
         _ => return None,
-    })
+    };
+    Some(ui::i18n::tr(id))
 }
 
 /// The Typography window's pages in the order the tabs show them.

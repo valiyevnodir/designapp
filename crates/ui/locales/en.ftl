@@ -1,0 +1,362 @@
+# DesignApp's interface texts in English. Each line: a name = its text.
+# Translations are files like this one (ru.ftl, uz.ftl, ...) with the same
+# names. { $name } is filled in by the app. Plurals:
+#   { $count -> [one] 1 object *[other] { $count } objects }
+
+## The window
+
+window-title = { $name } — DesignApp
+window-close = Close
+window-maximize = Maximize
+window-restore = Restore
+window-minimize = Minimize
+
+## The toolbar
+
+tool-select = Select and move (V)
+tool-rectangle = Rectangle (R)
+tool-ellipse = Ellipse (O)
+tool-line = Line (L)
+tool-text = Text (T)
+bar-zoom = Zoom (click: fit the page, 0)
+bar-undo = Undo (Ctrl+Z)
+bar-redo = Redo (Ctrl+Shift+Z)
+bar-reference = Reference point: what x and y measure
+bar-objects = { $count ->
+    [one] { $count } object
+   *[other] { $count } objects
+}
+bar-selection = x { $x }   y { $y }   w { $w }   h { $h }
+bar-page-of = page { $page } of { $pages }
+bar-mouse = x { $x }   y { $y }
+
+## The save state (the icon in the title row)
+
+save-untouched = New document: saved as soon as you change something
+save-pending = Changes not saved yet: saving in a moment (click to save now)
+save-saved = Saved and checked by reading the file back
+save-failed = Not saved: { $problem } (click to try again)
+
+## The menus
+
+menu-search-commands = Search commands…
+menu-new-document = New document
+menu-new-window = New window
+menu-open = Open…
+menu-save-now = Save now
+menu-save-a-copy = Save a copy…
+menu-choose-library-folder = Choose library folder…
+menu-quit = Quit
+menu-undo = Undo
+menu-redo = Redo
+menu-cut = Cut
+menu-copy = Copy
+menu-paste = Paste
+menu-duplicate = Duplicate
+menu-delete = Delete
+menu-select-all = Select all
+menu-fit-the-page = Fit the page
+menu-zoom-in = Zoom in
+menu-zoom-out = Zoom out
+menu-rulers = Rulers
+menu-guides = Guides
+menu-margins = Margins
+menu-bleed = Bleed
+menu-lock-guides = Lock guides
+menu-snapping = Snapping
+menu-clip-content-to-pages = Clip content to pages
+menu-side-panels = Side panels
+menu-group-selection = Group selection
+menu-ungroup = Ungroup
+menu-across = Across
+menu-up-and-down = Up and down
+menu-add-auto-layout = Add auto layout
+menu-bold = Bold
+menu-italic = Italic
+menu-bigger = Bigger
+menu-smaller = Smaller
+menu-typography = Typography…
+menu-add-page-after = Add page after
+menu-duplicate-page = Duplicate page
+menu-delete-page = Delete page
+menu-facing-pages-spreads = Facing pages (spreads)
+menu-file = File
+menu-edit = Edit
+menu-view = View
+menu-tools = Tools
+menu-object = Object
+menu-group = Group
+menu-align = Align
+menu-distribute = Distribute
+menu-text = Text
+menu-page = Page
+menu-align-left = Left
+menu-align-right = Right
+menu-align-top = Top
+menu-align-bottom = Bottom
+menu-align-centers-across = Centers across
+menu-align-centers-up-and-down = Centers up and down
+menu-tool-select-and-move = Select and move
+menu-tool-rectangle = Rectangle
+menu-tool-ellipse = Ellipse
+menu-tool-line = Line
+menu-tool-text = Text
+
+## The command search (Ctrl+/)
+
+search-placeholder = Search commands
+search-nothing = Nothing found
+search-hint = Type what you want to do
+
+## Questions and messages
+
+button-ok = OK
+button-cancel = Cancel
+button-later = Later
+button-choose-folder = Choose folder…
+button-choose-another = Choose another folder…
+button-create-again = Create it again
+button-save-ours = Save DesignApp’s version
+button-try-again = Try again
+button-use-folder = Use this folder
+button-lose-changes = Lose the changes
+button-open-saved = Open saved version
+button-do-not-open = Do not open
+ask-not-saved = Your changes are not saved
+ask-no-library = Choose the folder where DesignApp keeps your documents.
+ask-library-gone = Your library folder is gone
+ask-library-gone-text = { $problem }
+
+    Your changes are not saved. Create the folder again, or choose another one.
+ask-could-not-create-folder = Could not create the folder
+ask-changed-on-disk = The file was changed by another program
+ask-changed-on-disk-text = { $problem }
+
+    DesignApp has not overwritten it. Save DesignApp’s version over it, or leave the other program’s version.
+ask-disk-text = { $problem }
+
+    DesignApp keeps trying every few seconds.
+ask-could-not-use-folder = Could not use this folder
+ask-could-not-remember-folder = Could not remember the library folder
+ask-could-not-remember-folder-text = { $error }
+
+    It is used until DesignApp is closed.
+ask-where = Where should DesignApp keep your documents?
+ask-where-text = Every document saves itself in this folder while you work.
+
+    Suggested: { $folder }
+ask-no-home = (no home folder found)
+ask-lose-elsewhere-text = { $problem }
+
+    If you { $action } now, the other program’s version stays and DesignApp’s version is lost.
+ask-lose-text = { $problem }
+
+    If you { $action } now, these changes are lost.
+ask-could-not-open-window = Could not open a new window
+ask-could-not-open = Could not open the file
+ask-changed-outside = This file was changed in another program
+ask-changed-outside-text = The pages of this PDF were changed after DesignApp saved it. DesignApp can open the version it saved, but the changes made in the other program will not be shown.
+ask-could-not-save-copy = Could not save the copy
+ask-copy-exists = { $file } already exists. Please choose another name.
+action-new-document = start a new document
+action-open-document = open another document
+action-close = close DesignApp
+file-filter-pdf = PDF documents
+file-choose-library = Choose your library folder
+file-open = Open
+file-save-copy = Save a copy
+
+## Save problems
+
+problem-no-library = No library folder has been chosen.
+problem-library-missing = The library folder { $folder } no longer exists.
+problem-not-confirmed = The file was written, but reading it back did not match ({ $error }).
+problem-changed-on-disk = { $file } was changed by another program after DesignApp saved it.
+problem-could-not-save = The changes could not be saved.
+
+## The text section and the Typography window
+
+text-auto-w = Auto W
+text-auto-h = Auto H
+text-fixed = Fixed
+text-top = Top
+text-middle = Middle
+text-bottom = Bottom
+text-no-list = No list
+text-bullets = • Bullets
+text-numbers = 1. Numbers
+text-standard = Standard
+text-cap-to-baseline = Cap to baseline
+text-as-typed = As typed
+text-upper = UPPER
+text-lower = lower
+text-title-case = Title Case
+text-small-caps = Small Caps
+text-normal = Normal
+text-superscript = Superscript
+text-subscript = Subscript
+text-default = Default
+text-lining = Lining
+text-old-style = Old-style
+text-proportional = Proportional
+text-tabular = Tabular
+tab-letters = Letters
+tab-paragraph = Paragraph
+tab-variable = Variable
+tab-advanced = Advanced
+text-section = Text
+text-mixed-fonts = Mixed fonts
+text-weight = Weight { $weight }
+text-mixed-styles = Mixed styles
+mixed = Mixed
+text-color = Color
+text-typography = Typography…
+font-note-missing = ⚠ This font is not on this computer: it is shown in Source Sans 3. Install it to see it.
+font-note-shapes = ⚠ This font forbids embedding: its letters are printed as shapes.
+font-note-not-shared = ⓘ Only the letters used go into the pages; the whole font is not stored (license: { $license }).
+font-store-whole = Store the whole font anyway
+para-before = Before
+para-after = After
+para-spacing = Spacing
+para-spacing-split = Space before and after
+auto = Auto
+para-start-at = Start at
+para-indents = Indents
+para-left = Left
+para-right = Right
+para-first-line = First line
+para-trim = Trim
+letters-case = Case (the typed letters stay)
+advanced-none = This font has no options of its own.
+advanced-ligatures = Ligatures
+advanced-numbers = Numbers
+advanced-sets = Stylistic sets
+advanced-set = Set { $number }
+advanced-all = All options ({ $count })
+fonts-recent = Recently used
+fonts-all = All fonts
+fonts-search = Search fonts
+fonts-looking = Looking for fonts…
+text-size = Size
+text-line = Line
+text-letters = Letters
+text-justify-all = All
+text-justify-all-tip = Justify all lines
+letters-underline = Underline
+letters-strike = Strikethrough
+letters-offset = Offset
+letters-height = Height
+letters-thick = Thick
+feature-aalt = All alternates
+feature-c2sc = Capitals to small capitals
+feature-calt = Contextual alternates
+feature-case = Forms for capitals
+feature-ccmp = Accents (always on)
+feature-clig = Contextual ligatures
+feature-cpsp = Capital spacing
+feature-dlig = Extra ligatures
+feature-dnom = Denominators
+feature-frac = Fractions
+feature-hist = Historical forms
+feature-hlig = Historical ligatures
+feature-kern = Kerning
+feature-liga = Standard ligatures
+feature-lnum = Lining numbers
+feature-locl = Local forms (always on)
+feature-mark = Accent placing (always on)
+feature-numr = Numerators
+feature-onum = Old-style numbers
+feature-ordn = Ordinals
+feature-pnum = Proportional numbers
+feature-salt = Stylistic alternates
+feature-sinf = Scientific inferiors
+feature-smcp = Small capitals
+feature-subs = Subscript
+feature-sups = Superscript
+feature-swsh = Swashes
+feature-titl = Titling
+feature-tnum = Tabular numbers
+feature-zero = Slashed zero
+feature-ss = Stylistic set
+feature-cv = Character variant
+
+## Page settings and auto layout
+
+page-custom = Custom
+page-own-size = Own size
+page-reset = Reset
+page-facing = Facing pages (spreads)
+page-own-aids = Own for page { $page }
+page-document-size = Document size (all pages)
+page-this-page = This page ({ $page })
+page-margins = Margins
+page-bleed = Bleed (all pages)
+page-columns-rows = Columns and rows
+page-guides = Guides (page { $page })
+guides-remove-grid = Remove the grid
+guides-clear = Clear my guides
+page-upright = Upright
+page-sideways = Sideways
+size-w = W
+size-h = H
+side-inside = Inside
+side-outside = Outside
+side-left = Left
+side-right = Right
+side-top = Top
+side-bottom = Bottom
+grid-columns = Columns
+grid-rows = Rows
+grid-gap = Gap
+guides-in-margins = In the margins
+guides-on-page = On the page
+link-all-four = All four the same
+guides-golden = Golden
+guides-6-col = 6 col
+guides-12-col = 12 col
+layout-add = Add auto layout (Shift+A)
+layout-section = Auto layout
+layout-wrap = Wrap onto new lines
+layout-gap-across = Gap ↔
+layout-pad-each = Each side on its own
+layout-place = Where the contents sit
+layout-remove = Remove auto layout
+layout-row = Row
+layout-column = Column
+layout-grid = Grid
+layout-gap-down = Gap ↕
+layout-pad-top = Pad ↑
+layout-pad-right = Pad →
+layout-pad-bottom = Pad ↓
+layout-pad-left = Pad ←
+layout-pad-sides = Pad ↔
+layout-pad-ends = Pad ↕
+layout-width = Width
+layout-height = Height
+layout-hug = Hug
+layout-fixed = Fixed
+layout-fill = Fill
+
+## The panels, page list and guides
+
+panel-units = Units
+panel-position-size = Position and size
+size-x = X
+size-y = Y
+panel-link-size = Keep width and height in proportion
+panel-whole = Selection as a whole
+panel-fill = Fill
+panel-outline = Outline
+panel-outline-width = Outline width
+panel-sharp = Sharp
+panel-round = Round
+panel-cut = Cut
+panel-corners = Corners
+panel-corner-size = Corner size
+guide-x = X
+guide-y = Y
+guide-position = Position
+guide-angle = Angle
+key-delete = Delete
+layers-empty = No objects
+pages-title = Pages

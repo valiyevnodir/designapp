@@ -7,6 +7,7 @@
 
 pub use lucide_icons::Icon;
 mod field;
+pub mod i18n;
 mod main_menu;
 mod menu;
 mod message;

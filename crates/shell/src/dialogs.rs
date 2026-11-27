@@ -12,6 +12,7 @@ use editor::session::{self, SaveProblem, SaveState, Session};
 use editor::settings;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
+use ui::tr;
 
 /// What happens after a message box: gets the chosen button (None = Esc).
 type Answer = Box<dyn FnOnce(&mut App, Option<usize>)>;
@@ -60,17 +61,18 @@ impl App {
 
     // --- The message box -------------------------------------------------------
 
-    pub fn ask(&mut self, title: &str, text: &str, buttons: &[&str], then: impl FnOnce(&mut App, Option<usize>) + 'static) {
+    pub fn ask(&mut self, title: &str, text: &str, buttons: &[String], then: impl FnOnce(&mut App, Option<usize>) + 'static) {
         self.main_menu = None;
         self.menu_title_open = None;
-        self.dialogs.message = Some(ui::MessageBox::new(title, text, buttons, self.window_size()));
+        let buttons: Vec<&str> = buttons.iter().map(String::as_str).collect();
+        self.dialogs.message = Some(ui::MessageBox::new(title, text, &buttons, self.window_size()));
         self.dialogs.answer = Some(Box::new(then));
         self.redraw();
     }
 
     /// Just a message with an OK button.
     pub fn tell(&mut self, title: &str, text: &str) {
-        self.ask(title, text, &["OK"], |_, _| {});
+        self.ask(title, text, &[tr!("button-ok")], |_, _| {});
     }
 
     pub fn message_open(&self) -> bool {
@@ -123,14 +125,15 @@ impl App {
         let (tx, rx) = channel();
         let proxy = self.dialogs.proxy.clone();
         let title = title.to_string();
+        let pdfs = tr!("file-filter-pdf");
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new().set_title(&title);
             if let Some(dir) = start.filter(|d| d.is_dir()) {
                 dialog = dialog.set_directory(dir);
             }
             let result = match what {
-                Pick::Pdf => dialog.add_filter("PDF documents", &["pdf"]).pick_file(),
-                Pick::SaveAs(name) => dialog.add_filter("PDF documents", &["pdf"]).set_file_name(name).save_file(),
+                Pick::Pdf => dialog.add_filter(&pdfs, &["pdf"]).pick_file(),
+                Pick::SaveAs(name) => dialog.add_filter(&pdfs, &["pdf"]).set_file_name(name).save_file(),
                 Pick::Folder => dialog.pick_folder(),
             };
             let _ = tx.send(result);
@@ -169,11 +172,12 @@ impl App {
     /// Explain the current save problem and offer the fitting way out.
     pub fn fix_save_problem(&mut self) {
         let SaveState::Failed(problem) = self.session.state().clone() else { return };
+        let text = problem_text(&problem);
         match &problem {
             SaveProblem::NoLibrary => self.ask(
-                "Your changes are not saved",
-                "Choose the folder where DesignApp keeps your documents.",
-                &["Choose folder\u{2026}", "Later"],
+                &tr!("ask-not-saved"),
+                &tr!("ask-no-library"),
+                &[tr!("button-choose-folder"), tr!("button-later")],
                 |app, choice| {
                     if choice == Some(0) {
                         app.choose_library(|_, _| {});
@@ -183,16 +187,16 @@ impl App {
             SaveProblem::LibraryMissing(dir) => {
                 let dir = dir.clone();
                 self.ask(
-                    "Your library folder is gone",
-                    &format!("{problem}\n\nYour changes are not saved. Create the folder again, or choose another one."),
-                    &["Create it again", "Choose another folder\u{2026}", "Later"],
+                    &tr!("ask-library-gone"),
+                    &tr!("ask-library-gone-text", problem = text.clone()),
+                    &[tr!("button-create-again"), tr!("button-choose-another"), tr!("button-later")],
                     move |app, choice| match choice {
                         Some(0) => match std::fs::create_dir_all(&dir) {
                             Ok(()) => {
                                 app.session.moved_to_library(&dir);
                                 app.save_now();
                             }
-                            Err(e) => app.tell("Could not create the folder", &e.to_string()),
+                            Err(e) => app.tell(&tr!("ask-could-not-create-folder"), &e.to_string()),
                         },
                         Some(1) => app.choose_library(|_, _| {}),
                         _ => {}
@@ -200,9 +204,9 @@ impl App {
                 )
             }
             SaveProblem::ChangedOnDisk(_) => self.ask(
-                "The file was changed by another program",
-                &format!("{problem}\n\nDesignApp has not overwritten it. Save DesignApp\u{2019}s version over it, or leave the other program\u{2019}s version."),
-                &["Save DesignApp\u{2019}s version", "Later"],
+                &tr!("ask-changed-on-disk"),
+                &tr!("ask-changed-on-disk-text", problem = text.clone()),
+                &[tr!("button-save-ours"), tr!("button-later")],
                 |app, choice| {
                     if choice == Some(0) {
                         app.overwrite_changed_file();
@@ -210,9 +214,9 @@ impl App {
                 },
             ),
             SaveProblem::Disk(_) | SaveProblem::NotConfirmed(_) => self.ask(
-                "Your changes are not saved",
-                &format!("{problem}\n\nDesignApp keeps trying every few seconds."),
-                &["Try again", "Choose another folder\u{2026}", "Later"],
+                &tr!("ask-not-saved"),
+                &tr!("ask-disk-text", problem = text.clone()),
+                &[tr!("button-try-again"), tr!("button-choose-another"), tr!("button-later")],
                 |app, choice| match choice {
                     Some(0) => app.save_now(),
                     Some(1) => app.choose_library(|_, _| {}),
@@ -234,7 +238,7 @@ impl App {
     /// Let the user pick the library folder; `then` gets whether one was chosen.
     pub fn choose_library(&mut self, then: impl FnOnce(&mut App, bool) + 'static) {
         let start = self.library().or_else(settings::default_library).and_then(|d| d.parent().map(Path::to_path_buf));
-        self.pick(Pick::Folder, "Choose your library folder", start, move |app, dir| match dir {
+        self.pick(Pick::Folder, &tr!("file-choose-library"), start, move |app, dir| match dir {
             Some(dir) => {
                 app.set_library(dir);
                 then(app, true);
@@ -246,12 +250,12 @@ impl App {
     /// Use `dir` as the library from now on, and save the open document there.
     fn set_library(&mut self, dir: PathBuf) {
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.tell("Could not use this folder", &e.to_string());
+            self.tell(&tr!("ask-could-not-use-folder"), &e.to_string());
             return;
         }
         self.settings.library = Some(dir.clone());
         if let Err(e) = self.settings.save() {
-            self.tell("Could not remember the library folder", &format!("{e}\n\nIt is used until DesignApp is closed."));
+            self.tell(&tr!("ask-could-not-remember-folder"), &tr!("ask-could-not-remember-folder-text", error = e.to_string()));
         }
         self.session.moved_to_library(&dir);
         self.dialogs.asked_about_problem = false;
@@ -263,11 +267,9 @@ impl App {
     /// The first start: where should the library be?
     pub fn ask_for_library(&mut self, then: impl FnOnce(&mut App) + 'static) {
         let suggested = settings::default_library();
-        let text = format!(
-            "Every document saves itself in this folder while you work.\n\nSuggested: {}",
-            suggested.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "(no home folder found)".into())
-        );
-        self.ask("Where should DesignApp keep your documents?", &text, &["Use this folder", "Choose another folder\u{2026}"], move |app, choice| {
+        let folder = suggested.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| tr!("ask-no-home"));
+        let text = tr!("ask-where-text", folder = folder);
+        self.ask(&tr!("ask-where"), &text, &[tr!("button-use-folder"), tr!("button-choose-another")], move |app, choice| {
             match (choice, suggested) {
                 (Some(0), Some(dir)) => {
                     app.set_library(dir);
@@ -299,15 +301,16 @@ impl App {
         }
         let problem = match self.session.state() {
             SaveState::Failed(p) => p.clone(),
-            _ => SaveProblem::Disk("The changes could not be saved.".into()),
+            _ => SaveProblem::Disk(tr!("problem-could-not-save")),
         };
+        let problem_text = problem_text(&problem);
         let elsewhere = matches!(problem, SaveProblem::ChangedOnDisk(_));
         let (text, middle) = if elsewhere {
-            (format!("{problem}\n\nIf you {action} now, the other program\u{2019}s version stays and DesignApp\u{2019}s version is lost."), "Save DesignApp\u{2019}s version")
+            (tr!("ask-lose-elsewhere-text", problem = problem_text, action = action), tr!("button-save-ours"))
         } else {
-            (format!("{problem}\n\nIf you {action} now, these changes are lost."), "Choose another folder\u{2026}")
+            (tr!("ask-lose-text", problem = problem_text, action = action), tr!("button-choose-another"))
         };
-        self.ask("Your changes are not saved", &text, &["Cancel", middle, "Lose the changes"], move |app, choice| match choice {
+        self.ask(&tr!("ask-not-saved"), &text, &[tr!("button-cancel"), middle, tr!("button-lose-changes")], move |app, choice| match choice {
             Some(1) if elsewhere => {
                 app.overwrite_changed_file();
                 if !app.session.has_unsaved_changes() {
@@ -344,7 +347,7 @@ impl App {
 
     /// File > New document (Ctrl+N).
     pub fn new_document(&mut self) {
-        self.when_saved("start a new document", |app| {
+        self.when_saved(&tr!("action-new-document"), |app| {
             let library = app.library();
             app.install(Session::new(blank_document(), library.as_deref()));
         });
@@ -355,15 +358,15 @@ impl App {
     pub fn new_window(&mut self) {
         let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
         if let Err(e) = started {
-            self.tell("Could not open a new window", &e.to_string());
+            self.tell(&tr!("ask-could-not-open-window"), &e.to_string());
         }
     }
 
     /// File > Open… (Ctrl+O).
     pub fn open_document(&mut self) {
-        self.when_saved("open another document", |app| {
+        self.when_saved(&tr!("action-open-document"), |app| {
             let start = app.library();
-            app.pick(Pick::Pdf, "Open", start, |app, path| {
+            app.pick(Pick::Pdf, &tr!("file-open"), start, |app, path| {
                 if let Some(path) = path {
                     app.open_path(&path);
                 }
@@ -378,16 +381,16 @@ impl App {
         match session::open(path, library.as_deref()) {
             Ok(opened) if !opened.changed_outside => self.install(opened.session),
             Ok(opened) => self.ask_changed_outside(opened.session),
-            Err(e) => self.tell("Could not open the file", &e.to_string()),
+            Err(e) => self.tell(&tr!("ask-could-not-open"), &e.to_string()),
         }
     }
 
     /// The pages of a file were changed in another program.
     pub fn ask_changed_outside(&mut self, session: Session) {
         self.ask(
-            "This file was changed in another program",
-            "The pages of this PDF were changed after DesignApp saved it. DesignApp can open the version it saved, but the changes made in the other program will not be shown.",
-            &["Open saved version", "Do not open"],
+            &tr!("ask-changed-outside"),
+            &tr!("ask-changed-outside-text"),
+            &[tr!("button-open-saved"), tr!("button-do-not-open")],
             move |app, choice| {
                 if choice == Some(0) {
                     app.install(session);
@@ -401,12 +404,12 @@ impl App {
     pub fn save_copy(&mut self) {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let name = format!("{}.pdf", self.session.name());
-        self.pick(Pick::SaveAs(name), "Save a copy", home, |app, path| {
+        self.pick(Pick::SaveAs(name), &tr!("file-save-copy"), home, |app, path| {
             let Some(mut path) = path else { return };
             if path.extension().is_none() {
                 path.set_extension("pdf");
                 if path.exists() {
-                    app.tell("Could not save the copy", &format!("{} already exists. Please choose another name.", path.display()));
+                    app.tell(&tr!("ask-could-not-save-copy"), &tr!("ask-copy-exists", file = path.display().to_string()));
                     return;
                 }
             }
@@ -416,7 +419,7 @@ impl App {
                 return;
             }
             if let Err(e) = document::file::save_to_path(&app.session.doc, &path) {
-                app.tell("Could not save the copy", &e.to_string());
+                app.tell(&tr!("ask-could-not-save-copy"), &e.to_string());
             }
         });
     }
@@ -433,6 +436,17 @@ impl App {
     /// Quit (menu, Ctrl+Q, the close button, the desktop closing the window):
     /// after saving, or with the user's OK to lose the changes.
     pub fn request_quit(&mut self) {
-        self.when_saved("close DesignApp", |app| app.quit_ready = true);
+        self.when_saved(&tr!("action-close"), |app| app.quit_ready = true);
+    }
+}
+
+/// A save problem in the interface's language.
+pub fn problem_text(problem: &SaveProblem) -> String {
+    match problem {
+        SaveProblem::NoLibrary => tr!("problem-no-library"),
+        SaveProblem::LibraryMissing(dir) => tr!("problem-library-missing", folder = dir.display().to_string()),
+        SaveProblem::Disk(e) => e.clone(),
+        SaveProblem::NotConfirmed(e) => tr!("problem-not-confirmed", error = e.clone()),
+        SaveProblem::ChangedOnDisk(file) => tr!("problem-changed-on-disk", file = file.display().to_string()),
     }
 }

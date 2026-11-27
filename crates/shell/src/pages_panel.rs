@@ -16,7 +16,7 @@ use document::model::{Document, Id, ObjectKind, Segment};
 use editor::layers::{self, Drop, LayerRow};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
-use ui::{icon, FieldKey, Icon, Label, Menu, MenuItem, TextField, Widgets};
+use ui::{tr, icon, FieldKey, Icon, Label, Menu, MenuItem, TextField, Widgets};
 use winit::keyboard::{Key, NamedKey};
 
 /// The panel's title row.
@@ -391,9 +391,9 @@ impl App {
                 self.go_to_page_from_list(page, false);
                 let last = self.session.doc.pages.len() > 1;
                 let items = vec![
-                    MenuItem { id: ADD, label: "Add page after".into(), shortcut: "Ctrl+Shift+N".into(), enabled: true },
-                    MenuItem { id: DUPLICATE, label: "Duplicate page".into(), shortcut: "Ctrl+Shift+D".into(), enabled: true },
-                    MenuItem { id: DELETE, label: "Delete page".into(), shortcut: "Delete".into(), enabled: last },
+                    MenuItem { id: ADD, label: tr!("menu-add-page-after"), shortcut: "Ctrl+Shift+N".into(), enabled: true },
+                    MenuItem { id: DUPLICATE, label: tr!("menu-duplicate-page"), shortcut: "Ctrl+Shift+D".into(), enabled: true },
+                    MenuItem { id: DELETE, label: tr!("menu-delete-page"), shortcut: tr!("key-delete"), enabled: last },
                 ];
                 self.pages.menu = Some(Menu::new(p, items, self.window_size()));
             }
@@ -975,7 +975,7 @@ impl App {
             }
             // The layer rows.
             if let Some(e) = r.empty.filter(|e| shown(e) && e[1] >= top) {
-                out.labels.push(Label { x: LAYER_LEFT + 16.0, y: text_y(&e), text: "No objects".into(), dim: true });
+                out.labels.push(Label { x: LAYER_LEFT + 16.0, y: text_y(&e), text: tr!("layers-empty"), dim: true });
             }
             for line in &r.lines {
                 if !shown(&line.rect) {
@@ -1049,7 +1049,7 @@ impl App {
         }
         out.rects.push(([0.0, top - 1.0, width - 1.0, top], theme.divider));
         let ty = TOOLBAR_H + (HEADER_H - ui::TEXT_SIZE * 1.2) / 2.0;
-        out.labels.push(Label { x: 12.0, y: ty, text: "Pages".into(), dim: false });
+        out.labels.push(Label { x: 12.0, y: ty, text: tr!("pages-title"), dim: false });
         let count = format!("{}", doc.pages.len());
         out.labels.push(Label { x: width - 12.0 - ui::label_width(&count), y: ty, text: count, dim: true });
         out.menu = self.pages.menu.clone();

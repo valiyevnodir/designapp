@@ -13,7 +13,7 @@ use document::model::{Color, Id, Join, ObjectKind};
 use document::units::{Length, Unit};
 use editor::input::{hex_of, parse_hex_color, parse_length};
 use editor::props::{self, Change, Shared};
-use ui::{icon, ChoiceOption, Control, FieldKey, Icon, Panel, PanelEvent, PanelState, Widgets};
+use ui::{tr, icon, ChoiceOption, Control, FieldKey, Icon, Panel, PanelEvent, PanelState, Widgets};
 use winit::keyboard::{Key, NamedKey};
 
 pub const MIN_WIDTH: f64 = 220.0;
@@ -114,9 +114,6 @@ fn gap_axis(id: u32) -> Option<editor::spacing::Axis> {
     }
 }
 
-/// Shown for different values.
-const MIXED: &str = "Mixed";
-
 impl App {
     /// The right panel's width (0 when the panels are hidden).
     pub fn right_width(&self) -> f64 {
@@ -196,7 +193,7 @@ impl App {
         let unit = self.unit();
         let fmt = |v: Shared<Length>| match v {
             Shared::Same(l) => unit.format(l),
-            Shared::Mixed => MIXED.to_string(),
+            Shared::Mixed => tr!("mixed"),
         };
         let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
         let heading = |text: &str, y: f64, c: &mut Vec<Control>| c.push(Control::Heading { rect: [left, y, right, y + ROW], text: text.into() });
@@ -218,7 +215,7 @@ impl App {
 
         // The document's unit.
         let units: Vec<ChoiceOption> = Unit::ALL.iter().map(|u| ChoiceOption { icon: None, text: Some(u.name().into()), tip: String::new() }).collect();
-        c.push(Control::Note { rect: [left, y, left + 50.0, y + ROW], text: "Units".into(), dim: true });
+        c.push(Control::Note { rect: [left, y, left + 50.0, y + ROW], text: tr!("panel-units"), dim: true });
         let r = row(y);
         c.push(Control::Choice { id: UNITS, rect: [left + 56.0, r[1], right, r[3]], options: units, selected: Unit::ALL.iter().position(|u| *u == unit) });
         y += ROW + 8.0;
@@ -229,31 +226,31 @@ impl App {
             return Panel { controls: c };
         };
 
-        heading("Position and size", y, &mut c);
+        heading(&tr!("panel-position-size"), y, &mut c);
         y += ROW;
-        pair((X, "X", fmt(p.x)), (Y, "Y", fmt(p.y)), y, 0.0, &mut c);
+        pair((X, &tr!("size-x"), fmt(p.x)), (Y, &tr!("size-y"), fmt(p.y)), y, 0.0, &mut c);
         y += ROW;
-        pair((W, "W", fmt(p.w)), (H, "H", fmt(p.h)), y, 30.0, &mut c);
+        pair((W, &tr!("size-w"), fmt(p.w)), (H, &tr!("size-h"), fmt(p.h)), y, 30.0, &mut c);
         let r = row(y);
         c.push(Control::IconButton {
             id: LINK,
             rect: [right - 26.0, r[1], right, r[3]],
             icon: icon(if self.right.linked { Icon::Link } else { Icon::Unlink }),
             active: self.right.linked,
-            tip: "Keep width and height in proportion".into(),
+            tip: tr!("panel-link-size"),
         });
         y += ROW;
         if let Some(whole) = p.whole {
-            heading("Selection as a whole", y, &mut c);
+            heading(&tr!("panel-whole"), y, &mut c);
             y += ROW;
-            pair((WHOLE_X, "X", unit.format(whole.x)), (WHOLE_Y, "Y", unit.format(whole.y)), y, 0.0, &mut c);
+            pair((WHOLE_X, &tr!("size-x"), unit.format(whole.x)), (WHOLE_Y, &tr!("size-y"), unit.format(whole.y)), y, 0.0, &mut c);
             y += ROW;
-            pair((WHOLE_W, "W", unit.format(whole.w)), (WHOLE_H, "H", unit.format(whole.h)), y, 30.0, &mut c);
+            pair((WHOLE_W, &tr!("size-w"), unit.format(whole.w)), (WHOLE_H, &tr!("size-h"), unit.format(whole.h)), y, 30.0, &mut c);
             y += ROW;
             // The gaps between columns (↔) and between rows (↕).
             if let Some(sp) = self.selection_spacing().filter(|sp| sp.frame.is_none()) {
                 use editor::spacing::Axis;
-                let fields: Vec<(u32, &str, Axis)> = [(GAP, "Gap ↔", Axis::Row), (GAP_ROWS, "Gap ↕", Axis::Column)]
+                let fields: Vec<(u32, String, Axis)> = [(GAP, tr!("layout-gap-across"), Axis::Row), (GAP_ROWS, tr!("layout-gap-down"), Axis::Column)]
                     .into_iter()
                     .filter(|f| sp.has(f.2))
                     .collect();
@@ -262,8 +259,8 @@ impl App {
                 let w = (r[2] - r[0] - 8.0 * (n - 1.0)) / n;
                 for (k, (id, label, axis)) in fields.into_iter().enumerate() {
                     let x0 = r[0] + k as f64 * (w + 8.0);
-                    let text = sp.equal_gap(axis).map_or(MIXED.to_string(), |g| unit.format(g));
-                    c.push(Control::Field { id, rect: [x0 + 50.0, r[1], x0 + w, r[3]], text, label: Some((label.into(), [x0, r[1], x0 + 48.0, r[3]])), scrub: true });
+                    let text = sp.equal_gap(axis).map_or(tr!("mixed"), |g| unit.format(g));
+                    c.push(Control::Field { id, rect: [x0 + 50.0, r[1], x0 + w, r[3]], text, label: Some((label, [x0, r[1], x0 + 48.0, r[3]])), scrub: true });
                 }
                 y += ROW;
             }
@@ -286,43 +283,43 @@ impl App {
                 let (color, mixed, hex) = match value {
                     Shared::Same(Some(k)) => (Some([k.r, k.g, k.b]), false, hex_of(k)),
                     Shared::Same(None) => (None, false, String::new()),
-                    Shared::Mixed => (None, true, MIXED.into()),
+                    Shared::Mixed => (None, true, tr!("mixed")),
                 };
                 let sx = r[0] + 104.0;
                 c.push(Control::Swatch { id: swatch_id, rect: [sx, r[1], sx + FIELD_H, r[3]], color, mixed });
                 c.push(Control::Field { id: hex_id, rect: [sx + FIELD_H + 6.0, r[1], r[2], r[3]], text: hex, label: None, scrub: false });
             };
             y += 4.0;
-            color_row(FILL_ON, FILL_SWATCH, FILL_HEX, "Fill", p.fill, y, &mut c);
+            color_row(FILL_ON, FILL_SWATCH, FILL_HEX, &tr!("panel-fill"), p.fill, y, &mut c);
             y += ROW;
-            color_row(OUTLINE_ON, OUTLINE_SWATCH, OUTLINE_HEX, "Outline", p.outline, y, &mut c);
+            color_row(OUTLINE_ON, OUTLINE_SWATCH, OUTLINE_HEX, &tr!("panel-outline"), p.outline, y, &mut c);
             y += ROW;
             let width_text = match p.width {
                 Shared::Same(Some(w)) => unit.format(w),
                 Shared::Same(None) => String::new(),
-                Shared::Mixed => MIXED.into(),
+                Shared::Mixed => tr!("mixed"),
             };
             let r = row(y);
             c.push(Control::Field {
                 id: OUTLINE_WIDTH,
                 rect: [r[0] + 104.0, r[1], r[2], r[3]],
                 text: width_text,
-                label: Some(("Outline width".into(), [r[0], r[1], r[0] + 100.0, r[3]])),
+                label: Some((tr!("panel-outline-width"), [r[0], r[1], r[0] + 100.0, r[3]])),
                 scrub: true,
             });
             y += ROW + 4.0;
             // Corners.
             let joins = [Join::Sharp, Join::Round, Join::Cut];
-            let options = ["Sharp", "Round", "Cut"]
+            let options = [tr!("panel-sharp"), tr!("panel-round"), tr!("panel-cut")]
                 .into_iter()
-                .map(|t| ChoiceOption { icon: None, text: Some(t.into()), tip: String::new() })
+                .map(|t| ChoiceOption { icon: None, text: Some(t), tip: String::new() })
                 .collect();
             let r = row(y);
             let selected = match p.corner {
                 Shared::Same(j) => joins.iter().position(|x| *x == j),
                 Shared::Mixed => None,
             };
-            c.push(Control::Note { rect: [r[0], y, r[0] + 60.0, y + ROW], text: "Corners".into(), dim: true });
+            c.push(Control::Note { rect: [r[0], y, r[0] + 60.0, y + ROW], text: tr!("panel-corners"), dim: true });
             c.push(Control::Choice { id: CORNERS, rect: [r[0] + 104.0, r[1], r[2], r[3]], options, selected });
             if let Some(size) = p.corner_size {
                 y += ROW;
@@ -331,7 +328,7 @@ impl App {
                     id: CORNER_SIZE,
                     rect: [r[0] + 104.0, r[1], r[2], r[3]],
                     text: fmt(size),
-                    label: Some(("Corner size".into(), [r[0], r[1], r[0] + 100.0, r[3]])),
+                    label: Some((tr!("panel-corner-size"), [r[0], r[1], r[0] + 100.0, r[3]])),
                     scrub: true,
                 });
             }

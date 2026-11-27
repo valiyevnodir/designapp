@@ -6,7 +6,7 @@ use document::units::Length;
 use editor::draw::Shape;
 use editor::session::SaveState;
 use editor::snap::RefPoint;
-use ui::{icon, Button, Icon, Label, Widgets};
+use ui::{icon, tr, Button, Icon, Label, Widgets};
 
 /// The title row (menus, the document's name, the window buttons; Step
 /// 13e-2: our own, instead of the desktop's title bar) and the toolbar
@@ -79,16 +79,16 @@ impl App {
         // The tools, on the left.
         let current = self.canvas.draw.as_ref().map(|d| d.shape);
         let tools = [
-            (SELECT, icon(Icon::MousePointer2), "Select and move (V)", None),
-            (RECTANGLE, icon(Icon::Square), "Rectangle (R)", Some(Shape::Rectangle)),
-            (ELLIPSE, icon(Icon::Circle), "Ellipse (O)", Some(Shape::Ellipse)),
-            (LINE, icon(Icon::Slash), "Line (L)", Some(Shape::Line)),
-            (TEXT, icon(Icon::Type), "Text (T)", Some(Shape::Text)),
+            (SELECT, icon(Icon::MousePointer2), tr!("tool-select"), None),
+            (RECTANGLE, icon(Icon::Square), tr!("tool-rectangle"), Some(Shape::Rectangle)),
+            (ELLIPSE, icon(Icon::Circle), tr!("tool-ellipse"), Some(Shape::Ellipse)),
+            (LINE, icon(Icon::Slash), tr!("tool-line"), Some(Shape::Line)),
+            (TEXT, icon(Icon::Type), tr!("tool-text"), Some(Shape::Text)),
         ];
         self.title_widgets(&mut out);
         let mut left = 8.0;
         for (id, ch, tip, shape) in tools {
-            out.buttons.push(button(id, left, ch, tip, current == shape));
+            out.buttons.push(button(id, left, ch, &tip, current == shape));
             left += BUTTON + GAP;
         }
 
@@ -96,11 +96,11 @@ impl App {
         let zoom = self.viewport.zoom_percent(&self.session.doc).map_or(String::new(), |z| format!("{z:.0}%"));
         let zoom_w = ui::label_width(&zoom) + 16.0;
         let mut right = w - 8.0 - zoom_w;
-        out.buttons.push(Button { id: ZOOM, rect: [right, top, right + zoom_w, top + BUTTON], icon: None, label: Some(zoom), active: false, tip: "Zoom (click: fit the page, 0)".into() });
+        out.buttons.push(Button { id: ZOOM, rect: [right, top, right + zoom_w, top + BUTTON], icon: None, label: Some(zoom), active: false, tip: tr!("bar-zoom") });
         right -= GAP + BUTTON;
-        out.buttons.push(button(REDO, right, icon(Icon::Redo2), "Redo (Ctrl+Shift+Z)", false));
+        out.buttons.push(button(REDO, right, icon(Icon::Redo2), &tr!("bar-redo"), false));
         right -= GAP + BUTTON;
-        out.buttons.push(button(UNDO, right, icon(Icon::Undo2), "Undo (Ctrl+Z)", false));
+        out.buttons.push(button(UNDO, right, icon(Icon::Undo2), &tr!("bar-undo"), false));
 
         // The reference point: 3 x 3 small squares before them.
         let cell = 8.0;
@@ -116,7 +116,7 @@ impl App {
                 icon: None,
                 label: None,
                 active: self.canvas.tool.reference == *point,
-                tip: "Reference point: what x and y measure".into(),
+                tip: tr!("bar-reference"),
             });
         }
 
@@ -128,12 +128,12 @@ impl App {
         let mut numbers = Vec::new();
         if let Some((b, count)) = self.canvas.tool.selection_bounds(doc) {
             let (rx, ry) = self.canvas.tool.reference.of(&b);
-            let many = if count > 1 { format!("{count} objects   ") } else { String::new() };
-            numbers.push((format!("{many}x {}   y {}   w {}   h {}", fmt(rx), fmt(ry), fmt(b.width()), fmt(b.height())), false));
+            let many = if count > 1 { format!("{}   ", tr!("bar-objects", count = count)) } else { String::new() };
+            numbers.push((format!("{many}{}", tr!("bar-selection", x = fmt(rx), y = fmt(ry), w = fmt(b.width()), h = fmt(b.height()))), false));
         }
-        numbers.push((format!("page {} of {}", self.viewport.page + 1, doc.pages.len()), true));
+        numbers.push((tr!("bar-page-of", page = self.viewport.page + 1, pages = doc.pages.len()), true));
         if let Some((px, py)) = self.page_point_of_mouse() {
-            numbers.push((format!("x {}   y {}", fmt(Length::from_pt(px)), fmt(Length::from_pt(py))), true));
+            numbers.push((tr!("bar-mouse", x = fmt(Length::from_pt(px)), y = fmt(Length::from_pt(py))), true));
         }
         let widths: Vec<f64> = numbers.iter().map(|(t, _)| ui::label_width(t)).collect();
         // Drop numbers from the end until the name fits between the tools
@@ -162,7 +162,7 @@ impl App {
     pub fn menu_title_rects(&self) -> Vec<[f64; 4]> {
         let top = (TITLE_H - TITLE_BUTTON) / 2.0;
         let mut x = 6.0;
-        crate::main_menu::MENU_TITLES
+        crate::main_menu::menu_titles()
             .iter()
             .map(|t| {
                 let w = ui::label_width(t) + 16.0;
@@ -190,28 +190,28 @@ impl App {
         let text_y = (TITLE_H - ui::TEXT_SIZE * 1.2) / 2.0;
         let rects = self.menu_title_rects();
         let open = self.menu_title_open;
-        for (i, (r, t)) in rects.iter().zip(crate::main_menu::MENU_TITLES).enumerate() {
+        for (i, (r, t)) in rects.iter().zip(crate::main_menu::menu_titles()).enumerate() {
             out.buttons.push(Button { id: MENU_TITLE + i as u32, rect: *r, icon: None, label: Some(t.to_string()), active: open == Some(i), tip: String::new() });
         }
         // The window's buttons.
         let maximized = self.window().is_some_and(|win| win.is_maximized());
         let mut x = w - WINDOW_BUTTON_W;
         for (id, ch, tip) in [
-            (CLOSE, icon(Icon::X), "Close"),
-            (MAXIMIZE, icon(if maximized { Icon::Copy } else { Icon::Square }), if maximized { "Restore" } else { "Maximize" }),
-            (MINIMIZE, icon(Icon::Minus), "Minimize"),
+            (CLOSE, icon(Icon::X), tr!("window-close")),
+            (MAXIMIZE, icon(if maximized { Icon::Copy } else { Icon::Square }), if maximized { tr!("window-restore") } else { tr!("window-maximize") }),
+            (MINIMIZE, icon(Icon::Minus), tr!("window-minimize")),
         ] {
-            out.buttons.push(Button { id, rect: [x, 0.0, x + WINDOW_BUTTON_W, TITLE_H], icon: Some(ch), label: None, active: false, tip: tip.into() });
+            out.buttons.push(Button { id, rect: [x, 0.0, x + WINDOW_BUTTON_W, TITLE_H], icon: Some(ch), label: None, active: false, tip });
             x -= WINDOW_BUTTON_W;
         }
         // The name and save state, in the middle (between the menus and the buttons).
         let (state_icon, state_tip) = match self.session.state() {
-            SaveState::Untouched => (Icon::Circle, "New document: saved as soon as you change something".to_string()),
-            SaveState::Pending => (Icon::CircleDot, "Changes not saved yet: saving in a moment (click to save now)".to_string()),
-            SaveState::Saved => (Icon::Check, "Saved and checked by reading the file back".to_string()),
-            SaveState::Failed(problem) => (Icon::TriangleAlert, format!("Not saved: {problem} (click to try again)")),
+            SaveState::Untouched => (Icon::Circle, tr!("save-untouched")),
+            SaveState::Pending => (Icon::CircleDot, tr!("save-pending")),
+            SaveState::Saved => (Icon::Check, tr!("save-saved")),
+            SaveState::Failed(problem) => (Icon::TriangleAlert, tr!("save-failed", problem = crate::dialogs::problem_text(problem))),
         };
-        let name = format!("{} \u{2014} DesignApp", self.session.name());
+        let name = tr!("window-title", name = self.session.name());
         let menus_end = rects.last().map_or(0.0, |r| r[2]) + 12.0;
         let buttons_start = x + WINDOW_BUTTON_W - 12.0;
         let room = (buttons_start - menus_end - TITLE_BUTTON - 4.0).max(0.0);

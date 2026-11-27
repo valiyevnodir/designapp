@@ -265,10 +265,10 @@ impl App {
             t.trim_end_matches('0').trim_end_matches('.').to_string()
         };
         let mut fields = match g.slant {
-            Some(s) => vec![("X", unit.name(), TextField::new(unit.format(s.x))), ("Y", unit.name(), TextField::new(unit.format(s.y)))],
-            None => vec![("Position", unit.name(), TextField::new(unit.format(g.at)))],
+            Some(s) => vec![("guide-x", unit.name(), TextField::new(unit.format(s.x))), ("guide-y", unit.name(), TextField::new(unit.format(s.y)))],
+            None => vec![("guide-position", unit.name(), TextField::new(unit.format(g.at)))],
         };
-        fields.push(("Angle", "\u{00B0}", TextField::new(angle)));
+        fields.push(("guide-angle", "\u{00B0}", TextField::new(angle)));
         // Next to the double-clicked point, inside the window.
         let (w, h) = self.window_size();
         let (bw, bh) = (BOX_PAD * 2.0 + LABEL_W + FIELD_W + UNIT_W, BOX_PAD * 2.0 + ROW_H * fields.len() as f64);
@@ -302,7 +302,7 @@ impl App {
         out.popups.push(outline);
         for (i, ((label, unit, field), rect)) in b.fields.iter().zip(rows).enumerate() {
             let ty = rect[1] + ((rect[3] - rect[1]) - ui::TEXT_SIZE * 1.2) / 2.0;
-            out.labels.push(Label { x: outline[0] + BOX_PAD, y: ty, text: label.to_string(), dim: false });
+            out.labels.push(Label { x: outline[0] + BOX_PAD, y: ty, text: ui::i18n::tr(label), dim: false });
             out.labels.push(Label { x: rect[2] + 6.0, y: ty, text: unit.to_string(), dim: true });
             out.fields.push((rect, field.clone(), i == b.focus));
         }

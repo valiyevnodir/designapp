@@ -336,11 +336,11 @@ impl MainMenu {
                 let field = [r[0] + PAD + 4.0, r[1] + PAD + 4.0, r[2] - PAD - 4.0, r[1] + PAD + SEARCH_H - 6.0];
                 out.extend(self.search.draw(field, true, theme));
                 if self.search.text.is_empty() {
-                    out.push(UiItem::Text { x: field[0] + 8.0, y: field[1] + 5.0, size: TEXT_SIZE, weight: 400, color: theme.dim, text: "Search commands".into() });
+                    out.push(UiItem::Text { x: field[0] + 8.0, y: field[1] + 5.0, size: TEXT_SIZE, weight: 400, color: theme.dim, text: crate::tr!("search-placeholder") });
                 }
                 if c.rows.is_empty() {
-                    let hint = if self.searching() { "Nothing found" } else { "Type what you want to do" };
-                    out.push(UiItem::Text { x: r[0] + SIDE, y: c.top + 7.0, size: TEXT_SIZE, weight: 400, color: theme.dim, text: hint.into() });
+                    let hint = if self.searching() { crate::tr!("search-nothing") } else { crate::tr!("search-hint") };
+                    out.push(UiItem::Text { x: r[0] + SIDE, y: c.top + 7.0, size: TEXT_SIZE, weight: 400, color: theme.dim, text: hint });
                 }
             }
             let last = k + 1 == self.columns().len();

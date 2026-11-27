@@ -287,7 +287,7 @@ impl App {
 impl ApplicationHandler for App {
     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
         let attributes = WindowAttributes::default()
-            .with_title("DesignApp (new window)")
+            .with_title("DesignApp")
             // Our own title row (menus, name, window buttons) instead of the desktop's.
             .with_decorations(false)
             .with_surface_size(winit::dpi::LogicalSize::new(1200.0, 800.0));

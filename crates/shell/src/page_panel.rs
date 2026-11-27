@@ -12,7 +12,7 @@ use document::model::{GridFit, GridPattern, GuideGrid};
 use document::units::Length;
 use editor::input::parse_length;
 use editor::pagesize::{self, SizeChange, PRESETS};
-use ui::{icon, ChoiceOption, Control, Icon, Menu, MenuItem};
+use ui::{icon, tr, ChoiceOption, Control, Icon, Menu, MenuItem};
 
 // Control ids (200 and up: page settings).
 const SEC_SIZE: u32 = 200;
@@ -62,7 +62,7 @@ const ROW: f64 = 32.0;
 const FIELD_H: f64 = 26.0;
 
 /// The ready-made guide grids (in the margins).
-const READY_MADE: [&str; 5] = ["½", "⅓", "Golden", "6 col", "12 col"];
+const READY_MADE: [&str; 5] = ["½", "⅓", "guides-golden", "guides-6-col", "guides-12-col"];
 
 impl App {
     fn folded(&self, name: &str) -> bool {
@@ -106,89 +106,89 @@ impl App {
         };
         let preset_text = |size: document::model::Size| match pagesize::preset_of(size) {
             Some(i) => format!("{} \u{25BE}", pagesize::preset_label(i, unit)),
-            None => "Custom \u{25BE}".to_string(),
+            None => format!("{} \u{25BE}", tr!("page-custom")),
         };
         let turn = |id: u32, size: document::model::Size, y: f64, c: &mut Vec<Control>| {
             let r = row(y);
-            let options = ["Upright", "Sideways"].iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect();
+            let options = [tr!("page-upright"), tr!("page-sideways")].into_iter().map(|t| ChoiceOption { icon: None, text: Some(t), tip: String::new() }).collect();
             c.push(Control::Choice { id, rect: r, options, selected: Some(pagesize::is_sideways(size) as usize) });
         };
 
         // Document size.
-        if section(SEC_SIZE, "Document size (all pages)".into(), "size", &mut y, c) {
+        if section(SEC_SIZE, tr!("page-document-size"), "size", &mut y, c) {
             c.push(Control::Button { id: DOC_PRESET, rect: row(y), text: preset_text(info.document) });
             y += ROW;
-            pair((DOC_W, "W", unit.format(info.document.width)), (DOC_H, "H", unit.format(info.document.height)), y, 0.0, 18.0, c);
+            pair((DOC_W, &tr!("size-w"), unit.format(info.document.width)), (DOC_H, &tr!("size-h"), unit.format(info.document.height)), y, 0.0, 18.0, c);
             y += ROW;
             turn(DOC_TURN, info.document, y, c);
             y += ROW + 4.0;
         }
         // This page.
-        if section(SEC_PAGE, format!("This page ({})", info.number), "page", &mut y, c) {
+        if section(SEC_PAGE, tr!("page-this-page", page = info.number), "page", &mut y, c) {
             if info.own_size {
                 let r = row(y);
-                c.push(Control::Note { rect: [r[0], y, r[0] + 120.0, y + ROW], text: "Own size".into(), dim: true });
-                c.push(Control::Button { id: PAGE_RESET, rect: [r[2] - 70.0, r[1], r[2], r[3]], text: "Reset".into() });
+                c.push(Control::Note { rect: [r[0], y, r[0] + 120.0, y + ROW], text: tr!("page-own-size"), dim: true });
+                c.push(Control::Button { id: PAGE_RESET, rect: [r[2] - 70.0, r[1], r[2], r[3]], text: tr!("page-reset") });
                 y += ROW;
             }
             c.push(Control::Button { id: PAGE_PRESET, rect: row(y), text: preset_text(info.page) });
             y += ROW;
-            pair((PAGE_W, "W", unit.format(info.page.width)), (PAGE_H, "H", unit.format(info.page.height)), y, 0.0, 18.0, c);
+            pair((PAGE_W, &tr!("size-w"), unit.format(info.page.width)), (PAGE_H, &tr!("size-h"), unit.format(info.page.height)), y, 0.0, 18.0, c);
             y += ROW;
             turn(PAGE_TURN, info.page, y, c);
             y += ROW + 4.0;
         }
         let r = row(y);
-        c.push(Control::Toggle { id: FACING, rect: [r[0], r[1], r[2], r[3]], label: "Facing pages (spreads)".into(), on: info.facing });
+        c.push(Control::Toggle { id: FACING, rect: [r[0], r[1], r[2], r[3]], label: tr!("page-facing"), on: info.facing });
         y += ROW + 4.0;
 
         // Margins.
-        let (inside, outside) = if info.facing { ("Inside", "Outside") } else { ("Left", "Right") };
+        let (inside, outside) = if info.facing { (tr!("side-inside"), tr!("side-outside")) } else { (tr!("side-left"), tr!("side-right")) };
         let own = info.page_margins.is_some() || info.page_grid.is_some();
-        if section(SEC_MARGINS, "Margins".into(), "margins", &mut y, c) {
+        if section(SEC_MARGINS, tr!("page-margins"), "margins", &mut y, c) {
             let r = row(y);
-            c.push(Control::Toggle { id: OWN_AIDS, rect: r, label: format!("Own for page {}", info.number), on: own });
+            c.push(Control::Toggle { id: OWN_AIDS, rect: r, label: tr!("page-own-aids", page = info.number), on: own });
             y += ROW;
             let m = info.page_margins.unwrap_or(info.margins);
-            pair((MARGIN, "Top", unit.format(m.top)), (MARGIN + 1, "Bottom", unit.format(m.bottom)), y, 30.0, 54.0, c);
+            pair((MARGIN, &tr!("side-top"), unit.format(m.top)), (MARGIN + 1, &tr!("side-bottom"), unit.format(m.bottom)), y, 30.0, 54.0, c);
             y += ROW;
-            pair((MARGIN + 2, inside, unit.format(m.inside)), (MARGIN + 3, outside, unit.format(m.outside)), y, 30.0, 54.0, c);
+            pair((MARGIN + 2, &inside, unit.format(m.inside)), (MARGIN + 3, &outside, unit.format(m.outside)), y, 30.0, 54.0, c);
             let r = row(y - ROW);
             c.push(Control::IconButton {
                 id: MARGIN_LINK,
                 rect: [right - 26.0, r[1] + ROW / 2.0, right, r[3] + ROW / 2.0],
                 icon: icon(if self.right.margins_linked { Icon::Link } else { Icon::Unlink }),
                 active: self.right.margins_linked,
-                tip: "All four the same".into(),
+                tip: tr!("link-all-four"),
             });
             y += ROW + 4.0;
         }
         // Bleed.
-        if section(SEC_BLEED, "Bleed (all pages)".into(), "bleed", &mut y, c) {
+        if section(SEC_BLEED, tr!("page-bleed"), "bleed", &mut y, c) {
             let b = info.bleed;
-            pair((BLEED, "Top", unit.format(b.top)), (BLEED + 1, "Bottom", unit.format(b.bottom)), y, 30.0, 54.0, c);
+            pair((BLEED, &tr!("side-top"), unit.format(b.top)), (BLEED + 1, &tr!("side-bottom"), unit.format(b.bottom)), y, 30.0, 54.0, c);
             y += ROW;
-            pair((BLEED + 2, inside, unit.format(b.inside)), (BLEED + 3, outside, unit.format(b.outside)), y, 30.0, 54.0, c);
+            pair((BLEED + 2, &inside, unit.format(b.inside)), (BLEED + 3, &outside, unit.format(b.outside)), y, 30.0, 54.0, c);
             let r = row(y - ROW);
             c.push(Control::IconButton {
                 id: BLEED_LINK,
                 rect: [right - 26.0, r[1] + ROW / 2.0, right, r[3] + ROW / 2.0],
                 icon: icon(if self.right.bleed_linked { Icon::Link } else { Icon::Unlink }),
                 active: self.right.bleed_linked,
-                tip: "All four the same".into(),
+                tip: tr!("link-all-four"),
             });
             y += ROW + 4.0;
         }
         // Columns and rows (inside the margins).
-        if section(SEC_GRID, "Columns and rows".into(), "grid", &mut y, c) {
+        if section(SEC_GRID, tr!("page-columns-rows"), "grid", &mut y, c) {
             let g = info.page_grid.unwrap_or(info.grid);
-            pair((GRID, "Columns", g.columns.to_string()), (GRID + 1, "Gap", unit.format(g.column_gap)), y, 0.0, 58.0, c);
+            pair((GRID, &tr!("grid-columns"), g.columns.to_string()), (GRID + 1, &tr!("grid-gap"), unit.format(g.column_gap)), y, 0.0, 58.0, c);
             y += ROW;
-            pair((GRID + 2, "Rows", g.rows.to_string()), (GRID + 3, "Gap", unit.format(g.row_gap)), y, 0.0, 58.0, c);
+            pair((GRID + 2, &tr!("grid-rows"), g.rows.to_string()), (GRID + 3, &tr!("grid-gap"), unit.format(g.row_gap)), y, 0.0, 58.0, c);
             y += ROW + 4.0;
         }
         // Guides.
-        if section(SEC_GUIDES, format!("Guides (page {})", info.number), "guides", &mut y, c) {
+        if section(SEC_GUIDES, tr!("page-guides", page = info.number), "guides", &mut y, c) {
             let current = doc.pages.get(page).and_then(|p| p.guide_grid);
             let selected = match current.map(|g| g.pattern) {
                 Some(GridPattern::Halves) => Some(0),
@@ -198,21 +198,21 @@ impl App {
                 Some(GridPattern::Divide { columns: 12, rows: 1, .. }) => Some(4),
                 _ => None,
             };
-            let options = READY_MADE.iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect();
+            let options = READY_MADE.iter().map(|t| ChoiceOption { icon: None, text: Some(ui::i18n::tr(t)), tip: String::new() }).collect();
             c.push(Control::Choice { id: READY, rect: row(y), options, selected });
             y += ROW;
             let (cols, cgap, rows, rgap, fit) = self.guide_divide();
-            pair((GUIDE_GRID, "Columns", cols.to_string()), (GUIDE_GRID + 1, "Gap", unit.format(cgap)), y, 0.0, 58.0, c);
+            pair((GUIDE_GRID, &tr!("grid-columns"), cols.to_string()), (GUIDE_GRID + 1, &tr!("grid-gap"), unit.format(cgap)), y, 0.0, 58.0, c);
             y += ROW;
-            pair((GUIDE_GRID + 2, "Rows", rows.to_string()), (GUIDE_GRID + 3, "Gap", unit.format(rgap)), y, 0.0, 58.0, c);
+            pair((GUIDE_GRID + 2, &tr!("grid-rows"), rows.to_string()), (GUIDE_GRID + 3, &tr!("grid-gap"), unit.format(rgap)), y, 0.0, 58.0, c);
             y += ROW;
-            let options = ["In the margins", "On the page"].iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect();
+            let options = [tr!("guides-in-margins"), tr!("guides-on-page")].into_iter().map(|t| ChoiceOption { icon: None, text: Some(t), tip: String::new() }).collect();
             c.push(Control::Choice { id: GUIDE_FIT, rect: row(y), options, selected: Some((fit == GridFit::Page) as usize) });
             y += ROW;
             let r = row(y);
             let half = (r[2] - r[0] - 8.0) / 2.0;
-            c.push(Control::Button { id: GUIDE_REMOVE, rect: [r[0], r[1], r[0] + half, r[3]], text: "Remove the grid".into() });
-            c.push(Control::Button { id: GUIDE_CLEAR, rect: [r[0] + half + 8.0, r[1], r[2], r[3]], text: "Clear my guides".into() });
+            c.push(Control::Button { id: GUIDE_REMOVE, rect: [r[0], r[1], r[0] + half, r[3]], text: tr!("guides-remove-grid") });
+            c.push(Control::Button { id: GUIDE_CLEAR, rect: [r[0] + half + 8.0, r[1], r[2], r[3]], text: tr!("guides-clear") });
         }
     }
 

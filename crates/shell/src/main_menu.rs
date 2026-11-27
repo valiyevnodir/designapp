@@ -7,7 +7,7 @@
 
 use crate::App;
 use editor::draw::Shape;
-use ui::{FieldKey, MainMenu, MenuEntry, MenuMode};
+use ui::{tr, FieldKey, MainMenu, MenuEntry, MenuMode};
 use winit::keyboard::{Key, NamedKey};
 
 // Entry ids (3000 and up).
@@ -56,25 +56,30 @@ const FACING: u32 = 3073;
 const TOOL: u32 = 3080; // + 0..5
 
 /// The menu bar's titles (the groups of `menu_entries`, in order).
-pub const MENU_TITLES: [&str; 7] = ["File", "Edit", "View", "Tools", "Object", "Text", "Page"];
+pub const MENU_TITLE_IDS: [&str; 7] = ["menu-file", "menu-edit", "menu-view", "menu-tools", "menu-object", "menu-text", "menu-page"];
+
+/// The menu bar's titles in the interface's language.
+pub fn menu_titles() -> Vec<String> {
+    MENU_TITLE_IDS.iter().map(|id| ui::i18n::tr(id)).collect()
+}
 
 /// Zooming in or out from the menu or Ctrl+= / Ctrl+-: this factor.
 const ZOOM_STEP: f64 = 1.25;
 
 const ALIGNS: [(&str, &str, char); 6] = [
-    ("Left", "Alt+A", 'a'),
-    ("Right", "Alt+D", 'd'),
-    ("Top", "Alt+W", 'w'),
-    ("Bottom", "Alt+S", 's'),
-    ("Centers across", "Alt+H", 'h'),
-    ("Centers up and down", "Alt+V", 'v'),
+    ("menu-align-left", "Alt+A", 'a'),
+    ("menu-align-right", "Alt+D", 'd'),
+    ("menu-align-top", "Alt+W", 'w'),
+    ("menu-align-bottom", "Alt+S", 's'),
+    ("menu-align-centers-across", "Alt+H", 'h'),
+    ("menu-align-centers-up-and-down", "Alt+V", 'v'),
 ];
 const TOOLS: [(&str, &str, Option<Shape>); 5] = [
-    ("Select and move", "V", None),
-    ("Rectangle", "R", Some(Shape::Rectangle)),
-    ("Ellipse", "O", Some(Shape::Ellipse)),
-    ("Line", "L", Some(Shape::Line)),
-    ("Text", "T", Some(Shape::Text)),
+    ("menu-tool-select-and-move", "V", None),
+    ("menu-tool-rectangle", "R", Some(Shape::Rectangle)),
+    ("menu-tool-ellipse", "O", Some(Shape::Ellipse)),
+    ("menu-tool-line", "L", Some(Shape::Line)),
+    ("menu-tool-text", "T", Some(Shape::Text)),
 ];
 
 impl App {
@@ -89,89 +94,89 @@ impl App {
         let pages = self.session.doc.pages.len();
         vec![
             E::group(
-                "File",
+                &tr!("menu-file"),
                 vec![
-                    E::action(SEARCH, "Search commands…", "Ctrl+/", true),
-                    E::action(NEW, "New document", "Ctrl+N", true).line(),
-                    E::action(NEW_WINDOW, "New window", "", true),
-                    E::action(OPEN, "Open…", "Ctrl+O", true),
-                    E::action(SAVE, "Save now", "Ctrl+S", true).line(),
-                    E::action(SAVE_COPY, "Save a copy…", "Ctrl+Shift+S", true),
-                    E::action(LIBRARY, "Choose library folder…", "", true),
-                    E::action(QUIT, "Quit", "Ctrl+Q", true).line(),
+                    E::action(SEARCH, &tr!("menu-search-commands"), "Ctrl+/", true),
+                    E::action(NEW, &tr!("menu-new-document"), "Ctrl+N", true).line(),
+                    E::action(NEW_WINDOW, &tr!("menu-new-window"), "", true),
+                    E::action(OPEN, &tr!("menu-open"), "Ctrl+O", true),
+                    E::action(SAVE, &tr!("menu-save-now"), "Ctrl+S", true).line(),
+                    E::action(SAVE_COPY, &tr!("menu-save-a-copy"), "Ctrl+Shift+S", true),
+                    E::action(LIBRARY, &tr!("menu-choose-library-folder"), "", true),
+                    E::action(QUIT, &tr!("menu-quit"), "Ctrl+Q", true).line(),
                 ],
             ),
             E::group(
-                "Edit",
+                &tr!("menu-edit"),
                 vec![
-                    E::action(UNDO, "Undo", "Ctrl+Z", history.can_undo()),
-                    E::action(REDO, "Redo", "Ctrl+Shift+Z", history.can_redo()),
-                    E::action(CUT, "Cut", "Ctrl+X", selected || typing).line(),
-                    E::action(COPY, "Copy", "Ctrl+C", selected || typing),
-                    E::action(PASTE, "Paste", "Ctrl+V", true),
-                    E::action(DUPLICATE, "Duplicate", "Ctrl+D", selected && !typing),
-                    E::action(DELETE, "Delete", "Delete", selected && !typing),
-                    E::action(SELECT_ALL, "Select all", "Ctrl+A", true).line(),
+                    E::action(UNDO, &tr!("menu-undo"), "Ctrl+Z", history.can_undo()),
+                    E::action(REDO, &tr!("menu-redo"), "Ctrl+Shift+Z", history.can_redo()),
+                    E::action(CUT, &tr!("menu-cut"), "Ctrl+X", selected || typing).line(),
+                    E::action(COPY, &tr!("menu-copy"), "Ctrl+C", selected || typing),
+                    E::action(PASTE, &tr!("menu-paste"), "Ctrl+V", true),
+                    E::action(DUPLICATE, &tr!("menu-duplicate"), "Ctrl+D", selected && !typing),
+                    E::action(DELETE, &tr!("menu-delete"), &tr!("key-delete"), selected && !typing),
+                    E::action(SELECT_ALL, &tr!("menu-select-all"), "Ctrl+A", true).line(),
                 ],
             ),
             E::group(
-                "View",
+                &tr!("menu-view"),
                 vec![
-                    E::action(FIT, "Fit the page", "0", true),
-                    E::action(ZOOM_IN, "Zoom in", "Ctrl+=", true),
-                    E::action(ZOOM_OUT, "Zoom out", "Ctrl+-", true),
-                    E::switch(RULERS, "Rulers", "Shift+R", st.show_rulers).line(),
-                    E::switch(GUIDES, "Guides", "Ctrl+;", st.show_guides),
-                    E::switch(MARGINS, "Margins", "", st.show_margins),
-                    E::switch(BLEED, "Bleed", "", st.show_bleed),
-                    E::switch(LOCK_GUIDES, "Lock guides", "", st.lock_guides),
-                    E::switch(SNAPPING, "Snapping", "", st.snapping).line(),
-                    E::switch(CLIP, "Clip content to pages", "", st.clip_content),
-                    E::switch(PANELS, "Side panels", "Ctrl+\\", !st.panels_hidden).line(),
+                    E::action(FIT, &tr!("menu-fit-the-page"), "0", true),
+                    E::action(ZOOM_IN, &tr!("menu-zoom-in"), "Ctrl+=", true),
+                    E::action(ZOOM_OUT, &tr!("menu-zoom-out"), "Ctrl+-", true),
+                    E::switch(RULERS, &tr!("menu-rulers"), "Shift+R", st.show_rulers).line(),
+                    E::switch(GUIDES, &tr!("menu-guides"), "Ctrl+;", st.show_guides),
+                    E::switch(MARGINS, &tr!("menu-margins"), "", st.show_margins),
+                    E::switch(BLEED, &tr!("menu-bleed"), "", st.show_bleed),
+                    E::switch(LOCK_GUIDES, &tr!("menu-lock-guides"), "", st.lock_guides),
+                    E::switch(SNAPPING, &tr!("menu-snapping"), "", st.snapping).line(),
+                    E::switch(CLIP, &tr!("menu-clip-content-to-pages"), "", st.clip_content),
+                    E::switch(PANELS, &tr!("menu-side-panels"), "Ctrl+\\", !st.panels_hidden).line(),
                 ],
             ),
             E::group(
-                "Tools",
-                TOOLS.iter().enumerate().map(|(i, (name, key, _))| E::action(TOOL + i as u32, name, key, true)).collect(),
+                &tr!("menu-tools"),
+                TOOLS.iter().enumerate().map(|(i, (name, key, _))| E::action(TOOL + i as u32, &ui::i18n::tr(name), key, true)).collect(),
             ),
             E::group(
-                "Object",
+                &tr!("menu-object"),
                 vec![
                     E::group(
-                        "Group",
-                        vec![E::action(GROUP, "Group selection", "Ctrl+G", selected && !typing), E::action(UNGROUP, "Ungroup", "Ctrl+Shift+G", selected && !typing)],
+                        &tr!("menu-group"),
+                        vec![E::action(GROUP, &tr!("menu-group-selection"), "Ctrl+G", selected && !typing), E::action(UNGROUP, &tr!("menu-ungroup"), "Ctrl+Shift+G", selected && !typing)],
                     ),
                     E::group(
-                        "Align",
-                        ALIGNS.iter().enumerate().map(|(i, (name, key, _))| E::action(ALIGN + i as u32, name, key, selected && !typing)).collect(),
+                        &tr!("menu-align"),
+                        ALIGNS.iter().enumerate().map(|(i, (name, key, _))| E::action(ALIGN + i as u32, &ui::i18n::tr(name), key, selected && !typing)).collect(),
                     ),
                     E::group(
-                        "Distribute",
+                        &tr!("menu-distribute"),
                         vec![
-                            E::action(DISTRIBUTE_H, "Across", "Alt+Shift+H", selected && !typing),
-                            E::action(DISTRIBUTE_V, "Up and down", "Alt+Shift+V", selected && !typing),
+                            E::action(DISTRIBUTE_H, &tr!("menu-across"), "Alt+Shift+H", selected && !typing),
+                            E::action(DISTRIBUTE_V, &tr!("menu-up-and-down"), "Alt+Shift+V", selected && !typing),
                         ],
                     ),
-                    E::action(AUTO_LAYOUT, "Add auto layout", "Shift+A", selected && !typing),
+                    E::action(AUTO_LAYOUT, &tr!("menu-add-auto-layout"), "Shift+A", selected && !typing),
                 ],
             ),
             E::group(
-                "Text",
+                &tr!("menu-text"),
                 vec![
-                    E::action(BOLD, "Bold", "Ctrl+B", text),
-                    E::action(ITALIC, "Italic", "Ctrl+I", text),
-                    E::action(BIGGER, "Bigger", "Ctrl+Shift+>", text),
-                    E::action(SMALLER, "Smaller", "Ctrl+Shift+<", text),
-                    E::action(TYPOGRAPHY, "Typography…", "", text).line(),
+                    E::action(BOLD, &tr!("menu-bold"), "Ctrl+B", text),
+                    E::action(ITALIC, &tr!("menu-italic"), "Ctrl+I", text),
+                    E::action(BIGGER, &tr!("menu-bigger"), "Ctrl+Shift+>", text),
+                    E::action(SMALLER, &tr!("menu-smaller"), "Ctrl+Shift+<", text),
+                    E::action(TYPOGRAPHY, &tr!("menu-typography"), "", text).line(),
                 ],
             ),
             E::group(
-                "Page",
+                &tr!("menu-page"),
                 vec![
-                    E::action(ADD_PAGE, "Add page after", "Ctrl+Shift+N", true),
-                    E::action(DUPLICATE_PAGE, "Duplicate page", "Ctrl+Shift+D", true),
-                    E::action(DELETE_PAGE, "Delete page", "", pages > 1),
-                    E::switch(FACING, "Facing pages (spreads)", "", self.session.doc.facing_pages).line(),
+                    E::action(ADD_PAGE, &tr!("menu-add-page-after"), "Ctrl+Shift+N", true),
+                    E::action(DUPLICATE_PAGE, &tr!("menu-duplicate-page"), "Ctrl+Shift+D", true),
+                    E::action(DELETE_PAGE, &tr!("menu-delete-page"), "", pages > 1),
+                    E::switch(FACING, &tr!("menu-facing-pages-spreads"), "", self.session.doc.facing_pages).line(),
                 ],
             ),
         ]
@@ -251,7 +256,7 @@ impl App {
         let (shift, ctrl) = (self.canvas.shift, self.canvas.ctrl);
         // Left/Right on a bar menu's first column: the neighbouring menu.
         if let (Some(i), Some(menu)) = (self.menu_title_open, self.main_menu.as_ref()) {
-            let n = MENU_TITLES.len();
+            let n = MENU_TITLE_IDS.len();
             let first_column = menu.open.is_empty();
             let has_group = menu.hot.is_some_and(|h| menu.entries.get(h).is_some_and(|e| !e.children.is_empty()));
             match key {

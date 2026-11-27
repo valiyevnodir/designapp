@@ -10,6 +10,7 @@ mod canvas;
 mod clipboard;
 mod gpu;
 mod guides;
+mod dialogs;
 mod layout_panel;
 mod main_menu;
 mod page_panel;
@@ -19,8 +20,6 @@ mod spacing;
 mod text_panel;
 mod text;
 
-use document::model::Document;
-use document::units::Length;
 use editor::session::{self, Session};
 use editor::settings::Settings;
 use render::{Overlay, Renderer, Viewport};
@@ -96,8 +95,11 @@ struct App {
     title_press: Option<std::time::Instant>,
     /// The pointer shows a window-resize arrow (put back when leaving the edge).
     edge_cursor: bool,
-    /// Quit was chosen (the event loop ends at the next chance).
+    /// Quit was chosen (saving is checked first), and may now end.
     quit_requested: bool,
+    quit_ready: bool,
+    /// Message boxes and file dialogs.
+    dialogs: dialogs::Dialogs,
 }
 
 /// Prints frames per second to the terminal once a second while drawing,
@@ -345,6 +347,19 @@ impl ApplicationHandler for App {
             }
         }
         self.window = Some(window);
+        // The first start: where the documents go; a file changed elsewhere: ask.
+        self.dialogs.proxy = Some(event_loop.create_proxy());
+        let changed = self.dialogs.startup_opened.take();
+        let then = move |app: &mut App| {
+            if let Some(s) = changed {
+                app.ask_changed_outside(s);
+            }
+        };
+        if self.settings.library.is_none() {
+            self.ask_for_library(then);
+        } else {
+            then(self);
+        }
         self.apply_aid_settings();
         self.update_overlay();
         self.resized();
@@ -360,6 +375,8 @@ impl ApplicationHandler for App {
 
     /// The desktop's light/dark setting changed (see `can_create_surfaces`).
     fn proxy_wake_up(&mut self, _: &dyn ActiveEventLoop) {
+        // A file dialog answered.
+        self.file_dialog_answered();
         // The fonts of this computer are found: fonts the text needs come back.
         let found = self.fonts_found.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(library) = found {
@@ -376,11 +393,11 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
-        // Quit (menu or Ctrl+Q): saves first, like closing the window.
-        if self.quit_requested {
-            if self.session.has_unsaved_changes() {
-                self.save_now();
-            }
+        // Quit (menu, Ctrl+Q, the close button): saved first, or asked.
+        if std::mem::take(&mut self.quit_requested) {
+            self.request_quit();
+        }
+        if self.quit_ready {
             event_loop.exit();
             return;
         }
@@ -394,16 +411,11 @@ impl ApplicationHandler for App {
         });
     }
 
-    fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let factor = self.scale_factor();
         match event {
-            WindowEvent::CloseRequested => {
-                // Closing saves first (a failed save is reported in the terminal).
-                if self.session.has_unsaved_changes() {
-                    self.save_now();
-                }
-                event_loop.exit();
-            }
+            // Closing saves first (a failed save asks).
+            WindowEvent::CloseRequested => self.request_quit(),
             WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resized(),
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::ThemeChanged(theme) => {
@@ -412,6 +424,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::PointerMoved { position, .. } => {
                 self.set_mouse(position.x / factor, position.y / factor);
+                // A message box: only its buttons react.
+                if self.message_open() {
+                    self.message_hover(self.mouse);
+                    return;
+                }
                 let holding = self.canvas.held.is_some() || self.typing.dragging;
                 // Near the window's edges: the pointer shows it can resize.
                 if !holding && !self.right_holding() && !self.panel_holding() {
@@ -491,6 +508,13 @@ impl ApplicationHandler for App {
                 let which = button.clone().mouse_button();
                 self.set_mouse(position.x / factor, position.y / factor);
                 let on_bar = self.canvas.held.is_none() && self.widgets.on_bar(self.mouse);
+                // A message box: only its buttons react (the window waits).
+                if self.message_open() {
+                    if state == ElementState::Pressed && which == Some(MouseButton::Left) {
+                        self.message_press(self.mouse);
+                    }
+                    return;
+                }
                 // The title row and the window's edges (when no menu is open):
                 // a menu title opens its menu; the empty part moves the window
                 // (double-click: maximize; right-click: the desktop's window
@@ -679,6 +703,10 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 let key = event.logical_key.as_ref();
                 let letter = canvas::shortcut_letter(&key, event.physical_key);
+                if self.message_open() {
+                    self.message_key(&key);
+                    return;
+                }
                 if self.main_menu_open() {
                     self.main_menu_key(&key, event.text.as_deref());
                     return;
@@ -753,20 +781,26 @@ fn system_dark() -> Option<bool> {
 
 /// The document to show: the file given (through the library, like the GTK
 /// app), or a new A4 page.
-fn open(path: Option<PathBuf>) -> Result<Session, Box<dyn Error>> {
+/// The document to start with, and (when its pages were changed in another
+/// program) the opened one, to ask about once the window is there.
+fn open(path: Option<PathBuf>) -> Result<(Session, Option<Session>), Box<dyn Error>> {
     let library = Settings::load().library;
+    let blank = || Session::new(dialogs::blank_document(), library.as_deref());
     match path {
-        Some(p) => Ok(session::open(&p, library.as_deref())?.session),
-        None => {
-            let mut doc = Document::new();
-            doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
-            Ok(Session::new(doc, library.as_deref()))
+        Some(p) => {
+            let opened = session::open(&p, library.as_deref())?;
+            if opened.changed_outside {
+                Ok((blank(), Some(opened.session)))
+            } else {
+                Ok((opened.session, None))
+            }
         }
+        None => Ok((blank(), None)),
     }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let session = open(std::env::args_os().nth(1).map(PathBuf::from))?;
+    let (session, startup_opened) = open(std::env::args_os().nth(1).map(PathBuf::from))?;
     let app = App {
         session,
         viewport: Viewport::default(),
@@ -796,6 +830,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         title_press: None,
         edge_cursor: false,
         quit_requested: false,
+        quit_ready: false,
+        dialogs: dialogs::Dialogs::starting_with(startup_opened),
     };
     let event_loop = EventLoop::new()?;
     // Testing only: the clipboard on another Wayland display than the window

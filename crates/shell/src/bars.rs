@@ -253,7 +253,7 @@ impl App {
             ELLIPSE => self.set_tool(Some(Shape::Ellipse)),
             LINE => self.set_tool(Some(Shape::Line)),
             TEXT => self.set_tool(Some(Shape::Text)),
-            SAVE => self.save_now(),
+            SAVE => self.save_or_explain(),
             MINIMIZE => {
                 if let Some(w) = self.window() {
                     w.set_minimized(true);

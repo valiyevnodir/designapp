@@ -218,6 +218,8 @@ impl App {
             self.canvas.save_at = Some(Instant::now() + RETRY_DELAY);
         }
         self.update_title();
+        // A new problem is explained (once).
+        self.after_save();
         // The save icon changes.
         self.redraw();
     }
@@ -675,6 +677,7 @@ impl App {
         self.update_overlay();
     }
 
+    /// Ctrl+N / Ctrl+O / Ctrl+Shift+S are handled by the file flows (dialogs.rs).
     /// The copies of the last Ctrl+D were just moved: remember by how much.
     fn remember_move(&mut self, memory: Option<(Vec<Id>, Length, Length)>) {
         let Some((dx, dy)) = self.canvas.tool.last_move else { return };
@@ -893,7 +896,10 @@ impl App {
                 Some('g') => self.group(shift),
                 Some('d') if !shift => self.duplicate(),
                 Some('z') => self.undo(shift),
-                Some('s') if !shift => self.save_now(),
+                Some('s') if !shift => self.save_or_explain(),
+                Some('s') if shift => self.save_copy(),
+                Some('n') if !shift => self.new_document(),
+                Some('o') if !shift => self.open_document(),
                 Some('b' | 'i') if !shift => self.text_style_key(letter == Some('b')),
                 Some(';') if !shift => self.toggle_guides(),
                 Some('a') if !shift => self.select_all(),
@@ -909,7 +915,7 @@ impl App {
                 Some('-') => self.zoom_step(false),
                 _ => {}
             }
-            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v' | 'q' | '=' | '+' | '-')) || (shift && letter == Some('n')) {
+            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v' | 'q' | '=' | '+' | '-' | 'n' | 'o')) || (shift && letter == Some('n')) {
                 return true;
             }
         }
@@ -1135,5 +1141,18 @@ mod tests {
         // Russian: the slash key types "." but Ctrl+/ still searches.
         assert_eq!(shortcut_letter(&Key::Character("."), PhysicalKey::Code(KeyCode::Slash)), Some('/'));
         assert_eq!(shortcut_letter(&Key::Character("0"), PhysicalKey::Code(KeyCode::Digit0)), Some('0'));
+    }
+}
+
+impl CanvasState {
+    /// Another document came into the window: forget what belonged to the old one.
+    pub fn document_replaced(&mut self) {
+        self.tool.clear();
+        self.duplicate_memory = None;
+        self.paste_memory = None;
+        self.held = None;
+        self.hovered = None;
+        self.gap = None;
+        self.hot_gap = None;
     }
 }

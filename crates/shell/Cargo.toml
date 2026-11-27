@@ -25,3 +25,6 @@ wl-clipboard-rs = "0.9.5"
 png = "0.18.1"
 # Reading our styled text from the clipboard (MIT OR Apache-2.0).
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# The system's own file dialogs (on Linux through the desktop portal: the
+# KDE dialog on KDE) (MIT, pure Rust).
+rfd = "0.18.0"

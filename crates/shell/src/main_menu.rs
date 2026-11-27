@@ -18,6 +18,7 @@ const SAVE_COPY: u32 = 3004;
 const LIBRARY: u32 = 3005;
 const QUIT: u32 = 3006;
 const SEARCH: u32 = 3007;
+const NEW_WINDOW: u32 = 3008;
 const UNDO: u32 = 3010;
 const REDO: u32 = 3011;
 const CUT: u32 = 3012;
@@ -91,11 +92,12 @@ impl App {
                 "File",
                 vec![
                     E::action(SEARCH, "Search commands…", "Ctrl+/", true),
-                    E::action(NEW, "New document", "Ctrl+N", false).line(),
-                    E::action(OPEN, "Open…", "Ctrl+O", false),
+                    E::action(NEW, "New document", "Ctrl+N", true).line(),
+                    E::action(NEW_WINDOW, "New window", "", true),
+                    E::action(OPEN, "Open…", "Ctrl+O", true),
                     E::action(SAVE, "Save now", "Ctrl+S", true).line(),
-                    E::action(SAVE_COPY, "Save a copy…", "Ctrl+Shift+S", false),
-                    E::action(LIBRARY, "Choose library folder…", "", false),
+                    E::action(SAVE_COPY, "Save a copy…", "Ctrl+Shift+S", true),
+                    E::action(LIBRARY, "Choose library folder…", "", true),
                     E::action(QUIT, "Quit", "Ctrl+Q", true).line(),
                 ],
             ),
@@ -332,8 +334,13 @@ impl App {
     /// Runs a menu entry.
     fn menu_action(&mut self, id: u32) {
         match id {
-            SAVE => self.save_now(),
+            SAVE => self.save_or_explain(),
             SEARCH => self.open_command_search(),
+            NEW => self.new_document(),
+            NEW_WINDOW => self.new_window(),
+            OPEN => self.open_document(),
+            SAVE_COPY => self.save_copy(),
+            LIBRARY => self.choose_library(|_, _| {}),
             QUIT => self.quit_requested = true,
             UNDO => self.undo(false),
             REDO => self.undo(true),

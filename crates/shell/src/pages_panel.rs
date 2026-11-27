@@ -1054,6 +1054,10 @@ impl App {
         out.labels.push(Label { x: width - 12.0 - ui::label_width(&count), y: ty, text: count, dim: true });
         out.menu = self.pages.menu.clone();
         out.main_menu = self.main_menu.clone();
+        out.message = self.dialogs.message.clone().map(|mut m| {
+            m.set_window(self.window_size());
+            m
+        });
     }
 }
 

@@ -9,10 +9,12 @@ pub use lucide_icons::Icon;
 mod field;
 mod main_menu;
 mod menu;
+mod message;
 mod panel;
 pub use panel::{fit, hex_text, hsv_to_rgb, rgb_to_hsv, ChoiceOption, Control, Panel, PanelEvent, PanelState, Picker};
 pub use main_menu::{MainMenu, MenuEntry, MenuMode};
 pub use menu::{Menu, MenuItem};
+pub use message::MessageBox;
 pub use field::{FieldKey, TextField, PAD as FIELD_PAD};
 use render::ui::{text_width, Rgba, UiItem};
 use std::time::{Duration, Instant};
@@ -150,6 +152,8 @@ pub struct Widgets {
     pub menu: Option<Menu>,
     /// The open main menu, drawn over everything.
     pub main_menu: Option<MainMenu>,
+    /// A message box, over everything (the window behind dimmed).
+    pub message: Option<MessageBox>,
 }
 
 fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
@@ -255,6 +259,10 @@ impl Widgets {
             out.extend(field.draw(*rect, *focused, theme));
         }
         out.extend(self.panel.iter().cloned());
+        if let Some(m) = &self.message {
+            out.extend(m.draw(theme));
+            return out;
+        }
         if let Some(menu) = &self.main_menu {
             out.extend(menu.draw(theme));
             return out;

@@ -130,7 +130,7 @@ mod tests {
     fn every_text_the_code_asks_for_exists() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut missing = Vec::new();
-        for dir in ["ui/src", "shell/src"] {
+        for dir in ["ui/src", "app/src"] {
             let Ok(files) = std::fs::read_dir(root.join(dir)) else { continue };
             for file in files.flatten() {
                 let Ok(code) = std::fs::read_to_string(file.path()) else { continue };

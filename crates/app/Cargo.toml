@@ -3,9 +3,33 @@ name = "designapp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "DesignApp: the window (pure Rust: winit, our own widgets, Vello CPU) and the command-line tools"
 
 [dependencies]
 document = { version = "0.1.0", path = "../document" }
 editor = { version = "0.1.0", path = "../editor" }
 render = { version = "0.1.0", path = "../render" }
-gtk4 = { version = "0.11.5", features = ["v4_12", "v4_10", "v4_8"] }
+ui = { version = "0.1.0", path = "../ui" }
+# Windows, input and the event loop (Rust Windowing, Apache-2.0). 0.31 is a
+# beta, chosen for touchpad pinch on Wayland (Step 13 answers).
+winit = "0.31.0-beta.4"
+# Puts our renderer's pixels into the window (MIT OR Apache-2.0).
+softbuffer = "0.4.8"
+wgpu = "30.0.2"
+pollster = "1.0.3"
+dark-light = "3.0.0"
+# The system clipboard on Wayland, with several formats at once (our own
+# data, SVG, PNG, HTML, plain text) (MIT OR Apache-2.0, pure Rust).
+wl-clipboard-rs = "0.9.5"
+# PNG pictures of copied objects for other programs (MIT OR Apache-2.0).
+png = "0.18.1"
+# Reading our styled text from the clipboard (MIT OR Apache-2.0).
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# The system's own file dialogs (on Linux through the desktop portal: the
+# KDE dialog on KDE) (MIT, pure Rust).
+rfd = "0.18.0"
+# Accessibility: describes the window to screen readers (AccessKit; the Linux
+# part directly, because its winit helper needs winit 0.30) (MIT OR Apache-2.0).
+accesskit = "0.25.2"
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
+accesskit_unix = "0.24.1"

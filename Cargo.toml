@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/app", "crates/document", "crates/editor", "crates/render", "crates/shell", "crates/ui"]
+members = ["crates/app", "crates/document", "crates/editor", "crates/render", "crates/ui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,6 @@ opt-level = 3
 [profile.dev.package.render]
 opt-level = 3
 
-# The new window converts every pixel each frame: optimized too, or it lags.
-[profile.dev.package.shell]
+# The window converts every pixel each frame: optimized too, or it lags.
+[profile.dev.package.designapp]
 opt-level = 3

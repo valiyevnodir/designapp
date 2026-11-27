@@ -5,6 +5,7 @@
 //! the screen through the graphics card when the computer has a real one,
 //! otherwise through shared memory (`DESIGNAPP_CPU=1` forces that).
 
+mod access;
 mod bars;
 mod canvas;
 mod clipboard;
@@ -100,6 +101,8 @@ struct App {
     quit_ready: bool,
     /// Message boxes and file dialogs.
     dialogs: dialogs::Dialogs,
+    /// The description for screen readers.
+    access: access::Access,
 }
 
 /// Prints frames per second to the terminal once a second while drawing,
@@ -207,7 +210,7 @@ impl App {
     }
 
     /// Where the canvas starts in the window (window pixels).
-    fn canvas_origin(&self) -> (f64, f64) {
+    pub fn canvas_origin(&self) -> (f64, f64) {
         (self.left_width(), bars::TOOLBAR_H)
     }
 
@@ -229,6 +232,8 @@ impl App {
         // The toolbar, built for every picture so it always shows the
         // current zoom, save state, selection and mouse position.
         self.widgets = self.build_widgets();
+        // Screen readers get the description of what this picture shows.
+        self.access_update();
         self.overlay.ui = self.widgets.draw(&self.theme, &self.widget_state, self.window_size());
         // The mouse's place on the rulers (window pixels), over the canvas only.
         let (mx, my) = self.mouse;
@@ -349,6 +354,7 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         // The first start: where the documents go; a file changed elsewhere: ask.
         self.dialogs.proxy = Some(event_loop.create_proxy());
+        self.start_access(event_loop.create_proxy());
         let changed = self.dialogs.startup_opened.take();
         let then = move |app: &mut App| {
             if let Some(s) = changed {
@@ -377,6 +383,8 @@ impl ApplicationHandler for App {
     fn proxy_wake_up(&mut self, _: &dyn ActiveEventLoop) {
         // A file dialog answered.
         self.file_dialog_answered();
+        // A screen reader asked or pressed something.
+        self.access_wake();
         // The fonts of this computer are found: fonts the text needs come back.
         let found = self.fonts_found.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(library) = found {
@@ -418,6 +426,8 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => self.request_quit(),
             WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resized(),
             WindowEvent::RedrawRequested => self.draw(),
+            // Screen readers follow which window has the keyboard.
+            WindowEvent::Focused(on) => self.access_focus(on),
             WindowEvent::ThemeChanged(theme) => {
                 self.theme = if theme == winit::window::Theme::Dark { ui::Theme::dark() } else { ui::Theme::light() };
                 self.update_overlay();
@@ -832,6 +842,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         quit_requested: false,
         quit_ready: false,
         dialogs: dialogs::Dialogs::starting_with(startup_opened),
+        access: Default::default(),
     };
     let event_loop = EventLoop::new()?;
     // Testing only: the clipboard on another Wayland display than the window

@@ -61,7 +61,7 @@ impl MessageBox {
     }
 
     /// The buttons, right-aligned, the main one (first) on the right.
-    fn button_rects(&self) -> Vec<[f64; 4]> {
+    pub fn button_rects(&self) -> Vec<[f64; 4]> {
         let r = self.rect();
         let top = r[3] - PAD - BUTTON_H;
         let mut right = r[2] - PAD;

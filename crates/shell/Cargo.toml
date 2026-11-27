@@ -28,3 +28,8 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # The system's own file dialogs (on Linux through the desktop portal: the
 # KDE dialog on KDE) (MIT, pure Rust).
 rfd = "0.18.0"
+# Accessibility: describes the window to screen readers (AccessKit; the Linux
+# part directly, because its winit helper needs winit 0.30) (MIT OR Apache-2.0).
+accesskit = "0.25.2"
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
+accesskit_unix = "0.24.1"

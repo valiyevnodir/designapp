@@ -198,6 +198,19 @@ impl MainMenu {
         self.columns().iter().any(|c| inside(&c.rect, p))
     }
 
+    /// Every row as shown now, for screen readers: (column, rectangle,
+    /// entry, its name as shown).
+    pub fn rows_shown(&self) -> Vec<(usize, [f64; 4], MenuEntry, String)> {
+        let mut out = Vec::new();
+        for (k, c) in self.columns().iter().enumerate() {
+            for (i, (label, e)) in c.rows.iter().enumerate() {
+                let top = c.top + i as f64 * ROW_H;
+                out.push((k, [c.rect[0] + PAD, top, c.rect[2] - PAD, top + ROW_H], (*e).clone(), label.clone()));
+            }
+        }
+        out
+    }
+
     /// (column, row) under a window point.
     fn row_at(&self, p: (f64, f64)) -> Option<(usize, usize)> {
         let cols = self.columns();

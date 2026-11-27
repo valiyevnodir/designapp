@@ -561,7 +561,7 @@ impl App {
 
     // --- Changes -----------------------------------------------------------------------
 
-    fn right_events(&mut self, events: Vec<PanelEvent>) {
+    pub fn right_events(&mut self, events: Vec<PanelEvent>) {
         for e in events {
             match e {
                 PanelEvent::Commit(id, text) if crate::page_panel::is_page_id(id) => self.page_commit(id, &text),

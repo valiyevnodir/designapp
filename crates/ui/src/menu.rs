@@ -57,6 +57,13 @@ impl Menu {
         p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3]
     }
 
+    /// An entry's rectangle (window pixels).
+    pub fn item_rect(&self, i: usize) -> [f64; 4] {
+        let r = self.rect();
+        let top = r[1] + PAD + i as f64 * ROW_H;
+        [r[0] + PAD, top, r[2] - PAD, top + ROW_H]
+    }
+
     /// The entry under a window point (also a greyed-out one).
     pub fn item_at(&self, p: (f64, f64)) -> Option<usize> {
         let r = self.rect();

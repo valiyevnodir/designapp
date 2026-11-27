@@ -36,6 +36,13 @@ const ZOOM: u32 = 13;
 /// The reference point's nine squares: 20 .. 28, row by row.
 const REFERENCE: u32 = 20;
 
+/// The name of a reference point square (for screen readers).
+pub fn reference_place(id: u32) -> Option<&'static str> {
+    const PLACES: [&str; 9] =
+        ["ref-top-left", "ref-top", "ref-top-right", "ref-left", "ref-center", "ref-right", "ref-bottom-left", "ref-bottom", "ref-bottom-right"];
+    id.checked_sub(REFERENCE).and_then(|i| PLACES.get(i as usize).copied())
+}
+
 const REF_POINTS: [RefPoint; 9] = [
     RefPoint::TopLeft,
     RefPoint::Top,

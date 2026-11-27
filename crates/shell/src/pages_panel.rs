@@ -1108,3 +1108,31 @@ fn gap_drop(lines: &[Line], gap: usize, out: Option<f64>, ids: &[Id]) -> Option<
     let y = if gap < n { lines[gap].rect[1] } else { lines[n - 1].rect[3] };
     Some((drop, Mark::Line { x: LAYER_LEFT + DROP_INDENT * depth as f64, y }))
 }
+
+/// A page of the list for screen readers: its number, picture and open layer rows.
+pub struct AccessPage {
+    pub index: usize,
+    pub picture: [f64; 4],
+    pub layers: Vec<(editor::layers::LayerRow, [f64; 4])>,
+}
+
+impl App {
+    /// The page list as it is now (for screen readers).
+    pub fn access_pages(&self) -> Vec<AccessPage> {
+        let (rows, _) = self.page_rows();
+        rows.into_iter()
+            .enumerate()
+            .map(|(index, r)| AccessPage { index, picture: r.picture, layers: r.lines.into_iter().map(|l| (l.row, l.rect)).collect() })
+            .collect()
+    }
+
+    /// A screen reader chose a page: go there.
+    pub fn access_go_to_page(&mut self, index: usize) {
+        self.go_to_page_from_list(index, true);
+    }
+
+    /// A screen reader chose a layer row: select it.
+    pub fn access_select_layer(&mut self, page: usize, id: Id) {
+        self.select_from_list(page, id, false);
+    }
+}

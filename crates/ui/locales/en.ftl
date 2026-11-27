@@ -360,3 +360,19 @@ guide-angle = Angle
 key-delete = Delete
 layers-empty = No objects
 pages-title = Pages
+
+## Screen readers
+
+access-page = Page { $page }
+access-option = Option { $number }
+access-color = Color { $value }
+access-properties = Properties
+ref-top-left = top left
+ref-top = top middle
+ref-top-right = top right
+ref-left = left middle
+ref-center = center
+ref-right = right middle
+ref-bottom-left = bottom left
+ref-bottom = bottom middle
+ref-bottom-right = bottom right

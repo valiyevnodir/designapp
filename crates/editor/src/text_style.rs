@@ -13,7 +13,7 @@ use crate::text_edit::TextEdit;
 use document::edit::Command;
 use document::history::History;
 use document::model::{for_each_object, Color, Document, Id, Object, ObjectKind};
-use document::text::{CharStyle, ListStyle, LineSpacing, ParagraphStyle, TextAlign, TextCase, TextFrame, TextPosition, TextSizing, VerticalAlign};
+use document::text::{CharStyle, ListStyle, VerticalTrim, LineSpacing, ParagraphStyle, TextAlign, TextCase, TextFrame, TextPosition, TextSizing, VerticalAlign};
 use document::units::Length;
 
 /// One value of the selection: the same everywhere, or different ("Mixed").
@@ -61,6 +61,8 @@ pub struct TextProps {
     pub para: Value<[Length; 5]>,
     pub list: Value<ListStyle>,
     pub list_start: Value<Option<u32>>,
+    pub features: Value<Vec<(String, u16)>>,
+    pub trim: Value<VerticalTrim>,
     pub align: Value<TextAlign>,
     pub spacing: Value<LineSpacing>,
     pub valign: Value<VerticalAlign>,
@@ -89,6 +91,8 @@ pub enum CharChange {
     /// One of the line settings (0 underline offset, 1 underline thickness,
     /// 2 strike height, 3 strike thickness); None = the font's own.
     Line(usize, Option<i32>),
+    /// Font options: each tag set to a value, or None = the font's default.
+    Features(Vec<(String, Option<u16>)>),
 }
 
 impl CharChange {
@@ -113,6 +117,15 @@ impl CharChange {
             CharChange::Underline(on) => s.underline = *on,
             CharChange::Strike(on) => s.strike = *on,
             CharChange::Position(p) => s.position = *p,
+            CharChange::Features(list) => {
+                for (tag, value) in list {
+                    s.features.retain(|(t, _)| t != tag);
+                    if let Some(v) = value {
+                        s.features.push((tag.clone(), *v));
+                    }
+                }
+                s.features.sort();
+            }
             CharChange::Line(i, v) => match i {
                 0 => s.underline_offset = *v,
                 1 => s.underline_thickness = *v,
@@ -173,6 +186,7 @@ impl ParagraphChange {
 pub enum FrameChange {
     VAlign(VerticalAlign),
     Sizing(TextSizing),
+    Trim(VerticalTrim),
 }
 
 /// The text frames among the selected objects (also inside selected groups
@@ -238,6 +252,8 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
         para: Value::of(paragraphs.iter().map(paragraph_lengths))?,
         list: Value::of(paragraphs.iter().map(|p| p.list))?,
         list_start: Value::of(paragraphs.iter().map(|p| p.list_start))?,
+        features: Value::of(chars.iter().map(|c| c.features.clone()))?,
+        trim: Value::of(frames.iter().map(|f| f.trim))?,
         valign: Value::of(frames.iter().map(|f| f.valign))?,
         sizing: Value::of(frames.iter().map(|f| f.sizing))?,
     })
@@ -361,6 +377,7 @@ pub fn change_frames(doc: &mut Document, history: &mut History, ids: &[Id], edit
     };
     let changed = changed_frames(doc, &frames, |t| match change {
         FrameChange::VAlign(v) => t.valign = v,
+        FrameChange::Trim(v) => t.trim = v,
         FrameChange::Sizing(s) => t.sizing = s,
     });
     replace_frames(doc, history, changed)
@@ -429,7 +446,7 @@ mod tests {
             width: Length::from_mm(80.0),
             height: Length::from_mm(10.0),
             sizing: TextSizing::AutoHeight,
-            valign: VerticalAlign::Top,
+            valign: VerticalAlign::Top, trim: Default::default(),
             story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
         };
         doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));

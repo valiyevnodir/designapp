@@ -862,7 +862,7 @@ mod tests {
                 width: Length::from_mm(40.0),
                 height: Length::from_mm(10.0),
                 sizing,
-                valign: VerticalAlign::Top,
+                valign: VerticalAlign::Top, trim: Default::default(),
                 story: Story::plain("Hi", CharStyle::standard(), ParagraphStyle::standard()),
             };
             let id = document::model::Document::new().new_id();

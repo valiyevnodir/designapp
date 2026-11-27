@@ -87,6 +87,10 @@ pub struct RightPanel {
     pub typo_page: usize,
     pub space_custom: bool,
     pub indents_open: bool,
+    /// The Details page's full list of the font's options is open.
+    pub features_open: bool,
+    /// How far the Typography window's contents are scrolled (when taller than the window).
+    pub typo_scroll: f64,
     /// Where the Typography button was last placed (the list opens level
     /// with it).
     pub typography_y: std::cell::Cell<f64>,

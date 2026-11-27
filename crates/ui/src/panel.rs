@@ -463,7 +463,8 @@ impl Panel {
                     out.push(UiItem::Rect { rect: track, color: if *on { theme.active } else { theme.divider }, radius: th / 2.0 });
                     let kx = if *on { track[2] - th + 2.0 } else { track[0] + 2.0 };
                     out.push(UiItem::Rect { rect: [kx, ty + 2.0, kx + th - 4.0, ty + th - 2.0], color: theme.active_text, radius: (th - 4.0) / 2.0 });
-                    out.push(UiItem::Text { x: rect[0] + tw + 8.0, y: text_y(rect), size: TEXT_SIZE, weight: 400, color: theme.text, text: label.clone() });
+                    let x = rect[0] + tw + 8.0;
+                    out.push(UiItem::Text { x, y: text_y(rect), size: TEXT_SIZE, weight: 400, color: theme.text, text: fit(label, rect[2] - x, TEXT_SIZE, 400) });
                 }
                 Control::Choice { id, rect, options, selected } => {
                     out.push(UiItem::Rect { rect: *rect, color: theme.divider, radius: 5.0 });
@@ -615,4 +616,20 @@ mod tests {
             assert_eq!(hsv_to_rgb(h, s, v), c);
         }
     }
+}
+
+/// A text cut with "…" so that it is at most `width` pixels wide.
+pub fn fit(text: &str, width: f64, size: f64, weight: u16) -> String {
+    if render::ui::text_width(text, size, weight) <= width {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let cut: String = chars.iter().collect::<String>().trim_end().to_string() + "\u{2026}";
+        if render::ui::text_width(&cut, size, weight) <= width {
+            return cut;
+        }
+    }
+    "\u{2026}".into()
 }

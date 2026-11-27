@@ -29,7 +29,24 @@ pub struct TextFrame {
     /// Where the text sits in a fixed box that is taller than the text.
     #[serde(default, skip_serializing_if = "VerticalAlign::is_top")]
     pub valign: VerticalAlign,
+    /// Vertical trim: the box's top at the first line's capitals and its
+    /// bottom at the last line's baseline (Figma). Step 14d.
+    #[serde(default, skip_serializing_if = "VerticalTrim::is_standard")]
+    pub trim: VerticalTrim,
     pub story: Story,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Hash)]
+pub enum VerticalTrim {
+    #[default]
+    Standard,
+    CapToBaseline,
+}
+
+impl VerticalTrim {
+    fn is_standard(&self) -> bool {
+        *self == VerticalTrim::Standard
+    }
 }
 
 /// Where the text sits in a fixed box taller than the text.
@@ -120,6 +137,11 @@ pub struct CharStyle {
     pub strike_offset: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strike_thickness: Option<i32>,
+    /// The font's own options (OpenType features) set by the user: 4-letter
+    /// tag and value (0 off, 1 on, more = an alternate); the font's
+    /// defaults (ligatures, kerning) need no entry. Step 14d.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<(String, u16)>,
 }
 
 /// How letters are shown (the typed letters do not change).
@@ -372,6 +394,7 @@ impl CharStyle {
             underline_thickness: None,
             strike_offset: None,
             strike_thickness: None,
+            features: Vec::new(),
         }
     }
 }
@@ -525,7 +548,7 @@ pub fn sample_document() -> crate::model::Document {
             story.paragraphs[1].align = TextAlign::Center;
             story.paragraphs[2].align = TextAlign::Right;
         }
-        let frame = TextFrame { x, y, width, height: mm(15.0), sizing, valign: VerticalAlign::Top, story };
+        let frame = TextFrame { x, y, width, height: mm(15.0), sizing, valign: VerticalAlign::Top, trim: Default::default(), story };
         let id = doc.new_id();
         doc.pages[page].objects.push(Object::new(id, ObjectKind::Text(frame)));
     }
@@ -713,6 +736,23 @@ pub fn line_outline(bytes: &[u8], index: u32, text: &str, size: f64, max_width: 
 /// A glyph's true outline in points at the run's size and variable
 /// settings (baseline at y = 0, y down), without hinting: the screen and the
 /// PDF draw exactly this.
+/// How high a face's capital "H" really reaches above the baseline, in
+/// points at `size` (None without an "H").
+fn real_cap_height(bytes: &[u8], index: u32, coords: &[i16], size: f32) -> Option<f32> {
+    use kurbo::Shape;
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::DrawSettings;
+    use skrifa::MetadataProvider;
+    let font = skrifa::FontRef::from_index(bytes, index).ok()?;
+    let glyph = font.charmap().map('H')?;
+    let outline = font.outline_glyphs().get(glyph)?;
+    let coords: Vec<skrifa::raw::types::F2Dot14> = coords.iter().map(|c| skrifa::raw::types::F2Dot14::from_bits(*c)).collect();
+    let mut pen = Pen(kurbo::BezPath::new());
+    outline.draw(DrawSettings::unhinted(Size::new(size), LocationRef::new(&coords)), &mut pen).ok()?;
+    let top = -pen.0.bounding_box().y0 as f32;
+    (top > 0.0).then_some(top)
+}
+
 pub fn glyph_outline(bytes: &[u8], run: &GlyphRun, glyph: u32) -> Option<kurbo::BezPath> {
     use skrifa::instance::{LocationRef, Size};
     use skrifa::outline::DrawSettings;
@@ -763,6 +803,10 @@ pub struct TextLayout {
     /// Underlines and strike-through lines: (left, top, right, bottom) in
     /// points from the frame's top-left, and their color.
     pub lines: Vec<([f32; 4], Color)>,
+    /// The first line's capital height and the last line's baseline
+    /// (points from the top), for vertical trim.
+    pub cap_top: f32,
+    pub last_baseline: f32,
     paragraphs: Vec<ParagraphLayout>,
 }
 
@@ -1226,8 +1270,9 @@ impl Engine {
 
 fn look_key(frame: &TextFrame) -> String {
     format!(
-        "{}|{:?}|{:?}|{:?}|{}",
+        "{}|{:?}|{:?}|{:?}|{:?}|{}",
         serde_json::to_string(&frame.story).unwrap_or_default(),
+        frame.trim,
         frame.sizing,
         frame.width.units(),
         frame.valign,
@@ -1261,10 +1306,11 @@ pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
     let lower = (frame.sizing == TextSizing::Fixed && frame.valign != VerticalAlign::Top)
         .then(|| (frame.valign, frame.height.units()));
     let key = format!(
-        "{}|{:?}|{:?}|{}",
+        "{}|{:?}|{:?}|{:?}|{}",
         serde_json::to_string(&frame.story).unwrap_or_default(),
         width,
         lower,
+        frame.trim,
         // The font files at hand (a font found later lays the text out again).
         doc.font_data.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",")
     );
@@ -1278,6 +1324,13 @@ pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
             engine.register(k, bytes.clone());
         }
         let mut laid = lay_out(engine, &frame.story, width);
+        // Vertical trim: from the first line's capitals to the last baseline.
+        if frame.trim == VerticalTrim::CapToBaseline {
+            let (top, bottom) = (laid.cap_top, laid.last_baseline);
+            laid.shift_down(-top);
+            laid.top = 0.0;
+            laid.height = (bottom - top).max(0.0);
+        }
         if let Some((valign, _)) = lower {
             let spare = frame.height.to_pt() as f32 - laid.height;
             let shift = match valign {
@@ -1401,6 +1454,28 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
         };
         layout.set_alignment(alignment, options);
         layout.break_all_lines(Some((container - left - right).max(1.0)));
+        // Vertical trim's edges: the capitals of the first line (the
+        // tallest capitals on it), the baseline of the last.
+        if i == 0 {
+            if let Some(line) = layout.lines().next() {
+                let mut cap = 0.0f32;
+                for item in line.items() {
+                    if let PositionedLayoutItem::GlyphRun(g) = item {
+                        let m = g.run().font_metrics();
+                        // The real top of the font's "H" at this weight (the
+                        // cap height a font states is often a little off).
+                        let run = g.run();
+                        let bits: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
+                        let real = real_cap_height(run.font().data.data(), run.font().index, &bits, run.font_size());
+                        cap = cap.max(real.or(m.cap_height).unwrap_or(m.ascent * 0.7));
+                    }
+                }
+                out.cap_top = y + line.metrics().baseline - cap;
+            }
+        }
+        if let Some(line) = layout.lines().last() {
+            out.last_baseline = y + line.metrics().baseline;
+        }
         out.width = out.width.max(if width.is_none() { auto_width } else { left + layout.width() + right });
         for line in layout.lines() {
             for item in line.items() {
@@ -1567,7 +1642,13 @@ fn lay_out_paragraph(
     // has them (OpenType smcp + c2sc, sups, subs), else made from capitals
     // or smaller letters (owner, 26 Nov: A).
     let mut shown_text = shown.to_string();
-    let mut features: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+    // The font options per piece of text (one list each: parley takes the
+    // last list given for a range, so they are merged here).
+    let mut features: Vec<(std::ops::Range<usize>, Vec<String>)> = Vec::new();
+    let mut add_feature = |r: std::ops::Range<usize>, css: String| match features.iter_mut().find(|(x, _)| *x == r) {
+        Some((_, list)) => list.push(css),
+        None => features.push((r, vec![css])),
+    };
     let mut real_position: Vec<(std::ops::Range<usize>, CharStyle)> = Vec::new();
     let mut shrink: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
     if !text.is_empty() {
@@ -1579,6 +1660,19 @@ fn lay_out_paragraph(
             let (from, to) = (a.max(start) - start, b.min(end).saturating_sub(start));
             if a.max(start) >= b.min(end) {
                 continue;
+            }
+            // The user's font options, and the font's capital forms of
+            // punctuation for text shown in capitals (UPPER, or typed so).
+            let piece = &text[from..to];
+            for (tag, value) in &run.style.features {
+                if tag.len() == 4 {
+                    add_feature(from..to, format!("\"{tag}\" {value}"));
+                }
+            }
+            let capitals = run.style.case == TextCase::Upper
+                || (run.style.case == TextCase::AsTyped && piece.chars().any(char::is_uppercase) && !piece.chars().any(char::is_lowercase));
+            if capitals && !run.style.features.iter().any(|(t, _)| t == "case") {
+                add_feature(from..to, "\"case\" 1".into());
             }
             let small_caps = run.style.case == TextCase::SmallCaps;
             if !small_caps && run.style.position == TextPosition::Normal {
@@ -1604,7 +1698,7 @@ fn lay_out_paragraph(
                 let tag = if run.style.position == TextPosition::Superscript { b"sups" } else { b"subs" };
                 real_pos = piece.chars().filter(|c| !c.is_whitespace()).all(|c| has(engine, tag, c)) && piece.chars().any(|c| !c.is_whitespace());
                 if real_pos {
-                    features.push((from..to, if tag == b"sups" { "\"sups\" 1" } else { "\"subs\" 1" }));
+                    add_feature(from..to, if tag == b"sups" { "\"sups\" 1".into() } else { "\"subs\" 1".into() });
                     real_position.push((from..to, style.clone()));
                 }
             }
@@ -1628,7 +1722,7 @@ fn lay_out_paragraph(
                     }
                 }
                 if any_real {
-                    features.push((from..to, "\"smcp\" 1, \"c2sc\" 1"));
+                    add_feature(from..to, "\"smcp\" 1, \"c2sc\" 1".into());
                 }
             }
         }
@@ -1662,8 +1756,9 @@ fn lay_out_paragraph(
         for (r, size) in shrink {
             builder.push(StyleProperty::FontSize(size), r);
         }
-        for (r, css) in features {
-            builder.push(StyleProperty::FontFeatures(parley::style::FontFeatures::Source(std::borrow::Cow::Borrowed(css))), r);
+        for (r, list) in features {
+            let css = list.join(", ");
+            builder.push(StyleProperty::FontFeatures(parley::style::FontFeatures::Source(std::borrow::Cow::Owned(css))), r);
         }
     }
     let _ = width;
@@ -1724,6 +1819,23 @@ pub fn auto_lines(doc: &Document, style: &CharStyle) -> [i32; 4] {
     })
 }
 
+/// The font options (OpenType features) of the face a style uses, with
+/// the font's own names where it gives them.
+pub fn style_features(doc: &Document, style: &CharStyle) -> Vec<(String, Option<String>)> {
+    ENGINE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let engine = slot.get_or_insert_with(Engine::new);
+        for (k, bytes) in &doc.font_data {
+            engine.register(k, bytes.clone());
+        }
+        let mut style = style.clone();
+        if engine.fonts.collection.family_id(&style.family).is_none() {
+            style.family = BUILTIN_FILE_FAMILY.to_string();
+        }
+        face_of(engine, &style).map_or(Vec::new(), |(blob, index)| fonts::feature_list(blob.data(), index))
+    })
+}
+
 /// The face parley picks for a style (family, weight, slant).
 fn face_of(engine: &mut Engine, style: &CharStyle) -> Option<(Blob<u8>, u32)> {
     use parley::fontique::{Attributes, FontStyle as Slant, FontWeight as Weight, FontWidth, QueryFamily, QueryStatus};
@@ -1779,6 +1891,35 @@ mod tests {
         story.runs[0].style.case = TextCase::Title;
         assert_eq!(shown_case(&story, 0, &story.text.clone()), "Straße And The ﬁsh");
         assert_eq!(story.text, "straße and the ﬁsh", "typed letters kept");
+    }
+
+    #[test]
+    fn vertical_trim_and_font_options() {
+        let doc = Document::new();
+        let glyphs = |l: &TextLayout| l.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.0)).collect::<Vec<_>>();
+        // Trim: the box runs from the capitals to the baseline.
+        let mut f = frame("Hello", TextSizing::AutoWidth, 50.0);
+        let plain = layout(&doc, &f);
+        f.trim = VerticalTrim::CapToBaseline;
+        let l = layout(&doc, &f);
+        let baseline = l.runs[0].glyphs[0].2;
+        assert!((l.height - baseline).abs() < 0.01, "{} {}", l.height, baseline);
+        assert!(l.height < plain.height * 0.75 && l.height > 12.0 * 0.6, "{}", l.height);
+        // Source Sans 3 Regular's capitals reach 656.32/1000 (it states 660).
+        assert!((l.height - 12.0 * 0.65632).abs() < 0.001, "{}", l.height);
+        // Old-style numbers: other glyphs for the same digits.
+        let mut f = frame("2026", TextSizing::AutoWidth, 50.0);
+        let lining = glyphs(&layout(&doc, &f));
+        f.story.runs[0].style.features = vec![("onum".into(), 1)];
+        assert_ne!(glyphs(&layout(&doc, &f)), lining);
+        // Text in capitals gets the font's capital punctuation by itself.
+        let brackets = |t: &str| {
+            let g = glyphs(&layout(&doc, &frame(t, TextSizing::AutoWidth, 50.0)));
+            (g[0], g[g.len() - 1])
+        };
+        // (Source Sans 3's parentheses suit capitals already; its ¿ ¡ @ change.)
+        assert_ne!(brackets("¿HOLA?").0, brackets("¿hola?").0);
+        assert_eq!(brackets("¿Hola?").0, brackets("¿hola?").0, "mixed text keeps the normal forms");
     }
 
     #[test]
@@ -1919,7 +2060,7 @@ mod tests {
             width: Length::from_mm(width_mm),
             height: Length::from_mm(10.0),
             sizing,
-            valign: crate::text::VerticalAlign::Top,
+            valign: crate::text::VerticalAlign::Top, trim: Default::default(),
             story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
         }
     }
@@ -2060,7 +2201,7 @@ mod tests {
             width: Length::from_mm(30.0),
             height: Length::from_mm(10.0),
             sizing: TextSizing::AutoHeight,
-            valign: crate::text::VerticalAlign::Top,
+            valign: crate::text::VerticalAlign::Top, trim: Default::default(),
             story: Story::plain("first paragraph wraps onto lines\nsecond", CharStyle::standard(), ParagraphStyle::standard()),
         };
         let l = layout(&doc, &frame);
@@ -2095,7 +2236,7 @@ mod tests {
             width: Length::from_mm(100.0),
             height: Length::from_mm(10.0),
             sizing: TextSizing::AutoWidth,
-            valign: crate::text::VerticalAlign::Top,
+            valign: crate::text::VerticalAlign::Top, trim: Default::default(),
             story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
         };
         let one = layout(&doc, &frame("ab"));

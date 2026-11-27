@@ -59,7 +59,7 @@ fn ui_frame(text: &str, size: f64, weight: u16) -> TextFrame {
         width: Length::default(),
         height: Length::default(),
         sizing: TextSizing::AutoWidth,
-        valign: VerticalAlign::Top,
+        valign: VerticalAlign::Top, trim: Default::default(),
         story: Story::plain(text, style, ParagraphStyle::standard()),
     }
 }

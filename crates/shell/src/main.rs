@@ -554,7 +554,11 @@ impl ApplicationHandler for App {
                 MouseScrollDelta::PixelDelta(p) => self.font_list_scroll(p.y / factor * 2.0),
                 _ => {}
             },
-            WindowEvent::MouseWheel { .. } if self.on_typography(self.mouse) => {}
+            WindowEvent::MouseWheel { delta, .. } if self.on_typography(self.mouse) => match delta {
+                MouseScrollDelta::LineDelta(_, y) => self.typography_scroll(y as f64 * 40.0),
+                MouseScrollDelta::PixelDelta(p) => self.typography_scroll(p.y / factor),
+                _ => {}
+            },
             WindowEvent::MouseWheel { delta, .. } if self.on_right_panel(self.mouse) => match delta {
                 MouseScrollDelta::LineDelta(_, y) => self.right_scroll(Some(y as f64), None),
                 MouseScrollDelta::PixelDelta(p) => self.right_scroll(None, Some(p.y / factor)),

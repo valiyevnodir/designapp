@@ -308,3 +308,42 @@ pub fn feature_glyphs(data: &[u8], index: u32, tag: &[u8; 4]) -> std::collection
 pub fn glyph_for(data: &[u8], index: u32, c: char) -> u32 {
     FontRef::from_index(data, index).ok().and_then(|f| f.charmap().map(c)).map_or(0, |g| g.to_u32())
 }
+
+/// The OpenType features a face has (substitutions and positioning), as
+/// 4-letter tags in order, each with the font's own name for it when it
+/// gives one (stylistic sets and character variants, e.g. "Single-storey a").
+pub fn feature_list(data: &[u8], index: u32) -> Vec<(String, Option<String>)> {
+    use skrifa::raw::tables::layout::{FeatureList, FeatureParams};
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    let Ok(font) = FontRef::from_index(data, index) else { return out };
+    let name_of = |id: skrifa::raw::types::NameId| -> Option<String> {
+        let s = font.localized_strings(StringId::new(id.to_u16())).english_or_first()?.to_string();
+        (!s.trim().is_empty()).then_some(s)
+    };
+    let mut add = |list: FeatureList<'_>| {
+        for record in list.feature_records() {
+            let tag = record.feature_tag().to_string();
+            let name = record.feature(list.offset_data()).ok().and_then(|f| match f.feature_params()?.ok()? {
+                FeatureParams::StylisticSet(p) => name_of(p.ui_name_id()),
+                FeatureParams::CharacterVariant(p) => name_of(p.feat_ui_label_name_id()),
+                FeatureParams::Size(_) => None,
+            });
+            match out.iter_mut().find(|(t, _)| *t == tag) {
+                Some(found) => {
+                    if found.1.is_none() {
+                        found.1 = name;
+                    }
+                }
+                None => out.push((tag, name)),
+            }
+        }
+    };
+    if let Some(list) = font.gsub().ok().and_then(|g| g.feature_list().ok()) {
+        add(list);
+    }
+    if let Some(list) = font.gpos().ok().and_then(|g| g.feature_list().ok()) {
+        add(list);
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}

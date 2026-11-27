@@ -38,7 +38,7 @@ fn text_frame(x: Length, y: Length, width: Length, sizing: document::text::TextS
         width,
         height: Length::from_units(0),
         sizing,
-        valign: document::text::VerticalAlign::Top,
+        valign: document::text::VerticalAlign::Top, trim: Default::default(),
         story: Story::plain("", CharStyle::standard(), ParagraphStyle::standard()),
     })
 }

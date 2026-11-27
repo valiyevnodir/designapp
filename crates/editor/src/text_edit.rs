@@ -464,7 +464,7 @@ mod tests {
             width: Length::from_mm(80.0),
             height: Length::from_mm(10.0),
             sizing: TextSizing::AutoHeight,
-            valign: document::text::VerticalAlign::Top,
+            valign: document::text::VerticalAlign::Top, trim: Default::default(),
             story: Story::plain(text, CharStyle::standard(), ParagraphStyle::standard()),
         };
         doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));

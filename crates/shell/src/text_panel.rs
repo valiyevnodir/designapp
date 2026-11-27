@@ -8,7 +8,7 @@
 //! notes about the font. Every change is one undo step (a drag too).
 
 use crate::App;
-use document::text::{Bullet, LineSpacing, ListStyle, Numbering, TextAlign, TextCase, TextPosition, TextSizing, VerticalAlign, BUILTIN_FILE_FAMILY};
+use document::text::{Bullet, LineSpacing, ListStyle, Numbering, VerticalTrim, TextAlign, TextCase, TextPosition, TextSizing, VerticalAlign, BUILTIN_FILE_FAMILY};
 use document::units::{Length, Unit};
 use editor::font_library::{FaceSource, FontLibrary};
 use editor::input::{hex_of, parse_hex_color, parse_length};
@@ -51,6 +51,27 @@ const LIST: u32 = 604;
 const LIST_BULLET: u32 = 605;
 const LIST_NUMBER: u32 = 606;
 const LIST_START: u32 = 607;
+const TRIM: u32 = 608;
+const FEATURES_ALL: u32 = 609;
+/// Details page: switches for these options (620 + i), numbers' style and
+/// spacing, stylistic sets (640 + i), every option of the font (700 + i).
+const FEATURE_SWITCHES: [(&str, &str); 7] = [
+    ("liga", "Standard ligatures"),
+    ("dlig", "Extra ligatures"),
+    ("calt", "Contextual alternates"),
+    ("frac", "Fractions"),
+    ("zero", "Slashed zero"),
+    ("ordn", "Ordinals"),
+    ("kern", "Kerning"),
+];
+const FEATURE_SWITCH: u32 = 620;
+const NUM_STYLE: u32 = 627;
+const NUM_SPACING: u32 = 628;
+const STYLISTIC_SET: u32 = 640;
+const FEATURE_ANY: u32 = 700;
+/// Options the font applies unless told not to.
+const ON_BY_DEFAULT: [&str; 4] = ["liga", "calt", "clig", "kern"];
+const TRIMS: [VerticalTrim; 2] = [VerticalTrim::Standard, VerticalTrim::CapToBaseline];
 const BULLETS: [Bullet; 4] = [Bullet::Disc, Bullet::Circle, Bullet::Square, Bullet::Dash];
 const NUMBERINGS: [Numbering; 6] = [Numbering::Decimal, Numbering::DecimalParen, Numbering::LowerAlpha, Numbering::UpperAlpha, Numbering::LowerRoman, Numbering::UpperRoman];
 /// Space before, after, indent left, right, first line: 610 + `PARA_*`.
@@ -62,7 +83,7 @@ const AXIS_FIELD: u32 = 540;
 const MENU_STYLE: u32 = 2000;
 
 pub fn is_text_id(id: u32) -> bool {
-    (500..700).contains(&id)
+    (500..800).contains(&id)
 }
 
 pub fn is_text_menu(id: u32) -> bool {
@@ -452,6 +473,18 @@ impl App {
                 self.right.font_list = None;
                 self.redraw();
             }
+            FEATURES_ALL => {
+                self.right.features_open = !self.right.features_open;
+                self.redraw();
+            }
+            _ if self.feature_of(id).is_some() => {
+                let (Some(tag), Some(p)) = (self.feature_of(id), self.text_props()) else { return };
+                let on = !Self::feature_on(&p, &tag);
+                // Back to the font's default when that is what is asked for.
+                let default = ON_BY_DEFAULT.contains(&tag.as_str());
+                let value = if on == default { None } else { Some(u16::from(on)) };
+                self.style_text(TextWhat::Chars(CharChange::Features(vec![(tag, value)])), false);
+            }
             SPACE_CUSTOM => {
                 // Back to one value: Before goes away (After stays).
                 let custom = self.right.space_custom || self.text_props().is_some_and(|p| p.para.same().is_none_or(|l| !l[PARA_BEFORE].is_zero()));
@@ -503,7 +536,11 @@ impl App {
 
     pub fn text_choose(&mut self, id: u32, i: usize) {
         if id == TYPO_TAB {
-            self.right.typo_page = i;
+            let variable = self.text_props().is_some_and(|p| {
+                p.family.same().is_some_and(|f| self.fonts.styles_of(f).1.is_some() || !self.fonts.axes_of(f).is_empty())
+            });
+            self.right.typo_page = typo_order(variable).get(i).copied().unwrap_or(0);
+            self.right.typo_scroll = 0.0;
             self.redraw();
             return;
         }
@@ -520,6 +557,12 @@ impl App {
                     _ => ListStyle::None,
                 };
                 Some(TextWhat::Paragraphs(ParagraphChange::List(list)))
+            }
+            TRIM => TRIMS.get(i).map(|t| TextWhat::Frames(FrameChange::Trim(*t))),
+            NUM_STYLE | NUM_SPACING => {
+                let (a, b) = if id == NUM_STYLE { ("lnum", "onum") } else { ("pnum", "tnum") };
+                let set = |v: bool| v.then_some(1);
+                Some(TextWhat::Chars(CharChange::Features(vec![(a.into(), set(i == 1)), (b.into(), set(i == 2))])))
             }
             LIST_BULLET => BULLETS.get(i).map(|b| TextWhat::Paragraphs(ParagraphChange::List(ListStyle::Bullet(*b)))),
             LIST_NUMBER => NUMBERINGS.get(i).map(|n| TextWhat::Paragraphs(ParagraphChange::List(ListStyle::Number(*n)))),
@@ -579,9 +622,8 @@ impl App {
         }
         let p = self.text_props()?;
         let x1 = self.window_size().0 - self.right_width() - 8.0;
-        let mut scratch = Vec::new();
-        let height = self.typography_rows(&p, &mut scratch, 0.0, 0.0, TYPO_W - 24.0) + 10.0;
         let (_, h) = self.window_size();
+        let height = self.typography_full_height(&p).min(h - 16.0 - crate::bars::TOOLBAR_H).max(ROW * 2.0);
         let lowest = (h - 8.0 - height).max(crate::bars::TOOLBAR_H + 8.0);
         let top = (self.right.typography_y.get() - 6.0).clamp(crate::bars::TOOLBAR_H + 8.0, lowest);
         Some([x1 - TYPO_W, top, x1, top + height])
@@ -621,10 +663,31 @@ impl App {
         }
     }
 
-    /// The list's controls (not scrolled with the panel).
+    /// The height all of the window's rows need.
+    fn typography_full_height(&self, p: &TextProps) -> f64 {
+        let mut scratch = Vec::new();
+        self.typography_rows(p, &mut scratch, 0.0, 0.0, TYPO_W - 24.0) + 10.0
+    }
+
+    /// The list's controls (not scrolled with the panel; scrolled on their
+    /// own when taller than the window: only those fully inside show).
     pub fn typography_controls(&self, c: &mut Vec<Control>) {
         let (Some(r), Some(p)) = (self.typography_rect(), self.text_props()) else { return };
-        self.typography_rows(&p, c, r[0] + 12.0, r[1] + 6.0, r[2] - 12.0);
+        let scroll = self.right.typo_scroll.clamp(0.0, (self.typography_full_height(&p) - (r[3] - r[1])).max(0.0));
+        let mut rows = Vec::new();
+        self.typography_rows(&p, &mut rows, r[0] + 12.0, r[1] + 6.0 - scroll, r[2] - 12.0);
+        c.extend(rows.into_iter().filter(|k| {
+            let b = k.rect();
+            b[1] >= r[1] && b[3] <= r[3]
+        }));
+    }
+
+    /// The wheel or two fingers over the window.
+    pub fn typography_scroll(&mut self, dy: f64) {
+        let (Some(r), Some(p)) = (self.typography_rect(), self.text_props()) else { return };
+        let most = (self.typography_full_height(&p) - (r[3] - r[1])).max(0.0);
+        self.right.typo_scroll = (self.right.typo_scroll - dy).clamp(0.0, most);
+        self.redraw();
     }
 
     /// The list's rows from `y` down; returns the bottom. Two pages like
@@ -638,11 +701,17 @@ impl App {
         let fonts = &self.fonts;
         let (_, range) = p.family.same().map_or((Vec::new(), None), |f| fonts.styles_of(f));
         let variable = range.is_some() || p.family.same().is_some_and(|f| !fonts.axes_of(f).is_empty());
-        let page = if self.right.typo_page == 2 && !variable { 0 } else { self.right.typo_page };
-        let tabs: &[&str] = if variable { &["Letters", "Paragraph", "Variable"] } else { &["Letters", "Paragraph"] };
-        c.push(Control::Choice { id: TYPO_TAB, rect: row(y), options: texts(tabs), selected: Some(page) });
+        let page = if self.right.typo_page == 3 && !variable { 0 } else { self.right.typo_page };
+        // Pages: 0 Letters, 1 Paragraph, 2 Advanced, 3 Variable; shown with
+        // Advanced last.
+        let tabs: &[&str] = if variable { &["Letters", "Paragraph", "Variable", "Advanced"] } else { &["Letters", "Paragraph", "Advanced"] };
+        let order = typo_order(variable);
+        c.push(Control::Choice { id: TYPO_TAB, rect: row(y), options: texts(tabs), selected: order.iter().position(|x| *x == page) });
         y += ROW + 6.0;
         if page == 2 {
+            return self.details_rows(p, c, left, y, right);
+        }
+        if page == 3 {
         // A variable font: each axis with its 4-letter name, a slider and
             // its number (the weight first).
             let number = |v: f64| {
@@ -743,6 +812,17 @@ impl App {
                 });
                 y += ROW;
             }
+            // Vertical trim (the box from the capitals to the last baseline).
+            y += 4.0;
+            let r = row(y);
+            c.push(Control::Note { rect: [left, y, left + 44.0, y + ROW], text: "Trim".into(), dim: true });
+            c.push(Control::Choice {
+                id: TRIM,
+                rect: [left + 46.0, r[1], right, r[3]],
+                options: texts(&["Standard", "Cap to baseline"]),
+                selected: p.trim.same().and_then(|t| TRIMS.iter().position(|x| x == t)),
+            });
+            y += ROW;
             return y;
         }
         // Case: how the typed letters are shown (they stay as typed).
@@ -789,6 +869,115 @@ impl App {
             selected: p.position.same().and_then(|k| POSITIONS.iter().position(|x| x == k)),
         });
         y + ROW
+    }
+
+    /// The font's options for the Details page: (tag, its own name).
+    fn font_features(&self, p: &TextProps) -> Vec<(String, Option<String>)> {
+        document::text::style_features(&self.session.doc, &p.first)
+    }
+
+    /// An option's current value (None = the font's default), Mixed as None.
+    fn feature_value(p: &TextProps, tag: &str) -> Option<u16> {
+        p.features.same().and_then(|f| f.iter().find(|(t, _)| t == tag).map(|f| f.1))
+    }
+
+    fn feature_on(p: &TextProps, tag: &str) -> bool {
+        Self::feature_value(p, tag).map_or(ON_BY_DEFAULT.contains(&tag), |v| v > 0)
+    }
+
+    /// The Advanced page: the font's own options, only those it has;
+    /// everything else in a folded list at the bottom.
+    fn details_rows(&self, p: &TextProps, c: &mut Vec<Control>, left: f64, mut y: f64, right: f64) -> f64 {
+        let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
+        let texts = |names: &[&str]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.to_string()), tip: String::new() }).collect::<Vec<_>>();
+        let list = self.font_features(p);
+        let has = |tag: &str| list.iter().any(|(t, _)| t == tag);
+        let note = |text: &str, y: f64, c: &mut Vec<Control>| c.push(Control::Note { rect: [left, y, right, y + ROW], text: text.into(), dim: true });
+        if list.is_empty() {
+            note("This font has no options of its own.", y, c);
+            return y + ROW;
+        }
+        // Ligatures, then numbers, then kerning.
+        let switch = |i: usize, y: &mut f64, c: &mut Vec<Control>| {
+            let (tag, label) = FEATURE_SWITCHES[i];
+            c.push(Control::Toggle { id: FEATURE_SWITCH + i as u32, rect: row(*y), label: label.into(), on: Self::feature_on(p, tag) });
+            *y += ROW;
+        };
+        if ["liga", "dlig", "calt"].iter().any(|t| has(t)) {
+            note("Ligatures", y, c);
+            y += ROW;
+            for (i, (tag, _)) in FEATURE_SWITCHES.iter().enumerate().take(3) {
+                if has(tag) {
+                    switch(i, &mut y, c);
+                }
+            }
+        }
+        if ["lnum", "onum", "pnum", "tnum", "frac", "zero", "ordn"].iter().any(|t| has(t)) {
+            note("Numbers", y, c);
+            y += ROW;
+            if has("lnum") || has("onum") {
+                let selected = if Self::feature_on(p, "onum") { 2 } else if Self::feature_on(p, "lnum") { 1 } else { 0 };
+                c.push(Control::Choice { id: NUM_STYLE, rect: row(y), options: texts(&["Default", "Lining", "Old-style"]), selected: Some(selected) });
+                y += ROW;
+            }
+            if has("pnum") || has("tnum") {
+                let selected = if Self::feature_on(p, "tnum") { 2 } else if Self::feature_on(p, "pnum") { 1 } else { 0 };
+                c.push(Control::Choice { id: NUM_SPACING, rect: row(y), options: texts(&["Default", "Proportional", "Tabular"]), selected: Some(selected) });
+                y += ROW;
+            }
+            for (i, (tag, _)) in FEATURE_SWITCHES.iter().enumerate().skip(3).take(3) {
+                if has(tag) {
+                    switch(i, &mut y, c);
+                }
+            }
+        }
+        if has("kern") {
+            switch(6, &mut y, c);
+        }
+        // Stylistic sets, with the font's names for them.
+        let sets: Vec<&(String, Option<String>)> = list.iter().filter(|(t, _)| t.starts_with("ss") && t[2..].parse::<u8>().is_ok()).collect();
+        if !sets.is_empty() {
+            note("Stylistic sets", y, c);
+            y += ROW;
+            for (i, (tag, name)) in sets.iter().enumerate() {
+                let label = name.clone().unwrap_or_else(|| format!("Set {}", tag[2..].trim_start_matches('0')));
+                c.push(Control::Toggle { id: STYLISTIC_SET + i as u32, rect: row(y), label, on: Self::feature_on(p, tag) });
+                y += ROW;
+            }
+        }
+        // Every option of the font, by its 4-letter tag (for experts; folded).
+        y += 4.0;
+        let open = self.right.features_open;
+        c.push(Control::Section { id: FEATURES_ALL, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: format!("All options ({})", list.len()), open });
+        y += ROW;
+        if open {
+            for (i, (tag, name)) in list.iter().enumerate().take(99) {
+                let label = match name.clone().or_else(|| feature_description(tag).map(str::to_string)) {
+                    Some(n) => format!("{tag} · {n}"),
+                    None => tag.clone(),
+                };
+                c.push(Control::Toggle { id: FEATURE_ANY + i as u32, rect: row(y), label, on: Self::feature_on(p, tag) });
+                y += ROW;
+            }
+        }
+        y
+    }
+
+    /// The option a Details switch stands for.
+    fn feature_of(&self, id: u32) -> Option<String> {
+        if (FEATURE_SWITCH..FEATURE_SWITCH + FEATURE_SWITCHES.len() as u32).contains(&id) {
+            return Some(FEATURE_SWITCHES[(id - FEATURE_SWITCH) as usize].0.to_string());
+        }
+        let p = self.text_props()?;
+        let list = self.font_features(&p);
+        if (STYLISTIC_SET..STYLISTIC_SET + 20).contains(&id) {
+            let sets: Vec<String> = list.iter().filter(|(t, _)| t.starts_with("ss") && t[2..].parse::<u8>().is_ok()).map(|f| f.0.clone()).collect();
+            return sets.get((id - STYLISTIC_SET) as usize).cloned();
+        }
+        if (FEATURE_ANY..FEATURE_ANY + 99).contains(&id) {
+            return list.get((id - FEATURE_ANY) as usize).map(|f| f.0.clone());
+        }
+        None
     }
 
     // --- The font list ------------------------------------------------------------------
@@ -992,4 +1181,52 @@ fn wrap(text: &str, width: f64) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+/// A short plain description of common font options.
+fn feature_description(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "aalt" => "All alternates",
+        "c2sc" => "Capitals to small capitals",
+        "calt" => "Contextual alternates",
+        "case" => "Forms for capitals",
+        "ccmp" => "Accents (always on)",
+        "clig" => "Contextual ligatures",
+        "cpsp" => "Capital spacing",
+        "dlig" => "Extra ligatures",
+        "dnom" => "Denominators",
+        "frac" => "Fractions",
+        "hist" => "Historical forms",
+        "hlig" => "Historical ligatures",
+        "kern" => "Kerning",
+        "liga" => "Standard ligatures",
+        "lnum" => "Lining numbers",
+        "locl" => "Local forms (always on)",
+        "mark" | "mkmk" => "Accent placing (always on)",
+        "numr" => "Numerators",
+        "onum" => "Old-style numbers",
+        "ordn" => "Ordinals",
+        "pnum" => "Proportional numbers",
+        "salt" => "Stylistic alternates",
+        "sinf" => "Scientific inferiors",
+        "smcp" => "Small capitals",
+        "subs" => "Subscript",
+        "sups" => "Superscript",
+        "swsh" => "Swashes",
+        "titl" => "Titling",
+        "tnum" => "Tabular numbers",
+        "zero" => "Slashed zero",
+        _ if tag.starts_with("ss") => "Stylistic set",
+        _ if tag.starts_with("cv") => "Character variant",
+        _ => return None,
+    })
+}
+
+/// The Typography window's pages in the order the tabs show them.
+fn typo_order(variable: bool) -> &'static [usize] {
+    if variable {
+        &[0, 1, 3, 2]
+    } else {
+        &[0, 1, 2]
+    }
 }

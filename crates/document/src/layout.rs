@@ -406,7 +406,7 @@ mod tests {
             width: mm(1.0),
             height: mm(1.0),
             sizing: TextSizing::AutoWidth,
-            valign: crate::text::VerticalAlign::Top,
+            valign: crate::text::VerticalAlign::Top, trim: Default::default(),
             story: Story::plain("Hello\nworld", CharStyle::standard(), ParagraphStyle::standard()),
         };
         doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));

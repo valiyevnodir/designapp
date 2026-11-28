@@ -164,6 +164,7 @@ impl DrawTool {
                 style: Style {
                     fill: None,
                     stroke: Some(Stroke { color: Color { r: 24, g: 119, b: 242 }, width: Length::from_pt(0.5), join: document::model::Join::Sharp }),
+                    image: None,
                 },
             }));
         }
@@ -313,6 +314,7 @@ fn line(from: (Length, Length), to: (Length, Length)) -> ObjectKind {
                 width: Length::from_mm(NEW_LINE_WIDTH_MM),
                 join: document::model::Join::Sharp,
             }),
+            image: None,
         },
     })
 }

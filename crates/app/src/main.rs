@@ -11,6 +11,7 @@ mod cli;
 mod clipboard;
 mod gpu;
 mod guides;
+mod images;
 mod dialogs;
 mod focus;
 mod layout_panel;
@@ -86,6 +87,8 @@ struct App {
     fonts: text_panel::Fonts,
     /// The scanned fonts, handed over by the scanning thread.
     fonts_found: Arc<std::sync::Mutex<Option<editor::font_library::FontLibrary>>>,
+    /// A picture was read in the background (set by its thread).
+    pictures_ready: Arc<std::sync::atomic::AtomicBool>,
     meter: FrameMeter,
     /// When the window last changed size and no picture of the new size has
     /// been shown yet (to measure how long that takes).
@@ -362,11 +365,22 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         // The first start: where the documents go; a file changed elsewhere: ask.
         self.dialogs.proxy = Some(event_loop.create_proxy());
+        // A picture read in the background is ready: draw again.
+        let proxy = event_loop.create_proxy();
+        let ready = self.pictures_ready.clone();
+        render::on_pictures_ready(move || {
+            ready.store(true, std::sync::atomic::Ordering::Relaxed);
+            proxy.wake_up();
+        });
         self.start_access(event_loop.create_proxy());
         let changed = self.dialogs.startup_opened.take();
+        let problem = self.dialogs.startup_problem.take();
         let then = move |app: &mut App| {
             if let Some(s) = changed {
                 app.ask_changed_outside(s);
+            }
+            if let Some(why) = problem {
+                app.tell(&ui::tr!("ask-could-not-open"), &why);
             }
         };
         if self.settings.library.is_none() {
@@ -389,6 +403,10 @@ impl ApplicationHandler for App {
 
     /// The desktop's light/dark setting changed (see `can_create_surfaces`).
     fn proxy_wake_up(&mut self, _: &dyn ActiveEventLoop) {
+        // Pictures read in the background are ready (the page list too).
+        if self.pictures_ready.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.redraw();
+        }
         // A file dialog answered.
         self.file_dialog_answered();
         // A screen reader asked or pressed something.
@@ -834,19 +852,28 @@ fn system_dark() -> Option<bool> {
 /// app), or a new A4 page.
 /// The document to start with, and (when its pages were changed in another
 /// program) the opened one, to ask about once the window is there.
-fn open(path: Option<PathBuf>) -> Result<(Session, Option<Session>), Box<dyn Error>> {
+/// The session to start with; a file changed in another program (asked
+/// about first); why the file given could not be opened.
+type Start = (Session, Option<Session>, Option<String>);
+
+fn open(path: Option<PathBuf>) -> Result<Start, Box<dyn Error>> {
     let library = Settings::load().library;
     let blank = || Session::new(dialogs::blank_document(), library.as_deref());
     match path {
         Some(p) => {
-            let opened = session::open(&p, library.as_deref())?;
+            // A file that cannot be opened: a new document, and the reason
+            // in a message once the window is there.
+            let opened = match session::open(&p, library.as_deref()) {
+                Ok(o) => o,
+                Err(e) => return Ok((blank(), None, Some(format!("{}: {e}", p.display())))),
+            };
             if opened.changed_outside {
-                Ok((blank(), Some(opened.session)))
+                Ok((blank(), Some(opened.session), None))
             } else {
-                Ok((opened.session, None))
+                Ok((opened.session, None, None))
             }
         }
-        None => Ok((blank(), None)),
+        None => Ok((blank(), None, None)),
     }
 }
 
@@ -865,7 +892,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         render::ui::set_interface_font(&font.family, font.files);
         ui::set_text_size(font.size_px);
     }
-    let (session, startup_opened) = open(file.map(PathBuf::from))?;
+    let (session, startup_opened, startup_problem) = open(file.map(PathBuf::from))?;
     let app = App {
         session,
         viewport: Viewport::default(),
@@ -888,6 +915,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         right: right_panel::RightPanel::default(),
         fonts: text_panel::Fonts::default(),
         fonts_found: Default::default(),
+        pictures_ready: Default::default(),
         meter: FrameMeter::default(),
         resized_at: None,
         main_menu: None,
@@ -899,7 +927,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         title_name_hovered: false,
         quit_requested: false,
         quit_ready: false,
-        dialogs: dialogs::Dialogs::starting_with(startup_opened),
+        dialogs: dialogs::Dialogs::starting_with(startup_opened, startup_problem),
         access: Default::default(),
         focus: Default::default(),
     };

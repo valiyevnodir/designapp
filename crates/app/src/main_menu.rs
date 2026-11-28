@@ -13,6 +13,7 @@ use winit::keyboard::{Key, NamedKey};
 // Entry ids (3000 and up).
 const NEW: u32 = 3001;
 const OPEN: u32 = 3002;
+const PLACE_IMAGE: u32 = 3090;
 const SAVE: u32 = 3003;
 const SAVE_COPY: u32 = 3004;
 const LIBRARY: u32 = 3005;
@@ -100,6 +101,7 @@ impl App {
                     E::action(NEW, &tr!("menu-new-document"), "Ctrl+N", true).line(),
                     E::action(NEW_WINDOW, &tr!("menu-new-window"), "", true),
                     E::action(OPEN, &tr!("menu-open"), "Ctrl+O", true),
+                    E::action(PLACE_IMAGE, &tr!("menu-place-image"), "Ctrl+Shift+K", true).line(),
                     E::action(SAVE, &tr!("menu-save-now"), "Ctrl+S", true).line(),
                     E::action(SAVE_COPY, &tr!("menu-save-a-copy"), "Ctrl+Shift+S", true),
                     E::action(LIBRARY, &tr!("menu-choose-library-folder"), "", true),
@@ -344,6 +346,7 @@ impl App {
             NEW => self.new_document(),
             NEW_WINDOW => self.new_window(),
             OPEN => self.open_document(),
+            PLACE_IMAGE => self.place_image(),
             SAVE_COPY => self.save_copy(),
             LIBRARY => self.choose_library(|_, _| {}),
             QUIT => self.quit_requested = true,

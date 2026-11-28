@@ -835,7 +835,7 @@ mod tests {
                     Segment::Move { to: Point::mm(10.0, 10.0) },
                     Segment::Line { to: Point::mm(60.0, 10.0) },
                 ],
-                style: Style { fill: None, stroke: None },
+                style: Style { fill: None, stroke: None, image: None },
             }),
         ));
         let mut h = History::new();

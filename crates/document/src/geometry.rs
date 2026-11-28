@@ -85,7 +85,7 @@ mod tests {
             width: Length::from_mm(40.0),
             height: Length::from_mm(20.0),
             corner: Corner { kind, size: Length::from_mm(size_mm) },
-            style: Style { fill: None, stroke: None },
+            style: Style { fill: None, stroke: None, image: None },
         }
     }
 

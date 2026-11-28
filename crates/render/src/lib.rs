@@ -411,7 +411,10 @@ pub fn render_objects(doc: &Document, objects: &[Object], b: [f64; 4], scale: f6
     let h = ((b[3] - b[1]) * scale).ceil().clamp(1.0, 8000.0) as u16;
     let mut ctx = RenderContext::new_with(w, h, RenderSettings::default());
     let view = View { scale, left: -b[0] * scale, top: -b[1] * scale };
+    // Pictures complete (read now, not in the background).
+    PICTURES_NOW.with(|n| n.set(true));
     draw_objects(&mut ctx, doc, objects, &view);
+    PICTURES_NOW.with(|n| n.set(false));
     ctx.flush();
     let mut pixmap = Pixmap::new(w, h);
     ctx.render(&mut pixmap, &mut Resources::new());
@@ -973,12 +976,12 @@ fn draw_kind(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, view: &
         // A frame: its box, then its contents on top.
         ObjectKind::Frame(f) => {
             let b = f.as_box();
-            draw_shape(ctx, &rect_segments(&b), &b.style, view);
+            draw_shape(ctx, doc, kind, &rect_segments(&b), &b.style, view);
             draw_objects(ctx, doc, &f.children, view);
         }
-        ObjectKind::Rect(r) => draw_shape(ctx, &rect_segments(r), &r.style, view),
-        ObjectKind::Ellipse(e) => draw_shape(ctx, &ellipse_segments(e), &e.style, view),
-        ObjectKind::Path(p) => draw_shape(ctx, &p.segments, &p.style, view),
+        ObjectKind::Rect(r) => draw_shape(ctx, doc, kind, &rect_segments(r), &r.style, view),
+        ObjectKind::Ellipse(e) => draw_shape(ctx, doc, kind, &ellipse_segments(e), &e.style, view),
+        ObjectKind::Path(p) => draw_shape(ctx, doc, kind, &p.segments, &p.style, view),
         ObjectKind::Text(t) => draw_text(ctx, doc, t, view),
     }
 }
@@ -1078,7 +1081,7 @@ fn upright_edges(segments: &[Segment]) -> bool {
 }
 
 /// Fill, then outline, like the PDF's "fill and stroke" (the outline is drawn on top).
-fn draw_shape(ctx: &mut RenderContext, segments: &[Segment], style: &Style, view: &View) {
+fn draw_shape(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, segments: &[Segment], style: &Style, view: &View) {
     let path = bez_path(segments, view);
     if let Some(fill) = style.fill {
         ctx.set_fill_rule(Fill::NonZero);
@@ -1090,6 +1093,9 @@ fn draw_shape(ctx: &mut RenderContext, segments: &[Segment], style: &Style, view
         } else {
             ctx.fill_path(&path);
         }
+    }
+    if let Some(fill) = &style.image {
+        draw_image(ctx, doc, kind, fill, &path, view);
     }
     if let Some(stroke) = style.stroke {
         let width = stroke.width.to_pt() * view.scale;
@@ -1107,6 +1113,240 @@ fn draw_shape(ctx: &mut RenderContext, segments: &[Segment], style: &Style, view
         ctx.set_paint(color(stroke.color));
         ctx.stroke_path(&path);
     }
+}
+
+/// Pictures ready for drawing. Each picture is read ONCE (in the
+/// background, by `PICTURE_WORKERS` threads) into halved copies: level n is
+/// the stored picture halved n times, down to about 64 pixels. The full-size
+/// copy (level 0) is kept only while it is needed (zoomed in to the
+/// picture's real pixels), because it is by far the biggest. Until a copy is
+/// ready, the nearest ready one (or a light gray) is drawn; when it is
+/// ready, `on_pictures_ready` asks the window to draw again.
+struct Pictures {
+    /// key -> copies by level (None = not made).
+    ready: HashMap<String, Vec<Option<std::sync::Arc<Pixmap>>>>,
+    /// Pictures being read: key -> whether the full-size copy is wanted.
+    loading: HashMap<String, bool>,
+    failed: std::collections::HashSet<String>,
+    /// Bytes of all copies kept.
+    bytes: usize,
+    /// Least recently drawn last: (key) in the order they were drawn.
+    used: Vec<String>,
+}
+
+type PictureJob = (String, std::sync::Arc<document::image::ImageData>, bool);
+
+struct PictureQueue {
+    jobs: std::sync::Mutex<std::collections::VecDeque<PictureJob>>,
+    wake: std::sync::Condvar,
+}
+
+static PICTURES: std::sync::Mutex<Option<Pictures>> = std::sync::Mutex::new(None);
+static PICTURE_QUEUE: std::sync::OnceLock<PictureQueue> = std::sync::OnceLock::new();
+static ON_READY: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// Read pictures right away instead of in the background (pictures made
+    /// for the clipboard and other outputs must be complete).
+    static PICTURES_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Most bytes of picture copies kept for drawing; beyond it the least
+/// recently drawn pictures are dropped (and read again when needed).
+const PICTURE_CACHE_BYTES: usize = 1536 << 20;
+
+/// The window asks to be told when a picture is ready (to draw again).
+pub fn on_pictures_ready(f: impl Fn() + Send + Sync + 'static) {
+    let _ = ON_READY.set(Box::new(f));
+}
+
+fn with_pictures<T>(f: impl FnOnce(&mut Pictures) -> T) -> T {
+    let mut guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let p = guard.get_or_insert_with(|| Pictures { ready: HashMap::new(), loading: HashMap::new(), failed: Default::default(), bytes: 0, used: Vec::new() });
+    f(p)
+}
+
+/// Halves straight RGBA pixels (each new pixel = the average of 2 x 2; an
+/// odd last row or column is averaged with itself).
+fn halve(w: u32, h: u32, px: &[u8]) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (w as usize, h as usize);
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..nh {
+        let r0 = &px[(2 * y).min(h - 1) * w * 4..][..w * 4];
+        let r1 = &px[(2 * y + 1).min(h - 1) * w * 4..][..w * 4];
+        let o = &mut out[y * nw * 4..][..nw * 4];
+        for x in 0..nw {
+            let (a, b) = ((2 * x).min(w - 1) * 4, (2 * x + 1).min(w - 1) * 4);
+            for c in 0..4 {
+                let sum = r0[a + c] as u32 + r0[b + c] as u32 + r1[a + c] as u32 + r1[b + c] as u32;
+                o[x * 4 + c] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    (nw as u32, nh as u32, out)
+}
+
+/// Reads a picture and makes its copies (level 0 only when `full`).
+fn make_copies(data: &document::image::ImageData, full: bool) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
+    let (mut w, mut h, mut px) = data.rgba()?;
+    let meta = vello_cpu::PixelMetadata { may_have_transparency: data.has_alpha(), alpha_type: vello_cpu::peniko::ImageAlphaType::Alpha };
+    let mut levels = Vec::new();
+    loop {
+        let first = levels.is_empty();
+        let fits = w <= u16::MAX as u32 && h <= u16::MAX as u32;
+        let next = (w > 64 || h > 64).then(|| halve(w, h, &px));
+        let keep = fits && (full || !first || next.is_none());
+        levels.push(keep.then(|| std::sync::Arc::new(Pixmap::from_parts(std::mem::take(&mut px), w as u16, h as u16, meta))));
+        match next {
+            Some((nw, nh, npx)) => (w, h, px) = (nw, nh, npx),
+            None => break,
+        }
+    }
+    Some(levels)
+}
+
+fn store_copies(key: &str, made: Option<Vec<Option<std::sync::Arc<Pixmap>>>>) {
+    with_pictures(|p| {
+        p.loading.remove(key);
+        let Some(made) = made else {
+            p.failed.insert(key.to_string());
+            return;
+        };
+        let size = |l: &Option<std::sync::Arc<Pixmap>>| l.as_ref().map_or(0, |m| m.width() as usize * m.height() as usize * 4);
+        let entry = p.ready.entry(key.to_string()).or_default();
+        if entry.len() < made.len() {
+            entry.resize(made.len(), None);
+        }
+        for (i, m) in made.into_iter().enumerate() {
+            if entry[i].is_none() && m.is_some() {
+                p.bytes += size(&m);
+                entry[i] = m;
+            }
+        }
+        // Too much kept: drop the least recently drawn pictures' full-size
+        // copies first, then whole pictures.
+        let mut k = 0;
+        while p.bytes > PICTURE_CACHE_BYTES && k < p.used.len() * 2 {
+            let victim = p.used[k % p.used.len()].clone();
+            if victim != key {
+                if let Some(levels) = p.ready.get_mut(&victim) {
+                    let drop_all = k >= p.used.len();
+                    for (i, l) in levels.iter_mut().enumerate() {
+                        if i == 0 || drop_all {
+                            p.bytes -= size(l);
+                            *l = None;
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+    });
+}
+
+fn picture_workers() -> &'static PictureQueue {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let queue = PICTURE_QUEUE.get_or_init(|| PictureQueue { jobs: Default::default(), wake: std::sync::Condvar::new() });
+    STARTED.call_once(|| {
+        let count = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).clamp(1, 4);
+        for _ in 0..count {
+            std::thread::spawn(move || loop {
+                let job = {
+                    let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(job) = jobs.pop_front() {
+                            break job;
+                        }
+                        jobs = queue.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let (key, data, full) = job;
+                store_copies(&key, make_copies(&data, full));
+                if let Some(f) = ON_READY.get() {
+                    f();
+                }
+            });
+        }
+    });
+    queue
+}
+
+/// The copy of picture `key` nearest to `level` that is ready (finer ones
+/// first); asks for the wanted copy to be made when it is missing.
+fn picture(key: &str, data: &std::sync::Arc<document::image::ImageData>, level: u32) -> Option<std::sync::Arc<Pixmap>> {
+    let level = level as usize;
+    let (found, wanted) = with_pictures(|p| {
+        if let Some(i) = p.used.iter().position(|k| k == key) {
+            p.used.remove(i);
+        }
+        p.used.push(key.to_string());
+        let levels = p.ready.get(key);
+        let have = |i: usize| levels.and_then(|l| l.get(i).cloned().flatten());
+        let exact = have(level).or_else(|| {
+            // Nothing at this level: the last level stands for all smaller ones.
+            levels.filter(|l| level >= l.len()).and_then(|l| l.iter().rev().find_map(|m| m.clone()))
+        });
+        if exact.is_some() || p.failed.contains(key) {
+            return (exact, None);
+        }
+        let near = (0..level).rev().chain(level + 1..level + 16).find_map(have);
+        let full = level == 0;
+        let asked = p.loading.get(key).is_some_and(|f| *f || !full);
+        (near, (!asked).then_some(full))
+    });
+    let Some(full) = wanted else { return found };
+    if PICTURES_NOW.with(|n| n.get()) {
+        store_copies(key, make_copies(data, full));
+        return picture(key, data, level as u32);
+    }
+    with_pictures(|p| p.loading.insert(key.to_string(), full));
+    let queue = picture_workers();
+    queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back((key.to_string(), data.clone(), full));
+    queue.wake.notify_one();
+    found
+}
+
+/// A shape's picture, inside the shape (`path` is the clip).
+fn draw_image(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, fill: &document::model::ImageFill, path: &BezPath, view: &View) {
+    let Some(b) = document::bounds::geometry_bounds(kind) else { return };
+    let b = [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
+    let win = |r: [f64; 4]| [view.left + r[0] * view.scale, view.top + r[1] * view.scale, view.left + r[2] * view.scale, view.top + r[3] * view.scale];
+    ctx.set_fill_rule(Fill::NonZero);
+    let Some(data) = doc.image_data.get(&fill.image) else {
+        // The picture is missing: a light gray stands in.
+        ctx.set_paint(AlphaColor::from_rgb8(0xdd, 0xdd, 0xdd));
+        ctx.fill_path(path);
+        return;
+    };
+    let rect = win(document::image::placement(fill, data.shown_size(), b));
+    // The smallest copy that still has at least one picture pixel per screen pixel.
+    let shown_w = data.shown_size().0.max(1) as f64;
+    let on_screen = (rect[2] - rect[0]).abs().max(1.0);
+    let mut level = 0;
+    while level < 12 && shown_w / 2f64.powi(level as i32 + 1) >= on_screen {
+        level += 1;
+    }
+    let Some(pixmap) = picture(&fill.image, data, level) else {
+        // Still being read (or unreadable): a light gray stands in.
+        ctx.set_paint(AlphaColor::from_rgb8(0xe4, 0xe4, 0xe4));
+        ctx.fill_path(path);
+        return;
+    };
+    let (pw, ph) = (pixmap.width() as f64, pixmap.height() as f64);
+    let m = document::image::raw_matrix(data.orientation(), rect);
+    let tile = fill.mode == document::model::ImageMode::Tile;
+    let extend = if tile { vello_cpu::peniko::Extend::Repeat } else { vello_cpu::peniko::Extend::Pad };
+    ctx.push_clip_layer(path);
+    ctx.set_paint_transform(kurbo::Affine::new([m[0] / pw, m[1] / pw, m[2] / ph, m[3] / ph, m[4], m[5]]));
+    ctx.set_paint(vello_cpu::Image {
+        image: vello_cpu::ImageSource::Pixmap(pixmap),
+        sampler: vello_cpu::peniko::ImageSampler { x_extend: extend, y_extend: extend, quality: vello_cpu::peniko::ImageQuality::Medium, alpha: 1.0 },
+    });
+    let area = if tile { win(b) } else { rect };
+    ctx.fill_rect(&Rect::new(area[0].min(area[2]), area[1].min(area[3]), area[0].max(area[2]), area[1].max(area[3])));
+    ctx.reset_paint_transform();
+    ctx.pop_layer();
 }
 
 fn bez_path(segments: &[Segment], view: &View) -> BezPath {
@@ -1248,6 +1488,7 @@ mod tests {
                     width: Length::from_pt(4.0),
                     join: document::model::Join::Sharp,
                 }),
+                image: None,
             },
         })]);
         assert_eq!(pixel(&px, 50, 60), BLUE_PX, "on the line");

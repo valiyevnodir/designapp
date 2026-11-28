@@ -133,7 +133,7 @@ impl Reorder {
                 width: start_bounds.width(),
                 height: start_bounds.height(),
                 corner: Default::default(),
-                style: Style { fill: None, stroke: None },
+                style: Style { fill: None, stroke: None, image: None },
             }),
         );
         Command::Delete { id }.apply(doc).ok()?;
@@ -301,7 +301,7 @@ mod tests {
                 width: mm(10.0),
                 height: mm(10.0),
                 corner: Corner::default(),
-                style: Style { fill: None, stroke: None },
+                style: Style { fill: None, stroke: None, image: None },
                 layout: Some(Layout {
                     direction: Direction::Row,
                     wrap: false,

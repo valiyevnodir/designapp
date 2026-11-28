@@ -57,6 +57,12 @@ pub struct Document {
     /// The stored fonts' bytes, by key (`fonts::font_key`).
     #[serde(skip)]
     pub font_data: std::collections::BTreeMap<String, crate::fonts::FontBytes>,
+    /// The pictures the shapes' image fills show, by key (`ImageData::key`).
+    /// Saved as the PDF pages' pictures, not in this JSON. Pictures no shape
+    /// uses any more stay here while the document is open (undo may bring
+    /// the shape back) and are left out when saving.
+    #[serde(skip)]
+    pub image_data: std::collections::BTreeMap<String, crate::image::ImageBytes>,
 }
 
 /// A font used in a document. Its details are always kept (so the document
@@ -515,6 +521,50 @@ pub struct Point {
 pub struct Style {
     pub fill: Option<Color>,
     pub stroke: Option<Stroke>,
+    /// A picture filling the shape (drawn over the color fill, under the
+    /// outline), like Figma's image fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageFill>,
+}
+
+/// A picture as a shape's fill (Step 15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageFill {
+    /// The picture's key in `Document::image_data`.
+    pub image: String,
+    #[serde(default)]
+    pub mode: ImageMode,
+    /// Crop: where the whole picture lies, in millionths of the shape's box
+    /// (left, top, width, height), so it follows when the shape is resized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[i64; 4]>,
+    /// Tile: one tile's width (None = the picture at 300 per inch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_width: Option<Length>,
+}
+
+/// How a picture sits in its shape (Figma's four modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImageMode {
+    /// Covers the whole shape; the picture's edges are cut off.
+    #[default]
+    Fill,
+    /// The whole picture shows; the shape may have empty space.
+    Fit,
+    /// Placed by hand (moved and scaled inside the shape).
+    Crop,
+    /// Repeated like wallpaper.
+    Tile,
+}
+
+/// The fill and outline of a shape (None for groups and text frames).
+pub fn style_of(kind: &ObjectKind) -> Option<&Style> {
+    match kind {
+        ObjectKind::Frame(f) => Some(&f.style),
+        ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => Some(&b.style),
+        ObjectKind::Path(p) => Some(&p.style),
+        ObjectKind::Group(_) | ObjectKind::Text(_) => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,6 +608,7 @@ impl Style {
         Style {
             fill: Some(color),
             stroke: None,
+            image: None,
         }
     }
 }
@@ -641,6 +692,7 @@ impl Document {
             pages: Vec::new(),
             fonts: Vec::new(),
             font_data: Default::default(),
+            image_data: Default::default(),
         }
     }
 
@@ -798,6 +850,7 @@ impl Document {
                 style: Style {
                     fill: Some(green),
                     stroke: Some(outline),
+                    image: None,
                 },
             }),
         );
@@ -822,6 +875,7 @@ impl Document {
                 style: Style {
                     fill: None,
                     stroke: Some(outline),
+                    image: None,
                 },
             }),
         );

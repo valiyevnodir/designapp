@@ -67,7 +67,7 @@ pub fn hits(object: &Object, x: f64, y: f64, tolerance: f64) -> bool {
     }
     let path = kurbo_path(&segments);
     let point = kurbo::Point::new(x, y);
-    if style.fill.is_some() && path.contains(point) {
+    if (style.fill.is_some() || style.image.is_some()) && path.contains(point) {
         return true;
     }
     let reach = tolerance + style.stroke.map_or(0.0, |s| s.width.to_pt() / 2.0);
@@ -160,6 +160,7 @@ mod tests {
                         width: Length::from_pt(1.0),
                         join: document::model::Join::Sharp,
                     }),
+                    image: None,
                 },
             }),
         );
@@ -218,6 +219,7 @@ mod tests {
                         width: Length::from_pt(1.0),
                         join: document::model::Join::Sharp,
                     }),
+                    image: None,
                 },
             }),
         );
@@ -244,6 +246,7 @@ mod tests {
                         width: Length::from_mm(1.0),
                         join: document::model::Join::Sharp,
                     }),
+                    image: None,
                 },
             }),
         );

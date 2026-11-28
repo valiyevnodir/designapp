@@ -70,6 +70,80 @@ fn compressed_font_stream(key: &str, bytes: &[u8]) -> Stream {
     stream
 }
 
+/// A picture as PDF image objects: the picture (a JPEG kept byte for byte,
+/// or lossless compressed pixels) and its see-through channel. The picture
+/// carries its key (`DesignAppImage`), so opening finds it again. Compressing
+/// takes long for big pictures and auto-save writes often, so each picture
+/// is compressed once and the result reused.
+fn image_streams(key: &str, data: &crate::image::ImageData) -> (Stream, Option<Stream>) {
+    use crate::image::ImageData;
+    use std::sync::{Mutex, OnceLock};
+    type Done = HashMap<String, (Stream, Option<Stream>)>;
+    static DONE: OnceLock<Mutex<Done>> = OnceLock::new();
+    let done = DONE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = done.lock().ok().and_then(|d| d.get(key).cloned()) {
+        return found;
+    }
+    let space = |channels: u8| if channels == 1 { "DeviceGray" } else { "DeviceRGB" };
+    let result = match data {
+        ImageData::Jpeg { bytes, width, height, components, .. } => {
+            let mut stream = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => *width as i64,
+                    "Height" => *height as i64,
+                    "ColorSpace" => space(*components),
+                    "BitsPerComponent" => 8,
+                    "Filter" => "DCTDecode",
+                    "DesignAppImage" => Object::string_literal(key),
+                },
+                bytes.clone(),
+            );
+            stream.allows_compression = false;
+            (stream, None)
+        }
+        ImageData::Pixels { width, height, channels, data, alpha } => {
+            let mut main = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => *width as i64,
+                    "Height" => *height as i64,
+                    "ColorSpace" => space(*channels),
+                    "BitsPerComponent" => 8,
+                    "DesignAppImage" => Object::string_literal(key),
+                },
+                data.clone(),
+            );
+            let _ = main.compress();
+            let mask = alpha.as_ref().map(|a| {
+                let mut m = Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Image",
+                        "Width" => *width as i64,
+                        "Height" => *height as i64,
+                        "ColorSpace" => "DeviceGray",
+                        "BitsPerComponent" => 8,
+                    },
+                    a.clone(),
+                );
+                let _ = m.compress();
+                m
+            });
+            (main, mask)
+        }
+    };
+    if let Ok(mut d) = done.lock() {
+        if d.len() > 64 {
+            d.clear();
+        }
+        d.insert(key.to_string(), result.clone());
+    }
+    result
+}
+
 /// The file name a stored font is attached under: its original name
 /// (without folders), with the right ending.
 fn font_file_name(font: &crate::model::DocFont, bytes: &[u8]) -> String {
@@ -166,6 +240,33 @@ fn fmt_pt(l: Length) -> String {
     format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
 }
 
+/// A plain number with up to 5 decimals (picture matrices).
+fn fmt_num(v: f64) -> String {
+    let s = format!("{v:.5}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" || s.is_empty() { "0".to_string() } else { s.to_string() }
+}
+
+/// Tile mode: the tiles covering the box `b`, starting at `first` (at most
+/// 10,000, so a tiny tile cannot make a huge file).
+pub(crate) fn tile_rects(first: [f64; 4], b: [f64; 4]) -> Vec<[f64; 4]> {
+    let (w, h) = (first[2] - first[0], first[3] - first[1]);
+    let mut out = Vec::new();
+    if w <= 0.0 || h <= 0.0 {
+        return out;
+    }
+    let mut y = first[1];
+    while y < b[3] && out.len() < 10_000 {
+        let mut x = first[0];
+        while x < b[2] && out.len() < 10_000 {
+            out.push([x, y, x + w, y + h]);
+            x += w;
+        }
+        y += h;
+    }
+    out
+}
+
 /// Writes one page's drawing instructions. The model measures y from the top;
 /// PDF measures from the bottom. The flip happens here, in one place (`y`).
 struct PageWriter<'a> {
@@ -176,6 +277,8 @@ struct PageWriter<'a> {
     /// Inside a text block: where the last line started (PDF x, y), so the
     /// next line is a step from it (`Td`), as importers expect for one text.
     line_start: Option<(Length, Length)>,
+    /// The pictures the document uses, in order: picture n is `/Im<n+1>`.
+    images: Vec<String>,
 }
 
 impl PageWriter<'_> {
@@ -198,8 +301,46 @@ impl PageWriter<'_> {
         ));
     }
 
+    /// A shape: its color fill, then its picture (clipped to the shape),
+    /// then its outline on top. `kind` gives the box the picture sits in.
+    fn painted(&mut self, style: &Style, kind: &ObjectKind, shape: impl Fn(&mut Self)) {
+        let Some(fill) = &style.image else {
+            return self.painted_plain(style, shape);
+        };
+        self.painted_plain(&Style { fill: style.fill, stroke: None, image: None }, &shape);
+        self.image(fill, kind, &shape);
+        self.painted_plain(&Style { fill: None, stroke: style.stroke, image: None }, &shape);
+    }
+
+    /// A picture inside the shape's outline (the outline is the clip).
+    fn image(&mut self, fill: &crate::model::ImageFill, kind: &ObjectKind, shape: &impl Fn(&mut Self)) {
+        let Some(index) = self.images.iter().position(|k| *k == fill.image) else { return };
+        let Some(data) = self.doc.image_data.get(&fill.image) else { return };
+        let Some(b) = crate::bounds::geometry_bounds(kind) else { return };
+        let b = [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
+        let rect = crate::image::placement(fill, data.shown_size(), b);
+        self.out.push_str("q\n");
+        shape(self);
+        self.out.push_str("W n\n");
+        let h = self.page.height.to_pt();
+        let mut tiles = vec![rect];
+        if fill.mode == crate::model::ImageMode::Tile {
+            tiles = tile_rects(rect, b);
+        }
+        for r in tiles {
+            // Our matrix maps the stored picture's unit square (u right, v
+            // down) onto the page (y down); a PDF picture's unit square has
+            // its first row at the top (u = a, v = 1 - b) and y goes up.
+            let m = crate::image::raw_matrix(data.orientation(), r);
+            let cm = [m[0], -m[1], -m[2], m[3], m[2] + m[4], h - m[3] - m[5]];
+            let n: Vec<String> = cm.iter().map(|v| fmt_num(*v)).collect();
+            self.out.push_str(&format!("q\n{} cm\n/Im{} Do\nQ\n", n.join(" "), index + 1));
+        }
+        self.out.push_str("Q\n");
+    }
+
     /// Set the colors, let `shape` write the outline, then fill and/or stroke it.
-    fn painted(&mut self, style: &Style, shape: impl FnOnce(&mut Self)) {
+    fn painted_plain(&mut self, style: &Style, shape: impl FnOnce(&mut Self)) {
         let op = match (style.fill.is_some(), style.stroke.is_some()) {
             (true, true) => "B",
             (true, false) => "f",
@@ -232,13 +373,13 @@ impl PageWriter<'_> {
                 // A frame: its box first, then its contents on top.
                 ObjectKind::Frame(f) => {
                     let b = f.as_box();
-                    self.painted(&b.style, |w| w.segments(&rect_segments(&b)));
+                    self.painted(&b.style, &object.kind, |w| w.segments(&rect_segments(&b)));
                     self.objects(&f.children);
                 }
                 ObjectKind::Rect(r) if !r.corner.is_sharp() => {
-                    self.painted(&r.style, |w| w.segments(&rect_segments(r)))
+                    self.painted(&r.style, &object.kind, |w| w.segments(&rect_segments(r)))
                 }
-                ObjectKind::Rect(r) => self.painted(&r.style, |w| {
+                ObjectKind::Rect(r) => self.painted(&r.style, &object.kind, |w| {
                     let bottom = w.y(Length::from_units(r.y.units() + r.height.units()));
                     w.out.push_str(&format!(
                         "{} {} {} {} re\n",
@@ -249,9 +390,9 @@ impl PageWriter<'_> {
                     ));
                 }),
                 ObjectKind::Ellipse(e) => {
-                    self.painted(&e.style, |w| w.segments(&ellipse_segments(e)))
+                    self.painted(&e.style, &object.kind, |w| w.segments(&ellipse_segments(e)))
                 }
-                ObjectKind::Path(p) => self.painted(&p.style, |w| w.segments(&p.segments)),
+                ObjectKind::Path(p) => self.painted(&p.style, &object.kind, |w| w.segments(&p.segments)),
                 ObjectKind::Text(t) => self.text(t),
             }
         }
@@ -438,6 +579,7 @@ fn objects_content(doc: &Document, page: &Page, fonts: &mut FontSet) -> String {
         fonts,
         out: String::new(),
         line_start: None,
+        images: crate::image::used_images(doc),
     };
     writer.objects(&page.objects);
     writer.out
@@ -553,11 +695,27 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
     let contents: Vec<Vec<u8>> =
         (0..doc.pages.len()).map(|index| page_content(doc, index, &mut fonts).into_bytes()).collect();
     let font_list = fonts.write(&mut pdf)?;
-    let resources = if font_list.is_empty() {
+    let mut resources = if font_list.is_empty() {
         dictionary! {}
     } else {
         dictionary! { "Font" => font_list }
     };
+    // The pictures: /Im1, /Im2 ... in the order `used_images` gives.
+    let mut pictures = lopdf::Dictionary::new();
+    for (i, key) in crate::image::used_images(doc).iter().enumerate() {
+        let Some(data) = doc.image_data.get(key) else { continue };
+        let (main, smask) = image_streams(key, data);
+        let mut main = main;
+        if let Some(mask) = smask {
+            let mask_id = pdf.add_object(mask);
+            main.dict.set("SMask", mask_id);
+        }
+        let id = pdf.add_object(main);
+        pictures.set(format!("Im{}", i + 1), id);
+    }
+    if !pictures.is_empty() {
+        resources.set("XObject", pictures);
+    }
     let resources_id = pdf.add_object(resources);
 
     // One PDF page per document page, all sharing one resource list.
@@ -804,6 +962,7 @@ mod tests {
                 style: Style {
                     fill: Some(RED),
                     stroke: Some(Stroke { color: BLUE, width: Length::from_pt(0.5), join: Join::Sharp }),
+                    image: None,
                 },
             })],
         );
@@ -825,7 +984,7 @@ mod tests {
                 width: Length::from_pt(10.0),
                 height: Length::from_pt(10.0),
                 corner: crate::model::Corner::default(),
-                style: Style { fill: None, stroke: None },
+                style: Style { fill: None, stroke: None, image: None },
             })],
         );
         assert_eq!(page_text(&page), "");
@@ -849,6 +1008,7 @@ mod tests {
         let stroke = |join| Style {
             fill: None,
             stroke: Some(Stroke { color: BLUE, width: Length::from_pt(1.0), join }),
+            image: None,
         };
         let rect = |style| ObjectKind::Rect(BoxShape {
             corner: crate::model::Corner::default(),

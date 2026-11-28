@@ -175,13 +175,14 @@ impl App {
     }
 
     /// The part of the current page in view (page positions).
-    fn visible_area(&self) -> Option<editor::hit::Bounds> {
+    pub fn visible_area(&self) -> Option<editor::hit::Bounds> {
         let a = self.page_point(0.0, 0.0)?;
         let b = self.page_point(self.viewport.width, self.viewport.height)?;
         Some(editor::hit::Bounds::from_corners((Length::from_pt(a.0), Length::from_pt(a.1)), (Length::from_pt(b.0), Length::from_pt(b.1))))
     }
 
     fn paste_objects(&mut self, json: &str) {
+        self.page_in_view();
         let page = self.viewport.page;
         let visible = self.visible_area();
         // If the last pasted objects were moved, this paste repeats the move
@@ -208,6 +209,7 @@ impl App {
 
     /// Pasted text as a new auto-width text frame in the middle of the view.
     fn paste_text_frame(&mut self, story: Story) {
+        self.page_in_view();
         let page = self.viewport.page;
         let Some(page_id) = self.session.doc.pages.get(page).map(|p| p.id) else { return };
         let mut frame = TextFrame {

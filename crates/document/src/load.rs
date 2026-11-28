@@ -271,12 +271,58 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
             document.font_data.insert(key, std::sync::Arc::new(bytes));
         }
     }
+    // The pictures: the page pictures that carry a DesignApp key, read back
+    // and checked against it (so only exact pictures are used).
+    for (key, data) in stored_images(&pdf) {
+        if data.key() == key {
+            document.image_data.insert(key, std::sync::Arc::new(data));
+        }
+    }
     let status = if content_unchanged(&pdf, &document, stored_fingerprint.as_deref()) {
         ContentStatus::Unchanged
     } else {
         ContentStatus::ChangedOutside
     };
     Ok(Loaded { document, status })
+}
+
+/// Every picture DesignApp saved in the file (keyed page pictures).
+fn stored_images(pdf: &PdfDoc) -> Vec<(String, crate::image::ImageData)> {
+    use crate::image::ImageData;
+    let mut out = Vec::new();
+    for object in pdf.objects.values() {
+        let Ok(stream) = object.as_stream() else { continue };
+        let d = &stream.dict;
+        let Ok(key) = d.get(b"DesignAppImage").and_then(|k| k.as_str()) else { continue };
+        let key = String::from_utf8_lossy(key).to_string();
+        let number = |name: &[u8]| d.get(name).ok().and_then(|v| v.as_i64().ok()).unwrap_or(0) as u32;
+        let (width, height) = (number(b"Width"), number(b"Height"));
+        let gray = d.get(b"ColorSpace").ok().and_then(|c| c.as_name().ok()) == Some(b"DeviceGray".as_slice());
+        let jpeg = d.get(b"Filter").ok().and_then(|f| f.as_name().ok()) == Some(b"DCTDecode".as_slice());
+        if jpeg {
+            let Some(info) = crate::image::jpeg_info(&stream.content) else { continue };
+            out.push((key, ImageData::Jpeg { bytes: stream.content.clone(), width, height, components: info.components, orientation: info.orientation }));
+            continue;
+        }
+        // Exactly the expected number of bytes (a damaged or edited file is
+        // never trusted further; this also stops oversized unpacking).
+        let channels: usize = if gray { 1 } else { 3 };
+        let pixels = width as usize * height as usize;
+        let Ok(data) = stream.decompressed_content_with_limit(pixels * channels) else { continue };
+        if data.len() != pixels * channels {
+            continue;
+        }
+        let alpha = d
+            .get(b"SMask")
+            .ok()
+            .and_then(|r| r.as_reference().ok())
+            .and_then(|id| pdf.get_object(id).ok())
+            .and_then(|o| o.as_stream().ok())
+            .and_then(|m| m.decompressed_content_with_limit(pixels).ok())
+            .filter(|a| a.len() == pixels);
+        out.push((key, ImageData::Pixels { width, height, channels: if gray { 1 } else { 3 }, data, alpha }));
+    }
+    out
 }
 
 /// Like `from_pdf_bytes_checked`, without the status.
@@ -527,5 +573,30 @@ mod tests {
         assert_eq!(loaded.document, doc);
         assert_eq!(loaded.document.font_data[&key].as_slice(), bytes);
         assert_eq!(loaded.status, ContentStatus::Unchanged);
+    }
+
+    #[test]
+    fn pictures_survive_save_and_load_exactly() {
+        use crate::model::{ImageFill, ImageMode, Object, ObjectKind, BoxShape, Style};
+        use crate::units::Length;
+        let mut doc = Document::sample();
+        let jpeg = crate::image::import(&crate::image::tests::jpeg(8, 6)).unwrap().data;
+        let png = crate::image::import(&crate::image::tests::png(5, 4)).unwrap().data;
+        let keys = [doc.add_image(jpeg), doc.add_image(png)];
+        for (i, key) in keys.iter().enumerate() {
+            let id = doc.new_id();
+            let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key.clone(), mode: ImageMode::Fit, crop: None, tile_width: None }) };
+            let shape = BoxShape { x: Length::from_mm(10.0 + 60.0 * i as f64), y: Length::from_mm(10.0), width: Length::from_mm(50.0), height: Length::from_mm(40.0), corner: Default::default(), style };
+            let kind = if i == 0 { ObjectKind::Rect(shape) } else { ObjectKind::Ellipse(shape) };
+            doc.pages[0].objects.push(Object::new(id, kind));
+        }
+        let pdf = to_pdf_bytes(&doc).unwrap();
+        let loaded = from_pdf_bytes_checked(&pdf).unwrap();
+        assert_eq!(loaded.status, ContentStatus::Unchanged);
+        assert_eq!(loaded.document, doc);
+        // The JPEG is stored byte for byte.
+        let raw = lopdf::Document::load_mem(&pdf).unwrap();
+        let found = raw.objects.values().filter_map(|o| o.as_stream().ok()).any(|s| s.content == crate::image::tests::jpeg(8, 6));
+        assert!(found);
     }
 }

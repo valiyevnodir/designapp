@@ -244,8 +244,11 @@ fn confirm(path: &Path, doc: &Document) -> Result<(), SaveProblem> {
     // by its bytes (its key), so finding it means it came back exactly.
     let mut loaded_doc = loaded.document;
     let loaded_fonts = std::mem::take(&mut loaded_doc.font_data);
+    let loaded_images = std::mem::take(&mut loaded_doc.image_data);
     let mut mine = doc.clone();
     mine.font_data.clear();
+    // Pictures no shape uses any more are not saved (undo keeps them in memory).
+    mine.image_data.clear();
     if loaded_doc != mine {
         return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
     }
@@ -253,6 +256,14 @@ fn confirm(path: &Path, doc: &Document) -> Result<(), SaveProblem> {
         let expected = document::text::font_bytes(doc, &font.key).is_some();
         if expected && !loaded_fonts.contains_key(&font.key) {
             return Err(SaveProblem::NotConfirmed(format!("the font {} {} is missing", font.family, font.style)));
+        }
+    }
+    // Every picture a shape uses came back exactly.
+    for key in document::image::used_images(doc) {
+        if let Some(mine) = doc.image_data.get(&key) {
+            if loaded_images.get(&key) != Some(mine) {
+                return Err(SaveProblem::NotConfirmed("a picture did not come back exactly".to_string()));
+            }
         }
     }
     Ok(())

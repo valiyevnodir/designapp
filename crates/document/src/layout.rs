@@ -297,7 +297,7 @@ mod tests {
                 width: mm(50.0),
                 height: mm(50.0),
                 corner: Corner::default(),
-                style: Style { fill: None, stroke: None },
+                style: Style { fill: None, stroke: None, image: None },
                 layout: Some(l),
                 children,
             }),

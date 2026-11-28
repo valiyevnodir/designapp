@@ -447,7 +447,20 @@ impl App {
         Some(hit.unwrap_or(nearest))
     }
 
-    fn switch_page(&mut self, page: usize) {
+    /// Before pasting or placing: the page in the middle of the view becomes
+    /// the current page, so new things land on the page being looked at.
+    /// (Pasting onto the last clicked page while another page was in view
+    /// put the copy under that other page, where it could not be clicked.)
+    pub fn page_in_view(&mut self) {
+        let doc = &self.session.doc;
+        let Some(view) = self.viewport.canvas_view(doc) else { return };
+        let (cx, cy) = view.to_page(self.viewport.width / 2.0, self.viewport.height / 2.0);
+        if let Some(page) = document::pages::nearest_page(doc, cx, cy) {
+            self.switch_page(page);
+        }
+    }
+
+    pub fn switch_page(&mut self, page: usize) {
         if page != self.viewport.page {
             self.canvas.tool.clear();
             self.viewport.set_page(&self.session.doc, page);
@@ -900,6 +913,7 @@ impl App {
                 Some('s') if shift => self.save_copy(),
                 Some('n') if !shift => self.new_document(),
                 Some('o') if !shift => self.open_document(),
+                Some('k') if shift => self.place_image(),
                 Some('b' | 'i') if !shift => self.text_style_key(letter == Some('b')),
                 Some(';') if !shift => self.toggle_guides(),
                 Some('a') if !shift => self.select_all(),
@@ -915,7 +929,7 @@ impl App {
                 Some('-') => self.zoom_step(false),
                 _ => {}
             }
-            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v' | 'q' | '=' | '+' | '-' | 'n' | 'o')) || (shift && letter == Some('n')) {
+            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v' | 'q' | '=' | '+' | '-' | 'n' | 'o')) || (shift && matches!(letter, Some('n' | 'k'))) {
                 return true;
             }
         }

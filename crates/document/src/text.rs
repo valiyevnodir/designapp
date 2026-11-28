@@ -561,7 +561,7 @@ pub fn sample_document() -> crate::model::Document {
         width: mm(60.0),
         height: mm(15.0),
         corner: Corner::default(),
-        style: Style { fill: None, stroke: Some(outline) },
+        style: Style { fill: None, stroke: Some(outline), image: None },
     };
     doc.pages[page].objects.insert(0, Object::new(id, ObjectKind::Rect(shape)));
     crate::layout::relayout(&mut doc);

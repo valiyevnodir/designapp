@@ -43,6 +43,7 @@ menu-search-commands = Search commands…
 menu-new-document = New document
 menu-new-window = New window
 menu-open = Open…
+menu-place-image = Place image…
 menu-save-now = Save now
 menu-save-a-copy = Save a copy…
 menu-choose-library-folder = Choose library folder…
@@ -154,6 +155,7 @@ ask-lose-text = { $problem }
     If you { $action } now, these changes are lost.
 ask-could-not-open-window = Could not open a new window
 ask-could-not-open = Could not open the file
+ask-could-not-place = Could not place the picture
 ask-changed-outside = This file was changed in another program
 ask-changed-outside-text = The pages of this PDF were changed after DesignApp saved it. DesignApp can open the version it saved, but the changes made in the other program will not be shown.
 ask-could-not-save-copy = Could not save the copy
@@ -162,8 +164,10 @@ action-new-document = start a new document
 action-open-document = open another document
 action-close = close DesignApp
 file-filter-pdf = PDF documents
+file-filter-images = Pictures (JPEG, PNG, WebP, TIFF, GIF)
 file-choose-library = Choose your library folder
 file-open = Open
+file-place-image = Place image
 file-save-copy = Save a copy
 
 ## Save problems

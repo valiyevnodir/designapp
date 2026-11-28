@@ -27,6 +27,7 @@ pub struct LayerRow {
 /// What an object is called when it has no name of its own.
 pub fn type_name(kind: &ObjectKind) -> &'static str {
     match kind {
+        ObjectKind::Rect(r) if r.style.image.is_some() => "Image",
         ObjectKind::Rect(_) => "Rectangle",
         ObjectKind::Ellipse(_) => "Ellipse",
         ObjectKind::Path(p) if p.segments.iter().any(|s| matches!(s, Segment::Close)) => "Shape",

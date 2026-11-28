@@ -166,6 +166,8 @@ fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
 /// The type icon of an object (Lucide).
 fn kind_icon(kind: &ObjectKind) -> char {
     icon(match kind {
+        // A rectangle filled with a picture is a picture (like Figma's layers).
+        ObjectKind::Rect(r) if r.style.image.is_some() => Icon::Image,
         ObjectKind::Rect(_) => Icon::Square,
         ObjectKind::Ellipse(_) => Icon::Circle,
         ObjectKind::Path(p) if p.segments.iter().any(|s| matches!(s, Segment::Close)) => Icon::Pentagon,

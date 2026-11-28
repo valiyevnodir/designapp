@@ -103,7 +103,7 @@ pub fn wrap(doc: &mut Document, ids: &[Id], step: Length) -> Option<(Command, Id
         width: all.width(),
         height: all.height(),
         corner: Default::default(),
-        style: Style { fill: None, stroke: None },
+        style: Style { fill: None, stroke: None, image: None },
         layout: Some(Layout {
             direction,
             wrap: false,

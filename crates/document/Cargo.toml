@@ -20,3 +20,6 @@ parley = { version = "0.13.0", default-features = false, features = ["std", "com
 # Cuts fonts down to the letters used and fixes variable fonts at one
 # setting, for the PDF pages (Typst project, MIT OR Apache-2.0).
 subsetter = "0.2.6"
+# Reading pictures (JPEG, PNG, WebP, TIFF, GIF) for image fills; pure Rust
+# (image-rs project, MIT OR Apache-2.0). Only the formats we import.
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "tiff", "gif"] }

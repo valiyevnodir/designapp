@@ -8,6 +8,7 @@ pub mod file;
 pub mod fonts;
 pub mod geometry;
 pub mod history;
+pub mod image;
 pub mod layout;
 pub mod load;
 pub mod model;

@@ -32,11 +32,15 @@ pub struct Dialogs {
     pub proxy: Option<winit::event_loop::EventLoopProxy>,
     /// Opened at start, but its pages were changed in another program: ask first.
     pub startup_opened: Option<Session>,
+    /// The file given at start could not be opened: why (told once the
+    /// window is there; a new document is shown instead).
+    pub startup_problem: Option<String>,
 }
 
 /// What a file dialog asks for.
-enum Pick {
+pub enum Pick {
     Pdf,
+    Image,
     SaveAs(String),
     Folder,
 }
@@ -49,8 +53,8 @@ pub fn blank_document() -> Document {
 }
 
 impl Dialogs {
-    pub fn starting_with(startup_opened: Option<Session>) -> Dialogs {
-        Dialogs { startup_opened, ..Default::default() }
+    pub fn starting_with(startup_opened: Option<Session>, startup_problem: Option<String>) -> Dialogs {
+        Dialogs { startup_opened, startup_problem, ..Default::default() }
     }
 }
 
@@ -121,11 +125,12 @@ impl App {
     // --- File dialogs ----------------------------------------------------------
 
     /// Opens a system file dialog in the background; `then` runs when it answers.
-    fn pick(&mut self, what: Pick, title: &str, start: Option<PathBuf>, then: impl FnOnce(&mut App, Option<PathBuf>) + 'static) {
+    pub fn pick(&mut self, what: Pick, title: &str, start: Option<PathBuf>, then: impl FnOnce(&mut App, Option<PathBuf>) + 'static) {
         let (tx, rx) = channel();
         let proxy = self.dialogs.proxy.clone();
         let title = title.to_string();
         let pdfs = tr!("file-filter-pdf");
+        let pictures = tr!("file-filter-images");
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new().set_title(&title);
             if let Some(dir) = start.filter(|d| d.is_dir()) {
@@ -133,6 +138,7 @@ impl App {
             }
             let result = match what {
                 Pick::Pdf => dialog.add_filter(&pdfs, &["pdf"]).pick_file(),
+                Pick::Image => dialog.add_filter(&pictures, &["jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "JPG", "JPEG", "PNG"]).pick_file(),
                 Pick::SaveAs(name) => dialog.add_filter(&pdfs, &["pdf"]).set_file_name(name).save_file(),
                 Pick::Folder => dialog.pick_folder(),
             };

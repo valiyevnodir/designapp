@@ -12,7 +12,7 @@ mod main_menu;
 mod menu;
 mod message;
 mod panel;
-pub use panel::{fit, hex_text, hsv_to_rgb, rgb_to_hsv, ChoiceOption, Control, Panel, PanelEvent, PanelState, Picker};
+pub use panel::{choice_segments, fit, fit_labels, hex_text, hsv_to_rgb, rgb_to_hsv, ChoiceOption, Control, Panel, PanelEvent, PanelState, Picker};
 pub use main_menu::{MainMenu, MenuEntry, MenuMode};
 pub use menu::{Menu, MenuItem};
 pub use message::MessageBox;
@@ -92,7 +92,17 @@ impl Theme {
 }
 
 /// Text size of the controls (window pixels).
-pub const TEXT_SIZE: f64 = 13.0;
+static TEXT_PX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(13.333_333_333_333_334_f64.to_bits());
+
+/// Text size of the controls (window pixels): the desktop's interface font
+/// size (set at start, `set_text_size`); 10 pt at 96 per inch until then.
+pub fn text_size() -> f64 {
+    f64::from_bits(TEXT_PX.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_text_size(px: f64) {
+    TEXT_PX.store(px.clamp(8.0, 32.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
 /// Tooltips appear after the mouse rests on a button this long.
 pub const TOOLTIP_DELAY: Duration = Duration::from_millis(600);
 
@@ -236,7 +246,7 @@ impl Widgets {
             let ink = if b.active { theme.active_text } else { theme.text };
             let (h, mut x) = (b.rect[3] - b.rect[1], b.rect[0]);
             let icon_size = (h * 0.55).round();
-            let label_w = b.label.as_ref().map_or(0.0, |l| text_width(l, TEXT_SIZE, 400));
+            let label_w = b.label.as_ref().map_or(0.0, |l| text_width(l, text_size(), 400));
             let gap = if b.icon.is_some() && b.label.is_some() { 6.0 } else { 0.0 };
             let content = b.icon.map_or(0.0, |_| icon_size) + gap + label_w;
             x += ((b.rect[2] - b.rect[0]) - content) / 2.0;
@@ -245,7 +255,7 @@ impl Widgets {
                 x += icon_size + gap;
             }
             if let Some(label) = &b.label {
-                out.push(UiItem::Text { x, y: b.rect[1] + (h - TEXT_SIZE * 1.2) / 2.0, size: TEXT_SIZE, weight: 400, color: ink, text: label.clone() });
+                out.push(UiItem::Text { x, y: b.rect[1] + (h - text_size() * 1.2) / 2.0, size: text_size(), weight: 400, color: ink, text: label.clone() });
             }
         }
         for &(ch, x, y, size, dim) in &self.icons {
@@ -254,7 +264,7 @@ impl Widgets {
         }
         for l in &self.labels {
             let color = if l.dim { theme.dim } else { theme.text };
-            out.push(UiItem::Text { x: l.x, y: l.y, size: TEXT_SIZE, weight: 400, color, text: l.text.clone() });
+            out.push(UiItem::Text { x: l.x, y: l.y, size: text_size(), weight: 400, color, text: l.text.clone() });
         }
         for (rect, field, focused) in &self.fields {
             out.extend(field.draw(*rect, *focused, theme));
@@ -276,13 +286,13 @@ impl Widgets {
         if let Some((id, since)) = state.hot {
             if since.elapsed() >= TOOLTIP_DELAY && state.pressed.is_none() {
                 if let Some(b) = self.buttons.iter().find(|b| b.id == id && !b.tip.is_empty()) {
-                    let w = text_width(&b.tip, TEXT_SIZE, 400) + 16.0;
-                    let h = TEXT_SIZE * 1.2 + 10.0;
+                    let w = text_width(&b.tip, text_size(), 400) + 16.0;
+                    let h = text_size() * 1.2 + 10.0;
                     let x = ((b.rect[0] + b.rect[2]) / 2.0 - w / 2.0).clamp(4.0, (window.0 - w - 4.0).max(4.0));
                     let below = b.rect[3] + 6.0;
                     let y = if below + h > window.1 { b.rect[1] - h - 6.0 } else { below };
                     out.push(UiItem::Rect { rect: [x, y, x + w, y + h], color: theme.tip, radius: 4.0 });
-                    out.push(UiItem::Text { x: x + 8.0, y: y + 5.0, size: TEXT_SIZE, weight: 400, color: theme.tip_text, text: b.tip.clone() });
+                    out.push(UiItem::Text { x: x + 8.0, y: y + 5.0, size: text_size(), weight: 400, color: theme.tip_text, text: b.tip.clone() });
                 }
             }
         }
@@ -292,7 +302,19 @@ impl Widgets {
 
 /// How wide a text is in the controls' size (for laying out bars).
 pub fn label_width(text: &str) -> f64 {
-    text_width(text, TEXT_SIZE, 400)
+    text_width(text, text_size(), 400)
+}
+
+/// The smaller size for densely packed places (the right panel and the
+/// Typography window): 9/10 of the desktop's size (owner, 28 Nov 2026:
+/// 9 pt where the desktop uses 10 pt; 8 pt was tried first).
+pub fn small_text_size() -> f64 {
+    text_size() * 0.9
+}
+
+/// How wide a text is at the small size.
+pub fn small_label_width(text: &str) -> f64 {
+    text_width(text, small_text_size(), 400)
 }
 
 #[cfg(test)]

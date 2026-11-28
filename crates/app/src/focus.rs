@@ -171,8 +171,8 @@ impl App {
                         if n > 0 {
                             let now = selected.unwrap_or(0);
                             let next = if forward { (now + 1).min(n - 1) } else { now.saturating_sub(1) };
-                            let w = (rect[2] - rect[0]) / n as f64;
-                            let p = (rect[0] + (next as f64 + 0.5) * w, (rect[1] + rect[3]) / 2.0);
+                            let seg = ui::choice_segments(*rect, options)[next];
+                            let p = ((seg[0] + seg[2]) / 2.0, (seg[1] + seg[3]) / 2.0);
                             self.right_press(p);
                             self.right_release();
                         }

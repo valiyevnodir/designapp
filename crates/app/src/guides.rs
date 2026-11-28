@@ -301,7 +301,7 @@ impl App {
         let (outline, rows) = Self::guide_box_rects(b);
         out.popups.push(outline);
         for (i, ((label, unit, field), rect)) in b.fields.iter().zip(rows).enumerate() {
-            let ty = rect[1] + ((rect[3] - rect[1]) - ui::TEXT_SIZE * 1.2) / 2.0;
+            let ty = rect[1] + ((rect[3] - rect[1]) - ui::text_size() * 1.2) / 2.0;
             out.labels.push(Label { x: outline[0] + BOX_PAD, y: ty, text: ui::i18n::tr(label), dim: false });
             out.labels.push(Label { x: rect[2] + 6.0, y: ty, text: unit.to_string(), dim: true });
             out.fields.push((rect, field.clone(), i == b.focus));
@@ -449,5 +449,14 @@ impl App {
         }
         self.apply_aid_settings();
         self.update_overlay();
+    }
+}
+
+impl App {
+    /// The guide box's field that has the keyboard (for Ctrl+C / X / V).
+    pub fn guide_box_field(&mut self) -> Option<&mut ui::TextField> {
+        let b = self.guides.edit.as_mut()?;
+        let i = b.focus;
+        b.fields.get_mut(i).map(|f| &mut f.2)
     }
 }

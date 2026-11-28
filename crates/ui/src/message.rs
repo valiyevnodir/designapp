@@ -2,7 +2,7 @@
 //! text and buttons; the window behind is dimmed and waits. The first
 //! button is the main one (Enter); Esc closes without a choice.
 
-use crate::{label_width, Theme, TEXT_SIZE};
+use crate::{label_width, Theme, text_size};
 use render::ui::{Rgba, UiItem};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,7 +97,7 @@ impl MessageBox {
         ];
         let mut y = r[1] + PAD + TITLE_H + 6.0;
         for line in self.lines() {
-            out.push(UiItem::Text { x: r[0] + PAD, y, size: TEXT_SIZE, weight: 400, color: theme.text, text: line });
+            out.push(UiItem::Text { x: r[0] + PAD, y, size: text_size(), weight: 400, color: theme.text, text: line });
             y += LINE_H;
         }
         for (i, (b, label)) in self.button_rects().iter().zip(&self.buttons).enumerate() {
@@ -110,7 +110,7 @@ impl MessageBox {
             out.push(UiItem::Rect { rect: *b, color, radius: 5.0 });
             let ink = if main { theme.active_text } else { theme.text };
             let x = b[0] + (b[2] - b[0] - label_width(label)) / 2.0;
-            out.push(UiItem::Text { x, y: b[1] + (BUTTON_H - TEXT_SIZE * 1.2) / 2.0, size: TEXT_SIZE, weight: if main { 600 } else { 400 }, color: ink, text: label.clone() });
+            out.push(UiItem::Text { x, y: b[1] + (BUTTON_H - text_size() * 1.2) / 2.0, size: text_size(), weight: if main { 600 } else { 400 }, color: ink, text: label.clone() });
         }
         out
     }

@@ -97,6 +97,11 @@ struct App {
     title_press: Option<std::time::Instant>,
     /// The pointer shows a window-resize arrow (put back when leaving the edge).
     edge_cursor: bool,
+    /// The document's name being typed in the title row, and where the name sits.
+    doc_rename: Option<ui::TextField>,
+    title_name_rect: std::cell::Cell<[f64; 4]>,
+    /// The mouse is over the document's name (it shows a soft box).
+    title_name_hovered: bool,
     /// Quit was chosen (saving is checked first), and may now end.
     quit_requested: bool,
     quit_ready: bool,
@@ -437,6 +442,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::PointerMoved { position, .. } => {
                 self.set_mouse(position.x / factor, position.y / factor);
+                let over_name = self.on_title_name(self.mouse);
+                if over_name != self.title_name_hovered {
+                    self.title_name_hovered = over_name;
+                    self.redraw();
+                }
                 // A message box: only its buttons react.
                 if self.message_open() {
                     self.message_hover(self.mouse);
@@ -526,6 +536,11 @@ impl ApplicationHandler for App {
                     let on_canvas = !on_bar && !self.on_right_panel(self.mouse) && !self.on_left_panel(self.mouse);
                     self.focus_mouse(on_canvas);
                 }
+                // Renaming the document: a press in its field moves the cursor,
+                // anywhere else applies the new name.
+                if state == ElementState::Pressed && self.doc_rename.is_some() && !self.message_open() && self.rename_press(self.mouse) {
+                    return;
+                }
                 // A message box: only its buttons react (the window waits).
                 if self.message_open() {
                     if state == ElementState::Pressed && which == Some(MouseButton::Left) {
@@ -547,6 +562,11 @@ impl ApplicationHandler for App {
                     }
                     if let (true, Some(i)) = (left, self.menu_title_at(self.mouse)) {
                         self.open_bar_menu(i);
+                        return;
+                    }
+                    // A click on the document's name: type a new one.
+                    if left && self.on_title_name(self.mouse) {
+                        self.start_doc_rename();
                         return;
                     }
                     if self.on_title_space(self.mouse) {
@@ -725,6 +745,14 @@ impl ApplicationHandler for App {
                     self.message_key(&key);
                     return;
                 }
+                // Ctrl+C / X / V in whichever text field is being typed in.
+                if self.field_clipboard(letter) {
+                    return;
+                }
+                if self.doc_rename.is_some() {
+                    self.doc_rename_key(&key, event.text.as_deref());
+                    return;
+                }
                 if self.main_menu_open() {
                     self.main_menu_key(&key, event.text.as_deref());
                     return;
@@ -829,6 +857,14 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         cli::Wanted::Done(code) => return Ok(code),
         cli::Wanted::Window(file) => file,
     };
+    // The interface uses the desktop's own font and size (owner, 28 Nov 2026).
+    if let Some(font) = editor::ui_font::system_ui_font() {
+        if std::env::var_os("DESIGNAPP_FPS").is_some() {
+            eprintln!("Interface font: {} {:.2} px ({} file(s))", font.family, font.size_px, font.files.len());
+        }
+        render::ui::set_interface_font(&font.family, font.files);
+        ui::set_text_size(font.size_px);
+    }
     let (session, startup_opened) = open(file.map(PathBuf::from))?;
     let app = App {
         session,
@@ -858,6 +894,9 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         menu_title_open: None,
         title_press: None,
         edge_cursor: false,
+        doc_rename: None,
+        title_name_rect: Default::default(),
+        title_name_hovered: false,
         quit_requested: false,
         quit_ready: false,
         dialogs: dialogs::Dialogs::starting_with(startup_opened),

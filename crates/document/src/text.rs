@@ -753,6 +753,41 @@ fn real_cap_height(bytes: &[u8], index: u32, coords: &[i16], size: f32) -> Optio
     (top > 0.0).then_some(top)
 }
 
+/// A glyph's outline HINTED for the screen at `ppem` real pixels (light
+/// hinting: lined up with whole pixels up and down, like the desktop's
+/// "slight" setting), y down, in pixels. For the INTERFACE only: documents
+/// keep the exact, unhinted outlines (`glyph_outline`).
+pub fn hinted_glyph_outline(bytes: &[u8], run: &GlyphRun, glyph: u32, ppem: f32) -> Option<kurbo::BezPath> {
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::{DrawSettings, HintingInstance, SmoothMode, Target};
+    use skrifa::MetadataProvider;
+    type Key = (usize, usize, u32, Vec<i16>, u32);
+    thread_local! {
+        static HINTERS: RefCell<HashMap<Key, Option<HintingInstance>>> = RefCell::new(HashMap::new());
+    }
+    let font = skrifa::FontRef::from_index(bytes, run.font_index).ok()?;
+    let outlines = font.outline_glyphs();
+    let outline = outlines.get(skrifa::GlyphId::new(glyph))?;
+    let coords: Vec<skrifa::raw::types::F2Dot14> = run.coords.iter().map(|c| skrifa::raw::types::F2Dot14::from_bits(*c)).collect();
+    let key: Key = (bytes.as_ptr() as usize, bytes.len(), run.font_index, run.coords.clone(), ppem.to_bits());
+    HINTERS.with(|cell| {
+        let mut hinters = cell.borrow_mut();
+        if hinters.len() > 64 {
+            hinters.clear();
+        }
+        let hinter = hinters
+            .entry(key)
+            .or_insert_with(|| {
+                let target = Target::Smooth { mode: SmoothMode::Light, symmetric_rendering: true, preserve_linear_metrics: true };
+                HintingInstance::new(&outlines, Size::new(ppem), LocationRef::new(&coords), target).ok()
+            })
+            .as_ref()?;
+        let mut pen = Pen(kurbo::BezPath::new());
+        outline.draw(DrawSettings::hinted(hinter, false), &mut pen).ok()?;
+        Some(pen.0)
+    })
+}
+
 pub fn glyph_outline(bytes: &[u8], run: &GlyphRun, glyph: u32) -> Option<kurbo::BezPath> {
     use skrifa::instance::{LocationRef, Size};
     use skrifa::outline::DrawSettings;
@@ -1627,7 +1662,7 @@ fn lay_out_paragraph(
     let mut stand_in: HashMap<String, String> = HashMap::new();
     for run in &story.runs {
         if !stand_in.contains_key(&run.style.family) {
-            let there = engine.fonts.collection.family_id(&run.style.family).is_some();
+            let there = run.style.family.contains(',') || engine.fonts.collection.family_id(&run.style.family).is_some();
             let used = if there { run.style.family.clone() } else { BUILTIN_FILE_FAMILY.to_string() };
             stand_in.insert(run.style.family.clone(), used);
         }
@@ -1854,7 +1889,13 @@ fn push_style(builder: &mut parley::RangedBuilder<'_, Ink>, style: &CharStyle, r
     let full = style.size.to_pt() as f32;
     let size = if style.position == TextPosition::Normal { full } else { full * POSITION_SIZE };
     let properties = [
-        StyleProperty::FontFamily(FontFamily::named(&style.family)),
+        // A list ("A", "B": the interface's font, then the built-in one for
+        // characters it lacks) or one family (documents).
+        if style.family.contains(',') {
+            StyleProperty::FontFamily(FontFamily::Source(std::borrow::Cow::Owned(style.family.clone())))
+        } else {
+            StyleProperty::FontFamily(FontFamily::named(&style.family))
+        },
         StyleProperty::FontSize(size),
         StyleProperty::FontWeight(FontWeight::new(style.weight as f32)),
         StyleProperty::FontStyle(if style.italic { FontStyle::Italic } else { FontStyle::Normal }),

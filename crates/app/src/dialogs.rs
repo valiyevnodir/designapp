@@ -450,3 +450,95 @@ pub fn problem_text(problem: &SaveProblem) -> String {
         SaveProblem::ChangedOnDisk(file) => tr!("problem-changed-on-disk", file = file.display().to_string()),
     }
 }
+
+/// A refused document name in the interface's language.
+fn name_problem(e: &editor::library::NameError) -> String {
+    use editor::library::NameError;
+    match e {
+        NameError::Empty => tr!("name-empty"),
+        NameError::TooLong => tr!("name-too-long"),
+        NameError::BadCharacter(c) => tr!("name-bad-character", character = c.to_string()),
+        NameError::StartsWithDot => tr!("name-starts-with-dot"),
+        NameError::Taken => tr!("name-taken"),
+    }
+}
+
+impl App {
+    /// Is a window point on the document's name in the title row?
+    pub fn on_title_name(&self, p: (f64, f64)) -> bool {
+        let r = self.title_name_rect.get();
+        p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3]
+    }
+
+    /// A click on the name: a field with the name, all of it selected.
+    pub fn start_doc_rename(&mut self) {
+        let mut field = ui::TextField::new(self.session.name());
+        field.key(ui::FieldKey::SelectAll, false, false);
+        self.doc_rename = Some(field);
+        self.redraw();
+    }
+
+    /// Keys while renaming: Enter applies, Esc keeps the old name, the rest edits.
+    pub fn doc_rename_key(&mut self, key: &winit::keyboard::Key<&str>, text: Option<&str>) {
+        use ui::FieldKey;
+        use winit::keyboard::{Key, NamedKey};
+        let (shift, ctrl) = (self.canvas.shift, self.canvas.ctrl);
+        match key {
+            Key::Named(NamedKey::Enter) => self.apply_doc_rename(),
+            Key::Named(NamedKey::Escape) => self.doc_rename = None,
+            _ => {
+                let Some(field) = self.doc_rename.as_mut() else { return };
+                let k = match key {
+                    Key::Named(NamedKey::ArrowLeft) => Some(FieldKey::Left),
+                    Key::Named(NamedKey::ArrowRight) => Some(FieldKey::Right),
+                    Key::Named(NamedKey::Home) => Some(FieldKey::Home),
+                    Key::Named(NamedKey::End) => Some(FieldKey::End),
+                    Key::Named(NamedKey::Backspace) => Some(FieldKey::Backspace),
+                    Key::Named(NamedKey::Delete) => Some(FieldKey::Delete),
+                    Key::Character("a") if ctrl => Some(FieldKey::SelectAll),
+                    _ => None,
+                };
+                match (k, text) {
+                    (Some(k), _) => field.key(k, shift, ctrl),
+                    (None, Some(t)) if !ctrl && t.chars().all(|c| !c.is_control()) => field.insert(t),
+                    _ => {}
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    /// A press while renaming: in the field it places the cursor (true:
+    /// used up); elsewhere the new name is applied and the press goes on.
+    pub fn rename_press(&mut self, p: (f64, f64)) -> bool {
+        let r = self.title_name_rect.get();
+        let w = self.doc_rename.as_ref().map_or(0.0, |f| (ui::label_width(&f.text) + 40.0).max(180.0));
+        let x = (r[0] + r[2] - w) / 2.0;
+        if p.0 >= x && p.0 < x + w && p.1 >= 5.0 && p.1 < crate::bars::TITLE_H - 5.0 {
+            if let Some(f) = self.doc_rename.as_mut() {
+                f.click(p.0 - x - ui::FIELD_PAD, self.canvas.shift);
+            }
+            self.redraw();
+            return true;
+        }
+        self.apply_doc_rename();
+        false
+    }
+
+    /// The new name: the library file gets it with the next save (never
+    /// over another document's file).
+    fn apply_doc_rename(&mut self) {
+        let Some(field) = self.doc_rename.take() else { return };
+        let library = self.library();
+        match self.session.rename(field.text.trim(), library.as_deref()) {
+            Ok(()) => {
+                if self.session.has_unsaved_changes() {
+                    self.changed();
+                }
+                self.update_title();
+            }
+            Err(e) => self.tell(&tr!("ask-could-not-rename"), &name_problem(&e)),
+        }
+        self.redraw();
+    }
+}

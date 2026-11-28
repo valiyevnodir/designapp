@@ -223,6 +223,7 @@ impl App {
         let Some(p) = self.selected_props() else {
             // Nothing selected: the page settings.
             self.page_controls(&mut c, y, left, right);
+            ui::fit_labels(&mut c);
             return Panel { controls: c };
         };
 
@@ -333,6 +334,8 @@ impl App {
                 });
             }
         }
+        // Labels wider than their slots (fonts differ between systems) get room.
+        ui::fit_labels(&mut c);
         Panel { controls: c }
     }
 

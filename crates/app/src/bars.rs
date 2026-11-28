@@ -71,7 +71,7 @@ impl App {
         let (w, _) = self.window_size();
         let mut out = Widgets { bars: vec![([0.0, 0.0, w, TOOLBAR_H], false)], ..Widgets::default() };
         let top = TITLE_H + (BAR_H - BUTTON) / 2.0;
-        let text_y = TITLE_H + (BAR_H - ui::TEXT_SIZE * 1.2) / 2.0;
+        let text_y = TITLE_H + (BAR_H - ui::text_size() * 1.2) / 2.0;
         let button = |id, x: f64, icon_char, tip: &str, active| Button {
             id,
             rect: [x, top, x + BUTTON, top + BUTTON],
@@ -195,7 +195,7 @@ impl App {
     /// state in the middle, minimize / maximize / close on the right.
     fn title_widgets(&self, out: &mut Widgets) {
         let (w, _) = self.window_size();
-        let text_y = (TITLE_H - ui::TEXT_SIZE * 1.2) / 2.0;
+        let text_y = (TITLE_H - ui::text_size() * 1.2) / 2.0;
         let rects = self.menu_title_rects();
         let open = self.menu_title_open;
         for (i, (r, t)) in rects.iter().zip(crate::main_menu::menu_titles()).enumerate() {
@@ -219,19 +219,45 @@ impl App {
             SaveState::Saved => (Icon::Check, tr!("save-saved")),
             SaveState::Failed(problem) => (Icon::TriangleAlert, tr!("save-failed", problem = crate::dialogs::problem_text(problem))),
         };
-        let name = tr!("window-title", name = self.session.name());
-        let menus_end = rects.last().map_or(0.0, |r| r[2]) + 12.0;
+        // "DesignApp" in the middle (dim); the document's name (bright: it can
+        // be clicked and renamed) with its save mark right after it, on the
+        // left, a little apart from the menus.
+        let app_name = tr!("window-app-name");
+        let menus_end = rects.last().map_or(0.0, |r| r[2]);
         let buttons_start = x + WINDOW_BUTTON_W - 12.0;
-        let room = (buttons_start - menus_end - TITLE_BUTTON - 4.0).max(0.0);
-        let shown = ui::fit(&name, room, ui::TEXT_SIZE, 400);
-        let block = ui::label_width(&shown) + 4.0 + TITLE_BUTTON;
-        let nx = ((w - block) / 2.0).min(buttons_start - block).max(menus_end);
-        if room > 30.0 {
-            out.labels.push(Label { x: nx, y: text_y, text: shown, dim: false });
+        let app_w = ui::label_width(&app_name);
+        let app_x = (w - app_w) / 2.0;
+        let nx = menus_end + 58.0;
+        // The name never runs into "DesignApp" (or the buttons when narrow).
+        let limit = if nx + 60.0 < app_x - 16.0 { app_x - 16.0 } else { buttons_start };
+        let room = (limit - nx - TITLE_BUTTON - 8.0).max(0.0);
+        let name = ui::fit(self.session.name(), room, ui::text_size(), 400);
+        let name_w = ui::label_width(&name);
+        let name_rect = [nx - 6.0, 5.0, nx + name_w + 6.0, TITLE_H - 5.0];
+        self.title_name_rect.set(name_rect);
+        let mut after = nx + name_w;
+        match &self.doc_rename {
+            // Typing a new name: a field where the name was.
+            Some(field) => {
+                let fw = (ui::label_width(&field.text) + 40.0).max(180.0);
+                out.fields.push(([nx - 6.0, 5.0, nx - 6.0 + fw, TITLE_H - 5.0], field.clone(), true));
+                after = nx - 6.0 + fw;
+            }
+            None if room > 30.0 => {
+                // Under the mouse: a soft box, the way clickable text looks here.
+                if self.on_title_name(self.mouse) && !self.main_menu_open() {
+                    out.rects.push((name_rect, self.theme.hover));
+                }
+                out.labels.push(Label { x: nx, y: text_y, text: name, dim: false });
+            }
+            None => {}
         }
-        let sx = nx + block - TITLE_BUTTON;
+        let sx = after + 6.0;
         let st = (TITLE_H - TITLE_BUTTON) / 2.0;
         out.buttons.push(Button { id: SAVE, rect: [sx, st, sx + TITLE_BUTTON, st + TITLE_BUTTON], icon: Some(icon(state_icon)), label: None, active: false, tip: state_tip });
+        if app_x > sx + TITLE_BUTTON + 12.0 && app_x + app_w < buttons_start - 12.0 {
+            out.labels.push(Label { x: app_x, y: text_y, text: app_name, dim: true });
+        }
         // A thin line between the title row and the toolbar.
         out.rects.push(([0.0, TITLE_H - 1.0, w, TITLE_H], self.theme.divider));
     }

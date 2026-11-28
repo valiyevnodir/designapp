@@ -3,7 +3,7 @@
 //! part. The window turns its keys into `FieldKey`s and typed text into
 //! `insert`; the field knows nothing about winit.
 
-use crate::{label_width, Theme, TEXT_SIZE};
+use crate::{label_width, small_label_width, small_text_size, Theme, text_size};
 use render::ui::UiItem;
 use std::time::{Duration, Instant};
 
@@ -33,13 +33,28 @@ pub struct TextField {
     /// The last click (or when the field opened, which a click does): a
     /// click soon after it is a double-click.
     last_click: Option<Instant>,
+    /// Drawn at the small size (panel fields).
+    pub small: bool,
 }
 
 impl TextField {
     /// A field showing `text`, all of it selected (ready to type over).
     pub fn new(text: impl Into<String>) -> TextField {
         let text = text.into();
-        TextField { caret: text.len(), anchor: 0, text, last_click: Some(Instant::now()) }
+        TextField { caret: text.len(), anchor: 0, text, last_click: Some(Instant::now()), small: false }
+    }
+
+    /// A field drawn at the small size (the panels).
+    pub fn small(text: impl Into<String>) -> TextField {
+        TextField { small: true, ..TextField::new(text) }
+    }
+
+    fn px(&self) -> f64 {
+        if self.small { small_text_size() } else { text_size() }
+    }
+
+    fn width(&self, s: &str) -> f64 {
+        if self.small { small_label_width(s) } else { label_width(s) }
     }
 
     /// The selected part (start, end).
@@ -127,7 +142,7 @@ impl TextField {
         }
         let mut best = (0, f64::INFINITY);
         for i in self.text.char_indices().map(|(i, _)| i).chain([self.text.len()]) {
-            let d = (label_width(&self.text[..i]) - x).abs();
+            let d = (self.width(&self.text[..i]) - x).abs();
             if d < best.1 {
                 best = (i, d);
             }
@@ -147,18 +162,18 @@ impl TextField {
             UiItem::Rect { rect: [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 1.0, rect[3] - 1.0], color: theme.field, radius: 3.0 },
         ];
         let x0 = rect[0] + PAD;
-        let y = rect[1] + ((rect[3] - rect[1]) - TEXT_SIZE * 1.2) / 2.0;
+        let y = rect[1] + ((rect[3] - rect[1]) - self.px() * 1.2) / 2.0;
         if focused {
             let (a, b) = self.selection();
             if a != b {
-                let (l, r) = (label_width(&self.text[..a]), label_width(&self.text[..b]));
-                out.push(UiItem::Rect { rect: [x0 + l, y, x0 + r, y + TEXT_SIZE * 1.2], color: theme.selection, radius: 0.0 });
+                let (l, r) = (self.width(&self.text[..a]), self.width(&self.text[..b]));
+                out.push(UiItem::Rect { rect: [x0 + l, y, x0 + r, y + self.px() * 1.2], color: theme.selection, radius: 0.0 });
             }
         }
-        out.push(UiItem::Text { x: x0, y, size: TEXT_SIZE, weight: 400, color: theme.text, text: self.text.clone() });
+        out.push(UiItem::Text { x: x0, y, size: self.px(), weight: 400, color: theme.text, text: self.text.clone() });
         if focused && self.anchor == self.caret {
-            let cx = (x0 + label_width(&self.text[..self.caret])).round();
-            out.push(UiItem::Rect { rect: [cx, y, cx + 1.0, y + TEXT_SIZE * 1.2], color: theme.text, radius: 0.0 });
+            let cx = (x0 + self.width(&self.text[..self.caret])).round();
+            out.push(UiItem::Rect { rect: [cx, y, cx + 1.0, y + self.px() * 1.2], color: theme.text, radius: 0.0 });
         }
         out
     }

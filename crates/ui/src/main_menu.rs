@@ -4,7 +4,7 @@
 //! groups again (Object > Align > Left). Typing in the search field lists
 //! every entry whose name matches, with its place ("Align › Left").
 
-use crate::{label_width, FieldKey, TextField, Theme, TEXT_SIZE};
+use crate::{label_width, FieldKey, TextField, Theme, text_size};
 use render::ui::UiItem;
 
 /// One entry: its name, its key (shown on the right), whether it can be
@@ -349,11 +349,11 @@ impl MainMenu {
                 let field = [r[0] + PAD + 4.0, r[1] + PAD + 4.0, r[2] - PAD - 4.0, r[1] + PAD + SEARCH_H - 6.0];
                 out.extend(self.search.draw(field, true, theme));
                 if self.search.text.is_empty() {
-                    out.push(UiItem::Text { x: field[0] + 8.0, y: field[1] + 5.0, size: TEXT_SIZE, weight: 400, color: theme.dim, text: crate::tr!("search-placeholder") });
+                    out.push(UiItem::Text { x: field[0] + 8.0, y: field[1] + 5.0, size: text_size(), weight: 400, color: theme.dim, text: crate::tr!("search-placeholder") });
                 }
                 if c.rows.is_empty() {
                     let hint = if self.searching() { crate::tr!("search-nothing") } else { crate::tr!("search-hint") };
-                    out.push(UiItem::Text { x: r[0] + SIDE, y: c.top + 7.0, size: TEXT_SIZE, weight: 400, color: theme.dim, text: hint });
+                    out.push(UiItem::Text { x: r[0] + SIDE, y: c.top + 7.0, size: text_size(), weight: 400, color: theme.dim, text: hint });
                 }
             }
             let last = k + 1 == self.columns().len();
@@ -377,16 +377,16 @@ impl MainMenu {
                 } else {
                     theme.text
                 };
-                let y = top + (ROW_H - TEXT_SIZE * 1.2) / 2.0;
+                let y = top + (ROW_H - text_size() * 1.2) / 2.0;
                 if e.checked == Some(true) {
-                    out.push(UiItem::Text { x: r[0] + SIDE, y, size: TEXT_SIZE, weight: 400, color: ink, text: "\u{2713}".into() });
+                    out.push(UiItem::Text { x: r[0] + SIDE, y, size: text_size(), weight: 400, color: ink, text: "\u{2713}".into() });
                 }
-                out.push(UiItem::Text { x: r[0] + SIDE + CHECK_W, y, size: TEXT_SIZE, weight: 400, color: ink, text: label.clone() });
+                out.push(UiItem::Text { x: r[0] + SIDE + CHECK_W, y, size: text_size(), weight: 400, color: ink, text: label.clone() });
                 if !e.children.is_empty() {
-                    out.push(UiItem::Text { x: r[2] - SIDE - 8.0, y, size: TEXT_SIZE, weight: 400, color: ink, text: "\u{203A}".into() });
+                    out.push(UiItem::Text { x: r[2] - SIDE - 8.0, y, size: text_size(), weight: 400, color: ink, text: "\u{203A}".into() });
                 } else if !e.shortcut.is_empty() {
                     let key_ink = if hot { theme.active_text } else { theme.dim };
-                    out.push(UiItem::Text { x: r[2] - SIDE - label_width(&e.shortcut), y, size: TEXT_SIZE, weight: 400, color: key_ink, text: e.shortcut.clone() });
+                    out.push(UiItem::Text { x: r[2] - SIDE - label_width(&e.shortcut), y, size: text_size(), weight: 400, color: key_ink, text: e.shortcut.clone() });
                 }
             }
         }

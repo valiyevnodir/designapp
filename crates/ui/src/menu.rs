@@ -3,7 +3,7 @@
 //! the highlight with the mouse or the arrow keys, and asks which entry a
 //! click was on.
 
-use crate::{label_width, Theme, TEXT_SIZE};
+use crate::{label_width, Theme, text_size};
 use render::ui::UiItem;
 
 /// One entry: what it says, its key (shown on the right), and whether it can
@@ -121,12 +121,12 @@ impl Menu {
             } else {
                 theme.text
             };
-            let y = top + (ROW_H - TEXT_SIZE * 1.2) / 2.0;
-            out.push(UiItem::Text { x: r[0] + SIDE, y, size: TEXT_SIZE, weight: 400, color: ink, text: item.label.clone() });
+            let y = top + (ROW_H - text_size() * 1.2) / 2.0;
+            out.push(UiItem::Text { x: r[0] + SIDE, y, size: text_size(), weight: 400, color: ink, text: item.label.clone() });
             if !item.shortcut.is_empty() {
                 let key_ink = if self.hot == Some(i) { theme.active_text } else { theme.dim };
                 let x = r[2] - SIDE - label_width(&item.shortcut);
-                out.push(UiItem::Text { x, y, size: TEXT_SIZE, weight: 400, color: key_ink, text: item.shortcut.clone() });
+                out.push(UiItem::Text { x, y, size: text_size(), weight: 400, color: key_ink, text: item.shortcut.clone() });
             }
         }
         out

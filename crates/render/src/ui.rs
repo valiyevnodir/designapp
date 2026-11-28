@@ -47,12 +47,29 @@ pub enum UiItem {
 }
 
 thread_local! {
-    /// UI text needs no document: an empty one gives the built-in fonts.
-    static NO_DOCUMENT: Document = Document::new();
+    /// UI text needs no document: its own small one holds the interface
+    /// font's files (the desktop's font; else the built-in one).
+    static UI_DOC: std::cell::RefCell<Document> = std::cell::RefCell::new(Document::new());
+    static UI_FAMILY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The interface's font: the desktop's own (owner, 28 Nov 2026), from its files.
+pub fn set_interface_font(family: &str, files: Vec<Vec<u8>>) {
+    UI_DOC.with(|d| {
+        let mut d = d.borrow_mut();
+        for f in files {
+            d.font_data.insert(document::fonts::font_key(&f), std::sync::Arc::new(f));
+        }
+    });
+    UI_FAMILY.with(|f| *f.borrow_mut() = Some(family.to_string()));
 }
 
 fn ui_frame(text: &str, size: f64, weight: u16) -> TextFrame {
-    let style = CharStyle { size: Length::from_pt(size), weight, ..CharStyle::standard() };
+    let family = UI_FAMILY.with(|f| f.borrow().clone());
+    let standard = CharStyle::standard();
+    // The interface font first, the built-in font for what it lacks (▾, ✓, …).
+    let family = family.map_or(standard.family.clone(), |f| format!("\"{f}\", \"{}\"", standard.family));
+    let style = CharStyle { size: Length::from_pt(size), weight, family, ..standard };
     TextFrame {
         x: Length::default(),
         y: Length::default(),
@@ -64,9 +81,13 @@ fn ui_frame(text: &str, size: f64, weight: u16) -> TextFrame {
     }
 }
 
+/// Interface text is thickened by this much (window pixels, both sides
+/// together) to keep its weight at small sizes.
+const UI_TEXT_BOLDEN: f64 = 0.35;
+
 /// How wide a line of UI text is (window pixels).
 pub fn text_width(text: &str, size: f64, weight: u16) -> f64 {
-    NO_DOCUMENT.with(|doc| document::text::layout(doc, &ui_frame(text, size, weight)).width as f64)
+    UI_DOC.with(|doc| document::text::layout(&doc.borrow(), &ui_frame(text, size, weight)).width as f64)
 }
 
 /// Draw the window's controls; `factor` = real pixels per window pixel.
@@ -128,21 +149,33 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                 }
             }
             UiItem::Text { x, y, size, weight, color, text } => {
-                NO_DOCUMENT.with(|doc| {
+                UI_DOC.with(|doc| {
+                    let doc = &*doc.borrow();
                     let frame = ui_frame(text, *size, *weight);
                     let layout = document::text::layout(doc, &frame);
                     for run in &layout.runs {
                         let Some(bytes) = document::text::font_bytes(doc, &run.font_key) else { continue };
                         let mut path = BezPath::new();
+                        // Hinted at the real pixel size, the baseline on a
+                        // whole pixel: sharp like the desktop's own text.
+                        let ppem = run.size * factor as f32;
                         for &(glyph, gx, gy) in &run.glyphs {
-                            if let Some(outline) = document::text::glyph_outline(&bytes, run, glyph) {
-                                let place = Affine::scale(factor) * Affine::translate((x + gx as f64, y + gy as f64));
-                                path.extend(place * outline);
+                            let base = ((y + gy as f64) * factor).round();
+                            // Each letter starts on a whole pixel, so its
+                            // upright strokes land on whole pixels too.
+                            let left = ((x + gx as f64) * factor).round();
+                            if let Some(outline) = document::text::hinted_glyph_outline(&bytes, run, glyph, ppem) {
+                                path.extend(Affine::translate((left, base)) * outline);
                             }
                         }
                         ctx.set_fill_rule(Fill::NonZero);
                         ctx.set_paint(color.paint());
                         ctx.fill_path(&path);
+                        // Stem darkening (as desktop text does): a hair of
+                        // outline thickens small letters so they keep their
+                        // weight, most of all light letters on dark.
+                        ctx.set_stroke(kurbo::Stroke::new(UI_TEXT_BOLDEN * factor));
+                        ctx.stroke_path(&path);
                     }
                 });
             }

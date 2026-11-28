@@ -6,7 +6,7 @@
 //! the open picker) lives in `PanelState`. What the user did comes back as
 //! `PanelEvent`s; the controls know nothing about the document.
 
-use crate::{label_width, TextField, Theme, FIELD_PAD, TEXT_SIZE};
+use crate::{small_label_width as label_width, TextField, Theme, FIELD_PAD, small_text_size as text_size};
 use render::ui::{hue_rgb, UiItem};
 
 /// One choice of a row of choice buttons: an icon or a short text.
@@ -158,7 +158,7 @@ impl Picker {
         }
         self.sat = sat;
         self.val = val;
-        self.hex = TextField::new(hex_text(c));
+        self.hex = TextField::small(hex_text(c));
         self.hex.caret = self.hex.text.len();
         self.hex.anchor = self.hex.caret;
     }
@@ -277,7 +277,7 @@ impl Panel {
     /// Start typing in a field, all of its text selected.
     pub fn focus(&self, state: &mut PanelState, id: u32) {
         if let Some(text) = self.field_text(id) {
-            state.editing = Some((id, TextField::new(text)));
+            state.editing = Some((id, TextField::small(text)));
         }
     }
 
@@ -306,7 +306,7 @@ impl Panel {
             if picker.dragging.is_some() {
                 picker.drag_to(p);
                 picker.hex_focus = false;
-                picker.hex = TextField::new(hex_text(picker.rgb()));
+                picker.hex = TextField::small(hex_text(picker.rgb()));
                 out.push(PanelEvent::Color(picker.id, picker.rgb()));
                 return out;
             }
@@ -316,7 +316,7 @@ impl Panel {
                     picker.hex.click(p.0 - hr[0] - FIELD_PAD, shift);
                 } else {
                     picker.hex_focus = true;
-                    picker.hex = TextField::new(picker.hex.text.clone());
+                    picker.hex = TextField::small(picker.hex.text.clone());
                 }
                 return out;
             }
@@ -365,8 +365,8 @@ impl Panel {
                     return out;
                 }
                 Control::Choice { id, rect, options, .. } if inside(rect, p) && !options.is_empty() => {
-                    let w = (rect[2] - rect[0]) / options.len() as f64;
-                    let i = (((p.0 - rect[0]) / w).floor() as usize).min(options.len() - 1);
+                    let segments = choice_segments(*rect, options);
+                    let i = segments.iter().position(|s| p.0 < s[2]).unwrap_or(options.len() - 1);
                     out.push(PanelEvent::Choose(*id, i));
                     return out;
                 }
@@ -375,7 +375,7 @@ impl Panel {
                     // Left of the whole panel, so it covers none of it.
                     let panel_left = self.controls.iter().map(|c| c.rect()[0]).fold(rect[0], f64::min);
                     let at = ((panel_left - PICKER_W - 16.0).max(4.0), rect[1]);
-                    let hex = TextField::new(color.map(hex_text).unwrap_or_default());
+                    let hex = TextField::small(color.map(hex_text).unwrap_or_default());
                     state.picker = Some(Picker { id: *id, at, hue, sat, val, dragging: None, hex, hex_focus: false });
                     return out;
                 }
@@ -400,7 +400,7 @@ impl Panel {
         }
         if let Some(picker) = state.picker.as_mut().filter(|k| k.dragging.is_some()) {
             picker.drag_to(p);
-            picker.hex = TextField::new(hex_text(picker.rgb()));
+            picker.hex = TextField::small(hex_text(picker.rgb()));
             out.push(PanelEvent::Color(picker.id, picker.rgb()));
             return out;
         }
@@ -436,23 +436,23 @@ impl Panel {
 
     pub fn draw(&self, state: &PanelState, theme: &Theme) -> Vec<UiItem> {
         let mut out = Vec::new();
-        let text_y = |r: &[f64; 4]| r[1] + ((r[3] - r[1]) - TEXT_SIZE * 1.2) / 2.0;
+        let text_y = |r: &[f64; 4]| r[1] + ((r[3] - r[1]) - text_size() * 1.2) / 2.0;
         for c in &self.controls {
             match c {
                 Control::Heading { rect, text } => {
-                    out.push(UiItem::Text { x: rect[0], y: text_y(rect), size: TEXT_SIZE, weight: 600, color: theme.text, text: text.clone() });
+                    out.push(UiItem::Text { x: rect[0], y: text_y(rect), size: text_size(), weight: 400, color: theme.text, text: text.clone() });
                 }
                 Control::Note { rect, text, dim } => {
                     let color = if *dim { theme.dim } else { theme.text };
-                    out.push(UiItem::Text { x: rect[0], y: text_y(rect), size: TEXT_SIZE, weight: 400, color, text: text.clone() });
+                    out.push(UiItem::Text { x: rect[0], y: text_y(rect), size: text_size(), weight: 400, color, text: text.clone() });
                 }
                 Control::Field { id, rect, text, label, .. } => {
                     if let Some((l, lr)) = label {
-                        out.push(UiItem::Text { x: lr[0], y: text_y(lr), size: TEXT_SIZE, weight: 400, color: theme.dim, text: l.clone() });
+                        out.push(UiItem::Text { x: lr[0], y: text_y(lr), size: text_size(), weight: 400, color: theme.dim, text: l.clone() });
                     }
                     match state.editing.as_ref().filter(|(e, _)| e == id) {
                         Some((_, field)) => out.extend(field.draw(*rect, true, theme)),
-                        None => out.extend(TextField::new(text.clone()).draw(*rect, false, theme)),
+                        None => out.extend(TextField::small(text.clone()).draw(*rect, false, theme)),
                     }
                 }
                 Control::Toggle { rect, label, on, .. } => {
@@ -464,14 +464,12 @@ impl Panel {
                     let kx = if *on { track[2] - th + 2.0 } else { track[0] + 2.0 };
                     out.push(UiItem::Rect { rect: [kx, ty + 2.0, kx + th - 4.0, ty + th - 2.0], color: theme.active_text, radius: (th - 4.0) / 2.0 });
                     let x = rect[0] + tw + 8.0;
-                    out.push(UiItem::Text { x, y: text_y(rect), size: TEXT_SIZE, weight: 400, color: theme.text, text: fit(label, rect[2] - x, TEXT_SIZE, 400) });
+                    out.push(UiItem::Text { x, y: text_y(rect), size: text_size(), weight: 400, color: theme.text, text: fit(label, rect[2] - x, text_size(), 400) });
                 }
                 Control::Choice { id, rect, options, selected } => {
                     out.push(UiItem::Rect { rect: *rect, color: theme.divider, radius: 5.0 });
-                    let n = options.len().max(1) as f64;
-                    let w = (rect[2] - rect[0]) / n;
-                    for (i, o) in options.iter().enumerate() {
-                        let r = [rect[0] + i as f64 * w + 2.0, rect[1] + 2.0, rect[0] + (i + 1) as f64 * w - 2.0, rect[3] - 2.0];
+                    for (i, (o, s)) in options.iter().zip(choice_segments(*rect, options)).enumerate() {
+                        let r = [s[0] + 2.0, s[1] + 2.0, s[2] - 2.0, s[3] - 2.0];
                         let chosen = *selected == Some(i);
                         if chosen {
                             out.push(UiItem::Rect { rect: r, color: theme.field, radius: 4.0 });
@@ -483,8 +481,9 @@ impl Panel {
                             let s = ((r[3] - r[1]) * 0.6).round();
                             out.push(UiItem::Icon { x: (r[0] + r[2] - s) / 2.0, y: (r[1] + r[3] - s) / 2.0, size: s, color: ink, ch, font: crate::icon_font() });
                         } else if let Some(t) = &o.text {
-                            let tw = label_width(t);
-                            out.push(UiItem::Text { x: (r[0] + r[2] - tw) / 2.0, y: text_y(&r), size: TEXT_SIZE, weight: 400, color: ink, text: t.clone() });
+                            let t = fit(t, r[2] - r[0] - 6.0, text_size(), 400);
+                            let tw = label_width(&t);
+                            out.push(UiItem::Text { x: (r[0] + r[2] - tw) / 2.0, y: text_y(&r), size: text_size(), weight: 400, color: ink, text: t });
                         }
                     }
                 }
@@ -508,14 +507,14 @@ impl Panel {
                     let ch = crate::icon(if *open { crate::Icon::ChevronDown } else { crate::Icon::ChevronRight });
                     let s = 14.0;
                     out.push(UiItem::Icon { x: rect[0], y: rect[1] + ((rect[3] - rect[1]) - s) / 2.0, size: s, color: theme.dim, ch, font: crate::icon_font() });
-                    out.push(UiItem::Text { x: rect[0] + s + 4.0, y: text_y(rect), size: TEXT_SIZE, weight: 600, color: theme.text, text: text.clone() });
+                    out.push(UiItem::Text { x: rect[0] + s + 4.0, y: text_y(rect), size: text_size(), weight: 400, color: theme.text, text: text.clone() });
                 }
                 Control::Button { id, rect, text } => {
                     out.push(UiItem::Rect { rect: *rect, color: theme.divider, radius: 5.0 });
                     let fill = if state.hot == Some(*id) { theme.hover } else { theme.field };
                     out.push(UiItem::Rect { rect: [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 1.0, rect[3] - 1.0], color: theme.field, radius: 4.0 });
                     out.push(UiItem::Rect { rect: [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 1.0, rect[3] - 1.0], color: fill, radius: 4.0 });
-                    out.push(UiItem::Text { x: rect[0] + FIELD_PAD + 2.0, y: text_y(rect), size: TEXT_SIZE, weight: 400, color: theme.text, text: text.clone() });
+                    out.push(UiItem::Text { x: rect[0] + FIELD_PAD + 2.0, y: text_y(rect), size: text_size(), weight: 400, color: theme.text, text: text.clone() });
                 }
                 Control::Slider { rect, min, max, value, .. } => {
                     let cy = (rect[1] + rect[3]) / 2.0;
@@ -632,4 +631,89 @@ pub fn fit(text: &str, width: f64, size: f64, weight: u16) -> String {
         }
     }
     "\u{2026}".into()
+}
+
+/// Where each option of a choice sits: every option gets the room its words
+/// need, and what is left over is shared out evenly (so longer words never
+/// collide; when there is not enough room, each shrinks in proportion).
+pub fn choice_segments(rect: [f64; 4], options: &[ChoiceOption]) -> Vec<[f64; 4]> {
+    let n = options.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let total = rect[2] - rect[0];
+    let need: Vec<f64> = options
+        .iter()
+        .map(|o| match &o.text {
+            Some(t) => label_width(t) + 16.0,
+            None => (rect[3] - rect[1]).max(20.0),
+        })
+        .collect();
+    let sum: f64 = need.iter().sum();
+    let widths: Vec<f64> = if sum <= total {
+        let extra = (total - sum) / n as f64;
+        need.iter().map(|w| w + extra).collect()
+    } else {
+        need.iter().map(|w| w * total / sum).collect()
+    };
+    let mut x = rect[0];
+    widths
+        .into_iter()
+        .map(|w| {
+            let r = [x, rect[1], x + w, rect[3]];
+            x += w;
+            r
+        })
+        .collect()
+}
+
+/// Makes room for labels wider than their slot (fonts differ between
+/// systems): a field's label slot grows to its words and the field starts
+/// after it; a note followed by a control on the same row pushes that
+/// control's start past its words. Fields never shrink below 36 px.
+pub fn fit_labels(controls: &mut [Control]) {
+    const GAP: f64 = 6.0;
+    for i in 0..controls.len() {
+        // A field's own label.
+        if let Control::Field { rect, label: Some((text, lr)), .. } = &mut controls[i] {
+            let need = lr[0] + label_width(text) + GAP;
+            let beside = lr[1] < rect[3] && lr[3] > rect[1];
+            if beside && need > rect[0] {
+                let start = need.min(rect[2] - 36.0);
+                lr[2] = start - 2.0;
+                rect[0] = start;
+            }
+        }
+        // A note, and the control beside it on the same row.
+        let (note_start, note_end, row) = match &controls[i] {
+            Control::Note { rect, text, .. } => (rect[0], rect[0] + label_width(text) + GAP, (rect[1], rect[3])),
+            _ => continue,
+        };
+        if let Some(next) = controls.get_mut(i + 1) {
+            let r = next.rect();
+            let same_row = r[1] < row.1 && r[3] > row.0;
+            if same_row && r[0] > note_start && r[0] < note_end {
+                let shift = note_end.min(r[2] - 36.0) - r[0];
+                if shift > 0.0 {
+                    next.shift_left_edge(shift);
+                }
+            }
+        }
+    }
+}
+
+impl Control {
+    /// Moves the control's left edge right by `by` (its right edge stays).
+    fn shift_left_edge(&mut self, by: f64) {
+        match self {
+            Control::Field { rect, .. }
+            | Control::Toggle { rect, .. }
+            | Control::Choice { rect, .. }
+            | Control::Swatch { rect, .. }
+            | Control::IconButton { rect, .. }
+            | Control::Button { rect, .. }
+            | Control::Slider { rect, .. } => rect[0] += by,
+            _ => {}
+        }
+    }
 }

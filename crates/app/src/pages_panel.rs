@@ -946,7 +946,7 @@ impl App {
         // Everything in the list is cut to its visible part (never over the
         // title row or the toolbar).
         let first_rect = out.rects.len();
-        let text_y = |r: &[f64; 4]| r[1] + ((r[3] - r[1]) - ui::TEXT_SIZE * 1.2) / 2.0;
+        let text_y = |r: &[f64; 4]| r[1] + ((r[3] - r[1]) - ui::text_size() * 1.2) / 2.0;
         let renaming = self.pages.rename.as_ref().map(|(id, _)| *id);
         for (i, r) in rows.iter().enumerate() {
             if r.row[3] < top || r.row[1] > bottom {
@@ -1048,7 +1048,7 @@ impl App {
             }
         }
         out.rects.push(([0.0, top - 1.0, width - 1.0, top], theme.divider));
-        let ty = TOOLBAR_H + (HEADER_H - ui::TEXT_SIZE * 1.2) / 2.0;
+        let ty = TOOLBAR_H + (HEADER_H - ui::text_size() * 1.2) / 2.0;
         out.labels.push(Label { x: 12.0, y: ty, text: tr!("pages-title"), dim: false });
         let count = format!("{}", doc.pages.len());
         out.labels.push(Label { x: width - 12.0 - ui::label_width(&count), y: ty, text: count, dim: true });
@@ -1134,5 +1134,12 @@ impl App {
     /// A screen reader chose a layer row: select it.
     pub fn access_select_layer(&mut self, page: usize, id: Id) {
         self.select_from_list(page, id, false);
+    }
+}
+
+impl App {
+    /// The layer name being typed (for Ctrl+C / X / V).
+    pub fn layer_rename_field(&mut self) -> Option<&mut ui::TextField> {
+        self.pages.rename.as_mut().map(|(_, f)| f)
     }
 }

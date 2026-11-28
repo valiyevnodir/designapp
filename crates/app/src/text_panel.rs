@@ -99,7 +99,7 @@ const VALIGNS: [VerticalAlign; 3] = [VerticalAlign::Top, VerticalAlign::Middle, 
 const CASES_A: [TextCase; 3] = [TextCase::AsTyped, TextCase::Upper, TextCase::Lower];
 const CASES_B: [TextCase; 2] = [TextCase::Title, TextCase::SmallCaps];
 const POSITIONS: [TextPosition; 3] = [TextPosition::Normal, TextPosition::Superscript, TextPosition::Subscript];
-const TYPO_W: f64 = 270.0;
+const TYPO_W: f64 = 320.0;
 
 /// A family's styles and weight range (variable fonts), worked out once.
 type StyleCache = std::cell::RefCell<HashMap<String, (Vec<StyleChoice>, Option<(f32, f32)>)>>;
@@ -1170,7 +1170,7 @@ fn wrap(text: &str, width: f64) -> Vec<String> {
     let mut line = String::new();
     for word in text.split_whitespace() {
         let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-        if ui::label_width(&candidate) > width && !line.is_empty() {
+        if ui::small_label_width(&candidate) > width && !line.is_empty() {
             lines.push(std::mem::take(&mut line));
             line = word.to_string();
         } else {

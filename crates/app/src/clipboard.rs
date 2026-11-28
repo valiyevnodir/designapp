@@ -243,3 +243,60 @@ impl App {
         }
     }
 }
+
+impl App {
+    /// The text field being typed in now, whichever it is.
+    fn active_field(&mut self) -> Option<&mut ui::TextField> {
+        if self.main_menu.as_ref().is_some_and(|m| m.mode != ui::MenuMode::Bar) {
+            return self.main_menu.as_mut().map(|m| &mut m.search);
+        }
+        if self.doc_rename.is_some() {
+            return self.doc_rename.as_mut();
+        }
+        if self.guide_box_open() {
+            return self.guide_box_field();
+        }
+        if self.right.font_list.is_some() {
+            return self.right.font_list.as_mut().map(|l| &mut l.search);
+        }
+        if self.right.state.editing.is_some() {
+            return self.right.state.editing.as_mut().map(|(_, f)| f);
+        }
+        if self.right.state.picker.as_ref().is_some_and(|p| p.hex_focus) {
+            return self.right.state.picker.as_mut().map(|p| &mut p.hex);
+        }
+        self.layer_rename_field()
+    }
+
+    /// Ctrl+C / Ctrl+X / Ctrl+V inside one of our text fields (names,
+    /// numbers, searches): plain text on the system clipboard. True if used.
+    pub fn field_clipboard(&mut self, letter: Option<char>) -> bool {
+        if !self.canvas.ctrl || self.canvas.shift || !matches!(letter, Some('c' | 'x' | 'v')) {
+            return false;
+        }
+        let Some(field) = self.active_field() else { return false };
+        match letter {
+            Some('v') => {
+                if let Some(text) = read(None).and_then(|b| String::from_utf8(b).ok()) {
+                    // One line only: a field holds no line breaks.
+                    let line = text.lines().next().unwrap_or("").to_string();
+                    field.insert(&line);
+                }
+            }
+            _ => {
+                let (a, b) = field.selection();
+                if a < b {
+                    let piece = field.text[a..b].to_string();
+                    if letter == Some('x') {
+                        field.insert("");
+                    }
+                    if let Err(e) = put(vec![(None, piece.into_bytes())]) {
+                        eprintln!("Could not copy: {e}");
+                    }
+                }
+            }
+        }
+        self.redraw();
+        true
+    }
+}

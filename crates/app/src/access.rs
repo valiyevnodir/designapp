@@ -403,11 +403,9 @@ impl App {
                     }
                     Control::Choice { options, selected, .. } => {
                         let mut g = node(Role::RadioGroup, &last_note, r, f);
-                        let count = options.len().max(1) as f64;
-                        let ow = (r[2] - r[0]) / count;
+                        let segments = ui::choice_segments(r, options);
                         let mut opts = Vec::new();
-                        for (i, o) in options.iter().enumerate() {
-                            let orect = [r[0] + i as f64 * ow, r[1], r[0] + (i + 1) as f64 * ow, r[3]];
+                        for (i, (o, orect)) in options.iter().zip(segments).enumerate() {
                             let name = o.text.clone().filter(|t| !t.is_empty()).or_else(|| (!o.tip.is_empty()).then(|| o.tip.clone())).unwrap_or_else(|| tr!("access-option", number = i + 1));
                             let oid = id(OPTIONS + (k as u64) * 32 + i as u64);
                             let mut on = node(Role::RadioButton, &name, orect, f);

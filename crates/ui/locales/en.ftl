@@ -376,3 +376,16 @@ ref-right = right middle
 ref-bottom-left = bottom left
 ref-bottom = bottom middle
 ref-bottom-right = bottom right
+
+## Renaming the document
+
+ask-could-not-rename = Could not rename the document
+name-empty = The name is empty.
+name-too-long = The name is too long.
+name-bad-character = A file name cannot hold “{ $character }”.
+name-starts-with-dot = A name cannot start with a dot (the file would be hidden).
+name-taken = Another document in your library already has this name.
+
+## The title row
+
+window-app-name = DesignApp

@@ -65,6 +65,8 @@ pub struct RightPanel {
     linked: bool,
     /// A label drag of a count (columns, rows): the count when it started.
     scrub_count: Option<u32>,
+    /// A label drag of the picture's ppi or tile size: the value when it started.
+    pub image_scrub: Option<f64>,
     /// The endless label drag: how far the mouse has moved in all, where it
     /// last was, whether the pointer is locked (hidden, moves reported as
     /// raw motion), and the drawn pointer that wraps round the window.
@@ -102,7 +104,7 @@ pub struct RightPanel {
     scrub_start: Option<Length>,
     /// The last label or picker drag change is in the history; the next
     /// one replaces it (so a whole drag is one undo step).
-    live_step: bool,
+    pub live_step: bool,
 }
 
 /// The gap fields: which gaps they change.
@@ -293,6 +295,8 @@ impl App {
             y += 4.0;
             color_row(FILL_ON, FILL_SWATCH, FILL_HEX, &tr!("panel-fill"), p.fill, y, &mut c);
             y += ROW;
+            // The picture fill (Step 15b): mode, ppi, replace / remove.
+            y = self.image_controls(&mut c, y, left, right);
             color_row(OUTLINE_ON, OUTLINE_SWATCH, OUTLINE_HEX, &tr!("panel-outline"), p.outline, y, &mut c);
             y += ROW;
             let width_text = match p.width {
@@ -405,7 +409,7 @@ impl App {
 
     /// A label drag starts: lock the pointer where it is and hide it (the
     /// drawn pointer takes over), if the system allows.
-    fn begin_endless_drag(&mut self) {
+    pub fn begin_endless_drag(&mut self) {
         self.right.scrub_dx = 0.0;
         self.right.scrub_last = self.mouse.0;
         self.right.fake_pointer = Some(self.mouse);
@@ -418,7 +422,7 @@ impl App {
     }
 
     /// The label drag ends: the real pointer comes back where the drawn one is.
-    fn end_endless_drag(&mut self) {
+    pub fn end_endless_drag(&mut self) {
         if self.right.scrub_locked {
             if let (Some(w), Some((x, y))) = (self.window(), self.right.fake_pointer) {
                 let _ = w.set_cursor_position(winit::dpi::LogicalPosition::new(x, y).into());
@@ -602,6 +606,16 @@ impl App {
                     }
                     self.changed();
                 }
+                PanelEvent::Commit(id, text) if crate::image_panel::is_image_id(id) => self.image_commit(id, &text),
+                PanelEvent::ScrubStart(id) if crate::image_panel::is_image_id(id) => self.image_scrub_start(id),
+                PanelEvent::Scrub(id, dx) if crate::image_panel::is_image_id(id) => self.image_scrub(id, dx),
+                PanelEvent::ScrubEnd(id) if crate::image_panel::is_image_id(id) => {
+                    self.right.image_scrub = None;
+                    self.right.live_step = false;
+                    self.end_endless_drag();
+                }
+                PanelEvent::Click(id) if crate::image_panel::is_image_id(id) => self.image_click(id),
+                PanelEvent::Choose(id, i) if crate::image_panel::is_image_id(id) => self.image_choose(id, i),
                 PanelEvent::Commit(id, text) if crate::layout_panel::is_layout_id(id) => self.layout_commit(id, &text),
                 PanelEvent::ScrubStart(id) if crate::layout_panel::is_layout_id(id) => {
                     self.right.live_step = false;

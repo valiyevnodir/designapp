@@ -62,6 +62,20 @@ pub fn parse_length(text: &str, unit: Unit) -> Result<Length, InputError> {
     Ok(Length::from_mm(mm))
 }
 
+/// Read a typed plain number (sums allowed, like `300*2`), without a unit.
+pub fn parse_number(text: &str) -> Option<f64> {
+    let mut p = Parser { chars: text.trim().chars().collect(), pos: 0, unit_mm: 1.0 };
+    if p.chars.is_empty() {
+        return None;
+    }
+    let value = p.sum().ok()?;
+    p.skip_spaces();
+    match value {
+        Value::Number(n) if p.pos == p.chars.len() && n.is_finite() => Some(n),
+        _ => None,
+    }
+}
+
 struct Parser {
     chars: Vec<char>,
     pos: usize,

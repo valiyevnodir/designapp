@@ -168,6 +168,17 @@ file-filter-images = Pictures (JPEG, PNG, WebP, TIFF, GIF)
 file-choose-library = Choose your library folder
 file-open = Open
 file-place-image = Place image
+image-heading = Image
+image-fill = Fill
+image-fit = Fit
+image-crop = Crop
+image-tile = Tile
+image-ppi = ppi
+image-tile-size = Tile
+image-pixels = { $w } × { $h } px
+image-replace = Replace image…
+image-remove = Remove
+image-add = Add image…
 file-save-copy = Save a copy
 
 ## Save problems

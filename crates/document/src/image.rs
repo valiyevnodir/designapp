@@ -186,10 +186,17 @@ pub fn placement(fill: &ImageFill, shown: (u32, u32), b: [f64; 4]) -> [f64; 4] {
         ImageMode::Fit => centered((bw / iw).min(bh / ih)),
         ImageMode::Crop => match fill.crop {
             Some([x, y, w, h]) => {
+                // The stored place, in fractions of the box. A box whose
+                // proportions changed since then would stretch it; a picture
+                // is NEVER stretched (owner): it is scaled evenly to cover
+                // that stretched place, around the same middle.
                 let f = |v: i64| v as f64 / 1_000_000.0;
-                let left = b[0] + f(x) * bw;
-                let top = b[1] + f(y) * bh;
-                [left, top, left + f(w) * bw, top + f(h) * bh]
+                let (left, top) = (b[0] + f(x) * bw, b[1] + f(y) * bh);
+                let (sw, sh) = (f(w) * bw, f(h) * bh);
+                let scale = (sw / iw).max(sh / ih);
+                let (pw, ph) = (iw * scale, ih * scale);
+                let (cx, cy) = (left + sw / 2.0, top + sh / 2.0);
+                [cx - pw / 2.0, cy - ph / 2.0, cx + pw / 2.0, cy + ph / 2.0]
             }
             None => centered((bw / iw).max(bh / ih)),
         },
@@ -500,6 +507,17 @@ pub(crate) mod tests {
         assert_eq!(placement(&f, (200, 100), [0.0, 0.0, 100.0, 100.0]), [-50.0, 0.0, 150.0, 100.0]);
         f.mode = ImageMode::Fit;
         assert_eq!(placement(&f, (200, 100), [0.0, 0.0, 100.0, 100.0]), [0.0, 25.0, 100.0, 75.0]);
+    }
+
+    #[test]
+    fn a_hand_placed_picture_is_never_stretched() {
+        // Placed to fill a 100 x 50 box exactly (a 200 x 100 picture)...
+        let f = ImageFill { image: String::new(), mode: ImageMode::Crop, crop: Some([0, 0, 1_000_000, 1_000_000]), tile_width: None };
+        assert_eq!(placement(&f, (200, 100), [0.0, 0.0, 100.0, 50.0]), [0.0, 0.0, 100.0, 50.0]);
+        // ...then the box is made twice as tall: the picture grows evenly.
+        let r = placement(&f, (200, 100), [0.0, 0.0, 100.0, 100.0]);
+        assert!(((r[2] - r[0]) / (r[3] - r[1]) - 2.0).abs() < 1e-9, "{r:?}");
+        assert_eq!(r, [-50.0, 0.0, 150.0, 100.0]);
     }
 
     #[test]

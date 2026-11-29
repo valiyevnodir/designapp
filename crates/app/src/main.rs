@@ -11,6 +11,8 @@ mod cli;
 mod clipboard;
 mod gpu;
 mod guides;
+mod image_adjust;
+mod image_panel;
 mod images;
 mod dialogs;
 mod focus;

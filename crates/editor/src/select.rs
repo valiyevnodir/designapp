@@ -76,6 +76,8 @@ enum Gesture {
         guides: Vec<Guide>,
         /// The diagonal guide the dragged handle is snapped onto, if any.
         slant: Option<document::model::Slant>,
+        /// The shape was pulled to its picture's own proportions.
+        ratio: bool,
     },
 }
 
@@ -353,6 +355,7 @@ impl SelectTool {
                     changed: false,
                     guides: Vec::new(),
                     slant: None,
+                    ratio: false,
                 };
                 return;
             }
@@ -693,13 +696,50 @@ impl SelectTool {
     /// A handle is being dragged to `at`: resize the selection as one.
     fn resize_to(&mut self, doc: &mut Document, at: (f64, f64), distance: Length, keys: Keys) -> bool {
         let (snapping, step) = (self.snapping, self.step);
-        let Gesture::Resizing { handle, start, start_bounds: b, originals, targets, changed, guides, slant } =
+        let Gesture::Resizing { handle, start, start_bounds: b, originals, targets, changed, guides, slant, ratio } =
             &mut self.gesture
         else {
             return false;
         };
         let (mx, my) = handle.moves();
         let raw = (pt(at.0) - pt(start.0), pt(at.1) - pt(start.1));
+
+        // Ctrl on ONE shape with a picture: CROP (owner, 28 Nov 2026). Only
+        // the dragged sides move; the picture stays where it is on the page
+        // (past it the shape is empty). Snapping stays on, and the picture's
+        // own edges are magnets (red lines), so its whole shape and
+        // proportions are easy to get back.
+        let picture = match originals.as_slice() {
+            [one] if keys.ctrl => crate::images::picture_rect(doc, one).zip(crate::images::shape_box(one)),
+            _ => None,
+        };
+        if let Some((picture, geometry)) = picture {
+            let mut lines = targets.clone();
+            let span = |a: f64, b: f64| (pt(a.min(b)), pt(a.max(b)));
+            let (yf, yt) = span(picture[1], picture[3]);
+            let (xf, xt) = span(picture[0], picture[2]);
+            for at in [picture[0], picture[2]] {
+                lines.xs.push(snap::Line { at: pt(at), from: yf, to: yt });
+            }
+            for at in [picture[1], picture[3]] {
+                lines.ys.push(snap::Line { at: pt(at), from: xf, to: xt });
+            }
+            let keys = Keys { ctrl: false, shift: false, ..keys };
+            let x = EdgeSnap { lines: &lines.xs, distance, keys, snapping, step };
+            let y = EdgeSnap { lines: &lines.ys, distance, keys, snapping, step };
+            // Work on the shape's own box (without its outline): the outline
+            // sits on it, so both move by the same amounts.
+            let (left, right) = resize_axis(geometry.left, geometry.right, mx, raw.0, &x);
+            let (top, bottom) = resize_axis(geometry.top, geometry.bottom, my, raw.1, &y);
+            let nb = Bounds { left, top, right, bottom };
+            let Some(object) = crate::images::cropped(&originals[0], nb, picture) else { return false };
+            let _ = Command::Replace { object: object.clone() }.apply(doc);
+            *changed = object != originals[0];
+            *slant = None;
+            *guides = if snapping { snap::guides(&nb, &lines) } else { Vec::new() };
+            return true;
+        }
+
         let x = EdgeSnap { lines: &targets.xs, distance, keys, snapping, step };
         let y = EdgeSnap { lines: &targets.ys, distance, keys, snapping, step };
         let (mut left, mut right) = resize_axis(b.left, b.right, mx, raw.0, &x);
@@ -726,6 +766,39 @@ impl SelectTool {
                     (left, right, top, bottom) = (l, r, t, bt);
                     *slant = Some(s);
                 }
+            }
+        }
+
+        // ONE shape with a picture: its box is pulled to the picture's own
+        // proportions when close (owner, 28 Nov 2026), so the whole picture
+        // fits again; the app shows a red diagonal. Not with Shift (the
+        // proportion is kept anyway), Alt or snapping off.
+        *ratio = false;
+        let picture = match originals.as_slice() {
+            [one] if snapping && !keys.shift && !keys.alt => crate::images::pixel_size(doc, one).zip(crate::images::shape_box(one)),
+            _ => None,
+        };
+        if let Some(((pw, ph), g)) = picture.filter(|((w, h), _)| *w > 0 && *h > 0) {
+            let r = pw as f64 / ph as f64;
+            // The outline's part of the box (the picture fills the inside).
+            let (ox, oy) = (b.width() - g.width(), b.height() - g.height());
+            let (gw, gh) = ((right - left - ox).units() as f64, (bottom - top - oy).units() as f64);
+            let near = |a: f64, b: f64| (a - b).abs() <= distance.units() as f64;
+            let set_w = |w: f64, left: &mut Length, right: &mut Length| {
+                let w = Length::from_units(w.round() as i64) + ox;
+                if mx > 0 { *right = *left + w } else { *left = *right - w }
+            };
+            let set_h = |h: f64, top: &mut Length, bottom: &mut Length| {
+                let h = Length::from_units(h.round() as i64) + oy;
+                if my > 0 { *bottom = *top + h } else { *top = *bottom - h }
+            };
+            let (dw, dh) = ((gh * r - gw).abs(), (gw / r - gh).abs());
+            if mx != 0 && (my == 0 || dw <= dh) && near(gh * r, gw) {
+                set_w(gh * r, &mut left, &mut right);
+                *ratio = true;
+            } else if my != 0 && near(gw / r, gh) {
+                set_h(gw / r, &mut top, &mut bottom);
+                *ratio = true;
             }
         }
 
@@ -798,6 +871,11 @@ impl SelectTool {
             hit::bounds_of_all(objects.iter()).map_or(Vec::new(), |nb| snap::guides(&nb, targets))
         };
         true
+    }
+
+    /// A handle drag pulled the shape to its picture's own proportions.
+    pub fn ratio_snapped(&self) -> bool {
+        matches!(self.gesture, Gesture::Resizing { ratio: true, .. })
     }
 
     /// The button was released. A move or resize becomes one undo step.
@@ -1391,6 +1469,61 @@ mod tests {
         assert!(tool.release(&mut h));
         h.undo(&mut doc).unwrap();
         assert_eq!(doc, start, "one undo step");
+    }
+
+    #[test]
+    fn a_picture_shape_snaps_to_the_pictures_own_proportions() {
+        use document::model::{ImageFill, ImageMode, ObjectKind};
+        let (mut doc, ids, mut tool, mut h) = setup();
+        // A picture three times as wide as tall.
+        let data = document::image::ImageData::Pixels { width: 300, height: 100, channels: 1, data: vec![9; 30000], alpha: None };
+        let key = doc.add_image(data);
+        if let Some(o) = doc.find_object_mut(ids[0]) {
+            if let ObjectKind::Rect(r) = &mut o.kind {
+                r.style.image = Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None });
+            }
+        }
+        let g = crate::images::shape_box(doc.find_object(ids[0]).unwrap()).unwrap();
+        let o = hit::bounds(doc.find_object(ids[0]).unwrap()).unwrap();
+        let mid = (o.top.to_pt() + o.bottom.to_pt()) / 2.0;
+        let want = g.left + Length::from_units(g.height().units() * 3) + (o.right - g.right);
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        // Dragged to 0.4 mm short of the picture's proportions: pulled onto them.
+        let to = want.to_pt() - Length::from_mm(0.4).to_pt();
+        tool.press(&doc, 0, (o.right.to_pt(), mid), TOL, false, false);
+        tool.drag_with(&mut doc, 0, (to, mid), THRESHOLD, SNAP, Keys::default());
+        assert!(tool.ratio_snapped());
+        let g2 = crate::images::shape_box(doc.find_object(ids[0]).unwrap()).unwrap();
+        assert_eq!(g2.width().units(), g2.height().units() * 3);
+    }
+
+    #[test]
+    fn ctrl_drag_crops_a_picture_and_the_picture_stays_put() {
+        use document::model::{ImageFill, ImageMode, ObjectKind};
+        let (mut doc, ids, mut tool, mut h) = setup();
+        tool.snapping = false;
+        let data = document::image::ImageData::Pixels { width: 100, height: 50, channels: 1, data: vec![9; 5000], alpha: None };
+        let key = doc.add_image(data);
+        if let Some(o) = doc.find_object_mut(ids[0]) {
+            if let ObjectKind::Rect(r) = &mut o.kind {
+                r.style.image = Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None });
+            }
+        }
+        let before = crate::images::picture_rect(&doc, doc.find_object(ids[0]).unwrap()).unwrap();
+        let width = crate::images::shape_box(doc.find_object(ids[0]).unwrap()).unwrap().width();
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        resize(&mut tool, &mut doc, p(120.0, 242.0), p(100.0, 242.0), Keys { ctrl: true, ..Keys::default() });
+        assert!(tool.release(&mut h));
+        let o = doc.find_object(ids[0]).unwrap();
+        let after = crate::images::picture_rect(&doc, o).unwrap();
+        for k in 0..4 {
+            assert!((after[k] - before[k]).abs() < 0.001, "the picture stays: {before:?} {after:?}");
+        }
+        assert_eq!(crate::images::shape_box(o).unwrap().width(), width - Length::from_mm(20.0));
+        assert_eq!(crate::images::image_fill(o).unwrap().mode, ImageMode::Crop);
+        // One undo step puts it back.
+        h.undo(&mut doc).unwrap();
+        assert_eq!(crate::images::image_fill(doc.find_object(ids[0]).unwrap()).unwrap().mode, ImageMode::Fill);
     }
 
     #[test]

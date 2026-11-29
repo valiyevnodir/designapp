@@ -58,6 +58,9 @@ pub struct Overlay {
     pub preview: Option<ObjectKind>,
     /// The selection's resize handles (centers, in points).
     pub handles: Vec<[f64; 2]>,
+    /// Moving or scaling a picture inside its shape (double-click): the
+    /// shape, whose whole picture is shown faded outside it.
+    pub picture_ghost: Option<ObjectKind>,
     /// Number labels (distances): center in points, and the text. Only the
     /// characters 0-9 . - are drawn (a small built-in number font).
     pub labels: Vec<(f64, f64, String)>,
@@ -382,6 +385,9 @@ impl Renderer {
             .map_or(view, |(x, y)| view.shifted(x.to_pt(), y.to_pt()));
         if let Some(kind) = &overlay.preview {
             draw_kind(context, doc, kind, &page_view);
+        }
+        if let Some(kind) = &overlay.picture_ghost {
+            draw_picture_ghost(context, doc, kind, &page_view, (width as f64, height as f64));
         }
         if let Some(guide) = overlay.guide_preview {
             draw_guide_preview(context, doc, current, &guide, &page_view, pixel_factor);
@@ -1307,6 +1313,48 @@ fn picture(key: &str, data: &std::sync::Arc<document::image::ImageData>, level: 
     found
 }
 
+/// The whole picture of a shape, faded, where the shape cuts it off (while
+/// it is moved or scaled inside the shape).
+fn draw_picture_ghost(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, view: &View, size: (f64, f64)) {
+    let Some(style) = document::model::style_of(kind) else { return };
+    let Some(fill) = &style.image else { return };
+    let Some(data) = doc.image_data.get(&fill.image) else { return };
+    let Some(b) = document::bounds::geometry_bounds(kind) else { return };
+    let segments = match kind {
+        ObjectKind::Rect(r) => rect_segments(r).to_vec(),
+        ObjectKind::Ellipse(e) => ellipse_segments(e).to_vec(),
+        ObjectKind::Frame(f) => rect_segments(&f.as_box()).to_vec(),
+        ObjectKind::Path(p) => p.segments.clone(),
+        _ => return,
+    };
+    let b = [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
+    let r = document::image::placement(fill, data.shown_size(), b);
+    let rect = [view.left + r[0] * view.scale, view.top + r[1] * view.scale, view.left + r[2] * view.scale, view.top + r[3] * view.scale];
+    let shown_w = data.shown_size().0.max(1) as f64;
+    let on_screen = (rect[2] - rect[0]).abs().max(1.0);
+    let mut level = 0;
+    while level < 12 && shown_w / 2f64.powi(level as i32 + 1) >= on_screen {
+        level += 1;
+    }
+    let Some(pixmap) = picture(&fill.image, data, level) else { return };
+    // Everything but the shape: the whole window with the shape cut out.
+    let mut outside = bez_path(&segments, view);
+    add_rect(&mut outside, Rect::new(0.0, 0.0, size.0, size.1), false);
+    ctx.set_fill_rule(Fill::EvenOdd);
+    ctx.push_clip_layer(&outside);
+    let (pw, ph) = (pixmap.width() as f64, pixmap.height() as f64);
+    let m = document::image::raw_matrix(data.orientation(), rect);
+    ctx.set_paint_transform(kurbo::Affine::new([m[0] / pw, m[1] / pw, m[2] / ph, m[3] / ph, m[4], m[5]]));
+    ctx.set_paint(vello_cpu::Image {
+        image: vello_cpu::ImageSource::Pixmap(pixmap),
+        sampler: vello_cpu::peniko::ImageSampler { alpha: 0.35, ..Default::default() },
+    });
+    ctx.set_fill_rule(Fill::NonZero);
+    ctx.fill_rect(&Rect::new(rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])));
+    ctx.reset_paint_transform();
+    ctx.pop_layer();
+}
+
 /// A shape's picture, inside the shape (`path` is the clip).
 fn draw_image(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, fill: &document::model::ImageFill, path: &BezPath, view: &View) {
     let Some(b) = document::bounds::geometry_bounds(kind) else { return };
@@ -1544,6 +1592,7 @@ mod tests {
             hover: None,
             preview: None,
             handles: Vec::new(),
+            picture_ghost: None,
             labels: vec![(40.0, 160.0, "12.5".to_string())],
             slides: Vec::new(),
             dragging: false,

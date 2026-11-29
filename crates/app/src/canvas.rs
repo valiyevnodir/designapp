@@ -50,6 +50,8 @@ pub enum Held {
     Guide,
     /// Dragging a gap between objects, or a frame's padding.
     Gap,
+    /// Moving or scaling a picture inside its shape (after a double-click).
+    Picture,
 }
 
 /// The canvas state of the window.
@@ -59,6 +61,8 @@ pub struct CanvasState {
     pub draw: Option<DrawTool>,
     pub hovered: Option<Id>,
     pub held: Option<Held>,
+    /// A picture being moved or scaled inside its shape (double-click).
+    pub adjust: Option<crate::image_adjust::Adjust>,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
@@ -132,7 +136,7 @@ impl App {
         self.pointer = (x - ox, y - oy);
     }
 
-    fn tolerance(&self) -> f64 {
+    pub fn tolerance(&self) -> f64 {
         self.px_to_pt(HIT_TOLERANCE_PX)
     }
 
@@ -274,7 +278,7 @@ impl App {
         // Resizing with the proportion kept (Shift, or W/H linked): a red
         // diagonal over the selection, from the fixed corner to the dragged one.
         if let (Some(handle), Some((b, _))) = (tool.resize_handle(), tool.selection_bounds(doc)) {
-            if self.canvas.shift || self.right_linked() {
+            if self.canvas.shift || self.right_linked() || tool.ratio_snapped() {
                 let (mx, my) = handle.moves();
                 let (l, t, r, bo) = (b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt());
                 // A side handle: the diagonal from the top-left (or top-right) corner.
@@ -331,6 +335,9 @@ impl App {
         }
         self.spacing_overlay(&mut overlay);
         self.typing_overlay(&mut overlay);
+        if self.canvas.adjust.is_some() {
+            self.adjust_overlay(&mut overlay);
+        }
         // (The toolbar is built in `draw`, for every picture.)
         overlay.ui = std::mem::take(&mut self.overlay.ui);
         self.overlay = overlay;
@@ -512,6 +519,16 @@ impl App {
                 _ => self.finish_text_edit(),
             }
         }
+        // Adjusting a picture inside its shape: a press on it moves or
+        // scales it; elsewhere adjusting ends.
+        if self.canvas.adjust.is_some() && self.canvas.draw.is_none() {
+            if let Some(at) = self.page_point(wx, wy) {
+                if self.adjust_press(at) {
+                    self.update_overlay();
+                    return;
+                }
+            }
+        }
         // Rulers and guides: a double-click on a guide opens its position
         // box; a press on a ruler or a guide places or moves one.
         if count == 2 && self.canvas.draw.is_none() && self.guide_edit(wx, wy) {
@@ -550,6 +567,11 @@ impl App {
         // starts typing in the text frame it selected.
         // A gap between selected objects (or a frame's padding): drag it.
         if count == 1 && !self.canvas.shift && self.canvas.tool.handle_at(&self.session.doc, at, tol * 1.5).is_none() && self.gap_press(at) {
+            return;
+        }
+        // A double-click on a selected shape with a picture: move or scale
+        // the picture inside it (the only way to, like Figma).
+        if count == 2 && self.adjust_double_click(at) {
             return;
         }
         if count >= 2 && self.text_double_click(at, tol) {
@@ -593,6 +615,11 @@ impl App {
                 self.start_edge_scroll();
             }
             Some(Held::Guide) => self.guide_drag_to(wx, wy),
+            Some(Held::Picture) => {
+                if let Some(at) = self.page_point(wx, wy) {
+                    self.adjust_drag(at);
+                }
+            }
             Some(Held::Gap) => {
                 if let Some(at) = self.page_point(wx, wy) {
                     self.gap_drag(at);
@@ -639,6 +666,7 @@ impl App {
             Some(Held::Draw) => self.draw_release(),
             Some(Held::Guide) => self.guide_release(),
             Some(Held::Gap) => self.gap_release(),
+            Some(Held::Picture) => self.adjust_release(),
             Some(Held::Select) => {
                 let session = &mut self.session;
                 let recorded = self.canvas.tool.release_in(&mut session.doc, &mut session.history);
@@ -708,6 +736,11 @@ impl App {
 
     /// The mouse moved without a button: what a click would select, and the pointer.
     fn hover(&mut self, wx: f64, wy: f64) {
+        if self.canvas.adjust.is_some() {
+            let cursor = self.page_point(wx, wy).and_then(|at| self.adjust_cursor(at));
+            self.set_cursor(cursor.unwrap_or(CursorIcon::Default));
+            return;
+        }
         if self.is_editing_text() {
             let inside = self.page_point(wx, wy).is_some_and(|at| self.in_edited_text(at, self.tolerance()));
             self.set_cursor(if inside { CursorIcon::Text } else { CursorIcon::Default });
@@ -960,6 +993,11 @@ impl App {
         }
         let doc = &self.session.doc;
         let last = doc.pages.len().saturating_sub(1);
+        // Enter or Esc ends adjusting a picture (the selection stays).
+        if self.canvas.adjust.is_some() && matches!(key, Key::Named(NamedKey::Escape | NamedKey::Enter)) {
+            self.end_adjust();
+            return true;
+        }
         match key {
             Key::Named(NamedKey::Escape) => self.escape(),
             Key::Named(NamedKey::Enter) => {

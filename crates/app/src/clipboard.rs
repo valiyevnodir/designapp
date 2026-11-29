@@ -9,6 +9,9 @@
 //! - Paste: our objects at their place (a repeated paste after a move repeats
 //!   the move, like Ctrl+D); while typing our styled text or plain text from
 //!   others; otherwise text becomes a new text frame in the middle of the view.
+//! - Step 15c: pictures from other programs and picture files copied in the
+//!   file manager are placed (one selected shape: a single picture fills it);
+//!   one copied shape with a picture goes out at the picture's own resolution.
 
 use crate::App;
 use document::edit::{Command, Parent};
@@ -31,9 +34,16 @@ pub struct PasteMemory {
 }
 
 /// The picture of copied objects: pixels per point (300 per inch), at most
-/// this many pixels on the long side.
+/// this many pixels on the long side. One picture alone goes out at its own
+/// resolution instead, up to `OWN_PICTURE_MAX` pixels.
 const PICTURE_SCALE: f64 = 300.0 / 72.0;
 const PICTURE_MAX: f64 = 4000.0;
+const OWN_PICTURE_MAX: f64 = 8000.0;
+
+/// A list of files (copied in a file manager).
+const URI_LIST: &str = "text/uri-list";
+/// Pictures from other programs we can read, the best first.
+const PICTURE_TYPES: [&str; 5] = ["image/png", "image/jpeg", "image/webp", "image/tiff", "image/gif"];
 
 /// Puts these formats on the clipboard at once. `None` as the type = plain
 /// text under all the usual plain text names.
@@ -62,15 +72,38 @@ fn read(mime: Option<&str>) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// RGBA pixels as a PNG file.
-fn png_of(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
+/// Writes a copied picture as a file for the clipboard: in its own new
+/// folder under ~/.cache/designapp/clipboard (earlier copies' folders are
+/// removed: only the latest copy is on the clipboard).
+fn picture_file(name: &str, png: &[u8]) -> Option<std::path::PathBuf> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
+    let root = cache.join("designapp").join("clipboard");
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for e in entries.flatten() {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let dir = root.join(stamp.to_string());
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(name);
+    std::fs::write(&path, png).ok()?;
+    Some(path)
+}
+
+/// RGBA pixels as a PNG file, marked with its pixels per inch.
+fn png_of(width: u32, height: u32, pixels: &[u8], ppi: f64) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        // 300 per inch, so programs that care show it at its real size.
-        encoder.set_pixel_dims(Some(png::PixelDimensions { xppu: 11811, yppu: 11811, unit: png::Unit::Meter }));
+        // Programs that care show it at its real size.
+        let per_metre = (ppi / 0.0254).round() as u32;
+        encoder.set_pixel_dims(Some(png::PixelDimensions { xppu: per_metre, yppu: per_metre, unit: png::Unit::Meter }));
         let mut writer = encoder.write_header().ok()?;
         writer.write_image_data(pixels).ok()?;
     }
@@ -95,9 +128,30 @@ impl App {
             if let Some(b) = editor::hit::bounds_of_all(objects.iter()) {
                 let box_pt = [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
                 let long = (box_pt[2] - box_pt[0]).max(box_pt[3] - box_pt[1]).max(0.001);
-                let scale = PICTURE_SCALE.min(PICTURE_MAX / long);
+                // One shape with a picture: what is seen (cropped), at the
+                // picture's own resolution.
+                let own = match objects.as_slice() {
+                    [o] => editor::images::effective_ppi(doc, o).map(|ppi| ppi / 72.0),
+                    _ => None,
+                };
+                let scale = match own {
+                    Some(s) => s.min(OWN_PICTURE_MAX / long),
+                    None => PICTURE_SCALE.min(PICTURE_MAX / long),
+                };
                 let (w, h, pixels) = render::render_objects(doc, &objects, box_pt, scale);
-                if let Some(png) = png_of(w, h, &pixels) {
+                if let Some(png) = png_of(w, h, &pixels, scale * 72.0) {
+                    // Also as a file, so file managers paste it at once
+                    // (with only picture data they ask for a file name).
+                    let name = match objects.as_slice() {
+                        [o] => o.name.as_deref(),
+                        _ => None,
+                    };
+                    let fallback = if objects.len() == 1 && editor::images::image_fill(&objects[0]).is_some() { ui::tr!("copied-picture-name") } else { ui::tr!("copied-objects-name") };
+                    if let Some(path) = picture_file(&editor::images::picture_file_name(name, &fallback), &png) {
+                        let uri = editor::images::file_uri(&path);
+                        items.push((Some(URI_LIST), format!("{uri}\r\n").into_bytes()));
+                        items.push((Some("x-special/gnome-copied-files"), format!("copy\n{uri}").into_bytes()));
+                    }
                     items.push((Some("image/png"), png));
                 }
             }
@@ -155,6 +209,32 @@ impl App {
         if types.contains(clip::MIME) {
             if let Some(json) = read(Some(clip::MIME)).and_then(|b| String::from_utf8(b).ok()) {
                 self.paste_objects(&json);
+            }
+            return;
+        }
+        // Pictures (Step 15c): with exactly one shape selected that can hold
+        // a picture, a single pasted picture fills it; otherwise new pictures
+        // in the middle of the view.
+        let fill = match self.canvas.tool.selection.ids.as_slice() {
+            [id] => self.session.doc.find_object(*id).filter(|o| editor::images::can_hold_picture(o)).map(|o| o.id),
+            _ => None,
+        };
+        // Files copied in the file manager: picture files are placed, our
+        // PDFs open in new windows (other files: their names as text below).
+        if types.contains(URI_LIST) {
+            let paths: Vec<_> = read(Some(URI_LIST))
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|t| t.lines().filter(|l| !l.starts_with('#')).filter_map(editor::images::file_uri_path).collect())
+                .unwrap_or_default();
+            if !paths.is_empty() && self.receive_files(paths, crate::images::Arrival { at: None, fill }) {
+                return;
+            }
+        }
+        // A picture copied in another program.
+        if let Some(mime) = PICTURE_TYPES.iter().find(|m| types.contains(**m)) {
+            match read(Some(mime)).ok_or_else(|| "empty".to_string()).and_then(|b| document::image::import(&b)) {
+                Ok(imported) => self.receive_pictures(vec![(imported, None)], crate::images::Arrival { at: None, fill }),
+                Err(e) => self.tell(&ui::tr!("ask-could-not-place"), &e),
             }
             return;
         }

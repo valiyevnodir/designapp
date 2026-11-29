@@ -15,6 +15,7 @@ mod image_adjust;
 mod image_panel;
 mod images;
 mod dialogs;
+mod drop;
 mod focus;
 mod layout_panel;
 mod main_menu;
@@ -116,6 +117,8 @@ struct App {
     access: access::Access,
     /// Where the keyboard is (an area and a control in it).
     focus: focus::Focus,
+    /// Files or a picture being dragged into the window.
+    drop: drop::DropState,
 }
 
 /// Prints frames per second to the terminal once a second while drawing,
@@ -447,9 +450,15 @@ impl ApplicationHandler for App {
         });
     }
 
-    fn window_event(&mut self, _event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let factor = self.scale_factor();
         match event {
+            // Files or pictures dragged in from other programs.
+            WindowEvent::DragEntered { id, position } => self.drag_entered(event_loop, id, position.map(|p| (p.x / factor, p.y / factor))),
+            WindowEvent::DragPosition { position, .. } => self.drag_moved(position.x / factor, position.y / factor),
+            WindowEvent::DragLeft { .. } => self.drag_left(),
+            WindowEvent::DragDropped { id, .. } => self.dropped(event_loop, id),
+            WindowEvent::DataTransferReceived { serial, value, .. } => self.transfer_received(serial, value.as_ref()),
             // Closing saves first (a failed save asks).
             WindowEvent::CloseRequested => self.request_quit(),
             WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resized(),
@@ -932,6 +941,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         dialogs: dialogs::Dialogs::starting_with(startup_opened, startup_problem),
         access: Default::default(),
         focus: Default::default(),
+        drop: Default::default(),
     };
     let event_loop = EventLoop::new()?;
     // Testing only: the clipboard on another Wayland display than the window

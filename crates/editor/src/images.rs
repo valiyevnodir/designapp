@@ -50,6 +50,115 @@ pub fn placed(doc: &mut Document, page: usize, data: ImageData, file_ppi: Option
     object
 }
 
+/// Several pictures side by side in a row (5 mm apart), the whole row
+/// centered on `center` (page coordinates; None = the middle of the
+/// margins), each its own size as in `placed`; tops lined up on the
+/// row's middle. Returns the objects, still to be inserted.
+pub fn placed_row(doc: &mut Document, page: usize, pictures: Vec<(ImageData, Option<f64>, Option<String>)>, center: Option<(Length, Length)>) -> Vec<Object> {
+    let mut objects: Vec<Object> = pictures.into_iter().map(|(data, ppi, name)| placed(doc, page, data, ppi, name, center)).collect();
+    if objects.len() < 2 {
+        return objects;
+    }
+    let area = document::aids::margin_box(doc, page);
+    let (cx, cy) = center.unwrap_or((
+        Length::from_units((area.left.units() + area.right.units()) / 2),
+        Length::from_units((area.top.units() + area.bottom.units()) / 2),
+    ));
+    let gap = Length::from_mm(5.0).units();
+    let sizes: Vec<(i64, i64)> = objects.iter().map(|o| match &o.kind {
+        ObjectKind::Rect(r) => (r.width.units(), r.height.units()),
+        _ => (0, 0),
+    }).collect();
+    let total: i64 = sizes.iter().map(|s| s.0).sum::<i64>() + gap * (sizes.len() as i64 - 1);
+    let step = doc.display_unit.nudges().1.units().max(1);
+    let round = |l: i64| (l as f64 / step as f64).round() as i64 * step;
+    let mut x = round(cx.units() - total / 2);
+    for (o, (w, h)) in objects.iter_mut().zip(sizes) {
+        if let ObjectKind::Rect(r) = &mut o.kind {
+            r.x = Length::from_units(x);
+            r.y = Length::from_units(round(cy.units() - h / 2));
+        }
+        x += w + gap;
+    }
+    objects
+}
+
+/// The shape a picture dropped at (x, y) (points) would fill: the front-most
+/// object under the point, looking into groups and frames; None when that
+/// object cannot hold a picture (a line, a text frame) or nothing is there.
+pub fn picture_target(objects: &[Object], x: f64, y: f64, tolerance: f64) -> Option<document::model::Id> {
+    let o = crate::hit::top_most(objects, x, y, tolerance)?;
+    match &o.kind {
+        ObjectKind::Frame(f) => picture_target(&f.children, x, y, tolerance).or(Some(o.id)),
+        ObjectKind::Group(g) => picture_target(&g.children, x, y, tolerance),
+        _ => can_hold_picture(o).then_some(o.id),
+    }
+}
+
+/// The `file:` address of a path, with %-codes where needed (the reverse
+/// of `file_uri_path`).
+pub fn file_uri(path: &std::path::Path) -> String {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().replace('\\', "/").into_bytes();
+    let mut out = String::from("file://");
+    for b in bytes {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A file name for a copied picture: the object's own name (a picture
+/// file's ending replaced by .png), else `fallback`; never a path.
+pub fn picture_file_name(name: Option<&str>, fallback: &str) -> String {
+    let base = name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(fallback);
+    let base = match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ["png", "jpg", "jpeg", "webp", "tif", "tiff", "gif"].contains(&ext.to_ascii_lowercase().as_str()) => stem,
+        _ => base,
+    };
+    let clean: String = base.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c }).collect();
+    let clean = clean.trim_start_matches('.');
+    format!("{}.png", if clean.is_empty() { fallback } else { clean })
+}
+
+/// The path of a `file:` address from a file list (text/uri-list), with
+/// %-codes decoded ("file:///home/a/My%20photo.jpg" -> /home/a/My photo.jpg).
+/// Other addresses (web links) give None.
+pub fn file_uri_path(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    // An optional host ("localhost") before the path.
+    let path = &rest[rest.find('/')?..];
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+    #[cfg(not(unix))]
+    Some(std::path::PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
+}
+
 /// The box a picture fills: the shape without its outline (rectangles,
 /// ellipses and frames).
 pub fn shape_box(object: &Object) -> Option<document::bounds::Bounds> {
@@ -249,6 +358,51 @@ mod tests {
         let plain = without_picture(&o).unwrap();
         assert!(image_fill(&plain).is_none());
         assert!(document::model::style_of(&plain.kind).unwrap().fill.is_some());
+    }
+
+    #[test]
+    fn several_pictures_go_side_by_side_around_the_point() {
+        let mut doc = Document::sample_pages(1);
+        doc.pages[0].objects.clear();
+        // 2 x 1 inch and 1 x 1 inch at 300 per inch, centered on (100, 100) mm.
+        let row = placed_row(&mut doc, 0, vec![(pixels(600, 300), None, None), (pixels(300, 300), None, None)], Some((Length::from_mm(100.0), Length::from_mm(100.0))));
+        let b: Vec<_> = row.iter().map(|o| crate::hit::bounds(o).unwrap()).collect();
+        assert_eq!(b[1].left.units() - b[0].right.units(), Length::from_mm(5.0).units());
+        // Whole row 50.8 + 5 + 25.4 = 81.2 mm wide, starting at 100 - 40.6 = 59.4 -> 59 mm.
+        assert_eq!(b[0].left, Length::from_mm(59.0));
+        assert_eq!(b[0].top, Length::from_mm(87.0));
+        assert_eq!(b[1].top, Length::from_mm(87.0));
+    }
+
+    #[test]
+    fn a_dropped_picture_finds_the_shape_under_it() {
+        let mut doc = Document::sample_pages(1);
+        doc.pages[0].objects.clear();
+        let shape = placed(&mut doc, 0, pixels(300, 300), None, None, Some((Length::from_mm(50.0), Length::from_mm(50.0))));
+        let id = shape.id;
+        doc.pages[0].objects.push(shape);
+        let (x, y) = (Length::from_mm(50.0).to_pt(), Length::from_mm(50.0).to_pt());
+        assert_eq!(picture_target(&doc.pages[0].objects, x, y, 1.0), Some(id));
+        assert_eq!(picture_target(&doc.pages[0].objects, 1.0, 1.0, 1.0), None);
+    }
+
+    #[test]
+    fn copied_pictures_get_a_file_name_and_address() {
+        assert_eq!(picture_file_name(Some("sky photo.JPG"), "Image"), "sky photo.png");
+        assert_eq!(picture_file_name(Some("a/b"), "Image"), "a_b.png");
+        assert_eq!(picture_file_name(None, "Image"), "Image.png");
+        assert_eq!(picture_file_name(Some("v1.2 poster"), "Image"), "v1.2 poster.png");
+        let p = std::path::Path::new("/tmp/My photo к.png");
+        assert_eq!(file_uri(p), "file:///tmp/My%20photo%20%D0%BA.png");
+        assert_eq!(file_uri_path(&file_uri(p)).as_deref(), Some(p));
+    }
+
+    #[test]
+    fn file_addresses_become_paths() {
+        assert_eq!(file_uri_path("file:///home/a/My%20photo.jpg"), Some("/home/a/My photo.jpg".into()));
+        assert_eq!(file_uri_path("file://localhost/tmp/x.png"), Some("/tmp/x.png".into()));
+        assert_eq!(file_uri_path("file:///tmp/%D0%BA.png"), Some("/tmp/к.png".into()));
+        assert_eq!(file_uri_path("https://example.com/a.png"), None);
     }
 
     #[test]

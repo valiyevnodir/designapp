@@ -362,7 +362,19 @@ impl App {
     /// File > New window: another DesignApp window with a new document (open
     /// a file in it to have two files side by side).
     pub fn new_window(&mut self) {
-        let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
+        self.new_window_with(None);
+    }
+
+    /// Another DesignApp window (its own process), with this file open or
+    /// a new document.
+    pub fn new_window_with(&mut self, file: Option<&Path>) {
+        let started = std::env::current_exe().and_then(|exe| {
+            let mut command = std::process::Command::new(exe);
+            if let Some(file) = file {
+                command.arg(file);
+            }
+            command.spawn()
+        });
         if let Err(e) = started {
             self.tell(&tr!("ask-could-not-open-window"), &e.to_string());
         }

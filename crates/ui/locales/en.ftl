@@ -156,6 +156,10 @@ ask-lose-text = { $problem }
 ask-could-not-open-window = Could not open a new window
 ask-could-not-open = Could not open the file
 ask-could-not-place = Could not place the picture
+ask-could-not-place-some = Some files could not be placed
+# File names of copied pictures (pasted into a file manager).
+copied-picture-name = Picture
+copied-objects-name = Copied objects
 ask-changed-outside = This file was changed in another program
 ask-changed-outside-text = The pages of this PDF were changed after DesignApp saved it. DesignApp can open the version it saved, but the changes made in the other program will not be shown.
 ask-could-not-save-copy = Could not save the copy

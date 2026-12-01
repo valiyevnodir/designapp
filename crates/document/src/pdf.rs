@@ -687,7 +687,67 @@ pub(crate) fn fingerprint(page_contents: &[Vec<u8>]) -> String {
 
 /// Build the PDF file for a document and return its bytes.
 pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
+    let built = build(doc, None)?;
+    let mut pdf = built.pdf;
+    let mut out = Vec::new();
+    classic_table(&mut pdf);
+    pdf.save_to(&mut out)?;
+    Ok(out)
+}
+
+/// Working files use the classic cross-reference table (every PDF reader
+/// knows it), so the parts later saves add to the end (`crate::update`,
+/// which writes classic tables too) match the file's own form.
+fn classic_table(pdf: &mut PdfDoc) {
+    pdf.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+}
+
+/// The whole file (as `to_pdf_bytes`) and where its big parts are, so later
+/// saves can add only the changes (`crate::update`).
+pub fn to_pdf_with_layout(doc: &Document) -> Result<(Vec<u8>, crate::update::FileLayout)> {
+    let built = build(doc, None)?;
+    let (images, fonts, blob_bytes) = (built.images, built.fonts, built.blob_bytes);
+    let mut pdf = built.pdf;
+    let mut out = Vec::new();
+    classic_table(&mut pdf);
+    pdf.save_to(&mut out)?;
+    let len = out.len() as u64;
+    let layout = crate::update::FileLayout {
+        len,
+        prev_xref: crate::update::startxref(&out).ok_or("the written file has no startxref")?,
+        next_id: pdf.max_id + 1,
+        images,
+        fonts,
+        tail: len.saturating_sub(blob_bytes),
+        dead: 0,
+    };
+    Ok((out, layout))
+}
+
+/// A document's PDF objects, before they are written out.
+pub(crate) struct Built {
+    pub pdf: PdfDoc,
+    /// The editable data as stored (before compression).
+    pub json: Vec<u8>,
+    /// Every picture and whole font file the file holds afterwards: those
+    /// written now and those reused from `reuse`.
+    pub images: std::collections::BTreeMap<String, (lopdf::ObjectId, Option<lopdf::ObjectId>)>,
+    pub fonts: std::collections::BTreeMap<String, lopdf::ObjectId>,
+    /// About how many bytes the pictures and font files written NOW take.
+    pub blob_bytes: u64,
+}
+
+/// Builds the PDF objects. With `reuse` (a file already on disk), pictures
+/// and whole font files that the file already holds are referred to, not
+/// written again, and new objects get numbers after the file's own.
+pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -> Result<Built> {
     let mut pdf = PdfDoc::with_version("1.7");
+    if let Some(r) = reuse {
+        pdf.max_id = r.next_id.saturating_sub(1);
+    }
+    let mut images = reuse.map(|r| r.images.clone()).unwrap_or_default();
+    let mut font_files = reuse.map(|r| r.fonts.clone()).unwrap_or_default();
+    let mut blob_bytes = 0u64;
     let pages_id = pdf.new_object_id();
 
     // The pages' drawing instructions first: they collect the fonts used.
@@ -703,14 +763,23 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
     // The pictures: /Im1, /Im2 ... in the order `used_images` gives.
     let mut pictures = lopdf::Dictionary::new();
     for (i, key) in crate::image::used_images(doc).iter().enumerate() {
+        if let Some(&(id, _)) = images.get(key) {
+            pictures.set(format!("Im{}", i + 1), id);
+            continue;
+        }
         let Some(data) = doc.image_data.get(key) else { continue };
         let (main, smask) = image_streams(key, data);
         let mut main = main;
+        let mut mask_id = None;
         if let Some(mask) = smask {
-            let mask_id = pdf.add_object(mask);
-            main.dict.set("SMask", mask_id);
+            blob_bytes += mask.content.len() as u64;
+            let id = pdf.add_object(mask);
+            main.dict.set("SMask", id);
+            mask_id = Some(id);
         }
+        blob_bytes += main.content.len() as u64;
         let id = pdf.add_object(main);
+        images.insert(key.clone(), (id, mask_id));
         pictures.set(format!("Im{}", i + 1), id);
     }
     if !pictures.is_empty() {
@@ -760,7 +829,7 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
             "Type" => "EmbeddedFile",
             "Subtype" => "application/json",
         },
-        json,
+        json.clone(),
     );
     let _ = data.compress();
     let data_id = pdf.add_object(data);
@@ -783,8 +852,16 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
     let mut files: Vec<(String, lopdf::ObjectId)> = vec![(EMBEDDED_NAME.to_string(), filespec_id)];
     for font in doc.fonts.iter().filter(|f| f.stored()) {
         let Some(bytes) = crate::text::font_bytes(doc, &font.key) else { continue };
-        let stream = compressed_font_stream(&font.key, &bytes);
-        let stream_id = pdf.add_object(stream);
+        let stream_id = match font_files.get(&font.key) {
+            Some(&id) => id,
+            None => {
+                let stream = compressed_font_stream(&font.key, &bytes);
+                blob_bytes += stream.content.len() as u64;
+                let id = pdf.add_object(stream);
+                font_files.insert(font.key.clone(), id);
+                id
+            }
+        };
         let name = unique_name(&files, &font_file_name(font, &bytes));
         let spec = pdf.add_object(dictionary! {
             "Type" => "Filespec",
@@ -815,10 +892,7 @@ pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
         },
     });
     pdf.trailer.set("Root", catalog_id);
-
-    let mut out = Vec::new();
-    pdf.save_to(&mut out)?;
-    Ok(out)
+    Ok(Built { pdf, json, images, fonts: font_files, blob_bytes })
 }
 
 #[cfg(test)]
@@ -1198,7 +1272,7 @@ mod tests {
         let doc = crate::text::sample_document();
         let bytes = to_pdf_bytes(&doc).unwrap();
         let pdf = PdfDoc::load_mem(&bytes).unwrap();
-        let names: Vec<String> = crate::load::embedded_files(&pdf).into_iter().map(|(n, _)| n).collect();
+        let names: Vec<String> = crate::load::embedded_files(&pdf).into_iter().map(|(n, _, _)| n).collect();
         assert_eq!(names, ["SourceSans3VF-Italic.ttf", "SourceSans3VF-Upright.ttf", EMBEDDED_NAME]);
         // Opening finds them by their bytes.
         let loaded = crate::load::from_pdf_bytes(&bytes).unwrap();

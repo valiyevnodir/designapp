@@ -331,6 +331,7 @@ impl App {
 
     /// Put a different document into the window.
     fn install(&mut self, session: Session) {
+        self.tidy_on_close();
         self.session = session;
         self.dialogs.asked_about_problem = false;
         self.typing.edit = None;
@@ -454,7 +455,10 @@ impl App {
     /// Quit (menu, Ctrl+Q, the close button, the desktop closing the window):
     /// after saving, or with the user's OK to lose the changes.
     pub fn request_quit(&mut self) {
-        self.when_saved(&tr!("action-close"), |app| app.quit_ready = true);
+        self.when_saved(&tr!("action-close"), |app| {
+            app.tidy_on_close();
+            app.quit_ready = true;
+        });
     }
 }
 

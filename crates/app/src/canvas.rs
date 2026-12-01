@@ -57,6 +57,8 @@ pub enum Held {
 /// The canvas state of the window.
 #[derive(Default)]
 pub struct CanvasState {
+    /// A tidy-up of the library file running in the background (Step 15d-1).
+    pub tidy: Option<std::thread::JoinHandle<editor::session::TidyDone>>,
     pub tool: editor::select::SelectTool,
     pub draw: Option<DrawTool>,
     pub hovered: Option<Id>,
@@ -208,7 +210,36 @@ impl App {
         }
         let tip = self.widgets.tooltip_due(&self.widget_state);
         let spring = self.panel_timers();
-        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring].into_iter().flatten().min()
+        let tidy = self.tidy_timer(now);
+        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring, tidy].into_iter().flatten().min()
+    }
+
+    /// Tidying up the library file (the whole file written anew without the
+    /// parts later saves replaced) once they add up: started in the
+    /// background when everything is saved, used when it finishes. Returns
+    /// when to look again while one runs.
+    fn tidy_timer(&mut self, now: Instant) -> Option<Instant> {
+        if self.canvas.tidy.as_ref().is_some_and(|t| t.is_finished()) {
+            if let Some(Ok(done)) = self.canvas.tidy.take().map(|t| t.join()) {
+                self.session.finish_tidy(done);
+            }
+        }
+        if self.canvas.tidy.is_none() && self.canvas.held.is_none() {
+            if let Some(job) = self.session.tidy_job() {
+                self.canvas.tidy = std::thread::Builder::new().name("tidy".into()).spawn(move || job.run()).ok();
+            }
+        }
+        self.canvas.tidy.as_ref().map(|_| now + Duration::from_millis(250))
+    }
+
+    /// The document is being closed (quit, New, Open): a running tidy-up is
+    /// finished, then the file is written anew if it carries replaced parts
+    /// or pictures no shape uses (kept until now for undo).
+    pub fn tidy_on_close(&mut self) {
+        if let Some(Ok(done)) = self.canvas.tidy.take().map(|t| t.join()) {
+            self.session.finish_tidy(done);
+        }
+        self.session.tidy_now();
     }
 
     /// Save now (Ctrl+S, the timer, closing). Problems are shown in the title

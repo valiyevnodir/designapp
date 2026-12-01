@@ -3,7 +3,8 @@
 //! been written, forced to disk, read back and found identical.
 
 use crate::library::{self, NameError};
-use document::file::{open_checked_from_path, save_to_path, OpenError};
+use document::file::{append_to_path, open_checked_from_path, read_from, replace_with, save_whole_with_layout, OpenError};
+use document::update::FileLayout;
 use document::history::History;
 use document::load::ContentStatus;
 use document::model::Document;
@@ -71,6 +72,47 @@ pub struct Session {
     /// Size and time of the library file as DesignApp last saved or opened it,
     /// to notice when it is deleted or changed by something else.
     stamp: Option<Stamp>,
+    /// Where the library file's parts are (Step 15d-1): with it, a save adds
+    /// only the changes to the end of the file. None = the next save writes
+    /// the whole file.
+    layout: Option<FileLayout>,
+    /// Counts the saves, so a tidy-up made in the background is used only if
+    /// no save came after it started.
+    saves: u64,
+}
+
+/// A tidy-up to run in the background: the whole file written anew, without
+/// the parts later saves replaced (`Session::tidy_job`).
+pub struct TidyJob {
+    doc: Document,
+    target: PathBuf,
+    saves: u64,
+}
+
+/// A finished tidy-up, to hand back to `Session::finish_tidy`.
+pub struct TidyDone {
+    target: PathBuf,
+    ready: PathBuf,
+    saves: u64,
+    result: Result<FileLayout, SaveProblem>,
+}
+
+impl TidyJob {
+    /// Writes the whole file next to the library file (hidden) and checks it
+    /// fully by reading it back. Runs on any thread.
+    pub fn run(self) -> TidyDone {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(self.target.file_name().unwrap_or_default());
+        name.push(".tidy");
+        let ready = self.target.with_file_name(name);
+        let result = save_whole_with_layout(&self.doc, &ready)
+            .map_err(|e| SaveProblem::Disk(e.to_string()))
+            .and_then(|layout| confirm(&ready, &self.doc).map(|_| layout));
+        if result.is_err() {
+            let _ = fs::remove_file(&ready);
+        }
+        TidyDone { target: self.target, ready, saves: self.saves, result }
+    }
 }
 
 /// A quick fingerprint of a file on disk: its size and last-change time.
@@ -100,6 +142,8 @@ impl Session {
             file: None,
             state: SaveState::Untouched,
             stamp: None,
+            layout: None,
+            saves: 0,
         }
     }
 
@@ -148,6 +192,7 @@ impl Session {
     pub fn moved_to_library(&mut self, library: &Path) {
         self.file = None;
         self.stamp = None;
+        self.layout = None;
         self.name = library::unique_name(Some(library), &self.name);
         if self.state != SaveState::Untouched {
             self.mark_changed();
@@ -184,8 +229,22 @@ impl Session {
             )));
         }
 
-        save_to_path(&self.doc, &target).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+        // The same file as last time, unchanged since: add only the changes
+        // to its end (if that fails, the whole file is written instead).
+        let same = renaming.is_none() && self.file.is_some() && self.stamp.is_some() && Stamp::of(&target) == self.stamp;
+        if let Some(layout) = self.layout.clone().filter(|_| same) {
+            if let Ok(layout) = self.add_to_end(&target, &layout) {
+                self.layout = Some(layout);
+                self.stamp = Stamp::of(&target);
+                self.saves += 1;
+                return Ok(());
+            }
+        }
+        self.layout = None;
+        let layout = save_whole_with_layout(&self.doc, &target).map_err(|e| SaveProblem::Disk(e.to_string()))?;
         confirm(&target, &self.doc)?;
+        self.layout = Some(layout);
+        self.saves += 1;
 
         // Only after the new file is confirmed: remove the file under the old name.
         if let Some(old) = renaming {
@@ -194,6 +253,82 @@ impl Session {
         self.stamp = Stamp::of(&target);
         self.file = Some(target);
         Ok(())
+    }
+
+    /// Adds the changes to the end of the library file and checks them: the
+    /// added bytes read back from the disk are exactly the ones written, and
+    /// the editable data in them is exactly this document. (The whole file is
+    /// read back and checked at each tidy-up.)
+    fn add_to_end(&self, target: &Path, layout: &FileLayout) -> Result<FileLayout, SaveProblem> {
+        let update = document::update::update_bytes(&self.doc, layout).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+        append_to_path(target, layout.len, &update.bytes).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+        let back = read_from(target, layout.len).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
+        if back != update.bytes {
+            return Err(SaveProblem::NotConfirmed("the added part differs on disk".to_string()));
+        }
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&update.json).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
+        let data: Document = envelope
+            .get("document")
+            .cloned()
+            .ok_or_else(|| SaveProblem::NotConfirmed("no document data".to_string()))
+            .and_then(|v| serde_json::from_value(v).map_err(|e| SaveProblem::NotConfirmed(e.to_string())))?;
+        if data != without_bytes(&self.doc) {
+            return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
+        }
+        Ok(update.layout)
+    }
+
+    /// A tidy-up to run in the background, when the replaced parts in the
+    /// file have added up (`FileLayout::tidy_due`) and everything is saved.
+    pub fn tidy_job(&self) -> Option<TidyJob> {
+        if self.state != SaveState::Saved || !self.layout.as_ref().is_some_and(FileLayout::tidy_due) {
+            return None;
+        }
+        Some(TidyJob { doc: self.doc.clone(), target: self.file.clone()?, saves: self.saves })
+    }
+
+    /// A background tidy-up finished: its file replaces the library file if
+    /// nothing was saved meanwhile and the file is unchanged; else it is
+    /// thrown away (a later tidy-up tries again).
+    pub fn finish_tidy(&mut self, done: TidyDone) {
+        let current = self.saves == done.saves
+            && self.state == SaveState::Saved
+            && self.file.as_deref() == Some(done.target.as_path())
+            && Stamp::of(&done.target) == self.stamp;
+        match done.result {
+            Ok(layout) if current && replace_with(&done.ready, &done.target).is_ok() => {
+                self.layout = Some(layout);
+                self.stamp = Stamp::of(&done.target);
+            }
+            _ => {
+                let _ = fs::remove_file(&done.ready);
+                // A failed tidy-up is tried again only after more changes.
+                if let Some(l) = self.layout.as_mut().filter(|_| current) {
+                    l.dead = 0;
+                }
+            }
+        }
+    }
+
+    /// When the document is closed: write the whole file anew if it carries
+    /// replaced parts or pictures no shape uses any more (kept until now for
+    /// undo). Only when everything is saved; a failure leaves the file as it
+    /// is (it is complete either way).
+    pub fn tidy_now(&mut self) {
+        let Some(layout) = &self.layout else { return };
+        let unused = layout.images.keys().any(|k| !document::image::used_images(&self.doc).contains(k));
+        if self.state != SaveState::Saved || (layout.dead == 0 && !unused) {
+            return;
+        }
+        let Some(target) = self.file.clone() else { return };
+        let done = TidyJob { doc: self.doc.clone(), target, saves: self.saves }.run();
+        self.finish_tidy(done);
+    }
+
+    /// Bytes of replaced parts the library file carries (for tests and timing).
+    pub fn dead_bytes(&self) -> u64 {
+        self.layout.as_ref().map_or(0, |l| l.dead)
     }
 
     /// Check that the library file is still there and unchanged since the last
@@ -245,11 +380,7 @@ fn confirm(path: &Path, doc: &Document) -> Result<(), SaveProblem> {
     let mut loaded_doc = loaded.document;
     let loaded_fonts = std::mem::take(&mut loaded_doc.font_data);
     let loaded_images = std::mem::take(&mut loaded_doc.image_data);
-    let mut mine = doc.clone();
-    mine.font_data.clear();
-    // Pictures no shape uses any more are not saved (undo keeps them in memory).
-    mine.image_data.clear();
-    if loaded_doc != mine {
+    if loaded_doc != without_bytes(doc) {
         return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
     }
     for font in doc.fonts.iter().filter(|f| f.stored()) {
@@ -267,6 +398,16 @@ fn confirm(path: &Path, doc: &Document) -> Result<(), SaveProblem> {
         }
     }
     Ok(())
+}
+
+/// The document without its font and picture bytes (which are not part of
+/// the editable data: they are checked on their own). Pictures no shape uses
+/// any more are not saved anyway (undo keeps them in memory).
+fn without_bytes(doc: &Document) -> Document {
+    let mut d = doc.clone();
+    d.font_data.clear();
+    d.image_data.clear();
+    d
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -290,6 +431,7 @@ pub struct Opened {
 pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
     let loaded = open_checked_from_path(path)?;
     let changed_outside = loaded.status == ContentStatus::ChangedOutside;
+    let (recovered, layout) = (loaded.recovered, loaded.layout);
     let doc = loaded.document;
 
     if let Some(lib) = library.filter(|lib| library::is_in_library(lib, path)) {
@@ -304,12 +446,15 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
             file: Some(path.to_path_buf()),
             stamp: Stamp::of(path),
             // If the pages were changed outside, the file does not match what
-            // we show: save again so the file and the screen agree.
-            state: if changed_outside {
+            // we show: save again so the file and the screen agree. The same
+            // for a file whose newest version was cut off (written anew).
+            state: if changed_outside || recovered {
                 SaveState::Pending
             } else {
                 SaveState::Saved
             },
+            layout: if changed_outside { None } else { layout },
+            saves: 0,
         };
         return Ok(Opened {
             session,
@@ -336,6 +481,8 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
                     stamp: Stamp::of(&existing),
                     file: Some(existing),
                     state: SaveState::Saved,
+                    layout: copy.layout,
+                    saves: 0,
                 };
                 return Ok(Opened {
                     session,
@@ -353,6 +500,8 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
         file: None,
         state: SaveState::Pending,
         stamp: None,
+        layout: None,
+        saves: 0,
     };
     Ok(Opened {
         session,
@@ -386,6 +535,98 @@ mod tests {
         s.doc.pages[0].objects.pop();
         s.mark_changed();
         assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+    }
+
+    /// Bytes that do not compress (a simple pseudo-random sequence).
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x: u32 = 2463534242;
+        (0..n).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }).collect()
+    }
+
+    fn picture_doc() -> Document {
+        let mut doc = blank();
+        let data = document::image::ImageData::Pixels { width: 300, height: 200, channels: 3, data: noise(300 * 200 * 3), alpha: None };
+        let object = crate::images::placed(&mut doc, 0, data, None, Some("photo".into()), None);
+        doc.pages[0].objects.push(object);
+        doc
+    }
+
+    fn move_first(s: &mut Session, mm: f64) {
+        if let document::model::ObjectKind::Rect(r) = &mut s.doc.pages[0].objects[0].kind {
+            r.x = Length::from_mm(mm);
+        }
+        s.mark_changed();
+    }
+
+    #[test]
+    fn later_saves_add_only_the_changes_and_tidying_shrinks_the_file() {
+        let lib = test_dir::fresh("add-to-end");
+        let mut s = Session::new(picture_doc(), Some(&lib));
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let file = s.file().unwrap().to_path_buf();
+        let first = fs::metadata(&file).unwrap().len();
+        for k in 0..20 {
+            move_first(&mut s, 10.0 + k as f64);
+            assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        }
+        let grown = fs::metadata(&file).unwrap().len();
+        // The picture (180 kB of pixels) was never written again.
+        assert!(grown - first < 20 * 8 * 1024, "grew by {}", grown - first);
+        assert!(s.dead_bytes() > 0);
+        assert_eq!(document::file::open_from_path(&file).unwrap(), s.doc);
+        // Tidying up: the whole file anew, as small as the first time.
+        let job = TidyJob { doc: s.doc.clone(), target: file.clone(), saves: s.saves };
+        s.finish_tidy(job.run());
+        assert_eq!(s.dead_bytes(), 0);
+        assert!(fs::metadata(&file).unwrap().len() <= first + 64);
+        assert_eq!(document::file::open_from_path(&file).unwrap(), s.doc);
+        // And adding to the end goes on from the tidy file.
+        move_first(&mut s, 5.0);
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        assert_eq!(document::file::open_from_path(&file).unwrap(), s.doc);
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_tidy_up_overtaken_by_a_save_is_thrown_away() {
+        let lib = test_dir::fresh("tidy-late");
+        let mut s = Session::new(picture_doc(), Some(&lib));
+        s.mark_changed();
+        s.save_now(Some(&lib));
+        let job = TidyJob { doc: s.doc.clone(), target: s.file().unwrap().to_path_buf(), saves: s.saves };
+        move_first(&mut s, 30.0);
+        s.save_now(Some(&lib));
+        s.finish_tidy(job.run());
+        // The newer save is what the file holds; no hidden file is left.
+        assert_eq!(document::file::open_from_path(s.file().unwrap()).unwrap(), s.doc);
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn closing_drops_pictures_no_shape_uses() {
+        let lib = test_dir::fresh("close-tidy");
+        let mut s = Session::new(picture_doc(), Some(&lib));
+        s.mark_changed();
+        s.save_now(Some(&lib));
+        let file = s.file().unwrap().to_path_buf();
+        let with_picture = fs::metadata(&file).unwrap().len();
+        // The picture's shape is deleted (undo would still need the picture).
+        s.doc.pages[0].objects.clear();
+        s.mark_changed();
+        s.save_now(Some(&lib));
+        assert!(fs::metadata(&file).unwrap().len() > with_picture);
+        s.tidy_now();
+        assert!(fs::metadata(&file).unwrap().len() < with_picture / 4);
+        // The file no longer holds the picture; memory still does (undo).
+        let back = document::file::open_from_path(&file).unwrap();
+        assert!(back.image_data.is_empty() && !s.doc.image_data.is_empty());
+        assert_eq!(without_bytes(&back), without_bytes(&s.doc));
     }
 
     #[test]
@@ -470,7 +711,7 @@ mod tests {
     fn outside_files_are_copied_into_the_library_once() {
         let lib = test_dir::fresh("import-lib");
         let outside = test_dir::fresh("import-outside").join("shapes.pdf");
-        save_to_path(&Document::sample(), &outside).unwrap();
+        document::file::save_to_path(&Document::sample(), &outside).unwrap();
         let original = fs::read(&outside).unwrap();
 
         let mut first = open(&outside, Some(&lib)).unwrap();
@@ -492,7 +733,7 @@ mod tests {
     fn library_files_are_edited_in_place() {
         let lib = test_dir::fresh("in-place");
         let path = lib.join("Flyer.pdf");
-        save_to_path(&Document::sample(), &path).unwrap();
+        document::file::save_to_path(&Document::sample(), &path).unwrap();
         let mut opened = open(&path, Some(&lib)).unwrap();
         assert!(!opened.copied_into_library);
         assert_eq!(opened.session.name(), "Flyer");

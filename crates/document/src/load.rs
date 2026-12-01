@@ -57,6 +57,11 @@ pub enum ContentStatus {
 pub struct Loaded {
     pub document: Document,
     pub status: ContentStatus,
+    /// Where the file's parts are, so the next save can add to its end.
+    pub layout: Option<crate::update::FileLayout>,
+    /// The file's newest version was damaged (a save cut off halfway) and
+    /// the version before it was read instead.
+    pub recovered: bool,
 }
 
 /// Follow a reference if needed, then expect a dictionary.
@@ -124,7 +129,7 @@ fn find_embedded(pdf: &PdfDoc) -> Option<Vec<u8>> {
 
 /// All embedded files of the PDF's name tree, by name (the stored fonts are
 /// among them).
-pub(crate) fn embedded_files(pdf: &PdfDoc) -> Vec<(String, Vec<u8>)> {
+pub(crate) fn embedded_files(pdf: &PdfDoc) -> Vec<(String, Vec<u8>, Option<ObjectId>)> {
     let mut out = Vec::new();
     let Some(list) = (|| {
         let catalog = pdf.catalog().ok()?;
@@ -141,10 +146,10 @@ pub(crate) fn embedded_files(pdf: &PdfDoc) -> Vec<(String, Vec<u8>)> {
         let Some(spec) = dict(pdf, spec) else { continue };
         let Some(ef) = spec.get(b"EF").ok().and_then(|o| dict(pdf, o)) else { continue };
         let Some(file_ref) = ef.get(b"F").ok().or_else(|| ef.get(b"UF").ok()) else { continue };
-        let Ok((_, file_obj)) = pdf.dereference(file_ref) else { continue };
+        let Ok((id, file_obj)) = pdf.dereference(file_ref) else { continue };
         let Ok(stream) = file_obj.as_stream() else { continue };
         let bytes = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
-        out.push((String::from_utf8_lossy(name).into_owned(), bytes));
+        out.push((String::from_utf8_lossy(name).into_owned(), bytes, id));
     }
     out
 }
@@ -262,12 +267,16 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
     document.fix_page_sizes();
     // The stored fonts: any attached file whose bytes are exactly a font the
     // data lists (found by content, whatever the file is called).
-    for (name, bytes) in embedded_files(&pdf) {
+    let mut font_files = std::collections::BTreeMap::new();
+    for (name, bytes, id) in embedded_files(&pdf) {
         if name == crate::pdf::EMBEDDED_NAME {
             continue;
         }
         let key = crate::fonts::font_key(&bytes);
         if document.fonts.iter().any(|f| f.key == key) {
+            if let Some(id) = id {
+                font_files.insert(key.clone(), id);
+            }
             document.font_data.insert(key, std::sync::Arc::new(bytes));
         }
     }
@@ -283,7 +292,8 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
     } else {
         ContentStatus::ChangedOutside
     };
-    Ok(Loaded { document, status })
+    let layout = crate::update::layout_of(&pdf, bytes, font_files);
+    Ok(Loaded { document, status, layout, recovered: false })
 }
 
 /// Every picture DesignApp saved in the file (keyed page pictures).

@@ -70,7 +70,7 @@ fn ui_frame(text: &str, size: f64, weight: u16) -> TextFrame {
     // The interface font first, the built-in font for what it lacks (▾, ✓, …).
     let family = family.map_or(standard.family.clone(), |f| format!("\"{f}\", \"{}\"", standard.family));
     let style = CharStyle { size: Length::from_pt(size), weight, family, ..standard };
-    TextFrame {
+    TextFrame { turn: Default::default(),
         x: Length::default(),
         y: Length::default(),
         width: Length::default(),

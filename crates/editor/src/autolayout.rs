@@ -148,7 +148,7 @@ mod tests {
         for (id, (x, y)) in ids.iter().zip(squares) {
             p.objects.push(Object::new(
                 *id,
-                ObjectKind::Rect(BoxShape {
+                ObjectKind::Rect(BoxShape { turn: Default::default(),
                     x: mm(*x),
                     y: mm(*y),
                     width: mm(10.0),

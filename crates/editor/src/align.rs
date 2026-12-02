@@ -208,7 +208,7 @@ mod tests {
         for (id, (x, w)) in ids.iter().zip([(10.0, 20.0), (35.0, 10.0), (90.0, 20.0)]) {
             page.objects.push(document::model::Object::new(
                 *id,
-                document::model::ObjectKind::Rect(document::model::BoxShape {
+                document::model::ObjectKind::Rect(document::model::BoxShape { turn: Default::default(),
                     x: mm(x),
                     y: mm(10.0),
                     width: mm(w),
@@ -238,7 +238,7 @@ mod tests {
             let (col, row) = ((k % 3) as f64, (k / 3) as f64);
             page.objects.push(document::model::Object::new(
                 *id,
-                document::model::ObjectKind::Rect(document::model::BoxShape {
+                document::model::ObjectKind::Rect(document::model::BoxShape { turn: Default::default(),
                     x: mm(10.0 + col * 30.0 + jitter[k]),
                     y: mm(10.0 + row * 30.0 - jitter[8 - k]),
                     width: mm(10.0),

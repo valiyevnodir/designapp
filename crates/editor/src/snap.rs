@@ -53,6 +53,19 @@ impl RefPoint {
         }
     }
 
+    /// The same point of a mirrored box: left and right (and/or top and
+    /// bottom) swap places.
+    pub fn mirrored(self, flip_x: bool, flip_y: bool) -> RefPoint {
+        let (mut c, mut r) = (self.column(), self.row());
+        if flip_x {
+            c = 2 - c;
+        }
+        if flip_y {
+            r = 2 - r;
+        }
+        RefPoint::ALL[r * 3 + c]
+    }
+
     /// 0 = left, 1 = middle, 2 = right.
     fn column(self) -> usize {
         RefPoint::ALL.iter().position(|r| *r == self).unwrap_or(0) % 3

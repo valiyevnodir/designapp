@@ -11,7 +11,7 @@ fn main() {
         let id = doc.new_id();
         doc.pages[0].objects.push(Object::new(
             id,
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: Length::from_mm(10.0 + (i % 20) as f64 * 9.5),
                 y: Length::from_mm(150.0 + (i / 20) as f64 * 8.0),
                 width: Length::from_mm(8.0),

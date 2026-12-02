@@ -292,7 +292,7 @@ impl App {
         self.page_in_view();
         let page = self.viewport.page;
         let Some(page_id) = self.session.doc.pages.get(page).map(|p| p.id) else { return };
-        let mut frame = TextFrame {
+        let mut frame = TextFrame { turn: Default::default(),
             x: Length::default(),
             y: Length::default(),
             width: Length::default(),

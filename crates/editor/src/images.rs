@@ -45,7 +45,7 @@ pub fn placed(doc: &mut Document, page: usize, data: ImageData, file_ppi: Option
     let key = doc.add_image(data);
     let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };
     let id = doc.new_id();
-    let mut object = Object::new(id, ObjectKind::Rect(BoxShape { x, y, width: w, height: h, corner: Default::default(), style }));
+    let mut object = Object::new(id, ObjectKind::Rect(BoxShape { turn: Default::default(), x, y, width: w, height: h, corner: Default::default(), style }));
     object.name = name;
     object
 }
@@ -163,7 +163,7 @@ pub fn file_uri_path(uri: &str) -> Option<std::path::PathBuf> {
 /// ellipses and frames).
 pub fn shape_box(object: &Object) -> Option<document::bounds::Bounds> {
     match &object.kind {
-        ObjectKind::Rect(_) | ObjectKind::Ellipse(_) | ObjectKind::Frame(_) => document::bounds::geometry_bounds(&object.kind),
+        ObjectKind::Rect(_) | ObjectKind::Ellipse(_) | ObjectKind::Frame(_) => document::turn::own_box(&object.kind),
         _ => None,
     }
 }

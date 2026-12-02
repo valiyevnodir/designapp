@@ -310,6 +310,15 @@ impl App {
                 .collect(),
             ..render::Overlay::default()
         };
+        // ONE turned object: its blue box turns with it.
+        if let Some(corners) = tool.turned_box(doc) {
+            overlay.selected.clear();
+            overlay.turned_selected.push(corners);
+        }
+        if let Some(corners) = self.hovered_turned() {
+            overlay.hover = None;
+            overlay.turned_hover = Some(corners);
+        }
         // Resizing with the proportion kept (Shift, or W/H linked): a red
         // diagonal over the selection, from the fixed corner to the dragged one.
         if let (Some(handle), Some((b, _))) = (tool.resize_handle(), tool.selection_bounds(doc)) {
@@ -329,6 +338,7 @@ impl App {
         if let Some((floating, slot)) = tool.reordering(doc) {
             overlay.preview = Some(floating.kind);
             overlay.hover = slot.map(box_of);
+            overlay.turned_hover = None;
             overlay.handles.clear();
         }
         // Alt (held, or locked by two taps): distances from the selection.
@@ -352,6 +362,7 @@ impl App {
                 };
                 if let Some((other, container)) = other {
                     overlay.hover = Some(box_of(other));
+            overlay.turned_hover = None;
                     for d in editor::measure::distances(&sel, &other, container) {
                         let (at, from, to) = (d.at.to_pt(), d.from.to_pt(), d.to.to_pt());
                         overlay.guides.push((d.vertical, at, from, to));
@@ -364,6 +375,7 @@ impl App {
         }
         if let Some(draw) = &self.canvas.draw {
             overlay.hover = None;
+            overlay.turned_hover = None;
             overlay.handles.clear();
             overlay.guides = draw.guides().iter().map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt())).collect();
             overlay.preview = draw.preview();
@@ -381,6 +393,21 @@ impl App {
     }
 
     /// The box of the object under the mouse, measured on the current page.
+    /// The hovered object's turned box (corners, points), when it is turned.
+    fn hovered_turned(&self) -> Option<[(f64, f64); 4]> {
+        let doc = &self.session.doc;
+        let id = self.canvas.hovered?;
+        let o = doc.find_object(id)?;
+        if !editor::rotate::is_turned(o) {
+            return None;
+        }
+        let b = editor::rotate::own_outer(o)?;
+        let page = document::pages::page_of_object(doc, id)?;
+        let (dx, dy) = document::pages::offset_between(doc, page, self.viewport.page);
+        let pt = Length::from_units(1).to_pt();
+        Some(document::turn::turned_corners(&o.kind, &b).map(|(x, y)| (x * pt + dx.to_pt(), y * pt + dy.to_pt())))
+    }
+
     fn hovered_bounds(&self) -> Option<editor::hit::Bounds> {
         let doc = &self.session.doc;
         let id = self.canvas.hovered?;
@@ -961,6 +988,11 @@ impl App {
         }
         if shift && !ctrl && !alt && letter == Some('a') {
             self.auto_layout();
+            return true;
+        }
+        // Shift+H / Shift+V: flip the selection (Figma).
+        if shift && !ctrl && !alt && matches!(letter, Some('h' | 'v')) && !self.canvas.tool.selection.ids.is_empty() {
+            self.flip_selection(letter == Some('h'));
             return true;
         }
         // Ctrl+\ or Shift+\ (as in Figma): hide or show the side panels.

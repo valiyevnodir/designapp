@@ -260,7 +260,7 @@ mod tests {
         let key = doc.add_image(data);
         let id = doc.new_id();
         let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };
-        let kind = ObjectKind::Rect(BoxShape { x: Length::from_mm(10.0), y: Length::from_mm(10.0), width: Length::from_mm(64.0), height: Length::from_mm(32.0), corner: Default::default(), style });
+        let kind = ObjectKind::Rect(BoxShape { turn: Default::default(), x: Length::from_mm(10.0), y: Length::from_mm(10.0), width: Length::from_mm(64.0), height: Length::from_mm(32.0), corner: Default::default(), style });
         doc.pages[0].objects.push(DocObject::new(id, kind));
         doc
     }

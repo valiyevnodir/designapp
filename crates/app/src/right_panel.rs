@@ -37,6 +37,9 @@ const Y: u32 = 11;
 const W: u32 = 12;
 const H: u32 = 13;
 const LINK: u32 = 14;
+const ANGLE: u32 = 15;
+const FLIP_H: u32 = 16;
+const FLIP_V: u32 = 17;
 const WHOLE_X: u32 = 20;
 const WHOLE_Y: u32 = 21;
 const WHOLE_W: u32 = 22;
@@ -65,6 +68,8 @@ pub struct RightPanel {
     linked: bool,
     /// A label drag of a count (columns, rows): the count when it started.
     scrub_count: Option<u32>,
+    /// A label drag of the angle: the angle (degrees) when it started.
+    angle_scrub: Option<f64>,
     /// A label drag of the picture's ppi or tile size: the value when it started.
     pub image_scrub: Option<f64>,
     /// The endless label drag: how far the mouse has moved in all, where it
@@ -242,6 +247,30 @@ impl App {
             active: self.right.linked,
             tip: tr!("panel-link-size"),
         });
+        y += ROW;
+        // The angle (shapes and text frames) and the two flips (anything).
+        let r = row(y);
+        let half = (r[2] - 30.0 - r[0] - 8.0) / 2.0;
+        if let Some(angle) = p.angle {
+            let text = match angle {
+                Shared::Same(a) => format_angle(a),
+                Shared::Mixed => tr!("mixed"),
+            };
+            c.push(Control::Field {
+                id: ANGLE,
+                rect: [r[0] + 44.0, r[1], r[0] + half, r[3]],
+                text,
+                label: Some((tr!("size-angle"), [r[0], r[1], r[0] + 42.0, r[3]])),
+                scrub: true,
+            });
+        }
+        let fx = r[0] + half + 8.0;
+        // (Lucide 1.78 draws "flip-vertical-2" with the mirror line upright,
+        // which is what flipping left to right looks like, and the other way round.)
+        for (k, (id, glyph, tip)) in [(FLIP_H, Icon::FlipVertical2, tr!("panel-flip-horizontal")), (FLIP_V, Icon::FlipHorizontal2, tr!("panel-flip-vertical"))].into_iter().enumerate() {
+            let x0 = fx + k as f64 * 32.0;
+            c.push(Control::IconButton { id, rect: [x0, r[1], x0 + 26.0, r[3]], icon: icon(glyph), active: false, tip });
+        }
         y += ROW;
         if let Some(whole) = p.whole {
             heading(&tr!("panel-whole"), y, &mut c);
@@ -673,6 +702,33 @@ impl App {
                 PanelEvent::Choose(id, i) if crate::layout_panel::is_layout_id(id) => self.layout_choose(id, i),
                 PanelEvent::Click(id) if crate::page_panel::is_page_id(id) => self.page_click(id),
                 PanelEvent::Choose(id, i) if crate::page_panel::is_page_id(id) => self.page_choose(id, i),
+                PanelEvent::Commit(ANGLE, text) => {
+                    if let Some(degrees) = parse_angle(&text) {
+                        self.apply_change(Change::Angle(degrees));
+                    }
+                }
+                // The angle's label: 1 degree per 4 pixels (Shift 15, Ctrl 0.1).
+                PanelEvent::ScrubStart(ANGLE) => {
+                    self.right.live_step = false;
+                    self.right.angle_scrub = self.selected_props().and_then(|p| match p.angle {
+                        Some(Shared::Same(a)) => Some(a as f64 / document::turn::DEGREE as f64),
+                        Some(Shared::Mixed) => Some(0.0),
+                        None => None,
+                    });
+                    self.begin_endless_drag();
+                }
+                PanelEvent::Scrub(ANGLE, dx) => {
+                    let Some(start) = self.right.angle_scrub else { continue };
+                    let step = if self.canvas.shift { 15.0 } else if self.canvas.ctrl { 0.1 } else { 1.0 };
+                    let steps = (dx / SCRUB_PX).round();
+                    let value = if self.canvas.shift { (start / 15.0).round() * 15.0 + steps * step } else { start + steps * step };
+                    self.apply_live(Change::Angle(value));
+                }
+                PanelEvent::ScrubEnd(ANGLE) => {
+                    self.right.angle_scrub = None;
+                    self.right.live_step = false;
+                    self.end_endless_drag();
+                }
                 PanelEvent::Commit(id, text) => self.commit_field(id, &text),
                 PanelEvent::ScrubStart(id) => {
                     self.right.live_step = false;
@@ -815,6 +871,8 @@ impl App {
         let Some(p) = self.selected_props() else { return };
         match id {
             LINK => self.right.linked = !self.right.linked,
+            FLIP_H => self.flip_selection(true),
+            FLIP_V => self.flip_selection(false),
             FILL_ON => {
                 let on = matches!(p.fill, Shared::Same(Some(_)) | Shared::Mixed);
                 self.apply_change(Change::Fill(if on { None } else { Some(NEW_FILL) }));
@@ -825,6 +883,11 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Flip the selection as one (Shift+H / Shift+V, the menu, the buttons).
+    pub fn flip_selection(&mut self, horizontal: bool) {
+        self.apply_change(Change::Flip(horizontal));
     }
 
     /// One change as one undo step.
@@ -894,4 +957,19 @@ impl App {
             out.icons.push((icon(Icon::MoveHorizontal), x - 10.0, y - 10.0, 20.0, false));
         }
     }
+}
+
+/// An angle as the panel shows it: degrees with up to 3 decimals and a
+/// degree sign ("30°", "-12.5°").
+pub fn format_angle(angle: i64) -> String {
+    let d = angle as f64 / document::turn::DEGREE as f64;
+    let s = format!("{d:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{}°", if s == "-0" { "0" } else { s })
+}
+
+/// A typed angle in degrees: a number or a sum ("90+45"), the degree sign
+/// allowed. Text that is not understood gives None.
+pub fn parse_angle(text: &str) -> Option<f64> {
+    editor::input::parse_number(&text.replace('°', "")).filter(|v| v.is_finite())
 }

@@ -440,7 +440,7 @@ mod tests {
     fn setup(text: &str) -> (Document, History, Id) {
         let mut doc = Document::sample_pages(1);
         let id = doc.new_id();
-        let frame = TextFrame {
+        let frame = TextFrame { turn: Default::default(),
             x: Length::from_mm(10.0),
             y: Length::from_mm(10.0),
             width: Length::from_mm(80.0),

@@ -521,7 +521,7 @@ pub(crate) mod tests {
     fn new_rect(doc: &mut Document) -> Object {
         Object::new(
             doc.new_id(),
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: Length::from_mm(1.0),
                 y: Length::from_mm(2.0),
                 width: Length::from_mm(3.0),

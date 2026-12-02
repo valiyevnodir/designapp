@@ -56,6 +56,10 @@ impl App {
         if editor::images::image_fill(o).is_none() || !o.children().is_empty() {
             return false;
         }
+        // Not yet for turned or mirrored shapes (Step 16 later).
+        if !document::turn::turn_of(&o.kind).is_none() {
+            return false;
+        }
         let Some(b) = editor::images::shape_box(o) else { return false };
         let inside = at.0 >= b.left.to_pt() && at.0 <= b.right.to_pt() && at.1 >= b.top.to_pt() && at.1 <= b.bottom.to_pt();
         if !inside {

@@ -34,6 +34,9 @@ pub struct TextFrame {
     #[serde(default, skip_serializing_if = "VerticalTrim::is_standard")]
     pub trim: VerticalTrim,
     pub story: Story,
+    /// Turned and/or mirrored around the box's middle (Step 16).
+    #[serde(default, skip_serializing_if = "crate::turn::Turn::is_none")]
+    pub turn: crate::turn::Turn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Hash)]
@@ -548,14 +551,14 @@ pub fn sample_document() -> crate::model::Document {
             story.paragraphs[1].align = TextAlign::Center;
             story.paragraphs[2].align = TextAlign::Right;
         }
-        let frame = TextFrame { x, y, width, height: mm(15.0), sizing, valign: VerticalAlign::Top, trim: Default::default(), story };
+        let frame = TextFrame { turn: Default::default(), x, y, width, height: mm(15.0), sizing, valign: VerticalAlign::Top, trim: Default::default(), story };
         let id = doc.new_id();
         doc.pages[page].objects.push(Object::new(id, ObjectKind::Text(frame)));
     }
     // A thin gray box shows the fixed frame's size (60 x 15 mm).
     let id = doc.new_id();
     let outline = Stroke { color: Color { r: 160, g: 160, b: 160 }, width: mm(0.1), join: Join::Sharp };
-    let shape = BoxShape {
+    let shape = BoxShape { turn: Default::default(),
         x: mm(20.0),
         y: mm(140.0),
         width: mm(60.0),
@@ -2095,7 +2098,7 @@ mod tests {
     }
 
     fn frame(text: &str, sizing: TextSizing, width_mm: f64) -> TextFrame {
-        TextFrame {
+        TextFrame { turn: Default::default(),
             x: Length::from_mm(10.0),
             y: Length::from_mm(10.0),
             width: Length::from_mm(width_mm),
@@ -2236,7 +2239,7 @@ mod tests {
     #[test]
     fn the_cursor_moves_through_lines_and_paragraphs() {
         let doc = Document::new();
-        let frame = TextFrame {
+        let frame = TextFrame { turn: Default::default(),
             x: Length::from_mm(0.0),
             y: Length::from_mm(0.0),
             width: Length::from_mm(30.0),
@@ -2271,7 +2274,7 @@ mod tests {
     #[test]
     fn a_line_separator_breaks_the_line_inside_a_paragraph() {
         let doc = Document::new();
-        let frame = |text: &str| TextFrame {
+        let frame = |text: &str| TextFrame { turn: Default::default(),
             x: Length::from_mm(0.0),
             y: Length::from_mm(0.0),
             width: Length::from_mm(100.0),

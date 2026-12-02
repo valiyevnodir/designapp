@@ -79,7 +79,7 @@ mod tests {
     use crate::model::{Corner, Style};
 
     fn rect(kind: Join, size_mm: f64) -> BoxShape {
-        BoxShape {
+        BoxShape { turn: Default::default(),
             x: Length::from_mm(0.0),
             y: Length::from_mm(0.0),
             width: Length::from_mm(40.0),

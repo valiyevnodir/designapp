@@ -78,7 +78,28 @@ enum Gesture {
         slant: Option<document::model::Slant>,
         /// The shape was pulled to its picture's own proportions.
         ratio: bool,
+        /// ONE turned shape: the drag works in its own upright space
+        /// (`originals` then holds its upright copy).
+        turned: Option<Box<TurnedResize>>,
     },
+}
+
+/// Resizing one turned shape along its own sides.
+#[derive(Debug, Clone, PartialEq)]
+struct TurnedResize {
+    /// The shape as it was (put back by Esc, recorded for undo).
+    real: Object,
+    /// Its own space to the page, in points.
+    matrix: kurbo::Affine,
+}
+
+/// The one selected object, when it is turned or mirrored (its numbers and
+/// handles then follow its own box).
+fn turned_one<'a>(selected: &[&'a Object]) -> Option<&'a Object> {
+    match selected {
+        [o] if crate::rotate::is_turned(o) && document::turn::can_turn(&o.kind) => Some(o),
+        _ => None,
+    }
 }
 
 /// The eight handles on the selection's box: corners and edge middles.
@@ -293,8 +314,31 @@ impl SelectTool {
         None
     }
 
+    /// The selection's blue box when it is ONE turned object: the four
+    /// corners of its own box as they lie on the page (points).
+    pub fn turned_box(&self, doc: &Document) -> Option<[(f64, f64); 4]> {
+        let selected = self.selected(doc);
+        let o = turned_one(&selected)?;
+        let b = crate::rotate::own_outer(o)?;
+        let pt = Length::from_units(1).to_pt();
+        Some(document::turn::turned_corners(&o.kind, &b).map(|(x, y)| (x * pt, y * pt)))
+    }
+
     /// The handles of the selection's box, if anything is selected.
     pub fn handles(&self, doc: &Document) -> Vec<(Handle, (Length, Length))> {
+        // One turned object: its own box's handles, turned with it.
+        let selected = self.selected(doc);
+        if let Some(o) = turned_one(&selected) {
+            let (Some(b), Some(m)) = (crate::rotate::own_outer(o), document::turn::matrix_units(&o.kind)) else { return Vec::new() };
+            return Handle::ALL
+                .iter()
+                .map(|h| {
+                    let (x, y) = h.position(&b);
+                    let p = m * kurbo::Point::new(x.units() as f64, y.units() as f64);
+                    (*h, (Length::from_units(p.x.round() as i64), Length::from_units(p.y.round() as i64)))
+                })
+                .collect();
+        }
         match self.selection_bounds(doc) {
             Some((b, _)) => Handle::ALL.iter().map(|h| (*h, h.position(&b))).collect(),
             None => Vec::new(),
@@ -316,8 +360,17 @@ impl SelectTool {
             return square;
         }
         // Anywhere along an edge of the blue box works like that edge's
-        // middle handle (owner, 23 Nov 2026).
-        let (b, _) = self.selection_bounds(doc)?;
+        // middle handle (owner, 23 Nov 2026). A turned object: its own box,
+        // with the point taken into its own space.
+        let selected = self.selected(doc);
+        let (b, at) = match turned_one(&selected) {
+            Some(o) => {
+                let m = document::turn::matrix_pt(&o.kind)?;
+                let p = m.inverse() * kurbo::Point::new(at.0, at.1);
+                (crate::rotate::own_outer(o)?, (p.x, p.y))
+            }
+            None => (self.selection_bounds(doc)?.0, at),
+        };
         let (l, t, r, btm) = (b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt());
         let between = |v: f64, lo: f64, hi: f64| v >= lo && v <= hi;
         if between(at.1, t, btm) && (at.0 - l).abs() <= radius {
@@ -345,6 +398,27 @@ impl SelectTool {
         deep: bool,
     ) {
         if let Some(handle) = self.handle_at(doc, at, tol * 1.5) {
+            // One turned shape: resized in its own upright space, without
+            // snapping to the page (16b may add it).
+            let selected = self.selected(doc);
+            if let Some(o) = turned_one(&selected) {
+                let (Some(b), Some(matrix)) = (crate::rotate::own_outer(o), document::turn::matrix_pt(&o.kind)) else { return };
+                let upright = Object { kind: document::turn::unturned(&o.kind), ..o.clone() };
+                let p = matrix.inverse() * kurbo::Point::new(at.0, at.1);
+                self.gesture = Gesture::Resizing {
+                    handle,
+                    start: (p.x, p.y),
+                    start_bounds: b,
+                    originals: vec![upright],
+                    targets: snap::Targets::default(),
+                    changed: false,
+                    guides: Vec::new(),
+                    slant: None,
+                    ratio: false,
+                    turned: Some(Box::new(TurnedResize { real: o.clone(), matrix })),
+                };
+                return;
+            }
             if let Some((b, _)) = self.selection_bounds(doc) {
                 self.gesture = Gesture::Resizing {
                     handle,
@@ -356,6 +430,7 @@ impl SelectTool {
                     guides: Vec::new(),
                     slant: None,
                     ratio: false,
+                    turned: None,
                 };
                 return;
             }
@@ -696,10 +771,18 @@ impl SelectTool {
     /// A handle is being dragged to `at`: resize the selection as one.
     fn resize_to(&mut self, doc: &mut Document, at: (f64, f64), distance: Length, keys: Keys) -> bool {
         let (snapping, step) = (self.snapping, self.step);
-        let Gesture::Resizing { handle, start, start_bounds: b, originals, targets, changed, guides, slant, ratio } =
+        let Gesture::Resizing { handle, start, start_bounds: b, originals, targets, changed, guides, slant, ratio, turned } =
             &mut self.gesture
         else {
             return false;
+        };
+        // A turned shape: the mouse in its own upright space.
+        let at = match turned {
+            Some(t) => {
+                let p = t.matrix.inverse() * kurbo::Point::new(at.0, at.1);
+                (p.x, p.y)
+            }
+            None => at,
         };
         let (mx, my) = handle.moves();
         let raw = (pt(at.0) - pt(start.0), pt(at.1) - pt(start.1));
@@ -710,7 +793,8 @@ impl SelectTool {
         // own edges are magnets (red lines), so its whole shape and
         // proportions are easy to get back.
         let picture = match originals.as_slice() {
-            [one] if keys.ctrl => crate::images::picture_rect(doc, one).zip(crate::images::shape_box(one)),
+            // (Not yet for a turned shape.)
+            [one] if keys.ctrl && turned.is_none() => crate::images::picture_rect(doc, one).zip(crate::images::shape_box(one)),
             _ => None,
         };
         if let Some((picture, geometry)) = picture {
@@ -740,10 +824,32 @@ impl SelectTool {
             return true;
         }
 
-        let x = EdgeSnap { lines: &targets.xs, distance, keys, snapping, step };
-        let y = EdgeSnap { lines: &targets.ys, distance, keys, snapping, step };
+        // A turned shape: free edges, then its own SIZE in whole steps
+        // (its edges lie across the page's lines).
+        let edge_keys = if turned.is_some() { Keys { ctrl: true, ..keys } } else { keys };
+        let x = EdgeSnap { lines: &targets.xs, distance, keys: edge_keys, snapping, step };
+        let y = EdgeSnap { lines: &targets.ys, distance, keys: edge_keys, snapping, step };
         let (mut left, mut right) = resize_axis(b.left, b.right, mx, raw.0, &x);
         let (mut top, mut bottom) = resize_axis(b.top, b.bottom, my, raw.1, &y);
+        if turned.is_some() && !keys.ctrl {
+            let whole = |lo: &mut Length, hi: &mut Length, side: i8| {
+                if side == 0 {
+                    return;
+                }
+                let size = round_to_step(*hi - *lo, step).max(Length::from_mm(MIN_SIZE_MM));
+                if keys.alt {
+                    let twice = lo.units() + hi.units();
+                    *lo = Length::from_units((twice - size.units()).div_euclid(2));
+                    *hi = Length::from_units((twice + size.units()).div_euclid(2));
+                } else if side < 0 {
+                    *lo = *hi - size;
+                } else {
+                    *hi = *lo + size;
+                }
+            };
+            whole(&mut left, &mut right, mx);
+            whole(&mut top, &mut bottom, my);
+        }
 
         // Diagonal guides win over the whole-step rounding too: a dragged
         // corner moves onto one nearby; a dragged edge slides along its own
@@ -861,6 +967,36 @@ impl SelectTool {
                 }
             }
         }
+        // A turned shape: turned again, with its fixed side (or middle)
+        // put back where it was on the page.
+        if let Some(t) = turned {
+            let turn = document::turn::turn_of(&t.real.kind);
+            let side = |lo_moved: bool, hi_moved: bool| match (lo_moved, hi_moved) {
+                (true, true) => 1,
+                (true, false) => 2,
+                _ => 0,
+            };
+            let col = side(left != b.left, right != b.right);
+            let row = side(top != b.top, bottom != b.bottom);
+            let fixed = RefPoint::ALL[row * 3 + col];
+            let old_local = fixed.of(b);
+            let old = t.matrix * kurbo::Point::new(old_local.0.to_pt(), old_local.1.to_pt());
+            for o in &mut objects {
+                if let Some(slot) = document::turn::turn_mut(&mut o.kind) {
+                    *slot = turn;
+                }
+                let (Some(nb), Some(m)) = (crate::rotate::own_outer(o), document::turn::matrix_pt(&o.kind)) else { continue };
+                let new_local = fixed.of(&nb);
+                let now = m * kurbo::Point::new(new_local.0.to_pt(), new_local.1.to_pt());
+                crate::props::translate_object(o, pt(old.x - now.x), pt(old.y - now.y));
+            }
+            for object in &objects {
+                let _ = Command::Replace { object: object.clone() }.apply(doc);
+            }
+            *changed = objects[..] != [t.real.clone()];
+            *guides = Vec::new();
+            return true;
+        }
         for object in &objects {
             let _ = Command::Replace { object: object.clone() }.apply(doc);
         }
@@ -903,8 +1039,12 @@ impl SelectTool {
                 });
                 true
             }
-            Gesture::Resizing { originals, changed: true, .. } => {
+            Gesture::Resizing { originals, changed: true, turned, .. } => {
                 self.last_move = None;
+                let originals = match turned {
+                    Some(t) => vec![t.real],
+                    None => originals,
+                };
                 history.record_done(Command::Batch(
                     originals.into_iter().map(|object| Command::Replace { object }).collect(),
                 ));
@@ -929,7 +1069,11 @@ impl SelectTool {
                 r.cancel(doc);
                 true
             }
-            Gesture::Resizing { originals, changed, .. } => {
+            Gesture::Resizing { originals, changed, turned, .. } => {
+                let originals = match turned {
+                    Some(t) => vec![t.real],
+                    None => originals,
+                };
                 for object in originals {
                     let _ = Command::Replace { object }.apply(doc);
                 }
@@ -1466,6 +1610,27 @@ mod tests {
         resize(&mut tool, &mut doc, p(120.0, 242.0), p(150.3, 250.0), Keys::default());
         let b = outer(&doc, ids[0]);
         assert_eq!((b.left, b.width(), b.height()), (Length::from_mm(20.0), Length::from_mm(130.0), Length::from_mm(50.0)));
+        assert!(tool.release(&mut h));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc, start, "one undo step");
+    }
+
+    #[test]
+    fn a_turned_shape_is_resized_along_its_own_sides() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        // The rectangle (20,217 100 x 50 mm) turned a quarter: it stands
+        // upright round its middle (70, 242): 45..95 wide, 192..292 tall.
+        if let Some(document::model::ObjectKind::Rect(b)) = doc.find_object_mut(ids[0]).map(|o| &mut o.kind) {
+            b.turn = document::turn::Turn { angle: 90 * document::turn::DEGREE, ..Default::default() };
+        }
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        let start = doc.clone();
+        // Its own right edge is now at the top: dragging it up makes it longer.
+        resize(&mut tool, &mut doc, p(70.0, 192.0), p(70.0, 161.7), Keys::default());
+        let o = doc.find_object(ids[0]).unwrap();
+        assert_eq!(crate::rotate::own_size(o), Some((Length::from_mm(130.0), Length::from_mm(50.0))), "whole millimetres");
+        let b = outer(&doc, ids[0]);
+        assert_eq!((b.left, b.top, b.bottom), (Length::from_mm(45.0), Length::from_mm(162.0), Length::from_mm(292.0)), "the other end stays");
         assert!(tool.release(&mut h));
         h.undo(&mut doc).unwrap();
         assert_eq!(doc, start, "one undo step");

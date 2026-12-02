@@ -32,7 +32,7 @@ const ONE_LINE_PT: f64 = 14.4;
 /// A new, empty text frame (Source Sans 3 Regular 12 pt, black, left).
 fn text_frame(x: Length, y: Length, width: Length, sizing: document::text::TextSizing) -> ObjectKind {
     use document::text::{CharStyle, ParagraphStyle, Story, TextFrame};
-    ObjectKind::Text(TextFrame {
+    ObjectKind::Text(TextFrame { turn: Default::default(),
         x,
         y,
         width,
@@ -155,7 +155,7 @@ impl DrawTool {
         // A new text frame is still empty: show it as a thin box (at least
         // one line high: 12 pt at 120%).
         if let ObjectKind::Text(t) = &kind {
-            return Some(ObjectKind::Rect(BoxShape {
+            return Some(ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: t.x,
                 y: t.y,
                 width: t.width,
@@ -259,7 +259,7 @@ impl DrawTool {
         } else {
             (start.0, start.1, start.0 + dx, start.1 + dy)
         };
-        let shape = BoxShape {
+        let shape = BoxShape { turn: Default::default(),
             x: left.min(right),
             y: top.min(bottom),
             width: Length::from_units((right - left).units().abs()),
@@ -290,7 +290,7 @@ impl DrawTool {
         if self.shape == Shape::Line {
             return line(at, (at.0 + size, at.1));
         }
-        self.box_kind(BoxShape {
+        self.box_kind(BoxShape { turn: Default::default(),
             x: at.0,
             y: at.1,
             width: size,
@@ -302,7 +302,7 @@ impl DrawTool {
 }
 
 fn line(from: (Length, Length), to: (Length, Length)) -> ObjectKind {
-    ObjectKind::Path(PathShape {
+    ObjectKind::Path(PathShape { turn: Default::default(),
         segments: vec![
             Segment::Move { to: Point { x: from.0, y: from.1 } },
             Segment::Line { to: Point { x: to.0, y: to.1 } },

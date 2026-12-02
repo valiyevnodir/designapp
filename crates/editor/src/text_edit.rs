@@ -354,6 +354,15 @@ impl TextEdit {
     pub fn index_at(&self, doc: &Document, at: (f64, f64)) -> Option<Caret> {
         let frame = self.frame(doc)?;
         let layout = text::layout(doc, frame);
+        // A turned frame: the point taken into the frame's own upright space.
+        let kind = ObjectKind::Text(frame.clone());
+        let at = match document::turn::matrix_pt(&kind) {
+            Some(m) => {
+                let p = m.inverse() * kurbo::Point::new(at.0, at.1);
+                (p.x, p.y)
+            }
+            None => at,
+        };
         Some(layout.caret_at((at.0 - frame.x.to_pt()) as f32, (at.1 - frame.y.to_pt()) as f32))
     }
 
@@ -458,7 +467,7 @@ mod tests {
     fn setup(text: &str) -> (Document, History, TextEdit) {
         let mut doc = Document::sample_pages(1);
         let id = doc.new_id();
-        let frame = TextFrame {
+        let frame = TextFrame { turn: Default::default(),
             x: Length::from_mm(10.0),
             y: Length::from_mm(10.0),
             width: Length::from_mm(80.0),

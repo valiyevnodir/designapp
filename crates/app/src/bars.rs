@@ -134,9 +134,16 @@ impl App {
         let fmt = |l: Length| format!("{} {}", unit.format(l), unit.name());
         let mut numbers = Vec::new();
         if let Some((b, count)) = self.canvas.tool.selection_bounds(doc) {
-            let (rx, ry) = self.canvas.tool.reference.of(&b);
+            let (mut rx, mut ry) = self.canvas.tool.reference.of(&b);
+            let (mut w, mut h) = (b.width(), b.height());
+            // One object: its own numbers (a turned one's own size).
+            if let [o] = self.canvas.tool.selected(doc)[..] {
+                if let (Some(a), Some(s)) = (editor::rotate::anchor(o, self.canvas.tool.reference), editor::rotate::own_size(o)) {
+                    (rx, ry, w, h) = (a.0, a.1, s.0, s.1);
+                }
+            }
             let many = if count > 1 { format!("{}   ", tr!("bar-objects", count = count)) } else { String::new() };
-            numbers.push((format!("{many}{}", tr!("bar-selection", x = fmt(rx), y = fmt(ry), w = fmt(b.width()), h = fmt(b.height()))), false));
+            numbers.push((format!("{many}{}", tr!("bar-selection", x = fmt(rx), y = fmt(ry), w = fmt(w), h = fmt(h))), false));
         }
         numbers.push((tr!("bar-page-of", page = self.viewport.page + 1, pages = doc.pages.len()), true));
         if let Some((px, py)) = self.page_point_of_mouse() {

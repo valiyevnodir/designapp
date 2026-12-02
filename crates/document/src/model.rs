@@ -383,6 +383,7 @@ impl Frame {
             height: self.height,
             corner: self.corner,
             style: self.style.clone(),
+            turn: crate::turn::Turn::default(),
         }
     }
 }
@@ -470,6 +471,9 @@ pub struct BoxShape {
     pub corner: Corner,
     #[serde(flatten)]
     pub style: Style,
+    /// Turned and/or mirrored around the box's middle (Step 16).
+    #[serde(default, skip_serializing_if = "crate::turn::Turn::is_none")]
+    pub turn: crate::turn::Turn,
 }
 
 /// A rectangle's corners: sharp, rounded with a radius, or cut off (the cut
@@ -495,9 +499,13 @@ impl Corner {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathShape {
+    /// The path's own (upright) points.
     pub segments: Vec<Segment>,
     #[serde(flatten)]
     pub style: Style,
+    /// Turned and/or mirrored around the middle of its points' box (Step 16).
+    #[serde(default, skip_serializing_if = "crate::turn::Turn::is_none")]
+    pub turn: crate::turn::Turn,
 }
 
 /// One step of a path. Curves are cubic Bézier curves (the kind PDF uses).
@@ -818,7 +826,7 @@ impl Document {
         let page_id = doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0)).id;
         let rect = Object::new(
             doc.new_id(),
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: Length::from_mm(20.0),
                 y: Length::from_mm(217.0),
                 width: Length::from_mm(100.0),
@@ -829,7 +837,7 @@ impl Document {
         );
         let ellipse = Object::new(
             doc.new_id(),
-            ObjectKind::Ellipse(BoxShape {
+            ObjectKind::Ellipse(BoxShape { turn: Default::default(),
                 x: Length::from_mm(30.0),
                 y: Length::from_mm(30.0),
                 width: Length::from_mm(80.0),
@@ -840,7 +848,7 @@ impl Document {
         );
         let triangle = Object::new(
             doc.new_id(),
-            ObjectKind::Path(PathShape {
+            ObjectKind::Path(PathShape { turn: Default::default(),
                 segments: vec![
                     Segment::Move { to: Point::mm(130.0, 80.0) },
                     Segment::Line { to: Point::mm(160.0, 30.0) },
@@ -863,7 +871,7 @@ impl Document {
         group.name = Some("Shapes".to_string());
         let line = Object::new(
             doc.new_id(),
-            ObjectKind::Path(PathShape {
+            ObjectKind::Path(PathShape { turn: Default::default(),
                 segments: vec![
                     Segment::Move { to: Point::mm(20.0, 120.0) },
                     Segment::Curve {
@@ -891,7 +899,7 @@ impl Document {
         for k in 0..count.max(1) {
             let rect = Object::new(
                 doc.new_id(),
-                ObjectKind::Rect(BoxShape {
+                ObjectKind::Rect(BoxShape { turn: Default::default(),
                     x: Length::from_mm(20.0),
                     y: Length::from_mm(20.0 + (k as f64 * 30.0) % 220.0),
                     width: Length::from_mm(100.0),
@@ -939,6 +947,18 @@ mod tests {
     fn json_round_trip_is_identical() {
         let doc = Document::sample();
         let json = serde_json::to_string_pretty(&doc).unwrap();
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(doc, back);
+    }
+
+    #[test]
+    fn turned_and_mirrored_shapes_survive_saving() {
+        let mut doc = Document::sample();
+        if let ObjectKind::Rect(b) = &mut doc.pages[0].objects[0].kind {
+            b.turn = crate::turn::Turn { angle: -12_345, flip_x: true, flip_y: false };
+        }
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains("\"turn\":{\"angle\":-12345,\"flip_x\":true}"), "got: {json}");
         let back: Document = serde_json::from_str(&json).unwrap();
         assert_eq!(doc, back);
     }

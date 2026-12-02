@@ -10,7 +10,7 @@ fn model_y_is_measured_from_the_top_and_flipped_for_pdf() {
         .objects
         .push(Object::new(
             id,
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: Length::from_pt(5.0),
                 y: Length::from_pt(10.0),
                 width: Length::from_pt(30.0),

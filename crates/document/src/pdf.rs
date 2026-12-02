@@ -299,6 +299,14 @@ fn fmt_num(v: f64) -> String {
     if s == "-0" || s.is_empty() { "0".to_string() } else { s.to_string() }
 }
 
+/// A turn matrix's number: 9 decimals, so even on the largest page (14,400
+/// pt) a turned point is off by less than 0.00002 pt.
+fn fmt_coef(v: f64) -> String {
+    let s = format!("{v:.9}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" || s.is_empty() { "0".to_string() } else { s.to_string() }
+}
+
 /// Tile mode: the tiles covering the box `b`, starting at `first` (at most
 /// 10,000, so a tiny tile cannot make a huge file).
 pub(crate) fn tile_rects(first: [f64; 4], b: [f64; 4]) -> Vec<[f64; 4]> {
@@ -368,7 +376,7 @@ impl PageWriter<'_> {
     fn image(&mut self, fill: &crate::model::ImageFill, kind: &ObjectKind, shape: &impl Fn(&mut Self)) {
         let Some(index) = self.images.iter().position(|k| *k == fill.image) else { return };
         let Some(data) = self.doc.image_data.get(&fill.image) else { return };
-        let Some(b) = crate::bounds::geometry_bounds(kind) else { return };
+        let Some(b) = crate::turn::own_box(kind) else { return };
         let b = [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
         let rect = crate::image::placement(fill, data.shown_size(), b);
         self.out.push_str("q\n");
@@ -420,6 +428,27 @@ impl PageWriter<'_> {
 
     fn objects(&mut self, objects: &[DocObject]) {
         for object in objects {
+            // A turned or mirrored shape: drawn upright inside a matrix that
+            // turns it (text and pictures turn with it, exactly).
+            let turned = crate::turn::matrix_pt(&object.kind);
+            if let Some(m) = turned {
+                // Our matrix works with y down; the PDF's y goes up from the
+                // page's bottom: flip, turn, flip back.
+                let h = self.page.height.to_pt();
+                let flip = kurbo::Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, h]);
+                let c = (flip * m * flip).as_coeffs();
+                let n: Vec<String> = c.iter().enumerate().map(|(i, v)| if i < 4 { fmt_coef(*v) } else { fmt_num(*v) }).collect();
+                self.out.push_str(&format!("q\n{} cm\n", n.join(" ")));
+            }
+            self.object(object);
+            if turned.is_some() {
+                self.out.push_str("Q\n");
+            }
+        }
+    }
+
+    fn object(&mut self, object: &DocObject) {
+        {
             match &object.kind {
                 ObjectKind::Group(g) => self.objects(&g.children),
                 // A frame: its box first, then its contents on top.
@@ -1014,7 +1043,7 @@ mod tests {
     }
 
     fn rect(x: f64, color: Color) -> ObjectKind {
-        ObjectKind::Rect(BoxShape {
+        ObjectKind::Rect(BoxShape { turn: Default::default(),
             x: Length::from_pt(x),
             y: Length::from_pt(0.0),
             width: Length::from_pt(10.0),
@@ -1026,6 +1055,21 @@ mod tests {
 
     const RED: Color = Color { r: 255, g: 0, b: 0 };
     const BLUE: Color = Color { r: 0, g: 0, b: 255 };
+
+    #[test]
+    fn a_turned_shape_is_drawn_upright_inside_a_turn_matrix() {
+        let mut doc = Document::new();
+        let mut turned = rect(0.0, RED);
+        if let ObjectKind::Rect(b) = &mut turned {
+            b.turn = crate::turn::Turn { angle: 90 * crate::turn::DEGREE, ..Default::default() };
+        }
+        let page = page_with(&mut doc, vec![turned]);
+        let text = page_text(&page);
+        // Turned a quarter counter-clockwise round its middle (5, 195 in
+        // the PDF's upward y).
+        assert!(text.contains("q\n0 1 -1 0 200 190 cm\n"), "page content was: {text}");
+        assert!(text.contains("\n0 190 10 10 re"), "page content was: {text}");
+    }
 
     #[test]
     fn groups_are_written_as_their_children_back_to_front() {
@@ -1053,7 +1097,7 @@ mod tests {
         let mut doc = Document::new();
         let page = page_with(
             &mut doc,
-            vec![ObjectKind::Ellipse(BoxShape {
+            vec![ObjectKind::Ellipse(BoxShape { turn: Default::default(),
                 x: Length::from_pt(10.0),
                 y: Length::from_pt(20.0),
                 width: Length::from_pt(40.0),
@@ -1078,7 +1122,7 @@ mod tests {
         let p = |x: f64, y: f64| Point { x: Length::from_pt(x), y: Length::from_pt(y) };
         let page = page_with(
             &mut doc,
-            vec![ObjectKind::Path(PathShape {
+            vec![ObjectKind::Path(PathShape { turn: Default::default(),
                 segments: vec![
                     Segment::Move { to: p(0.0, 0.0) },
                     Segment::Line { to: p(10.0, 0.0) },
@@ -1104,7 +1148,7 @@ mod tests {
         let mut doc = Document::new();
         let page = page_with(
             &mut doc,
-            vec![ObjectKind::Rect(BoxShape {
+            vec![ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: Length::from_pt(0.0),
                 y: Length::from_pt(0.0),
                 width: Length::from_pt(10.0),
@@ -1136,7 +1180,7 @@ mod tests {
             stroke: Some(Stroke { color: BLUE, width: Length::from_pt(1.0), join }),
             image: None,
         };
-        let rect = |style| ObjectKind::Rect(BoxShape {
+        let rect = |style| ObjectKind::Rect(BoxShape { turn: Default::default(),
             corner: crate::model::Corner::default(),
             x: Length::from_pt(0.0),
             y: Length::from_pt(0.0),
@@ -1160,7 +1204,7 @@ mod tests {
         let id = doc.new_id();
         doc.pages[1].objects.push(DocObject::new(
             id,
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: Length::from_mm(x_mm),
                 y: Length::from_mm(10.0),
                 width: Length::from_mm(20.0),

@@ -58,6 +58,9 @@ pub struct Props {
     pub corner_size: Option<Shared<Length>>,
     /// The auto layout settings, when exactly one auto layout frame is selected.
     pub layout: Option<Layout>,
+    /// The angle (1/1000 degree, counter-clockwise); None when something
+    /// that cannot turn yet (a group or frame) is selected.
+    pub angle: Option<Shared<i64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +95,12 @@ pub enum Change {
     CornerSize(Length),
     /// An auto layout setting of the selected frames.
     Layout(LayoutChange),
+    /// Turn each object to this angle (degrees, counter-clockwise) round
+    /// the reference point of its own box.
+    Angle(f64),
+    /// Mirror the selection as one, left to right (true) or top to bottom;
+    /// its box stays where it is.
+    Flip(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -183,7 +192,10 @@ fn shared<T: PartialEq + Copy>(values: impl Iterator<Item = T>, empty: T) -> Sha
 pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
     let objects: Vec<&Object> = ids.iter().filter_map(|id| doc.find_object(*id)).collect();
     let all = hit::bounds_of_all(objects.iter().copied())?;
-    let each: Vec<Bounds> = objects.iter().filter_map(|o| hit::bounds(o)).collect();
+    // Each object's own numbers: a turned object's own size and the
+    // reference point of its turned box.
+    let anchors: Vec<(Length, Length)> = objects.iter().filter_map(|o| crate::rotate::anchor(o, reference)).collect();
+    let sizes: Vec<(Length, Length)> = objects.iter().filter_map(|o| crate::rotate::own_size(o)).collect();
     let (wx, wy) = reference.of(&all);
     let shapes = shapes(objects.iter().copied());
     let styles: Vec<&Style> = shapes.iter().filter_map(|o| style_of(o)).collect();
@@ -204,10 +216,10 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
         _ => None,
     });
     Some(Props {
-        x: shared(each.iter().map(|b| reference.of(b).0), wx),
-        y: shared(each.iter().map(|b| reference.of(b).1), wy),
-        w: shared(each.iter().map(Bounds::width), all.width()),
-        h: shared(each.iter().map(Bounds::height), all.height()),
+        x: shared(anchors.iter().map(|a| a.0), wx),
+        y: shared(anchors.iter().map(|a| a.1), wy),
+        w: shared(sizes.iter().map(|s| s.0), all.width()),
+        h: shared(sizes.iter().map(|s| s.1), all.height()),
         whole: (objects.len() > 1).then_some(Whole {
             x: wx,
             y: wy,
@@ -227,6 +239,7 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
             },
             _ => None,
         },
+        angle: crate::rotate::angles(objects.iter().copied()).map(|t| shared(t.iter().map(|t| t.angle), 0)),
     })
 }
 
@@ -244,6 +257,29 @@ pub fn apply(
     let command = match change {
         Change::X(v) => on_copy(doc, ids, true, |d, set| place(d, set, reference, true, v))?,
         Change::Y(v) => on_copy(doc, ids, true, |d, set| place(d, set, reference, false, v))?,
+        Change::Angle(degrees) => {
+            let mut commands = Vec::new();
+            for id in ids {
+                let Some(o) = doc.find_object(*id) else { continue };
+                if let Some(t) = crate::rotate::turned_to(o, reference, degrees) {
+                    if &t != o {
+                        commands.push(Command::Replace { object: t });
+                    }
+                }
+            }
+            Command::Batch(commands)
+        }
+        Change::Flip(horizontal) => {
+            let objects: Vec<Object> = ids.iter().filter_map(|id| doc.find_object(*id).cloned()).collect();
+            Command::Batch(
+                crate::rotate::mirrored_all(&objects, horizontal)
+                    .into_iter()
+                    .zip(&objects)
+                    .filter(|(new, old)| new != *old)
+                    .map(|(object, _)| Command::Replace { object })
+                    .collect(),
+            )
+        }
         Change::W(v, linked) => on_copy(doc, ids, true, |d, set| size_to(d, set, reference, true, v, linked))?,
         Change::H(v, linked) => on_copy(doc, ids, true, |d, set| size_to(d, set, reference, false, v, linked))?,
         Change::WholeX(v) => on_copy(doc, ids, false, |d, set| place(d, set, reference, true, v))?,
@@ -399,10 +435,15 @@ fn on_copy(
 
 /// Move the objects (as one) so their reference point is at `value`.
 fn place(doc: &mut Document, ids: &[Id], reference: RefPoint, horizontal: bool, value: Length) -> Result<(), PropError> {
-    let Some(b) = hit::bounds_of_all(ids.iter().filter_map(|id| doc.find_object(*id))) else {
+    // One object: the reference point of its own (turned) box.
+    let point = match ids {
+        [id] => doc.find_object(*id).and_then(|o| crate::rotate::anchor(o, reference)),
+        _ => hit::bounds_of_all(ids.iter().filter_map(|id| doc.find_object(*id))).map(|b| reference.of(&b)),
+    };
+    let Some(point) = point else {
         return Ok(());
     };
-    let now = pick_axis(reference.of(&b), horizontal);
+    let now = pick_axis(point, horizontal);
     let d = value - now;
     let zero = Length::default();
     let (dx, dy) = if horizontal { (d, zero) } else { (zero, d) };
@@ -422,10 +463,15 @@ fn size_to(
     value: Length,
     linked: bool,
 ) -> Result<(), PropError> {
-    let Some(before) = hit::bounds_of_all(ids.iter().filter_map(|id| doc.find_object(*id))) else {
+    // One object: its own size (upright, even when turned).
+    let size = match ids {
+        [id] => doc.find_object(*id).and_then(crate::rotate::own_size),
+        _ => hit::bounds_of_all(ids.iter().filter_map(|id| doc.find_object(*id))).map(|b| (b.width(), b.height())),
+    };
+    let Some((w, h)) = size else {
         return Ok(());
     };
-    let (old, other) = if horizontal { (before.width(), before.height()) } else { (before.height(), before.width()) };
+    let (old, other) = if horizontal { (w, h) } else { (h, w) };
     if value != old {
         resize(doc, ids, reference, horizontal, value)?.apply(doc).map_err(PropError::Edit)?;
     }
@@ -481,6 +527,12 @@ fn resize(doc: &Document, ids: &[Id], reference: RefPoint, horizontal: bool, siz
 /// (outlines included) is exactly `size`, with the reference point kept where
 /// it was. Used by the panel and by the resize handles.
 pub fn resized(originals: &[Object], reference: RefPoint, horizontal: bool, size: Length) -> Result<Vec<Object>, PropError> {
+    // One turned shape: along its OWN sides (its own size).
+    if let [one] = originals {
+        if crate::rotate::is_turned(one) && document::turn::can_turn(&one.kind) {
+            return crate::rotate::resized_turned(one, reference, horizontal, size).map(|o| vec![o]);
+        }
+    }
     let outer = hit::bounds_of_all(originals.iter()).ok_or(PropError::NoSize)?;
     let geometry = originals
         .iter()
@@ -545,7 +597,15 @@ fn scaled(v: Length, origin: Length, factor: f64) -> Length {
     origin + Length::from_units(((v - origin).units() as f64 * factor).round() as i64)
 }
 
+/// Stretch an object (and everything inside it) along one page axis.
+pub fn scale_object(o: &mut Object, horizontal: bool, origin: Length, factor: f64) {
+    scale(o, horizontal, origin, factor);
+}
+
 fn scale(o: &mut Object, horizontal: bool, origin: Length, factor: f64) {
+    if crate::rotate::is_turned(o) {
+        return crate::rotate::scale_turned(o, horizontal, origin, factor);
+    }
     let point = |p: &mut Point| {
         if horizontal {
             p.x = scaled(p.x, origin, factor);
@@ -830,7 +890,7 @@ mod tests {
         let page = doc.add_page(mm(210.0), mm(297.0));
         page.objects.push(Object::new(
             id,
-            ObjectKind::Path(document::model::PathShape {
+            ObjectKind::Path(document::model::PathShape { turn: Default::default(),
                 segments: vec![
                     Segment::Move { to: Point::mm(10.0, 10.0) },
                     Segment::Line { to: Point::mm(60.0, 10.0) },
@@ -856,7 +916,7 @@ mod tests {
     fn resizing_a_text_frame_makes_it_fixed() {
         use document::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing, VerticalAlign};
         for sizing in [TextSizing::AutoWidth, TextSizing::AutoHeight, TextSizing::Fixed] {
-            let frame = TextFrame {
+            let frame = TextFrame { turn: Default::default(),
                 x: Length::from_mm(10.0),
                 y: Length::from_mm(10.0),
                 width: Length::from_mm(40.0),

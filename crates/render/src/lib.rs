@@ -47,6 +47,13 @@ const SPACING_AREA: AlphaColor<Srgb> = AlphaColor::from_rgba8(242, 78, 158, 50);
 pub struct Overlay {
     /// A thin blue box around each selected object.
     pub selected: Vec<[f64; 4]>,
+    /// A turned selected object's blue box: its four corners (points).
+    pub turned_selected: Vec<[(f64, f64); 4]>,
+    /// The hover box of a turned object (instead of `hover`).
+    pub turned_hover: Option<[(f64, f64); 4]>,
+    /// Typing in a turned text frame: its matrix (points), which turns the
+    /// text highlight, cursor and underlines with the text.
+    pub text_turn: Option<kurbo::Affine>,
     /// The selection box being dragged on empty space.
     pub selection_box: Option<[f64; 4]>,
     /// Snap lines: (vertical?, position, from, to), all in points. A vertical
@@ -876,6 +883,27 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         ctx.set_paint(SELECTION_BLUE);
         ctx.stroke_rect(&to_window(b));
     }
+    let turned_box = |ctx: &mut RenderContext, corners: &[(f64, f64); 4]| {
+        let mut path = BezPath::new();
+        for (i, (x, y)) in corners.iter().enumerate() {
+            let p = (view.left + x * view.scale, view.top + y * view.scale);
+            if i == 0 { path.move_to(p) } else { path.line_to(p) }
+        }
+        path.close_path();
+        ctx.set_paint(SELECTION_BLUE);
+        ctx.stroke_path(&path);
+    };
+    for corners in &overlay.turned_selected {
+        turned_box(ctx, corners);
+    }
+    if let Some(corners) = &overlay.turned_hover {
+        turned_box(ctx, corners);
+    }
+    // Typing in a turned text frame: the marks turn with the text.
+    if let Some(m) = overlay.text_turn {
+        let w = kurbo::Affine::translate((view.left, view.top)) * kurbo::Affine::scale(view.scale);
+        ctx.set_transform(w * m * w.inverse());
+    }
     // Selected text: light blue over the letters (not pixel-snapped: it
     // follows the letters exactly).
     ctx.set_paint(TEXT_SELECTION);
@@ -896,6 +924,7 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         ctx.set_paint(TEXT_CARET);
         ctx.fill_rect(&Rect::new(x - (width / 2.0).floor(), (view.top + top * view.scale).round(), x - (width / 2.0).floor() + width, (view.top + bottom * view.scale).round()));
     }
+    ctx.reset_transform();
     // Spacing handles: a short pink bar in the middle of each gap; the gap
     // under the mouse is filled light pink.
     for &(r, hot, upright) in &overlay.spacing {
@@ -977,6 +1006,20 @@ fn draw_objects(ctx: &mut RenderContext, doc: &Document, objects: &[Object], vie
 }
 
 fn draw_kind(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, view: &View) {
+    // A turned or mirrored shape is drawn upright through a matrix that
+    // turns it on the window (text and pictures turn with it).
+    if let Some(m) = document::turn::matrix_pt(kind) {
+        let w = kurbo::Affine::translate((view.left, view.top)) * kurbo::Affine::scale(view.scale);
+        ctx.set_transform(w * m * w.inverse());
+        draw_upright(ctx, doc, kind, view);
+        ctx.reset_transform();
+        return;
+    }
+    draw_upright(ctx, doc, kind, view);
+}
+
+/// A shape drawn from its own upright geometry.
+fn draw_upright(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, view: &View) {
     match kind {
         ObjectKind::Group(g) => draw_objects(ctx, doc, &g.children, view),
         // A frame: its box, then its contents on top.
@@ -1092,7 +1135,7 @@ fn draw_shape(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, segmen
     if let Some(fill) = style.fill {
         ctx.set_fill_rule(Fill::NonZero);
         ctx.set_paint(color(fill));
-        if upright_edges(segments) {
+        if upright_edges(segments) && document::turn::turn_of(kind).is_upright() {
             ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
             ctx.fill_path(&path);
             ctx.set_aliasing_threshold(None);
@@ -1499,7 +1542,7 @@ fn draw_picture_ghost(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind
     let Some(style) = document::model::style_of(kind) else { return };
     let Some(fill) = &style.image else { return };
     let Some(data) = doc.image_data.get(&fill.image) else { return };
-    let Some(b) = document::bounds::geometry_bounds(kind) else { return };
+    let Some(b) = document::turn::own_box(kind) else { return };
     let segments = match kind {
         ObjectKind::Rect(r) => rect_segments(r).to_vec(),
         ObjectKind::Ellipse(e) => ellipse_segments(e).to_vec(),
@@ -1537,7 +1580,9 @@ fn draw_picture_ghost(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind
 
 /// A shape's picture, inside the shape (`path` is the clip).
 fn draw_image(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, fill: &document::model::ImageFill, path: &BezPath, view: &View) {
-    let Some(b) = document::bounds::geometry_bounds(kind) else { return };
+    let Some(b) = document::turn::own_box(kind) else { return };
+    // Where the shape lies on the page (turned: the box around it).
+    let Some(on_page) = document::bounds::geometry_bounds(kind) else { return };
     let b = [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
     let win = |r: [f64; 4]| [view.left + r[0] * view.scale, view.top + r[1] * view.scale, view.left + r[2] * view.scale, view.top + r[3] * view.scale];
     ctx.set_fill_rule(Fill::NonZero);
@@ -1549,7 +1594,7 @@ fn draw_image(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, fill: 
     };
     // Off screen (scrolled or zoomed away): nothing to draw, and the picture
     // is not read at all.
-    let shape = win(b);
+    let shape = win([on_page.left.to_pt(), on_page.top.to_pt(), on_page.right.to_pt(), on_page.bottom.to_pt()]);
     let (sw, sh) = (ctx.width() as f64, ctx.height() as f64);
     if shape[0].max(shape[2]) < 0.0 || shape[0].min(shape[2]) > sw || shape[1].max(shape[3]) < 0.0 || shape[1].min(shape[3]) > sh {
         return;
@@ -1639,7 +1684,7 @@ mod tests {
     }
 
     fn rect(x: f64, y: f64, w: f64, h: f64, style: Style) -> ObjectKind {
-        ObjectKind::Rect(BoxShape {
+        ObjectKind::Rect(BoxShape { turn: Default::default(),
             corner: document::model::Corner::default(),
             x: Length::from_pt(x),
             y: Length::from_pt(y),
@@ -1693,7 +1738,7 @@ mod tests {
 
     #[test]
     fn ellipse_fills_its_middle_not_its_corners() {
-        let px = render(vec![ObjectKind::Ellipse(BoxShape {
+        let px = render(vec![ObjectKind::Ellipse(BoxShape { turn: Default::default(),
             x: Length::from_pt(0.0),
             y: Length::from_pt(0.0),
             width: Length::from_pt(80.0),
@@ -1711,7 +1756,7 @@ mod tests {
             x: Length::from_pt(x),
             y: Length::from_pt(y),
         };
-        let px = render(vec![ObjectKind::Path(PathShape {
+        let px = render(vec![ObjectKind::Path(PathShape { turn: Default::default(),
             segments: vec![
                 Segment::Move { to: p(0.0, 50.0) },
                 Segment::Line { to: p(100.0, 50.0) },
@@ -1798,6 +1843,7 @@ mod tests {
             text_caret: None,
             text_underlines: Vec::new(),
             ui: Vec::new(),
+            ..Overlay::default()
         };
         let px = Renderer::new().render(&page, &overlay, view, 1.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 30, 50), [13, 153, 255, 255], "on the box's left edge");
@@ -1826,7 +1872,7 @@ mod tests {
         let id = doc.new_id();
         doc.pages[first].objects.push(Object::new(
             id,
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: Length::from_pt(x),
                 y: Length::from_pt(50.0),
                 width: Length::from_pt(20.0),

@@ -34,6 +34,15 @@ const LINE_REACH_FACTOR: f64 = 2.0;
 /// - Ellipses and closed paths: only painted parts: inside a fill, or within
 ///   `tolerance` (plus half the outline width) of the outline, on either side.
 pub fn hits(object: &Object, x: f64, y: f64, tolerance: f64) -> bool {
+    // A turned rectangle or text frame: the point is taken into the shape's
+    // own upright space (turning keeps distances, so the tolerance holds).
+    if matches!(object.kind, ObjectKind::Rect(_) | ObjectKind::Text(_)) {
+        if let Some(m) = document::turn::matrix_pt(&object.kind) {
+            let p = m.inverse() * kurbo::Point::new(x, y);
+            let upright = Object::new(object.id, document::turn::unturned(&object.kind));
+            return hits(&upright, p.x, p.y, tolerance);
+        }
+    }
     // A frame: anywhere in its box (like a rectangle), or on its contents.
     if let ObjectKind::Frame(f) = &object.kind {
         let own = Object::new(object.id, ObjectKind::Rect(f.as_box()));
@@ -147,7 +156,7 @@ mod tests {
         let id = doc.new_id();
         let frame = Object::new(
             id,
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: Length::from_mm(10.0),
                 y: Length::from_mm(10.0),
                 width: Length::from_mm(50.0),
@@ -205,7 +214,7 @@ mod tests {
         let id = doc.new_id();
         let triangle = Object::new(
             id,
-            ObjectKind::Path(PathShape {
+            ObjectKind::Path(PathShape { turn: Default::default(),
                 segments: vec![
                     Segment::Move { to: Point::mm(0.0, 100.0) },
                     Segment::Line { to: Point::mm(50.0, 0.0) },
@@ -233,7 +242,7 @@ mod tests {
         let id = doc.new_id();
         let framed = Object::new(
             id,
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: Length::from_mm(10.0),
                 y: Length::from_mm(10.0),
                 width: Length::from_mm(100.0),
@@ -255,5 +264,20 @@ mod tests {
         assert_eq!(b.top, Length::from_mm(9.5));
         assert_eq!(b.width(), Length::from_mm(101.0));
         assert_eq!(b.height(), Length::from_mm(51.0));
+    }
+
+    #[test]
+    fn a_turned_rectangle_is_hit_only_where_it_lies() {
+        let mut doc = sample();
+        let o = &mut doc.pages[0].objects[0]; // 20,217 100 x 50 mm
+        if let ObjectKind::Rect(b) = &mut o.kind {
+            b.turn = document::turn::Turn { angle: 90 * document::turn::DEGREE, ..Default::default() };
+        }
+        let o = &doc.pages[0].objects[0];
+        // Upright now: 50 wide, 100 tall around the middle (70, 242).
+        assert!(hits(o, mm(70.0), mm(200.0), 0.5));
+        assert!(!hits(o, mm(30.0), mm(242.0), 0.5));
+        let b = bounds(o).unwrap();
+        assert_eq!((b.width(), b.height()), (Length::from_mm(50.0), Length::from_mm(100.0)));
     }
 }

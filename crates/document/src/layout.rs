@@ -54,8 +54,22 @@ fn size_text_frames(doc: &mut Document) {
     }
     for (id, width, height) in sizes {
         if let Some(Object { kind: ObjectKind::Text(t), .. }) = doc.find_object_mut(id) {
+            if (t.width, t.height) == (width, height) {
+                continue;
+            }
+            // A turned frame grows from its own top-left corner, which stays
+            // where it is on the page (where the text starts).
+            let corner = |t: &crate::text::TextFrame| {
+                let kind = ObjectKind::Text(t.clone());
+                crate::turn::matrix_units(&kind).map(|m| m * kurbo::Point::new(t.x.units() as f64, t.y.units() as f64))
+            };
+            let before = corner(t);
             t.width = width;
             t.height = height;
+            if let (Some(a), Some(b)) = (before, corner(t)) {
+                t.x = t.x + Length::from_units((a.x - b.x).round() as i64);
+                t.y = t.y + Length::from_units((a.y - b.y).round() as i64);
+            }
         }
     }
 }
@@ -258,7 +272,7 @@ mod tests {
     fn square(doc: &mut Document, x: f64, w: f64, h: f64) -> Object {
         Object::new(
             doc.new_id(),
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: mm(x),
                 y: mm(x),
                 width: mm(w),
@@ -400,7 +414,7 @@ mod tests {
         use crate::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing};
         let mut doc = Document::sample_pages(1);
         let id = doc.new_id();
-        let frame = TextFrame {
+        let frame = TextFrame { turn: Default::default(),
             x: mm(10.0),
             y: mm(10.0),
             width: mm(1.0),

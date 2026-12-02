@@ -281,6 +281,9 @@ impl App {
         let Some(edit) = self.typing.edit.as_ref() else { return };
         overlay.handles.clear();
         overlay.hover = None;
+        overlay.turned_hover = None;
+        // A turned frame: the marks turn with its text.
+        overlay.text_turn = self.session.doc.find_object(edit.id).and_then(|o| document::turn::matrix_pt(&o.kind));
         let caret_on = self.typing.caret_on;
         if let (Some((text, cursor)), Some(doc)) = (&self.typing.preedit, self.preedit_document()) {
             // Half-typed letters: underlined; the cursor inside them.

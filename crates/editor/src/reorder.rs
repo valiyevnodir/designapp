@@ -127,7 +127,7 @@ impl Reorder {
         let start_bounds = bounds(&item)?;
         let placeholder = Object::new(
             doc.new_id(),
-            ObjectKind::Rect(document::model::BoxShape {
+            ObjectKind::Rect(document::model::BoxShape { turn: Default::default(),
                 x: start_bounds.left,
                 y: start_bounds.top,
                 width: start_bounds.width(),
@@ -282,7 +282,7 @@ mod tests {
             .map(|id| {
                 Object::new(
                     *id,
-                    ObjectKind::Rect(BoxShape {
+                    ObjectKind::Rect(BoxShape { turn: Default::default(),
                         x: mm(0.0),
                         y: mm(0.0),
                         width: mm(10.0),
@@ -407,7 +407,7 @@ mod tests {
         let id = doc.new_id();
         doc.pages[0].objects.push(Object::new(
             id,
-            ObjectKind::Rect(BoxShape {
+            ObjectKind::Rect(BoxShape { turn: Default::default(),
                 x: mm(100.0),
                 y: mm(100.0),
                 width: mm(10.0),

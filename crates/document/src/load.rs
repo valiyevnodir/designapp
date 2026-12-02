@@ -680,7 +680,7 @@ mod tests {
         for (i, key) in keys.iter().enumerate() {
             let id = doc.new_id();
             let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key.clone(), mode: ImageMode::Fit, crop: None, tile_width: None }) };
-            let shape = BoxShape { x: Length::from_mm(10.0 + 60.0 * i as f64), y: Length::from_mm(10.0), width: Length::from_mm(50.0), height: Length::from_mm(40.0), corner: Default::default(), style };
+            let shape = BoxShape { turn: Default::default(), x: Length::from_mm(10.0 + 60.0 * i as f64), y: Length::from_mm(10.0), width: Length::from_mm(50.0), height: Length::from_mm(40.0), corner: Default::default(), style };
             let kind = if i == 0 { ObjectKind::Rect(shape) } else { ObjectKind::Ellipse(shape) };
             doc.pages[0].objects.push(Object::new(id, kind));
         }

@@ -58,13 +58,38 @@ pub fn outline(object: &Object) -> Option<(Vec<Segment>, &Style)> {
     outline_of(&object.kind)
 }
 
+/// Turned and mirrored shapes give their outline as it lies on the page.
 pub fn outline_of(kind: &ObjectKind) -> Option<(Vec<Segment>, &Style)> {
+    let (segments, style) = own_outline(kind)?;
+    match crate::turn::matrix_units(kind) {
+        Some(m) => Some((crate::turn::apply_segments(m, &segments), style)),
+        None => Some((segments, style)),
+    }
+}
+
+/// The outline of the shape's own upright geometry (not turned).
+pub fn own_outline(kind: &ObjectKind) -> Option<(Vec<Segment>, &Style)> {
     match kind {
         ObjectKind::Group(_) | ObjectKind::Frame(_) | ObjectKind::Text(_) => None,
         ObjectKind::Rect(r) => Some((rect_segments(r).to_vec(), &r.style)),
         ObjectKind::Ellipse(e) => Some((ellipse_segments(e).to_vec(), &e.style)),
         ObjectKind::Path(p) => Some((p.segments.clone(), &p.style)),
     }
+}
+
+/// A text frame's box as it lies on the page (turned: the upright box around it).
+fn text_box(t: &crate::text::TextFrame) -> Bounds {
+    let b = Bounds { left: t.x, top: t.y, right: t.x + t.width, bottom: t.y + t.height };
+    if t.turn.is_none() {
+        return b;
+    }
+    let corners = crate::turn::turned_corners(&ObjectKind::Text(t.clone()), &b);
+    let unit = |v: f64| Length::from_units(v.round() as i64);
+    let (mut l, mut tp, mut r, mut bt) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for (x, y) in corners {
+        (l, tp, r, bt) = (l.min(x), tp.min(y), r.max(x), bt.max(y));
+    }
+    Bounds { left: unit(l), top: unit(tp), right: unit(r), bottom: unit(bt) }
 }
 
 /// The outer box of an object's shape (outlines not included, like Figma's
@@ -92,7 +117,7 @@ pub fn kind_bounds(kind: &ObjectKind) -> Option<Bounds> {
         // stick out of it.
         (None, ObjectKind::Frame(f)) => kind_bounds(&ObjectKind::Rect(f.as_box())),
         // A text frame: its box (text spilling out of a fixed box is not part of it).
-        (None, ObjectKind::Text(t)) => Some(Bounds { left: t.x, top: t.y, right: t.x + t.width, bottom: t.y + t.height }),
+        (None, ObjectKind::Text(t)) => Some(text_box(t)),
         (None, _) => None,
     }
 }
@@ -109,7 +134,7 @@ pub fn geometry_bounds(kind: &ObjectKind) -> Option<Bounds> {
             .reduce(Bounds::union),
         (None, ObjectKind::Frame(f)) => geometry_bounds(&ObjectKind::Rect(f.as_box())),
         // A text frame's shape is its box (no outline).
-        (None, ObjectKind::Text(t)) => Some(Bounds { left: t.x, top: t.y, right: t.x + t.width, bottom: t.y + t.height }),
+        (None, ObjectKind::Text(t)) => Some(text_box(t)),
         (None, _) => None,
     }
 }
@@ -160,7 +185,7 @@ pub fn bounds_of_all<'a>(objects: impl Iterator<Item = &'a Object>) -> Option<Bo
 
 /// Exact for lines; for curves, the true extremes are found (not just the
 /// control points) and rounded to the nearest length unit.
-fn segment_bounds(segments: &[Segment]) -> Option<Bounds> {
+pub(crate) fn segment_bounds(segments: &[Segment]) -> Option<Bounds> {
     let mut result: Option<Bounds> = None;
     let mut add = |x: i64, y: i64| {
         let (x, y) = (Length::from_units(x), Length::from_units(y));

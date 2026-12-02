@@ -12,7 +12,7 @@ fn rect(doc: &mut Document, page: usize, x: f64, y: f64, w: f64, h: f64, c: Colo
     let id = doc.new_id();
     doc.pages[page].objects.push(Object::new(
         id,
-        ObjectKind::Rect(BoxShape {
+        ObjectKind::Rect(BoxShape { turn: Default::default(),
             x: Length::from_mm(x),
             y: Length::from_mm(y),
             width: Length::from_mm(w),

@@ -290,7 +290,7 @@ mod tests {
         for (id, x) in ids.iter().zip([0.0, 15.0, 40.0]) {
             page.objects.push(Object::new(
                 *id,
-                ObjectKind::Rect(BoxShape { x: mm(x), y: mm(10.0), width: mm(10.0), height: mm(10.0), style: Style::fill(document::model::Color { r: 9, g: 9, b: 9 }), corner: Default::default() }),
+                ObjectKind::Rect(BoxShape { turn: Default::default(), x: mm(x), y: mm(10.0), width: mm(10.0), height: mm(10.0), style: Style::fill(document::model::Color { r: 9, g: 9, b: 9 }), corner: Default::default() }),
             ));
         }
         (doc, ids)
@@ -323,7 +323,7 @@ mod tests {
                 let id = doc.new_id();
                 doc.pages[0].objects.push(Object::new(
                     id,
-                    ObjectKind::Rect(BoxShape { x: mm(x), y: mm(y), width: mm(10.0), height: mm(10.0), style: Style::fill(document::model::Color { r: 9, g: 9, b: 9 }), corner: Default::default() }),
+                    ObjectKind::Rect(BoxShape { turn: Default::default(), x: mm(x), y: mm(y), width: mm(10.0), height: mm(10.0), style: Style::fill(document::model::Color { r: 9, g: 9, b: 9 }), corner: Default::default() }),
                 ));
                 ids.push(id);
             }
@@ -353,7 +353,7 @@ mod tests {
             let id = doc.new_id();
             doc.pages[0].objects.push(Object::new(
                 id,
-                ObjectKind::Rect(BoxShape { x: mm(x), y: mm(y), width: mm(w), height: mm(10.0), style: Style::fill(document::model::Color { r: 9, g: 9, b: 9 }), corner: Default::default() }),
+                ObjectKind::Rect(BoxShape { turn: Default::default(), x: mm(x), y: mm(y), width: mm(w), height: mm(10.0), style: Style::fill(document::model::Color { r: 9, g: 9, b: 9 }), corner: Default::default() }),
             ));
             ids.push(id);
         }

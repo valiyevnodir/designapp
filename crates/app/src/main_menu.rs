@@ -39,6 +39,8 @@ const LOCK_GUIDES: u32 = 3027;
 const SNAPPING: u32 = 3028;
 const CLIP: u32 = 3029;
 const PANELS: u32 = 3030;
+/// Memory use: Automatic, Light, Balanced, Fast.
+const MEMORY: u32 = 3031; // + 0..4
 const GROUP: u32 = 3040;
 const UNGROUP: u32 = 3041;
 const ALIGN: u32 = 3042; // + 0..6
@@ -135,6 +137,23 @@ impl App {
                     E::switch(SNAPPING, &tr!("menu-snapping"), "", st.snapping).line(),
                     E::switch(CLIP, &tr!("menu-clip-content-to-pages"), "", st.clip_content),
                     E::switch(PANELS, &tr!("menu-side-panels"), "Ctrl+\\", !st.panels_hidden).line(),
+                    E::group(
+                        &tr!("menu-memory-use"),
+                        {
+                            use editor::memory::MemoryMode as M;
+                            let automatic = match editor::memory::automatic() {
+                                M::Light => tr!("menu-memory-light"),
+                                M::Balanced => tr!("menu-memory-balanced"),
+                                M::Fast => tr!("menu-memory-fast"),
+                            };
+                            vec![
+                                E::switch(MEMORY, &tr!("menu-memory-automatic", mode = automatic), "", st.memory_mode.is_none()),
+                                E::switch(MEMORY + 1, &tr!("menu-memory-light"), "", st.memory_mode == Some(M::Light)).line(),
+                                E::switch(MEMORY + 2, &tr!("menu-memory-balanced"), "", st.memory_mode == Some(M::Balanced)),
+                                E::switch(MEMORY + 3, &tr!("menu-memory-fast"), "", st.memory_mode == Some(M::Fast)),
+                            ]
+                        },
+                    ),
                 ],
             ),
             E::group(
@@ -374,6 +393,10 @@ impl App {
             SNAPPING => self.view_switch(|s| s.snapping = !s.snapping),
             CLIP => self.view_switch(|s| s.clip_content = !s.clip_content),
             PANELS => self.toggle_panels(),
+            _ if (MEMORY..MEMORY + 4).contains(&id) => {
+                use editor::memory::MemoryMode as M;
+                self.choose_memory([None, Some(M::Light), Some(M::Balanced), Some(M::Fast)][(id - MEMORY) as usize]);
+            }
             GROUP => self.press_shortcut(true, false, false, 'g'),
             UNGROUP => self.press_shortcut(true, true, false, 'g'),
             _ if (ALIGN..ALIGN + 6).contains(&id) => self.press_shortcut(false, false, true, ALIGNS[(id - ALIGN) as usize].2),

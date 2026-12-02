@@ -10,3 +10,8 @@ document = { version = "0.1.0", path = "../document" }
 # Pure-Rust 2D renderer (still alpha: expect API changes on updates).
 # Text and PNG features are left out until we need them.
 vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
+
+# Give memory freed after reading a big picture back to the system
+# (glibc keeps it otherwise). Already in the project (MIT OR Apache-2.0).
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2.190"

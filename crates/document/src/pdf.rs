@@ -72,17 +72,22 @@ fn compressed_font_stream(key: &str, bytes: &[u8]) -> Stream {
 
 /// A picture as PDF image objects: the picture (a JPEG kept byte for byte,
 /// or lossless compressed pixels) and its see-through channel. The picture
-/// carries its key (`DesignAppImage`), so opening finds it again. Compressing
-/// takes long for big pictures and auto-save writes often, so each picture
-/// is compressed once and the result reused.
-fn image_streams(key: &str, data: &crate::image::ImageData) -> (Stream, Option<Stream>) {
+/// carries its key (`DesignAppImage`), so opening finds it again. A picture
+/// is compressed only when it first goes into a file (later saves add to the
+/// end and reuse it; a picture already in the file is copied packed).
+fn image_streams(key: &str, data: &crate::image::ImageData) -> Option<(Stream, Option<Stream>)> {
     use crate::image::ImageData;
     use std::sync::{Mutex, OnceLock};
+    // A picture already in the working file: its stored (packed) bytes are
+    // copied as they are; nothing is kept for later.
+    if let ImageData::InFile(f) = data {
+        return in_file_streams(f);
+    }
     type Done = HashMap<String, (Stream, Option<Stream>)>;
     static DONE: OnceLock<Mutex<Done>> = OnceLock::new();
     let done = DONE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(found) = done.lock().ok().and_then(|d| d.get(key).cloned()) {
-        return found;
+        return Some(found);
     }
     let space = |channels: u8| if channels == 1 { "DeviceGray" } else { "DeviceRGB" };
     let result = match data {
@@ -103,6 +108,7 @@ fn image_streams(key: &str, data: &crate::image::ImageData) -> (Stream, Option<S
             stream.allows_compression = false;
             (stream, None)
         }
+        ImageData::InFile(_) => return None,
         ImageData::Pixels { width, height, channels, data, alpha } => {
             let mut main = Stream::new(
                 dictionary! {
@@ -135,13 +141,59 @@ fn image_streams(key: &str, data: &crate::image::ImageData) -> (Stream, Option<S
             (main, mask)
         }
     };
-    if let Ok(mut d) = done.lock() {
-        if d.len() > 64 {
-            d.clear();
+    Some(result)
+}
+
+/// The streams of a picture kept in the working file, from its packed bytes
+/// there (the same dictionaries `image_streams` writes).
+fn in_file_streams(f: &crate::image::InFile) -> Option<(Stream, Option<Stream>)> {
+    use crate::image::InFileForm;
+    let space = |channels: u8| if channels == 1 { "DeviceGray" } else { "DeviceRGB" };
+    let main_bytes = f.file.read(f.main).ok()?;
+    let mut dict = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => f.width as i64,
+        "Height" => f.height as i64,
+        "BitsPerComponent" => 8,
+        "DesignAppImage" => Object::string_literal(f.key.as_str()),
+    };
+    match f.form {
+        InFileForm::Jpeg { components, .. } => {
+            dict.set("ColorSpace", space(components));
+            dict.set("Filter", "DCTDecode");
         }
-        d.insert(key.to_string(), result.clone());
+        InFileForm::Pixels { channels } => {
+            dict.set("ColorSpace", space(channels));
+            if f.main.packed {
+                dict.set("Filter", "FlateDecode");
+            }
+        }
     }
-    result
+    let mut main = Stream::new(dict, main_bytes);
+    main.allows_compression = false;
+    let mask = match f.mask {
+        Some(span) => {
+            let mut m = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => f.width as i64,
+                    "Height" => f.height as i64,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                },
+                f.file.read(span).ok()?,
+            );
+            if span.packed {
+                m.dict.set("Filter", "FlateDecode");
+            }
+            m.allows_compression = false;
+            Some(m)
+        }
+        None => None,
+    };
+    Some((main, mask))
 }
 
 /// The file name a stored font is attached under: its original name
@@ -768,7 +820,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
             continue;
         }
         let Some(data) = doc.image_data.get(key) else { continue };
-        let (main, smask) = image_streams(key, data);
+        let (main, smask) = image_streams(key, data).ok_or("a picture could not be read from the working file (is its drive still there?)")?;
         let mut main = main;
         let mut mask_id = None;
         if let Some(mask) = smask {

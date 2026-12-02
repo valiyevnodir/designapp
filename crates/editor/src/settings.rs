@@ -12,6 +12,9 @@ pub struct Settings {
     /// The folder where documents live and auto-save. None until the user chooses.
     #[serde(default)]
     pub library: Option<PathBuf>,
+    /// Memory use chosen by hand (None = automatic, `memory::effective`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mode: Option<crate::memory::MemoryMode>,
     /// Snap to the page and other objects while dragging (View > Snapping).
     #[serde(default = "yes")]
     pub snapping: bool,
@@ -74,6 +77,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             library: None,
+            memory_mode: None,
             snapping: true,
             reference_point: RefPoint::default(),
             clip_content: false,
@@ -150,6 +154,7 @@ mod tests {
         assert_eq!(Settings::load_from(&dir), Settings::default());
         let settings = Settings {
             library: Some(PathBuf::from("/home/someone/Documents/DesignApp")),
+            memory_mode: Some(crate::memory::MemoryMode::Light),
             snapping: false,
             reference_point: RefPoint::Center,
             clip_content: true,

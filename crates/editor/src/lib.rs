@@ -11,6 +11,7 @@ pub mod group;
 pub mod guides;
 pub mod hit;
 pub mod images;
+pub mod memory;
 pub mod input;
 pub mod layers;
 pub mod library;

@@ -21,7 +21,7 @@ use crate::model::{ImageFill, ImageMode};
 use crate::units::Length;
 
 /// A stored picture.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ImageData {
     /// A JPEG file kept byte for byte (gray or color).
     Jpeg {
@@ -43,7 +43,148 @@ pub enum ImageData {
         data: Vec<u8>,
         alpha: Option<Vec<u8>>,
     },
+    /// A picture already safely in the working file on disk (Step 15d-2):
+    /// its bytes are read from the file when they are needed (drawing,
+    /// copying, saving the whole file), not kept in memory.
+    InFile(InFile),
 }
+
+/// Two pictures are the same when they hold the same picture (one in
+/// memory and one in the file can be equal: the key covers every byte).
+impl PartialEq for ImageData {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ImageData::Jpeg { bytes: a, width: w1, height: h1, components: c1, orientation: o1 }, ImageData::Jpeg { bytes: b, width: w2, height: h2, components: c2, orientation: o2 }) => {
+                a == b && w1 == w2 && h1 == h2 && c1 == c2 && o1 == o2
+            }
+            (ImageData::Pixels { width: w1, height: h1, channels: c1, data: d1, alpha: a1 }, ImageData::Pixels { width: w2, height: h2, channels: c2, data: d2, alpha: a2 }) => {
+                w1 == w2 && h1 == h2 && c1 == c2 && d1 == d2 && a1 == a2
+            }
+            _ => self.key() == other.key() && self.raw_size() == other.raw_size(),
+        }
+    }
+}
+
+impl Eq for ImageData {}
+
+/// Where a picture's bytes sit in the working file.
+#[derive(Debug, Clone)]
+pub struct InFile {
+    /// The picture's key (checked again whenever the bytes are read).
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub form: InFileForm,
+    /// The picture's stream in the file: where it starts and how long it is.
+    pub main: Span,
+    /// The see-through channel's stream (pixels only).
+    pub mask: Option<Span>,
+    pub file: Arc<OpenFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InFileForm {
+    /// JPEG bytes as they are.
+    Jpeg { components: u8, orientation: u8 },
+    /// Pixels (1 = gray, 3 = RGB), Flate-compressed or not (`Span::packed`).
+    Pixels { channels: u8 },
+}
+
+/// Bytes `len` long from `offset` on; `packed` = Flate-compressed (pixels
+/// are written packed only when that makes them smaller).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub offset: u64,
+    pub len: u64,
+    pub packed: bool,
+}
+
+/// A working file kept open while it is edited (Step 15d-2). On Linux,
+/// FreeBSD, macOS, Android and iOS an open file stays readable even when it
+/// is deleted or replaced, so pictures read from it never go missing; when
+/// reading fails (a drive unplugged), the file is opened again by its path
+/// (the drive may be back) and every read is checked against the picture's
+/// key, so a different file is never used.
+#[derive(Debug)]
+pub struct OpenFile {
+    path: std::sync::Mutex<std::path::PathBuf>,
+    file: std::sync::Mutex<Option<std::fs::File>>,
+}
+
+impl OpenFile {
+    pub fn open(path: &std::path::Path) -> std::io::Result<Arc<OpenFile>> {
+        let file = std::fs::File::open(path)?;
+        Ok(Arc::new(OpenFile { path: std::sync::Mutex::new(path.to_path_buf()), file: std::sync::Mutex::new(Some(file)) }))
+    }
+
+    /// Where the file is (where it is opened again if reading fails).
+    pub fn path(&self) -> std::path::PathBuf {
+        self.path.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The file was renamed (it is the same file under another name).
+    pub fn set_path(&self, path: &std::path::Path) {
+        *self.path.lock().unwrap_or_else(|e| e.into_inner()) = path.to_path_buf();
+    }
+
+    /// The bytes of `span`.
+    pub fn read(&self, span: Span) -> std::io::Result<Vec<u8>> {
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let read = |f: &mut std::fs::File| -> std::io::Result<Vec<u8>> {
+            use std::io::{Read, Seek, SeekFrom};
+            f.seek(SeekFrom::Start(span.offset))?;
+            let mut out = vec![0; span.len as usize];
+            f.read_exact(&mut out)?;
+            Ok(out)
+        };
+        if let Some(f) = guard.as_mut() {
+            if let Ok(bytes) = read(f) {
+                return Ok(bytes);
+            }
+        }
+        // Open it again (a drive that was unplugged may be back).
+        *guard = None;
+        let mut f = std::fs::File::open(self.path())?;
+        let bytes = read(&mut f)?;
+        *guard = Some(f);
+        Ok(bytes)
+    }
+}
+
+impl InFile {
+    /// The picture in memory, read from the file and checked against its key
+    /// (None when it cannot be read or is not the same picture).
+    pub fn read(&self) -> Option<ImageData> {
+        let main = self.file.read(self.main).ok()?;
+        let data = match self.form {
+            InFileForm::Jpeg { components, orientation } => ImageData::Jpeg { bytes: main, width: self.width, height: self.height, components, orientation },
+            InFileForm::Pixels { channels } => {
+                let pixels = self.width as usize * self.height as usize;
+                let data = unpack(main, self.main.packed, pixels * channels as usize)?;
+                let alpha = match self.mask {
+                    Some(span) => Some(unpack(self.file.read(span).ok()?, span.packed, pixels)?),
+                    None => None,
+                };
+                ImageData::Pixels { width: self.width, height: self.height, channels, data, alpha }
+            }
+        };
+        (data.key() == self.key).then_some(data)
+    }
+}
+
+/// Stored bytes as pixels, exactly `size` long (else None).
+fn unpack(bytes: Vec<u8>, packed: bool, size: usize) -> Option<Vec<u8>> {
+    if !packed {
+        return (bytes.len() == size).then_some(bytes);
+    }
+    let stream = lopdf::Stream::new(lopdf::dictionary! { "Filter" => "FlateDecode" }, bytes);
+    let out = stream.decompressed_content_with_limit(size).ok()?;
+    (out.len() == size).then_some(out)
+}
+
+/// A picture's stored pixels: channels (1 gray, 3 RGB), the pixels, and the
+/// see-through channel.
+pub type StoredPixels<'a> = (u8, std::borrow::Cow<'a, [u8]>, Option<&'a [u8]>);
 
 /// A stored picture, shared (the document is copied for undo and saving).
 pub type ImageBytes = Arc<ImageData>;
@@ -74,6 +215,7 @@ impl ImageData {
     pub fn key(&self) -> String {
         let start = 0xcbf2_9ce4_8422_2325_u64;
         match self {
+            ImageData::InFile(f) => f.key.clone(),
             ImageData::Jpeg { bytes, .. } => format!("{:016x}-{}", fnv(start, bytes), bytes.len()),
             ImageData::Pixels { width, height, channels, data, alpha } => {
                 let mut h = fnv(start, format!("pixels {width}x{height}x{channels}").as_bytes());
@@ -91,6 +233,7 @@ impl ImageData {
     pub fn raw_size(&self) -> (u32, u32) {
         match self {
             ImageData::Jpeg { width, height, .. } | ImageData::Pixels { width, height, .. } => (*width, *height),
+            ImageData::InFile(f) => (f.width, f.height),
         }
     }
 
@@ -98,6 +241,10 @@ impl ImageData {
         match self {
             ImageData::Jpeg { orientation, .. } => *orientation,
             ImageData::Pixels { .. } => 1,
+            ImageData::InFile(f) => match f.form {
+                InFileForm::Jpeg { orientation, .. } => orientation,
+                InFileForm::Pixels { .. } => 1,
+            },
         }
     }
 
@@ -108,13 +255,60 @@ impl ImageData {
     }
 
     pub fn has_alpha(&self) -> bool {
-        matches!(self, ImageData::Pixels { alpha: Some(_), .. })
+        matches!(self, ImageData::Pixels { alpha: Some(_), .. }) || matches!(self, ImageData::InFile(f) if f.mask.is_some())
+    }
+
+    /// The picture with its bytes in memory: itself, or read from the file.
+    pub fn in_memory(&self) -> Option<std::borrow::Cow<'_, ImageData>> {
+        match self {
+            ImageData::InFile(f) => f.read().map(std::borrow::Cow::Owned),
+            other => Some(std::borrow::Cow::Borrowed(other)),
+        }
+    }
+
+    /// The same picture as kept in `file` at `main` (and `mask`), once it is
+    /// safely there (None when it already is, or the spans do not fit).
+    pub fn in_file(&self, file: &Arc<OpenFile>, main: Span, mask: Option<Span>) -> Option<ImageData> {
+        let (width, height) = self.raw_size();
+        let form = match self {
+            ImageData::Jpeg { components, orientation, .. } => InFileForm::Jpeg { components: *components, orientation: *orientation },
+            ImageData::Pixels { channels, alpha, .. } => {
+                if alpha.is_some() != mask.is_some() {
+                    return None;
+                }
+                InFileForm::Pixels { channels: *channels }
+            }
+            ImageData::InFile(_) => return None,
+        };
+        Some(ImageData::InFile(InFile { key: self.key(), width, height, form, main, mask, file: file.clone() }))
+    }
+
+    /// The stored pixels (not turned upright), without making RGBA: channels
+    /// (1 gray or 3 RGB), the pixels, and the see-through channel. A JPEG is
+    /// decoded; None for a picture in the file (read it with `in_memory`) or
+    /// a JPEG that cannot be read.
+    pub fn pixels(&self) -> Option<StoredPixels<'_>> {
+        use std::borrow::Cow;
+        match self {
+            ImageData::Pixels { channels, data, alpha, .. } => Some((*channels, Cow::Borrowed(data.as_slice()), alpha.as_deref())),
+            ImageData::Jpeg { bytes, width, height, .. } => {
+                let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.to_rgb8();
+                (img.width() == *width && img.height() == *height).then(|| (3, Cow::Owned(img.into_raw()), None))
+            }
+            ImageData::InFile(_) => None,
+        }
+    }
+
+    /// Kept in the file, not in memory?
+    pub fn is_in_file(&self) -> bool {
+        matches!(self, ImageData::InFile(_))
     }
 
     /// The stored pixels (not turned upright) as RGBA, 8 bits, straight
     /// (not premultiplied). None when a JPEG cannot be read.
     pub fn rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
         match self {
+            ImageData::InFile(f) => f.read()?.rgba(),
             ImageData::Jpeg { bytes, width, height, .. } => {
                 let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
                 let rgba = img.to_rgba8();

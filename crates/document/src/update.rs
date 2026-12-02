@@ -15,7 +15,9 @@
 
 use crate::model::Document;
 use crate::pdf::{build, Result};
-use lopdf::{Document as PdfDoc, Object, ObjectId};
+use lopdf::{Document as PdfDoc, Object};
+/// A PDF object's number and generation.
+pub use lopdf::ObjectId;
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -57,6 +59,8 @@ pub struct Update {
     pub layout: FileLayout,
     /// The editable data written (uncompressed), for checking.
     pub json: Vec<u8>,
+    /// Where each stream's bytes land in the file (by object).
+    pub streams: BTreeMap<ObjectId, crate::image::Span>,
 }
 
 /// The bytes to add to a file with `layout` so that it holds `doc`.
@@ -65,10 +69,20 @@ pub fn update_bytes(doc: &Document, layout: &FileLayout) -> Result<Update> {
     let base = layout.len;
     let mut out: Vec<u8> = b"\n".to_vec();
     let mut offsets: Vec<(u32, u64)> = Vec::with_capacity(built.pdf.objects.len());
+    let mut streams = BTreeMap::new();
     for (id, object) in &built.pdf.objects {
         offsets.push((id.0, base + out.len() as u64));
         writeln!(out, "{} {} obj", id.0, id.1)?;
+        let start = out.len();
         write_object(&mut out, object)?;
+        if let Object::Stream(stream) = object {
+            // The content is the last thing written for a stream, before "\nendstream".
+            let end = out.len() - b"\nendstream".len();
+            let len = stream.content.len() as u64;
+            debug_assert!(end - start >= stream.content.len());
+            let packed = stream.dict.get(b"Filter").ok().and_then(|f| f.as_name().ok()) == Some(b"FlateDecode".as_slice());
+            streams.insert(*id, crate::image::Span { offset: base + end as u64 - len, len, packed });
+        }
         out.extend_from_slice(b"\nendobj\n");
     }
     let xref = base + out.len() as u64;
@@ -105,7 +119,7 @@ pub fn update_bytes(doc: &Document, layout: &FileLayout) -> Result<Update> {
         tail: (out.len() as u64).saturating_sub(built.blob_bytes),
         dead: layout.dead + layout.tail,
     };
-    Ok(Update { bytes: out, layout: new_layout, json: built.json })
+    Ok(Update { bytes: out, layout: new_layout, json: built.json, streams })
 }
 
 /// One PDF object in the file's own syntax (ISO 32000, 7.3). Strings are

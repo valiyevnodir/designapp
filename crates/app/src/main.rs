@@ -119,6 +119,10 @@ struct App {
     focus: focus::Focus,
     /// Files or a picture being dragged into the window.
     drop: drop::DropState,
+    /// The memory mode in use (Step 15d-2).
+    memory: editor::memory::MemoryMode,
+    /// The desktop's display (to make the window's picture output again).
+    display: Option<OwnedDisplayHandle>,
 }
 
 /// Prints frames per second to the terminal once a second while drawing,
@@ -181,6 +185,60 @@ impl App {
 
     fn scale_factor(&self) -> f64 {
         self.window().map_or(1.0, |w| w.scale_factor())
+    }
+
+    /// The way the picture gets into the window: the graphics card when there
+    /// is a real one, otherwise shared memory (DESIGNAPP_CPU=1 and the Light
+    /// memory mode use shared memory: the graphics driver alone takes about
+    /// 140 MB).
+    fn make_screen(&self, window: Arc<dyn Window>) -> Result<Screen, String> {
+        let display = self.display.clone().ok_or("no display")?;
+        let gpu = if std::env::var_os("DESIGNAPP_CPU").is_some() {
+            Err("shared memory chosen (DESIGNAPP_CPU)".to_string())
+        } else if self.memory == editor::memory::MemoryMode::Light {
+            Err("shared memory chosen (Light memory use)".to_string())
+        } else {
+            gpu::Gpu::new(display.clone(), window.clone()).map(|g| Screen::Gpu(Box::new(g)))
+        };
+        let screen = gpu.or_else(|why| {
+            if measuring() {
+                eprintln!("Showing the picture through shared memory: {why}");
+            }
+            Context::new(display).and_then(|c| Surface::new(&c, window.clone())).map(Screen::Cpu).map_err(|e| e.to_string())
+        });
+        if measuring() && matches!(screen, Ok(Screen::Gpu(_))) {
+            eprintln!("Showing the picture through the graphics card");
+        }
+        screen
+    }
+
+    /// The memory mode from the settings, applied: picture copies' budget.
+    fn apply_memory(&mut self) {
+        use editor::memory::{effective, picture_budget, MemoryMode};
+        self.memory = effective(self.settings.memory_mode);
+        let budget = picture_budget(self.memory, render::picture_bytes() as u64);
+        render::set_picture_memory(budget as usize, self.memory == MemoryMode::Light);
+    }
+
+    /// View > Memory use: a choice (None = automatic), remembered, applied at
+    /// once (also how the window is drawn: with or without the graphics card).
+    fn choose_memory(&mut self, choice: Option<editor::memory::MemoryMode>) {
+        self.settings.memory_mode = choice;
+        let _ = self.settings.save();
+        let before = self.memory;
+        self.apply_memory();
+        if before != self.memory {
+            if let Some(window) = self.window.clone() {
+                // The old way out of the window goes first.
+                self.screen = None;
+                match self.make_screen(window) {
+                    Ok(s) => self.screen = Some(s),
+                    Err(e) => eprintln!("Could not draw into the window: {e}"),
+                }
+                self.resized();
+            }
+        }
+        self.update_overlay();
     }
 
     fn redraw(&self) {
@@ -268,6 +326,7 @@ impl App {
         let page = self.viewport.page.min(doc.pages.len() - 1);
         let t0 = std::time::Instant::now();
         let pixels = self.renderer.render_document(doc, page, &self.overlay, view, factor, pw, ph);
+        render::end_frame();
         let t1 = std::time::Instant::now();
         window.pre_present_notify();
         let row = pw as usize * 4;
@@ -342,23 +401,10 @@ impl ApplicationHandler for App {
             *found.lock().unwrap_or_else(|e| e.into_inner()) = Some(library);
             proxy.wake_up();
         });
-        let display = event_loop.owned_display_handle();
-        // The graphics card when there is a real one, otherwise shared memory
-        // (DESIGNAPP_CPU=1 forces shared memory).
-        let gpu = if std::env::var_os("DESIGNAPP_CPU").is_some() {
-            Err("shared memory chosen (DESIGNAPP_CPU)".to_string())
-        } else {
-            gpu::Gpu::new(display.clone(), window.clone()).map(|g| Screen::Gpu(Box::new(g)))
-        };
-        let screen = gpu.or_else(|why| {
-            if measuring() {
-                eprintln!("Showing the picture through shared memory: {why}");
-            }
-            Context::new(display).and_then(|c| Surface::new(&c, window.clone())).map(Screen::Cpu).map_err(|e| e.to_string())
-        });
-        if measuring() && matches!(screen, Ok(Screen::Gpu(_))) {
-            eprintln!("Showing the picture through the graphics card");
-        }
+        self.display = Some(event_loop.owned_display_handle());
+        self.window = Some(window.clone());
+        self.apply_memory();
+        let screen = self.make_screen(window.clone());
         match screen {
             Ok(s) => self.screen = Some(s),
             Err(e) => {
@@ -942,6 +988,8 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         access: Default::default(),
         focus: Default::default(),
         drop: Default::default(),
+        memory: editor::memory::MemoryMode::Balanced,
+        display: None,
     };
     let event_loop = EventLoop::new()?;
     // Testing only: the clipboard on another Wayland display than the window

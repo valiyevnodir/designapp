@@ -67,6 +67,11 @@ menu-lock-guides = Lock guides
 menu-snapping = Snapping
 menu-clip-content-to-pages = Clip content to pages
 menu-side-panels = Side panels
+menu-memory-use = Memory use
+menu-memory-automatic = Automatic ({ $mode })
+menu-memory-light = Light: for old computers
+menu-memory-balanced = Balanced
+menu-memory-fast = Fast: use free memory
 menu-group-selection = Group selection
 menu-ungroup = Ungroup
 menu-across = Across
@@ -128,7 +133,7 @@ ask-no-library = Choose the folder where DesignApp keeps your documents.
 ask-library-gone = Your library folder is gone
 ask-library-gone-text = { $problem }
 
-    Your changes are not saved. Create the folder again, or choose another one.
+    Your changes are not saved. If the folder is on a drive that was removed (a USB stick, a network drive), connect it again: saving goes on by itself. Otherwise create the folder again, or choose another one.
 ask-could-not-create-folder = Could not create the folder
 ask-changed-on-disk = The file was changed by another program
 ask-changed-on-disk-text = { $problem }

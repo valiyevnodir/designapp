@@ -1133,14 +1133,24 @@ struct Pictures {
     ready: HashMap<String, Vec<Option<std::sync::Arc<Pixmap>>>>,
     /// Pictures being read: key -> whether the full-size copy is wanted.
     loading: HashMap<String, bool>,
-    failed: std::collections::HashSet<String>,
+    /// Pictures that could not be read, and when (tried again after
+    /// `RETRY_FAILED`: a drive may come back).
+    failed: HashMap<String, std::time::Instant>,
     /// Bytes of all copies kept.
     bytes: usize,
     /// Least recently drawn last: (key) in the order they were drawn.
     used: Vec<String>,
+    /// Pictures (and the copy levels) drawn since the last `end_frame`
+    /// (Light drops the others).
+    seen: std::collections::HashSet<(String, usize)>,
+    /// Pictures drawn in the latest finished frame: never dropped to make
+    /// room (when the budget is too small for what is on screen, it is
+    /// exceeded instead; dropping them made pictures load again endlessly).
+    shown: std::collections::HashSet<String>,
 }
 
-type PictureJob = (String, std::sync::Arc<document::image::ImageData>, bool);
+/// A picture to read: key, picture, full-size copy wanted, only this level (Light).
+type PictureJob = (String, std::sync::Arc<document::image::ImageData>, bool, Option<usize>);
 
 struct PictureQueue {
     jobs: std::sync::Mutex<std::collections::VecDeque<PictureJob>>,
@@ -1158,8 +1168,68 @@ thread_local! {
 }
 
 /// Most bytes of picture copies kept for drawing; beyond it the least
-/// recently drawn pictures are dropped (and read again when needed).
-const PICTURE_CACHE_BYTES: usize = 1536 << 20;
+/// recently drawn pictures are dropped (and read again when needed). Set by
+/// the window from the memory mode (`set_picture_memory`).
+static PICTURE_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1536 << 20);
+/// How soon a picture that could not be read is tried again.
+const RETRY_FAILED: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Light memory mode: only the one copy being drawn is kept per picture.
+static ONE_COPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How much memory picture copies may use, and whether each picture keeps
+/// only the copy it is drawn with (memory modes, Step 15d-2).
+pub fn set_picture_memory(budget: usize, one_copy: bool) {
+    PICTURE_BUDGET.store(budget, std::sync::atomic::Ordering::Relaxed);
+    ONE_COPY.store(one_copy, std::sync::atomic::Ordering::Relaxed);
+    // A smaller budget takes effect at once.
+    with_pictures(|p| {
+        if one_copy {
+            for levels in p.ready.values_mut() {
+                let keep = levels.iter().rposition(|l| l.is_some());
+                for (i, l) in levels.iter_mut().enumerate() {
+                    if Some(i) != keep {
+                        *l = None;
+                    }
+                }
+            }
+            p.bytes = p.ready.values().flatten().flatten().map(|m| m.width() as usize * m.height() as usize * 4).sum();
+        }
+        evict(p, None);
+    });
+}
+
+/// A window picture is finished: in Light memory mode the copies of
+/// pictures that were not drawn in it (scrolled away) are dropped.
+pub fn end_frame() {
+    with_pictures(|p| {
+        p.shown = p.seen.iter().map(|(k, _)| k.clone()).collect();
+        if one_copy() && !p.seen.is_empty() {
+            let seen = std::mem::take(&mut p.seen);
+            let mut freed = 0;
+            p.ready.retain(|key, levels| {
+                for (i, l) in levels.iter_mut().enumerate() {
+                    if l.is_some() && !seen.contains(&(key.clone(), i)) {
+                        freed += l.as_ref().map_or(0, |m| m.width() as usize * m.height() as usize * 4);
+                        *l = None;
+                    }
+                }
+                levels.iter().any(|l| l.is_some())
+            });
+            p.bytes -= freed;
+        }
+        p.seen.clear();
+    });
+}
+
+/// Bytes of picture copies kept now.
+pub fn picture_bytes() -> usize {
+    with_pictures(|p| p.bytes)
+}
+
+fn one_copy() -> bool {
+    ONE_COPY.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The window asks to be told when a picture is ready (to draw again).
 pub fn on_pictures_ready(f: impl Fn() + Send + Sync + 'static) {
@@ -1168,7 +1238,7 @@ pub fn on_pictures_ready(f: impl Fn() + Send + Sync + 'static) {
 
 fn with_pictures<T>(f: impl FnOnce(&mut Pictures) -> T) -> T {
     let mut guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let p = guard.get_or_insert_with(|| Pictures { ready: HashMap::new(), loading: HashMap::new(), failed: Default::default(), bytes: 0, used: Vec::new() });
+    let p = guard.get_or_insert_with(|| Pictures { ready: HashMap::new(), loading: HashMap::new(), failed: Default::default(), bytes: 0, used: Vec::new(), seen: Default::default(), shown: Default::default() });
     f(p)
 }
 
@@ -1193,8 +1263,12 @@ fn halve(w: u32, h: u32, px: &[u8]) -> (u32, u32, Vec<u8>) {
     (nw as u32, nh as u32, out)
 }
 
-/// Reads a picture and makes its copies (level 0 only when `full`).
-fn make_copies(data: &document::image::ImageData, full: bool) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
+/// Reads a picture and makes its copies (level 0 only when `full`; with
+/// `only`, just that level: Light memory mode).
+fn make_copies(data: &document::image::ImageData, full: bool, only: Option<usize>) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
+    if let Some(level) = only {
+        return reduced_copy(data, level);
+    }
     let (mut w, mut h, mut px) = data.rgba()?;
     let meta = vello_cpu::PixelMetadata { may_have_transparency: data.has_alpha(), alpha_type: vello_cpu::peniko::ImageAlphaType::Alpha };
     let mut levels = Vec::new();
@@ -1202,7 +1276,11 @@ fn make_copies(data: &document::image::ImageData, full: bool) -> Option<Vec<Opti
         let first = levels.is_empty();
         let fits = w <= u16::MAX as u32 && h <= u16::MAX as u32;
         let next = (w > 64 || h > 64).then(|| halve(w, h, &px));
-        let keep = fits && (full || !first || next.is_none());
+        let keep = fits
+            && match only {
+                Some(level) => levels.len() == level || (next.is_none() && levels.len() < level),
+                None => full || !first || next.is_none(),
+            };
         levels.push(keep.then(|| std::sync::Arc::new(Pixmap::from_parts(std::mem::take(&mut px), w as u16, h as u16, meta))));
         match next {
             Some((nw, nh, npx)) => (w, h, px) = (nw, nh, npx),
@@ -1212,11 +1290,69 @@ fn make_copies(data: &document::image::ImageData, full: bool) -> Option<Vec<Opti
     Some(levels)
 }
 
+/// Light memory use: only the copy at `level` (the picture halved `level`
+/// times, or as small as the halving goes), each of its pixels the average
+/// of the block of stored pixels it covers, made straight from the stored
+/// pixels (no full-size copy in between).
+fn reduced_copy(data: &document::image::ImageData, level: usize) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
+    let data = data.in_memory()?;
+    let (w, h) = data.raw_size();
+    // As far as halving goes (down to about 64 pixels), like `make_copies`.
+    let (mut lw, mut lh, mut steps) = (w, h, 0usize);
+    while steps < level && (lw > 64 || lh > 64) {
+        lw = (lw / 2).max(1);
+        lh = (lh / 2).max(1);
+        steps += 1;
+    }
+    let block = 1usize << steps;
+    let (ww, hh) = (w as usize, h as usize);
+    let mut out = vec![0u8; lw as usize * lh as usize * 4];
+    let (channels, pixels, alpha) = data.pixels()?;
+    let channels = channels as usize;
+    for oy in 0..lh as usize {
+        for ox in 0..lw as usize {
+            let (x0, y0) = (ox * block, oy * block);
+            let (x1, y1) = ((x0 + block).min(ww), (y0 + block).min(hh));
+            let mut sum = [0u32; 4];
+            let mut n = 0u32;
+            for y in y0..y1.max(y0 + 1).min(hh) {
+                for x in x0..x1.max(x0 + 1).min(ww) {
+                    let i = y * ww + x;
+                    let a = alpha.map_or(255, |a| a[i]) as u32;
+                    if channels == 1 {
+                        let g = pixels[i] as u32;
+                        sum[0] += g;
+                        sum[1] += g;
+                        sum[2] += g;
+                    } else {
+                        sum[0] += pixels[i * 3] as u32;
+                        sum[1] += pixels[i * 3 + 1] as u32;
+                        sum[2] += pixels[i * 3 + 2] as u32;
+                    }
+                    sum[3] += a;
+                    n += 1;
+                }
+            }
+            let o = &mut out[(oy * lw as usize + ox) * 4..][..4];
+            for c in 0..4 {
+                o[c] = ((sum[c] + n / 2) / n.max(1)) as u8;
+            }
+        }
+    }
+    if lw > u16::MAX as u32 || lh > u16::MAX as u32 {
+        return None;
+    }
+    let meta = vello_cpu::PixelMetadata { may_have_transparency: data.has_alpha(), alpha_type: vello_cpu::peniko::ImageAlphaType::Alpha };
+    let mut levels: Vec<Option<std::sync::Arc<Pixmap>>> = vec![None; steps + 1];
+    levels[steps] = Some(std::sync::Arc::new(Pixmap::from_parts(out, lw as u16, lh as u16, meta)));
+    Some(levels)
+}
+
 fn store_copies(key: &str, made: Option<Vec<Option<std::sync::Arc<Pixmap>>>>) {
     with_pictures(|p| {
         p.loading.remove(key);
         let Some(made) = made else {
-            p.failed.insert(key.to_string());
+            p.failed.insert(key.to_string(), std::time::Instant::now());
             return;
         };
         let size = |l: &Option<std::sync::Arc<Pixmap>>| l.as_ref().map_or(0, |m| m.width() as usize * m.height() as usize * 4);
@@ -1230,32 +1366,39 @@ fn store_copies(key: &str, made: Option<Vec<Option<std::sync::Arc<Pixmap>>>>) {
                 entry[i] = m;
             }
         }
-        // Too much kept: drop the least recently drawn pictures' full-size
-        // copies first, then whole pictures.
-        let mut k = 0;
-        while p.bytes > PICTURE_CACHE_BYTES && k < p.used.len() * 2 {
-            let victim = p.used[k % p.used.len()].clone();
-            if victim != key {
-                if let Some(levels) = p.ready.get_mut(&victim) {
-                    let drop_all = k >= p.used.len();
-                    for (i, l) in levels.iter_mut().enumerate() {
-                        if i == 0 || drop_all {
-                            p.bytes -= size(l);
-                            *l = None;
-                        }
+        evict(p, Some(key));
+    });
+}
+
+/// Too much kept: drop the least recently drawn pictures' full-size copies
+/// first, then whole pictures (never `keep`, the one just made).
+fn evict(p: &mut Pictures, keep: Option<&str>) {
+    let size = |l: &Option<std::sync::Arc<Pixmap>>| l.as_ref().map_or(0, |m| m.width() as usize * m.height() as usize * 4);
+    let budget = PICTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+    let mut k = 0;
+    while p.bytes > budget && k < p.used.len() * 2 {
+        let victim = p.used[k % p.used.len()].clone();
+        if Some(victim.as_str()) != keep && !p.shown.contains(&victim) {
+            if let Some(levels) = p.ready.get_mut(&victim) {
+                let drop_all = k >= p.used.len();
+                for (i, l) in levels.iter_mut().enumerate() {
+                    if i == 0 || drop_all {
+                        p.bytes -= size(l);
+                        *l = None;
                     }
                 }
             }
-            k += 1;
         }
-    });
+        k += 1;
+    }
 }
 
 fn picture_workers() -> &'static PictureQueue {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let queue = PICTURE_QUEUE.get_or_init(|| PictureQueue { jobs: Default::default(), wake: std::sync::Condvar::new() });
     STARTED.call_once(|| {
-        let count = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).clamp(1, 4);
+        // Light memory use: one reader (each one needs big buffers for a moment).
+        let count = if one_copy() { 1 } else { std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).clamp(1, 4) };
         for _ in 0..count {
             std::thread::spawn(move || loop {
                 let job = {
@@ -1267,8 +1410,13 @@ fn picture_workers() -> &'static PictureQueue {
                         jobs = queue.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                let (key, data, full) = job;
-                store_copies(&key, make_copies(&data, full));
+                let (key, data, full, only) = job;
+                if std::env::var_os("DESIGNAPP_PICTURES").is_some() {
+                    eprintln!("reading picture {key} (level {only:?}, full size {full})");
+                }
+                store_copies(&key, make_copies(&data, full, only));
+                drop(data);
+                give_back_memory();
                 if let Some(f) = ON_READY.get() {
                     f();
                 }
@@ -1276,6 +1424,17 @@ fn picture_workers() -> &'static PictureQueue {
         }
     });
     queue
+}
+
+/// Reading a picture needs big buffers for a moment; the C library of most
+/// Linux systems (glibc) keeps freed memory for the thread that used it
+/// instead of giving it back, so it is handed back explicitly.
+fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only releases memory nobody uses.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// The copy of picture `key` nearest to `level` that is ready (finer ones
@@ -1289,26 +1448,47 @@ fn picture(key: &str, data: &std::sync::Arc<document::image::ImageData>, level: 
         p.used.push(key.to_string());
         let levels = p.ready.get(key);
         let have = |i: usize| levels.and_then(|l| l.get(i).cloned().flatten());
+        let mut used_level = level;
         let exact = have(level).or_else(|| {
             // Nothing at this level: the last level stands for all smaller ones.
-            levels.filter(|l| level >= l.len()).and_then(|l| l.iter().rev().find_map(|m| m.clone()))
+            let l = levels.filter(|l| level >= l.len())?;
+            let (i, m) = l.iter().enumerate().rev().find_map(|(i, m)| m.clone().map(|m| (i, m)))?;
+            used_level = i;
+            Some(m)
         });
-        if exact.is_some() || p.failed.contains(key) {
+        if exact.is_some() {
+            p.seen.insert((key.to_string(), used_level));
+        }
+        if p.failed.get(key).is_some_and(|t| t.elapsed() >= RETRY_FAILED) {
+            p.failed.remove(key);
+        }
+        if exact.is_some() || p.failed.contains_key(key) {
             return (exact, None);
         }
-        let near = (0..level).rev().chain(level + 1..level + 16).find_map(have);
+        let near_level = (0..level).rev().chain(level + 1..level + 16).find(|&i| have(i).is_some());
+        let near = near_level.and_then(have);
+        if let Some(i) = near_level {
+            // Kept while it stands in (Light).
+            p.seen.insert((key.to_string(), i));
+        }
         let full = level == 0;
-        let asked = p.loading.get(key).is_some_and(|f| *f || !full);
+        let asked = if one_copy() {
+            // Light: one reading at a time per picture.
+            p.loading.contains_key(key)
+        } else {
+            p.loading.get(key).is_some_and(|f| *f || !full)
+        };
         (near, (!asked).then_some(full))
     });
     let Some(full) = wanted else { return found };
+    let only = one_copy().then_some(level);
     if PICTURES_NOW.with(|n| n.get()) {
-        store_copies(key, make_copies(data, full));
+        store_copies(key, make_copies(data, full, only));
         return picture(key, data, level as u32);
     }
     with_pictures(|p| p.loading.insert(key.to_string(), full));
     let queue = picture_workers();
-    queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back((key.to_string(), data.clone(), full));
+    queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back((key.to_string(), data.clone(), full, only));
     queue.wake.notify_one();
     found
 }
@@ -1367,6 +1547,13 @@ fn draw_image(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, fill: 
         ctx.fill_path(path);
         return;
     };
+    // Off screen (scrolled or zoomed away): nothing to draw, and the picture
+    // is not read at all.
+    let shape = win(b);
+    let (sw, sh) = (ctx.width() as f64, ctx.height() as f64);
+    if shape[0].max(shape[2]) < 0.0 || shape[0].min(shape[2]) > sw || shape[1].max(shape[3]) < 0.0 || shape[1].min(shape[3]) > sh {
+        return;
+    }
     let rect = win(document::image::placement(fill, data.shown_size(), b));
     // The smallest copy that still has at least one picture pixel per screen pixel.
     let shown_w = data.shown_size().0.max(1) as f64;

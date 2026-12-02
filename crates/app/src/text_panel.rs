@@ -1135,8 +1135,10 @@ impl App {
                     if list.hot == Some(i) {
                         items.push(render::ui::UiItem::Rect { rect: [r[0] + 4.0, y, r[2] - 4.0, y + LIST_ROW], color: theme.hover, radius: 4.0 });
                     }
-                    // The name in its own font (only rows that are visible).
-                    match self.fonts.preview(c) {
+                    // The name in its own font (only rows that are visible;
+                    // in Light memory use, plain text: no font files read).
+                    let light = self.memory == editor::memory::MemoryMode::Light;
+                    match (!light).then(|| self.fonts.preview(c)).flatten() {
                         Some((bytes, index)) => items.push(render::ui::UiItem::FontText {
                             x: r[0] + 14.0,
                             y: y + 5.0,

@@ -4,7 +4,9 @@
 
 use crate::library::{self, NameError};
 use document::file::{append_to_path, open_checked_from_path, read_from, replace_with, save_whole_with_layout, OpenError};
+use document::image::OpenFile;
 use document::update::FileLayout;
+use std::sync::Arc;
 use document::history::History;
 use document::load::ContentStatus;
 use document::model::Document;
@@ -79,6 +81,16 @@ pub struct Session {
     /// Counts the saves, so a tidy-up made in the background is used only if
     /// no save came after it started.
     saves: u64,
+    /// The library file, kept open: pictures safely in it are read from it
+    /// instead of being kept in memory (Step 15d-2).
+    open_file: Option<Arc<OpenFile>>,
+}
+
+/// A file just written and read back in full: its pictures (as places in
+/// the file) and the open file.
+struct Checked {
+    images: std::collections::BTreeMap<String, document::image::ImageBytes>,
+    file: Option<Arc<OpenFile>>,
 }
 
 /// A tidy-up to run in the background: the whole file written anew, without
@@ -94,7 +106,7 @@ pub struct TidyDone {
     target: PathBuf,
     ready: PathBuf,
     saves: u64,
-    result: Result<FileLayout, SaveProblem>,
+    result: Result<(FileLayout, Checked), SaveProblem>,
 }
 
 impl TidyJob {
@@ -107,7 +119,7 @@ impl TidyJob {
         let ready = self.target.with_file_name(name);
         let result = save_whole_with_layout(&self.doc, &ready)
             .map_err(|e| SaveProblem::Disk(e.to_string()))
-            .and_then(|layout| confirm(&ready, &self.doc).map(|_| layout));
+            .and_then(|layout| confirm(&ready, &self.doc).map(|checked| (layout, checked)));
         if result.is_err() {
             let _ = fs::remove_file(&ready);
         }
@@ -144,6 +156,7 @@ impl Session {
             stamp: None,
             layout: None,
             saves: 0,
+            open_file: None,
         }
     }
 
@@ -220,7 +233,7 @@ impl Session {
             return Err(SaveProblem::LibraryMissing(lib.to_path_buf()));
         }
         let target = library::file_for(lib, &self.name);
-        let renaming = self.file.as_deref().filter(|old| !same_file(old, &target));
+        let renaming = self.file.clone().filter(|old| !same_file(old, &target));
         // Never overwrite a different document that happens to have this name.
         if (self.file.is_none() || renaming.is_some()) && target.exists() {
             return Err(SaveProblem::Disk(format!(
@@ -233,8 +246,9 @@ impl Session {
         // to its end (if that fails, the whole file is written instead).
         let same = renaming.is_none() && self.file.is_some() && self.stamp.is_some() && Stamp::of(&target) == self.stamp;
         if let Some(layout) = self.layout.clone().filter(|_| same) {
-            if let Ok(layout) = self.add_to_end(&target, &layout) {
-                self.layout = Some(layout);
+            if let Ok((new_layout, streams)) = self.add_to_end(&target, &layout) {
+                self.release_added(&layout, &new_layout, &streams);
+                self.layout = Some(new_layout);
                 self.stamp = Stamp::of(&target);
                 self.saves += 1;
                 return Ok(());
@@ -242,8 +256,9 @@ impl Session {
         }
         self.layout = None;
         let layout = save_whole_with_layout(&self.doc, &target).map_err(|e| SaveProblem::Disk(e.to_string()))?;
-        confirm(&target, &self.doc)?;
+        let checked = confirm(&target, &self.doc)?;
         self.layout = Some(layout);
+        self.use_file(checked);
         self.saves += 1;
 
         // Only after the new file is confirmed: remove the file under the old name.
@@ -259,7 +274,7 @@ impl Session {
     /// added bytes read back from the disk are exactly the ones written, and
     /// the editable data in them is exactly this document. (The whole file is
     /// read back and checked at each tidy-up.)
-    fn add_to_end(&self, target: &Path, layout: &FileLayout) -> Result<FileLayout, SaveProblem> {
+    fn add_to_end(&self, target: &Path, layout: &FileLayout) -> Result<(FileLayout, std::collections::BTreeMap<document::update::ObjectId, document::image::Span>), SaveProblem> {
         let update = document::update::update_bytes(&self.doc, layout).map_err(|e| SaveProblem::Disk(e.to_string()))?;
         append_to_path(target, layout.len, &update.bytes).map_err(|e| SaveProblem::Disk(e.to_string()))?;
         let back = read_from(target, layout.len).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
@@ -276,7 +291,40 @@ impl Session {
         if data != without_bytes(&self.doc) {
             return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
         }
-        Ok(update.layout)
+        Ok((update.layout, update.streams))
+    }
+
+    /// Pictures that were just added to the end of the file (and read back
+    /// exactly) leave memory: they are read from the file from now on.
+    fn release_added(&mut self, before: &FileLayout, update_layout: &FileLayout, streams: &std::collections::BTreeMap<document::update::ObjectId, document::image::Span>) {
+        let Some(file) = self.open_file.clone() else { return };
+        for (key, (main_id, mask_id)) in &update_layout.images {
+            if before.images.contains_key(key) {
+                continue;
+            }
+            let Some(data) = self.doc.image_data.get(key) else { continue };
+            let Some(&main) = streams.get(main_id) else { continue };
+            let mask = mask_id.and_then(|m| streams.get(&m).copied());
+            if let Some(in_file) = data.in_file(&file, main, mask) {
+                self.doc.image_data.insert(key.clone(), Arc::new(in_file));
+            }
+        }
+    }
+
+    /// A file was written whole and read back: from now on it is the open
+    /// file, and every picture it holds is read from it.
+    fn use_file(&mut self, checked: Checked) {
+        for (key, data) in checked.images {
+            if self.doc.image_data.contains_key(&key) {
+                self.doc.image_data.insert(key, data);
+            }
+        }
+        self.open_file = checked.file;
+    }
+
+    /// How many pictures are kept in memory (not read from the file).
+    pub fn pictures_in_memory(&self) -> usize {
+        self.doc.image_data.values().filter(|d| !d.is_in_file()).count()
     }
 
     /// A tidy-up to run in the background, when the replaced parts in the
@@ -297,8 +345,12 @@ impl Session {
             && self.file.as_deref() == Some(done.target.as_path())
             && Stamp::of(&done.target) == self.stamp;
         match done.result {
-            Ok(layout) if current && replace_with(&done.ready, &done.target).is_ok() => {
+            Ok((layout, checked)) if current && replace_with(&done.ready, &done.target).is_ok() => {
+                if let Some(f) = &checked.file {
+                    f.set_path(&done.target);
+                }
                 self.layout = Some(layout);
+                self.use_file(checked);
                 self.stamp = Stamp::of(&done.target);
             }
             _ => {
@@ -367,7 +419,7 @@ impl Session {
 }
 
 /// Read the file back and check that it holds exactly this document.
-fn confirm(path: &Path, doc: &Document) -> Result<(), SaveProblem> {
+fn confirm(path: &Path, doc: &Document) -> Result<Checked, SaveProblem> {
     let loaded =
         open_checked_from_path(path).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
     if loaded.status != ContentStatus::Unchanged {
@@ -389,15 +441,14 @@ fn confirm(path: &Path, doc: &Document) -> Result<(), SaveProblem> {
             return Err(SaveProblem::NotConfirmed(format!("the font {} {} is missing", font.family, font.style)));
         }
     }
-    // Every picture a shape uses came back exactly.
+    // Every picture a shape uses came back exactly: read from the file and
+    // checked against its key (which covers every byte).
     for key in document::image::used_images(doc) {
-        if let Some(mine) = doc.image_data.get(&key) {
-            if loaded_images.get(&key) != Some(mine) {
-                return Err(SaveProblem::NotConfirmed("a picture did not come back exactly".to_string()));
-            }
+        if doc.image_data.contains_key(&key) && !loaded_images.get(&key).is_some_and(|d| d.in_memory().is_some_and(|m| m.key() == key)) {
+            return Err(SaveProblem::NotConfirmed("a picture did not come back exactly".to_string()));
         }
     }
-    Ok(())
+    Ok(Checked { images: loaded_images, file: loaded.file })
 }
 
 /// The document without its font and picture bytes (which are not part of
@@ -431,7 +482,7 @@ pub struct Opened {
 pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
     let loaded = open_checked_from_path(path)?;
     let changed_outside = loaded.status == ContentStatus::ChangedOutside;
-    let (recovered, layout) = (loaded.recovered, loaded.layout);
+    let (recovered, layout, open_file) = (loaded.recovered, loaded.layout, loaded.file);
     let doc = loaded.document;
 
     if let Some(lib) = library.filter(|lib| library::is_in_library(lib, path)) {
@@ -455,6 +506,7 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
             },
             layout: if changed_outside { None } else { layout },
             saves: 0,
+            open_file,
         };
         return Ok(Opened {
             session,
@@ -483,6 +535,7 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
                     state: SaveState::Saved,
                     layout: copy.layout,
                     saves: 0,
+                    open_file: copy.file,
                 };
                 return Ok(Opened {
                     session,
@@ -502,6 +555,7 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
         stamp: None,
         layout: None,
         saves: 0,
+        open_file: None,
     };
     Ok(Opened {
         session,
@@ -591,6 +645,39 @@ mod tests {
         assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
         assert_eq!(document::file::open_from_path(&file).unwrap(), s.doc);
         assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn saved_pictures_leave_memory_and_are_read_from_the_file() {
+        let lib = test_dir::fresh("in-file");
+        let mut s = Session::new(picture_doc(), Some(&lib));
+        let original = s.doc.image_data.values().next().unwrap().clone();
+        assert_eq!(s.pictures_in_memory(), 1);
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        // Saved whole: the picture now lives in the file only.
+        assert_eq!(s.pictures_in_memory(), 0);
+        let in_file = s.doc.image_data.values().next().unwrap().clone();
+        assert_eq!(in_file.in_memory().unwrap().as_ref(), original.as_ref());
+        // A second picture added later goes to the end of the file, then
+        // leaves memory too.
+        let mut x: u32 = 7;
+        let data = document::image::ImageData::Pixels { width: 40, height: 30, channels: 1, data: (0..1200).map(|_| { x = x.wrapping_mul(1103515245).wrapping_add(12345); (x >> 16) as u8 }).collect(), alpha: Some(vec![200; 1200]) };
+        let o = crate::images::placed(&mut s.doc, 0, data.clone(), None, None, None);
+        s.doc.pages[0].objects.push(o);
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        assert_eq!(s.pictures_in_memory(), 0);
+        assert_eq!(s.doc.image_data.get(&data.key()).unwrap().in_memory().unwrap().as_ref(), &data);
+        // The file is deleted behind DesignApp's back: the open file still
+        // gives the pictures, so the whole file is simply written again.
+        let file = s.file().unwrap().to_path_buf();
+        fs::remove_file(&file).unwrap();
+        assert!(s.check_disk(Some(&lib)));
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let back = document::file::open_from_path(&file).unwrap();
+        assert_eq!(back.image_data.get(&data.key()).unwrap().in_memory().unwrap().as_ref(), &data);
+        assert_eq!(back.image_data.get(&original.key()).unwrap().in_memory().unwrap().as_ref(), original.as_ref());
     }
 
     #[test]

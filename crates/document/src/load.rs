@@ -62,6 +62,9 @@ pub struct Loaded {
     /// The file's newest version was damaged (a save cut off halfway) and
     /// the version before it was read instead.
     pub recovered: bool,
+    /// The file, kept open: its pictures are read from it when needed
+    /// (only when it was opened from disk).
+    pub file: Option<std::sync::Arc<crate::image::OpenFile>>,
 }
 
 /// Follow a reference if needed, then expect a dictionary.
@@ -216,6 +219,16 @@ fn content_unchanged(pdf: &PdfDoc, doc: &Document, stored: Option<&str>) -> bool
 /// Rebuild a Document from the bytes of a PDF saved by this app, and report
 /// whether another program changed its pages since.
 pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
+    load(bytes, None)
+}
+
+/// Like `from_pdf_bytes_checked` for the bytes of `file` (kept open): the
+/// pictures stay in the file and are read from it when needed.
+pub(crate) fn from_file_bytes(bytes: &[u8], file: std::sync::Arc<crate::image::OpenFile>) -> Result<Loaded, LoadError> {
+    load(bytes, Some(file))
+}
+
+fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>) -> Result<Loaded, LoadError> {
     let pdf = PdfDoc::load_mem(bytes).map_err(|e| LoadError::NotAPdf(e.to_string()))?;
     let json = find_embedded(&pdf).ok_or(LoadError::NotAppFile)?;
 
@@ -282,9 +295,20 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
     }
     // The pictures: the page pictures that carry a DesignApp key, read back
     // and checked against it (so only exact pictures are used).
-    for (key, data) in stored_images(&pdf) {
-        if data.key() == key {
-            document.image_data.insert(key, std::sync::Arc::new(data));
+    match &file {
+        // From disk: each picture stays in the file (checked against its
+        // key whenever it is read).
+        Some(f) => {
+            for (key, data) in pictures_in_file(&pdf, bytes, f) {
+                document.image_data.insert(key, std::sync::Arc::new(data));
+            }
+        }
+        None => {
+            for (key, data) in stored_images(&pdf) {
+                if data.key() == key {
+                    document.image_data.insert(key, std::sync::Arc::new(data));
+                }
+            }
         }
     }
     let status = if content_unchanged(&pdf, &document, stored_fingerprint.as_deref()) {
@@ -293,7 +317,7 @@ pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
         ContentStatus::ChangedOutside
     };
     let layout = crate::update::layout_of(&pdf, bytes, font_files);
-    Ok(Loaded { document, status, layout, recovered: false })
+    Ok(Loaded { document, status, layout, recovered: false, file })
 }
 
 /// Every picture DesignApp saved in the file (keyed page pictures).
@@ -333,6 +357,66 @@ fn stored_images(pdf: &PdfDoc) -> Vec<(String, crate::image::ImageData)> {
         out.push((key, ImageData::Pixels { width, height, channels: if gray { 1 } else { 3 }, data, alpha }));
     }
     out
+}
+
+/// Every picture DesignApp saved in the file, as places in the file (its
+/// keyed page pictures; nothing is unpacked).
+fn pictures_in_file(pdf: &PdfDoc, bytes: &[u8], file: &std::sync::Arc<crate::image::OpenFile>) -> Vec<(String, crate::image::ImageData)> {
+    use crate::image::{ImageData, InFile, InFileForm};
+    let mut out = Vec::new();
+    for (&id, object) in &pdf.objects {
+        let Ok(stream) = object.as_stream() else { continue };
+        let d = &stream.dict;
+        let Ok(key) = d.get(b"DesignAppImage").and_then(|k| k.as_str()) else { continue };
+        let key = String::from_utf8_lossy(key).to_string();
+        let number = |name: &[u8]| d.get(name).ok().and_then(|v| v.as_i64().ok()).unwrap_or(0) as u32;
+        let (width, height) = (number(b"Width"), number(b"Height"));
+        let gray = d.get(b"ColorSpace").ok().and_then(|c| c.as_name().ok()) == Some(b"DeviceGray".as_slice());
+        let filter = d.get(b"Filter").ok().and_then(|f| f.as_name().ok());
+        let form = match filter {
+            Some(b"DCTDecode") => {
+                let Some(info) = crate::image::jpeg_info(&stream.content) else { continue };
+                InFileForm::Jpeg { components: info.components, orientation: info.orientation }
+            }
+            Some(b"FlateDecode") | None => InFileForm::Pixels { channels: if gray { 1 } else { 3 } },
+            _ => continue,
+        };
+        let Some(main) = stream_span(pdf, bytes, id, &stream.content) else { continue };
+        let mask = match d.get(b"SMask").ok().and_then(|r| r.as_reference().ok()) {
+            Some(mask_id) => {
+                let Some(m) = pdf.get_object(mask_id).ok().and_then(|o| o.as_stream().ok()) else { continue };
+                let Some(span) = stream_span(pdf, bytes, mask_id, &m.content) else { continue };
+                Some(span)
+            }
+            None => None,
+        };
+        out.push((key.clone(), ImageData::InFile(InFile { key, width, height, form, main, mask, file: file.clone() })));
+    }
+    out
+}
+
+/// Where a stream's (still packed) bytes start in the file: after "stream"
+/// and its line end, at the object's place in the cross-reference table.
+/// Checked: the bytes there are exactly the stream's.
+fn stream_span(pdf: &PdfDoc, bytes: &[u8], id: ObjectId, content: &[u8]) -> Option<crate::image::Span> {
+    let lopdf::xref::XrefEntry::Normal { offset, .. } = pdf.reference_table.get(id.0)? else { return None };
+    let from = *offset as usize;
+    let window = bytes.get(from..)?;
+    let at = window.windows(6).position(|w| w == b"stream")?;
+    let mut start = from + at + 6;
+    if bytes.get(start) == Some(&b'\r') {
+        start += 1;
+    }
+    if bytes.get(start) == Some(&b'\n') {
+        start += 1;
+    }
+    let packed = match pdf.get_object(id).ok()?.as_stream().ok()?.dict.get(b"Filter").ok().map(|f| f.as_name()) {
+        None => false,
+        Some(Ok(b"FlateDecode")) => true,
+        Some(Ok(b"DCTDecode")) => false,
+        _ => return None,
+    };
+    (bytes.get(start..start + content.len())? == content).then_some(crate::image::Span { offset: start as u64, len: content.len() as u64, packed })
 }
 
 /// Like `from_pdf_bytes_checked`, without the status.

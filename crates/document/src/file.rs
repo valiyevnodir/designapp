@@ -3,7 +3,7 @@
 //! rename it over the target, then flush the folder. The old file is never
 //! half-overwritten.
 
-use crate::load::{from_pdf_bytes, from_pdf_bytes_checked, LoadError, Loaded};
+use crate::load::{from_pdf_bytes, LoadError, Loaded};
 use crate::model::Document;
 use crate::pdf::{to_pdf_bytes, to_pdf_with_layout};
 use crate::update::FileLayout;
@@ -156,7 +156,8 @@ pub fn open_from_path(path: &Path) -> Result<Document, OpenError> {
 /// version before it is read (`Loaded::recovered`).
 pub fn open_checked_from_path(path: &Path) -> Result<Loaded, OpenError> {
     let bytes = fs::read(path).map_err(OpenError::Io)?;
-    match from_pdf_bytes_checked(&bytes) {
+    let file = crate::image::OpenFile::open(path).map_err(OpenError::Io)?;
+    match crate::load::from_file_bytes(&bytes, file.clone()) {
         Ok(mut loaded) => {
             // Bytes after the last complete version (an end cut off halfway,
             // which PDF readers skip): read as recovered, so the next save
@@ -167,7 +168,7 @@ pub fn open_checked_from_path(path: &Path) -> Result<Loaded, OpenError> {
             }
             Ok(loaded)
         }
-        Err(e) => recover(&bytes).ok_or(OpenError::Load(e)),
+        Err(e) => recover(&bytes, &file).ok_or(OpenError::Load(e)),
     }
 }
 
@@ -181,12 +182,12 @@ fn junk_at_end(bytes: &[u8]) -> bool {
 
 /// The newest complete version in a file whose end is damaged: each earlier
 /// end of a version ("%%EOF"), newest first (at most 100 tried).
-fn recover(bytes: &[u8]) -> Option<Loaded> {
+fn recover(bytes: &[u8], file: &std::sync::Arc<crate::image::OpenFile>) -> Option<Loaded> {
     let mut end = bytes.len();
     for _ in 0..100 {
         let at = bytes[..end].windows(5).rposition(|w| w == b"%%EOF")?;
         if at + 5 < bytes.len() {
-            if let Ok(mut loaded) = from_pdf_bytes_checked(&bytes[..at + 5]) {
+            if let Ok(mut loaded) = crate::load::from_file_bytes(&bytes[..at + 5], file.clone()) {
                 loaded.recovered = true;
                 loaded.layout = None;
                 return Some(loaded);

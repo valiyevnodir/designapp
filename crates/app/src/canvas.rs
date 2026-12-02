@@ -199,6 +199,10 @@ impl App {
             }
             self.canvas.next_disk_check = Some(now + DISK_CHECK_INTERVAL);
             self.update_title();
+            // Fast memory use follows the memory free right now.
+            if self.memory == editor::memory::MemoryMode::Fast {
+                self.apply_memory();
+            }
         }
         let blink = self.blink();
         // A tooltip comes due: draw it.

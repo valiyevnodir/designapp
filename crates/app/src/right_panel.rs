@@ -267,9 +267,11 @@ impl App {
         let fx = r[0] + half + 8.0;
         // (Lucide 1.78 draws "flip-vertical-2" with the mirror line upright,
         // which is what flipping left to right looks like, and the other way round.)
-        for (k, (id, glyph, tip)) in [(FLIP_H, Icon::FlipVertical2, tr!("panel-flip-horizontal")), (FLIP_V, Icon::FlipHorizontal2, tr!("panel-flip-vertical"))].into_iter().enumerate() {
+        // Lit while the selection is mirrored that way.
+        let flips = [(FLIP_H, Icon::FlipVertical2, tr!("panel-flip-horizontal"), p.flipped.0), (FLIP_V, Icon::FlipHorizontal2, tr!("panel-flip-vertical"), p.flipped.1)];
+        for (k, (id, glyph, tip, active)) in flips.into_iter().enumerate() {
             let x0 = fx + k as f64 * 32.0;
-            c.push(Control::IconButton { id, rect: [x0, r[1], x0 + 26.0, r[3]], icon: icon(glyph), active: false, tip });
+            c.push(Control::IconButton { id, rect: [x0, r[1], x0 + 26.0, r[3]], icon: icon(glyph), active, tip });
         }
         y += ROW;
         if let Some(whole) = p.whole {

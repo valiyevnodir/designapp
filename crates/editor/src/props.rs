@@ -61,6 +61,8 @@ pub struct Props {
     /// The angle (1/1000 degree, counter-clockwise); None when something
     /// that cannot turn yet (a group or frame) is selected.
     pub angle: Option<Shared<i64>>,
+    /// Every selected shape is mirrored left to right / top to bottom.
+    pub flipped: (bool, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +242,9 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
             _ => None,
         },
         angle: crate::rotate::angles(objects.iter().copied()).map(|t| shared(t.iter().map(|t| t.angle), 0)),
+        flipped: crate::rotate::angles(objects.iter().copied()).map_or((false, false), |t| {
+            (!t.is_empty() && t.iter().all(|t| t.flip_x), !t.is_empty() && t.iter().all(|t| t.flip_y))
+        }),
     })
 }
 

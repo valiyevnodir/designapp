@@ -164,6 +164,31 @@ impl App {
         }
     }
 
+    /// The turning pointer for the selected shape's corner `handle`, drawn
+    /// round that corner as it lies on the page (a turned shape's corner may
+    /// point elsewhere).
+    fn rotate_cursor(&self, handle: editor::select::Handle) -> Option<winit::cursor::CustomCursor> {
+        let doc = &self.session.doc;
+        let [o] = self.canvas.tool.selected(doc)[..] else { return None };
+        let b = editor::rotate::own_outer(o)?;
+        let corners = document::turn::turned_corners(&o.kind, &b);
+        let i = match handle {
+            editor::select::Handle::TopLeft => 0,
+            editor::select::Handle::TopRight => 1,
+            editor::select::Handle::BottomRight => 2,
+            _ => 3,
+        };
+        let (mx, my) = (corners.iter().map(|c| c.0).sum::<f64>() / 4.0, corners.iter().map(|c| c.1).sum::<f64>() / 4.0);
+        let (dx, dy) = (corners[i].0 - mx, corners[i].1 - my);
+        let quadrant = match (dx >= 0.0, dy >= 0.0) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+            (false, true) => 3,
+        };
+        self.rotate_cursors.get(quadrant).cloned()
+    }
+
     /// Snapping to the layout aids that are shown (margins, bleed, guides).
     pub fn apply_aid_settings(&mut self) {
         let st = &self.settings;
@@ -310,10 +335,11 @@ impl App {
                 .collect(),
             ..render::Overlay::default()
         };
-        // ONE turned object: its blue box turns with it.
+        // ONE turned object: its blue box and handles turn with it.
         if let Some(corners) = tool.turned_box(doc) {
             overlay.selected.clear();
             overlay.turned_selected.push(corners);
+            overlay.handle_angle = tool.handle_angle(doc);
         }
         if let Some(corners) = self.hovered_turned() {
             overlay.hover = None;
@@ -322,7 +348,17 @@ impl App {
         // Resizing with the proportion kept (Shift, or W/H linked): a red
         // diagonal over the selection, from the fixed corner to the dragged one.
         if let (Some(handle), Some((b, _))) = (tool.resize_handle(), tool.selection_bounds(doc)) {
-            if self.canvas.shift || self.right_linked() || tool.ratio_snapped() {
+            let turned = tool.turned_box(doc);
+            if let (Some(c), true) = (turned, self.canvas.shift || self.right_linked() || tool.ratio_snapped()) {
+                // A turned shape: from its fixed corner to the dragged one,
+                // along its own box (corners: top-left, top-right,
+                // bottom-right, bottom-left).
+                let (mx, my) = handle.moves();
+                let corner = |right: bool, bottom: bool| c[match (right, bottom) { (false, false) => 0, (true, false) => 1, (true, true) => 2, (false, true) => 3 }];
+                let from = corner(mx < 0, my < 0);
+                let to = corner(mx >= 0, my >= 0);
+                overlay.slant_marks.push((from, to));
+            } else if self.canvas.shift || self.right_linked() || tool.ratio_snapped() {
                 let (mx, my) = handle.moves();
                 let (l, t, r, bo) = (b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt());
                 // A side handle: the diagonal from the top-left (or top-right) corner.
@@ -628,6 +664,12 @@ impl App {
         // into a group or frame; the click after one that went into a group
         // starts typing in the text frame it selected.
         // A gap between selected objects (or a frame's padding): drag it.
+        // Just outside a corner of one selected shape: turn it.
+        if count == 1 && self.canvas.tool.press_rotate(&self.session.doc, page, at, self.px_to_pt(1.0)) {
+            self.canvas.held = Some(Held::Select);
+            self.update_overlay();
+            return;
+        }
         if count == 1 && !self.canvas.shift && self.canvas.tool.handle_at(&self.session.doc, at, tol * 1.5).is_none() && self.gap_press(at) {
             return;
         }
@@ -828,12 +870,20 @@ impl App {
         // A selection's handle wins over a gap, a gap over a guide under it.
         let spacing = if handle.is_none() { self.selection_spacing() } else { None };
         let gap = spacing.as_ref().zip(self.page_point(wx, wy)).and_then(|(sp, at)| self.spacing_gap_at(sp, at));
+        let rotate = if handle.is_none() && gap.is_none() {
+            self.page_point(wx, wy).and_then(|at| self.canvas.tool.rotate_zone_at(doc, at, self.px_to_pt(1.0))).and_then(|h| self.rotate_cursor(h))
+        } else {
+            None
+        };
         let icon = match (handle, gap, &spacing) {
-            (Some(h), _, _) => h.cursor().parse().unwrap_or_default(),
+            (Some(h), _, _) => self.canvas.tool.handle_cursor(doc, h).parse().unwrap_or_default(),
             (None, Some(i), Some(sp)) => Self::gap_cursor(sp, i),
             _ => self.guide_hover_cursor(wx, wy).unwrap_or(CursorIcon::Default),
         };
-        self.set_cursor(icon);
+        match (rotate, self.window()) {
+            (Some(c), Some(w)) => w.set_cursor(c.into()),
+            _ => self.set_cursor(icon),
+        }
         if gap != self.canvas.hot_gap {
             self.canvas.hot_gap = gap;
             self.update_overlay();

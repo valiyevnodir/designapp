@@ -65,6 +65,8 @@ pub struct Overlay {
     pub preview: Option<ObjectKind>,
     /// The selection's resize handles (centers, in points).
     pub handles: Vec<[f64; 2]>,
+    /// The handles' angle (degrees, counter-clockwise): a turned shape's.
+    pub handle_angle: f64,
     /// Moving or scaling a picture inside its shape (double-click): the
     /// shape, whose whole picture is shown faded outside it.
     pub picture_ghost: Option<ObjectKind>,
@@ -441,6 +443,58 @@ pub fn render_objects(doc: &Document, objects: &[Object], b: [f64; 4], scale: f6
         }
     }
     (w as u32, h as u32, data)
+}
+
+/// The mouse pointer for turning (Step 16b): a curved double arrow round
+/// the corner, black with a white edge. `corner` 0 top-left, 1 top-right,
+/// 2 bottom-right, 3 bottom-left (where the arrow sits round the shape);
+/// `scale` = real pixels per window pixel. Returns the size (square) and the
+/// pixels (red, green, blue, alpha, not multiplied by alpha); the hot spot is
+/// the middle.
+pub fn rotate_cursor(corner: u8, scale: f64) -> (u16, Vec<u8>) {
+    let size = (24.0 * scale).round().clamp(16.0, 96.0) as u16;
+    let s = size as f64 / 24.0;
+    // Drawn for the top-left corner on a 24 x 24 grid, then turned.
+    let mut arrow = BezPath::new();
+    let arc = kurbo::Arc::new((16.0, 16.0), (8.0, 8.0), std::f64::consts::PI, std::f64::consts::FRAC_PI_2, 0.0);
+    arrow.extend(kurbo::Shape::path_elements(&arc, 0.05));
+    let mut heads = BezPath::new();
+    // Arrowheads at both ends, pointing along the arc.
+    heads.move_to((8.0, 21.0));
+    heads.line_to((4.5, 16.0));
+    heads.line_to((11.5, 16.0));
+    heads.close_path();
+    heads.move_to((21.0, 8.0));
+    heads.line_to((16.0, 4.5));
+    heads.line_to((16.0, 11.5));
+    heads.close_path();
+    let turn = kurbo::Affine::translate((12.0, 12.0)) * kurbo::Affine::rotate(std::f64::consts::FRAC_PI_2 * corner as f64) * kurbo::Affine::translate((-12.0, -12.0));
+    let place = kurbo::Affine::scale(s) * turn;
+    let mut ctx = RenderContext::new_with(size, size, RenderSettings::default());
+    let white = AlphaColor::from_rgb8(255, 255, 255);
+    let black = AlphaColor::from_rgb8(0, 0, 0);
+    ctx.set_paint(white);
+    ctx.set_stroke(kurbo::Stroke::new(4.0 * s).with_join(Join::Round));
+    ctx.stroke_path(&(place * arrow.clone()));
+    ctx.stroke_path(&(place * heads.clone()));
+    ctx.set_paint(black);
+    ctx.set_stroke(kurbo::Stroke::new(1.8 * s));
+    ctx.stroke_path(&(place * arrow));
+    ctx.set_fill_rule(Fill::NonZero);
+    ctx.fill_path(&(place * heads));
+    ctx.flush();
+    let mut pixmap = Pixmap::new(size, size);
+    ctx.render(&mut pixmap, &mut Resources::new());
+    let mut data = pixmap.data_as_u8_slice().to_vec();
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    (size, data)
 }
 
 /// A box in points as a window rectangle.
@@ -965,6 +1019,17 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
     // Handles: white squares with a blue border, the same size at every zoom.
     let half = (HANDLE_PX * pixel_factor / 2.0).round();
     for [x, y] in &overlay.handles {
+        // A turned shape's handles turn with it.
+        if overlay.handle_angle != 0.0 {
+            let (cx, cy) = (view.left + x * view.scale, view.top + y * view.scale);
+            let turn = kurbo::Affine::translate((cx, cy)) * kurbo::Affine::rotate(-overlay.handle_angle.to_radians());
+            let square = turn * kurbo::Shape::to_path(&Rect::new(-half, -half, half, half), 0.1);
+            ctx.set_paint(PAPER);
+            ctx.fill_path(&square);
+            ctx.set_paint(SELECTION_BLUE);
+            ctx.stroke_path(&square);
+            continue;
+        }
         let (cx, cy) = (snap(view.left + x * view.scale), snap(view.top + y * view.scale));
         let square = Rect::new(cx - half, cy - half, cx + half, cy + half);
         ctx.set_paint(PAPER);

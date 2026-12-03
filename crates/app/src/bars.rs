@@ -170,6 +170,15 @@ impl App {
         self.font_list_widgets(&mut out);
         self.focus_widgets(&mut out);
         self.guide_widgets(&mut out);
+        // Turning with the mouse: the angle next to the pointer.
+        if let Some(angle) = self.canvas.tool.rotating() {
+            let text = crate::right_panel::format_angle((angle * document::turn::DEGREE as f64).round() as i64);
+            let size = ui::text_size();
+            let (w, h) = (ui::label_width(&text) + 12.0, size * 1.6);
+            let (x, y) = (self.mouse.0 + 18.0, self.mouse.1 + 18.0);
+            out.panel.push(render::ui::UiItem::Rect { rect: [x, y, x + w, y + h], color: self.theme.popup, radius: 4.0 });
+            out.panel.push(render::ui::UiItem::Text { x: x + 6.0, y: y + (h - size * 1.2) / 2.0, size, weight: 400, color: self.theme.text, text });
+        }
         out
     }
 

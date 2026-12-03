@@ -61,6 +61,9 @@ struct App {
     renderer: Renderer,
     overlay: Overlay,
     window: Option<Arc<dyn Window>>,
+    /// The pointers for turning a shape, one per corner (top-left, top-right,
+    /// bottom-right, bottom-left).
+    rotate_cursors: Vec<winit::cursor::CustomCursor>,
     /// How the picture gets into the window.
     screen: Option<Screen>,
     /// Where the mouse is: on the canvas (`pointer`, canvas pixels) and in
@@ -402,6 +405,15 @@ impl ApplicationHandler for App {
             proxy.wake_up();
         });
         self.display = Some(event_loop.owned_display_handle());
+        // The turning pointers (our own pictures; the system has none).
+        let scale = window.scale_factor();
+        self.rotate_cursors = (0..4)
+            .filter_map(|corner| {
+                let (size, rgba) = render::rotate_cursor(corner, scale);
+                let source = winit::cursor::CustomCursorSource::from_rgba(rgba, size, size, size / 2, size / 2).ok()?;
+                event_loop.create_custom_cursor(source).ok()
+            })
+            .collect();
         self.window = Some(window.clone());
         self.apply_memory();
         let screen = self.make_screen(window.clone());
@@ -956,6 +968,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         renderer: Renderer::new(),
         overlay: Overlay::default(),
         window: None,
+        rotate_cursors: Vec::new(),
         screen: None,
         pointer: (0.0, 0.0),
         mouse: (0.0, 0.0),

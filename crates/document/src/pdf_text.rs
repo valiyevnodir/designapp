@@ -62,6 +62,8 @@ pub(crate) enum FaceUse {
 pub(crate) struct FontSet {
     fonts: Vec<PdfFont>,
     by_face: HashMap<FaceKey, usize>,
+    /// The groups' drawings, collected the same way (`/Gr1`, `/Gr2` ...).
+    pub(crate) groups: Vec<String>,
 }
 
 impl FontSet {

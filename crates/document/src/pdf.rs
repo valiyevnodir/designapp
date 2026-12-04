@@ -450,14 +450,16 @@ impl PageWriter<'_> {
     fn object(&mut self, object: &DocObject) {
         {
             match &object.kind {
-                ObjectKind::Group(g) => self.objects(&g.children),
-                // A frame: its box first, then its contents on top.
-                // The box like a rectangle (turned with the frame); the
-                // contents carry their own turns.
-                ObjectKind::Frame(f) => {
-                    self.objects(&[DocObject::new(object.id, ObjectKind::Rect(f.as_box()))]);
-                    self.objects(&f.children);
-                }
+                // A group: its contents as one transparency group (Step
+                // 16d), so importers such as Scribus keep them together.
+                ObjectKind::Group(g) => self.as_group(|w| w.objects(&g.children)),
+                // A frame: its box first, then its contents on top, together
+                // as one transparency group. The box like a rectangle
+                // (turned with the frame); the contents carry their own turns.
+                ObjectKind::Frame(f) => self.as_group(|w| {
+                    w.objects(&[DocObject::new(object.id, ObjectKind::Rect(f.as_box()))]);
+                    w.objects(&f.children);
+                }),
                 ObjectKind::Rect(r) if !r.corner.is_sharp() => {
                     self.painted(&r.style, &object.kind, |w| w.segments(&rect_segments(r)))
                 }
@@ -478,6 +480,24 @@ impl PageWriter<'_> {
                 ObjectKind::Text(t) => self.text(t),
             }
         }
+    }
+
+    /// Write what `draw` draws as one transparency group: a form XObject
+    /// (`/GrN`, same coordinates as the page) whose Group is a plain
+    /// (non-isolated, non-knockout) transparency group, so it looks exactly
+    /// as if drawn straight onto the page. Importers that build objects from
+    /// a PDF (Scribus) make a group of it. Nothing drawn: nothing written.
+    fn as_group(&mut self, draw: impl FnOnce(&mut Self)) {
+        let outer = std::mem::take(&mut self.out);
+        let line_start = self.line_start.take();
+        draw(self);
+        let inner = std::mem::replace(&mut self.out, outer);
+        self.line_start = line_start;
+        if inner.trim().is_empty() {
+            return;
+        }
+        self.fonts.groups.push(inner);
+        self.out.push_str(&format!("/Gr{} Do\n", self.fonts.groups.len()));
     }
 
     /// A text frame: every glyph at its exact place, as text in an embedded
@@ -726,6 +746,15 @@ pub(crate) fn page_content(doc: &Document, index: usize, fonts: &mut FontSet) ->
     }
 }
 
+/// How far a group's box reaches from the page's corner (points): more than
+/// the largest page PDF allows, so nothing drawn is ever cut off.
+const GROUP_REACH: f64 = 30_000.0;
+
+/// What the fingerprint covers: the pages' drawings, then the groups'.
+pub(crate) fn with_groups(contents: &[Vec<u8>], groups: &[String]) -> Vec<Vec<u8>> {
+    contents.iter().cloned().chain(groups.iter().map(|g| g.clone().into_bytes())).collect()
+}
+
 fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= b as u64;
@@ -836,6 +865,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     let mut fonts = FontSet::default();
     let contents: Vec<Vec<u8>> =
         (0..doc.pages.len()).map(|index| page_content(doc, index, &mut fonts).into_bytes()).collect();
+    let groups = std::mem::take(&mut fonts.groups);
     let font_list = fonts.write(&mut pdf)?;
     let mut resources = if font_list.is_empty() {
         dictionary! {}
@@ -864,10 +894,26 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
         images.insert(key.clone(), (id, mask_id));
         pictures.set(format!("Im{}", i + 1), id);
     }
+    // The groups' drawings (`/Gr1`, `/Gr2` ...): form XObjects sharing the
+    // pages' resources, each a plain transparency group.
+    let resources_id = pdf.new_object_id();
+    for (i, drawing) in groups.iter().enumerate() {
+        let form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![real(-GROUP_REACH), real(-GROUP_REACH), real(GROUP_REACH), real(GROUP_REACH)],
+                "Group" => dictionary! { "Type" => "Group", "S" => "Transparency" },
+                "Resources" => resources_id,
+            },
+            drawing.clone().into_bytes(),
+        );
+        pictures.set(format!("Gr{}", i + 1), pdf.add_object(form));
+    }
     if !pictures.is_empty() {
         resources.set("XObject", pictures);
     }
-    let resources_id = pdf.add_object(resources);
+    pdf.objects.insert(resources_id, Object::Dictionary(resources));
 
     // One PDF page per document page, all sharing one resource list.
     let mut kids: Vec<Object> = Vec::new();
@@ -901,7 +947,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     // The editable data, wrapped with the fingerprint of the pages as saved.
     let envelope = serde_json::json!({
         "generator": "DesignApp",
-        "fingerprint": fingerprint(&contents),
+        "fingerprint": fingerprint(&with_groups(&contents, &groups)),
         "document": doc,
     });
     let json = serde_json::to_vec_pretty(&envelope)?;
@@ -1086,11 +1132,34 @@ mod tests {
                 rect(3.0, RED),
             ],
         );
-        let text = page_text(&page);
-        let a = text.find("\n1 190 10 10 re").unwrap();
-        let b = text.find("\n2 190 10 10 re").unwrap();
+        let mut fonts = FontSet::default();
+        let text = objects_content(&Document::new(), &page, &mut fonts);
+        // The group is one transparency group (Step 16d), drawn before the
+        // rectangle in front of it; inside it, its children back to front.
+        let g = text.find("/Gr1 Do").unwrap();
         let c = text.find("\n3 190 10 10 re").unwrap();
-        assert!(a < b && b < c, "page content was: {text}");
+        assert!(g < c, "page content was: {text}");
+        let inner = &fonts.groups[0];
+        let a = inner.find("\n1 190 10 10 re").unwrap();
+        let b = inner.find("\n2 190 10 10 re").unwrap();
+        assert!(a < b, "group content was: {inner}");
+    }
+
+    #[test]
+    fn groups_are_transparency_groups_and_changes_inside_them_are_noticed() {
+        // The sample has a group: written as a form XObject with a
+        // transparency Group; the file opens unchanged.
+        let doc = Document::sample();
+        let bytes = to_pdf_bytes(&doc).unwrap();
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let page_id = *pdf.get_pages().values().next().unwrap();
+        let resources = pdf.get_dictionary(page_id).unwrap().get(b"Resources").unwrap().as_reference().unwrap();
+        let xobjects = pdf.get_dictionary(resources).unwrap().get(b"XObject").unwrap().as_dict().unwrap();
+        let form = pdf.get_object(xobjects.get(b"Gr1").unwrap().as_reference().unwrap()).unwrap().as_stream().unwrap();
+        let group = form.dict.get(b"Group").unwrap().as_dict().unwrap();
+        assert_eq!(group.get(b"S").unwrap().as_name().unwrap(), b"Transparency");
+        let loaded = crate::load::from_pdf_bytes(&bytes).unwrap();
+        assert_eq!(loaded.pages[0].objects.len(), doc.pages[0].objects.len());
     }
 
     #[test]

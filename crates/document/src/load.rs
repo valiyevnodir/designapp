@@ -213,6 +213,18 @@ fn content_unchanged(pdf: &PdfDoc, doc: &Document, stored: Option<&str>) -> bool
         }
         contents.push(pdf.get_page_content(*page_id));
     }
+    // The groups' drawings (Step 16d): /Gr1, /Gr2 ... in the shared resources.
+    if let Some(page_id) = pages.values().next() {
+        if let Ok(resources) = pdf.get_dictionary(*page_id).and_then(|p| p.get(b"Resources")).and_then(|r| r.as_reference()).and_then(|id| pdf.get_dictionary(id)) {
+            if let Ok(xobjects) = resources.get(b"XObject").and_then(|x| x.as_dict()) {
+                for n in 1.. {
+                    let Ok(id) = xobjects.get(format!("Gr{n}").as_bytes()).and_then(|x| x.as_reference()) else { break };
+                    let Ok(stream) = pdf.get_object(id).and_then(|o| o.as_stream()) else { break };
+                    contents.push(stream.decompressed_content().unwrap_or_else(|_| stream.content.clone()));
+                }
+            }
+        }
+    }
     fingerprint(&contents) == stored
 }
 
@@ -479,6 +491,25 @@ mod tests {
         let loaded = from_pdf_bytes_checked(&changed).unwrap();
         assert_eq!(loaded.status, ContentStatus::ChangedOutside);
         assert_eq!(loaded.document, original);
+    }
+
+    #[test]
+    fn a_change_inside_a_group_is_detected() {
+        // The sample's group is written as a transparency group (/Gr1):
+        // another program changing only that drawing is noticed too.
+        let original = Document::sample();
+        let bytes = to_pdf_bytes(&original).unwrap();
+        let mut pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let page_id = *pdf.get_pages().values().next().unwrap();
+        let resources = pdf.get_dictionary(page_id).unwrap().get(b"Resources").unwrap().as_reference().unwrap();
+        let form_id = pdf.get_dictionary(resources).unwrap().get(b"XObject").unwrap().as_dict().unwrap().get(b"Gr1").unwrap().as_reference().unwrap();
+        if let Ok(Object::Stream(form)) = pdf.get_object_mut(form_id) {
+            form.set_content(b"1 0 0 rg\n0 0 50 50 re\nf\n".to_vec());
+        }
+        let mut changed = Vec::new();
+        pdf.save_to(&mut changed).unwrap();
+        let loaded = from_pdf_bytes_checked(&changed).unwrap();
+        assert_eq!(loaded.status, ContentStatus::ChangedOutside);
     }
 
     #[test]

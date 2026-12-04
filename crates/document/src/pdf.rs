@@ -452,9 +452,10 @@ impl PageWriter<'_> {
             match &object.kind {
                 ObjectKind::Group(g) => self.objects(&g.children),
                 // A frame: its box first, then its contents on top.
+                // The box like a rectangle (turned with the frame); the
+                // contents carry their own turns.
                 ObjectKind::Frame(f) => {
-                    let b = f.as_box();
-                    self.painted(&b.style, &object.kind, |w| w.segments(&rect_segments(&b)));
+                    self.objects(&[DocObject::new(object.id, ObjectKind::Rect(f.as_box()))]);
                     self.objects(&f.children);
                 }
                 ObjectKind::Rect(r) if !r.corner.is_sharp() => {
@@ -1081,7 +1082,7 @@ mod tests {
         let page = page_with(
             &mut doc,
             vec![
-                ObjectKind::Group(Group { children: inner }),
+                ObjectKind::Group(Group { children: inner, angle: 0, flip_x: false, flip_y: false }),
                 rect(3.0, RED),
             ],
         );

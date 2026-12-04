@@ -87,8 +87,60 @@ fn relayout_object(object: &mut Object, area: Bounds) {
             let others = bounds_of_all(g.children.iter().filter(|c| !fills(c)));
             relayout_list(&mut g.children, others.unwrap_or(area));
         }
+        ObjectKind::Frame(f) if f.turn.angle != 0 => layout_turned_frame(f, area),
         ObjectKind::Frame(f) => layout_frame(f, area),
         _ => {}
+    }
+}
+
+/// A frame turned by an angle: its contents are laid out in the frame's own
+/// (upright) space. A copy turned back upright round the frame's middle is
+/// laid out; each item of the real frame then only MOVES by what its copy
+/// moved, turned back into the page (so the shapes inside never change by
+/// turning back and forth), and the frame's box follows its copy.
+fn layout_turned_frame(f: &mut Frame, area: Bounds) {
+    let angle = f.turn.angle;
+    let pivot = ((f.x.units() as f64) + f.width.units() as f64 / 2.0, (f.y.units() as f64) + f.height.units() as f64 / 2.0);
+    // The contents first (a frame inside may hug its own contents).
+    let inner = inner_area(f);
+    relayout_list(&mut f.children, inner);
+    let Some(l) = f.layout else { return };
+    let mut local = f.clone();
+    local.turn.angle = 0;
+    for c in &mut local.children {
+        crate::turn::turn_object(c, -angle, pivot);
+    }
+    let middle = |o: &Object| bounds(o).map(|b| crate::turn::middle(&b));
+    let before: Vec<Option<(f64, f64)>> = local.children.iter().map(middle).collect();
+    if l.width == Sizing::Fill {
+        (local.x, local.width) = (area.left, area.right - area.left);
+    }
+    if l.height == Sizing::Fill {
+        (local.y, local.height) = (area.top, area.bottom - area.top);
+    }
+    place(&mut local, &l);
+    // The movements, turned into the page. Tiny ones (rounding from turning
+    // back and forth) are left out, so laying out again changes nothing.
+    let turn = crate::turn::Turn { angle, ..Default::default() }.matrix((0.0, 0.0));
+    let r = |v: f64| Length::from_units(v.round() as i64);
+    for ((real, copy), was) in f.children.iter_mut().zip(&local.children).zip(before) {
+        let (Some(a), Some(b)) = (was, middle(copy)) else { continue };
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        if dx.abs() <= 2.0 && dy.abs() <= 2.0 {
+            continue;
+        }
+        let d = turn * kurbo::Point::new(dx, dy);
+        crate::edit::translate_object(real, r(d.x), r(d.y));
+    }
+    // The box: its size from the copy, its middle turned into the page.
+    if (local.x, local.y, local.width, local.height) != (f.x, f.y, f.width, f.height) {
+        let m = crate::turn::Turn { angle, ..Default::default() }.matrix(pivot);
+        let lm = (local.x.units() as f64 + local.width.units() as f64 / 2.0, local.y.units() as f64 + local.height.units() as f64 / 2.0);
+        let pm = m * kurbo::Point::new(lm.0, lm.1);
+        f.width = local.width;
+        f.height = local.height;
+        f.x = r(pm.x - f.width.units() as f64 / 2.0);
+        f.y = r(pm.y - f.height.units() as f64 / 2.0);
     }
 }
 
@@ -305,7 +357,7 @@ mod tests {
         let id = doc.new_id();
         doc.add_page(mm(210.0), mm(297.0)).objects.push(Object::new(
             id,
-            ObjectKind::Frame(Frame {
+            ObjectKind::Frame(Frame { turn: Default::default(),
                 x: mm(10.0),
                 y: mm(10.0),
                 width: mm(50.0),
@@ -329,6 +381,33 @@ mod tests {
 
     fn boxes(doc: &Document) -> Vec<(Length, Length)> {
         frame(doc).children.iter().map(|c| { let b = bounds(c).unwrap(); (b.left, b.top) }).collect()
+    }
+
+    #[test]
+    fn a_turned_frame_lays_out_along_its_own_direction() {
+        let mut doc = page_with(layout(Direction::Row), &[(10.0, 10.0), (20.0, 6.0)]);
+        // A quarter turn round the frame's middle: its row now runs upward.
+        let f = frame(&doc).clone();
+        let pivot = ((f.x.units() + f.width.units() / 2) as f64, (f.y.units() + f.height.units() / 2) as f64);
+        crate::turn::turn_object(&mut doc.pages[0].objects[0], 90_000, pivot);
+        relayout(&mut doc);
+        let once = doc.clone();
+        relayout(&mut doc);
+        assert_eq!(doc, once, "laying out again changes nothing");
+        let middle = |d: &Document, k: usize| crate::turn::middle(&bounds(&frame(d).children[k]).unwrap());
+        let (a, b) = (middle(&doc, 0), middle(&doc, 1));
+        // A bigger gap pushes the second item further UP the page, not sideways.
+        if let ObjectKind::Frame(f) = &mut doc.pages[0].objects[0].kind {
+            f.layout.as_mut().unwrap().gap = mm(15.0);
+        }
+        relayout(&mut doc);
+        let (a2, b2) = (middle(&doc, 0), middle(&doc, 1));
+        let ten = mm(10.0).units() as f64;
+        assert!((b2.1 - (b.1 - ten)).abs() <= 3.0 && (b2.0 - b.0).abs() <= 3.0, "{b:?} -> {b2:?}");
+        // The frame hugs: it grew from its own start, so the first item stays.
+        assert!((a2.0 - a.0).abs() <= 3.0 && (a2.1 - a.1).abs() <= 3.0, "{a:?} -> {a2:?}");
+        let f = frame(&doc);
+        assert_eq!((f.width, f.height), (mm(2.0 + 10.0 + 15.0 + 20.0 + 2.0), mm(14.0)), "its own size");
     }
 
     #[test]

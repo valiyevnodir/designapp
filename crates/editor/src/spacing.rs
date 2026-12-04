@@ -222,6 +222,10 @@ fn of_frame(doc: &Document, id: Id) -> Option<Spacing> {
     let object = doc.find_object(id)?;
     let ObjectKind::Frame(frame) = &object.kind else { return None };
     let layout = frame.layout?;
+    // (Not yet for a turned frame: its gaps lie across the page.)
+    if frame.turn.angle != 0 {
+        return None;
+    }
     let outer = hit::geometry_bounds(&object.kind)?;
     let items: Vec<(Id, Bounds)> = frame.children.iter().filter_map(|c| Some((c.id, hit::bounds(c)?))).collect();
     // Between its columns and between its rows (a row, a column, a grid or

@@ -295,7 +295,7 @@ mod tests {
             .collect();
         doc.add_page(mm(210.0), mm(297.0)).objects.push(Object::new(
             frame_id,
-            ObjectKind::Frame(Frame {
+            ObjectKind::Frame(Frame { turn: Default::default(),
                 x: mm(10.0),
                 y: mm(10.0),
                 width: mm(10.0),

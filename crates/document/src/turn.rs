@@ -204,6 +204,47 @@ pub fn unturned(kind: &ObjectKind) -> ObjectKind {
     k
 }
 
+/// Turn an object (and everything inside it) by `delta` (1/1000 degree,
+/// counter-clockwise) round `pivot` (length units): a shape's own turn grows
+/// and its middle goes round the pivot; a group's shapes do, and the group
+/// remembers the angle; a frame's box turns too (its contents like a
+/// group's).
+pub fn turn_object(o: &mut crate::model::Object, delta: i64, pivot: (f64, f64)) {
+    if delta == 0 {
+        return;
+    }
+    let m = Turn { angle: normalize(delta), ..Turn::default() }.matrix(pivot);
+    let r = |v: f64| Length::from_units(v.round() as i64);
+    match &mut o.kind {
+        ObjectKind::Group(g) => {
+            for child in &mut g.children {
+                turn_object(child, delta, pivot);
+            }
+            g.angle = normalize(g.angle + delta);
+        }
+        ObjectKind::Frame(f) => {
+            for child in &mut f.children {
+                turn_object(child, delta, pivot);
+            }
+            f.turn.angle = normalize(f.turn.angle + delta);
+            // The box: its middle goes round the pivot.
+            let (cx, cy) = ((f.x.units() as f64) + f.width.units() as f64 / 2.0, (f.y.units() as f64) + f.height.units() as f64 / 2.0);
+            let c = m * kurbo::Point::new(cx, cy);
+            f.x = f.x + r(c.x - cx);
+            f.y = f.y + r(c.y - cy);
+        }
+        kind => {
+            let Some(b) = own_box(kind) else { return };
+            let (cx, cy) = middle(&b);
+            if let Some(t) = turn_mut(kind) {
+                t.angle = normalize(t.angle + delta);
+            }
+            let c = m * kurbo::Point::new(cx, cy);
+            crate::edit::translate_object(o, r(c.x - cx), r(c.y - cy));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

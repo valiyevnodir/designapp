@@ -33,7 +33,7 @@ pub fn group(doc: &mut Document, ids: &[Id]) -> Option<(Command, Id)> {
     commands.push(Command::Insert {
         parent,
         index: top_index + 1 - count,
-        object: Object::new(group_id, ObjectKind::Group(Group { children })),
+        object: Object::new(group_id, ObjectKind::Group(Group { children, angle: 0, flip_x: false, flip_y: false })),
     });
     Some((Command::Batch(commands), group_id))
 }

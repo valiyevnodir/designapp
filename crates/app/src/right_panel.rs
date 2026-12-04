@@ -40,6 +40,7 @@ const LINK: u32 = 14;
 const ANGLE: u32 = 15;
 const FLIP_H: u32 = 16;
 const FLIP_V: u32 = 17;
+const WHOLE_ANGLE: u32 = 26;
 const WHOLE_X: u32 = 20;
 const WHOLE_Y: u32 = 21;
 const WHOLE_W: u32 = 22;
@@ -281,6 +282,22 @@ impl App {
             y += ROW;
             pair((WHOLE_W, &tr!("size-w"), unit.format(whole.w)), (WHOLE_H, &tr!("size-h"), unit.format(whole.h)), y, 30.0, &mut c);
             y += ROW;
+            // Turning the selection as one.
+            if p.angle.is_some() {
+                let r = row(y);
+                let half = (r[2] - 30.0 - r[0] - 8.0) / 2.0;
+                // How far it was turned as one since it was selected (0
+                // turns it back), like Figma.
+                let text = format_angle(self.canvas.tool.whole_angle());
+                c.push(Control::Field {
+                    id: WHOLE_ANGLE,
+                    rect: [r[0] + 44.0, r[1], r[0] + half, r[3]],
+                    text,
+                    label: Some((tr!("size-angle"), [r[0], r[1], r[0] + 42.0, r[3]])),
+                    scrub: true,
+                });
+                y += ROW;
+            }
             // The gaps between columns (↔) and between rows (↕).
             if let Some(sp) = self.selection_spacing().filter(|sp| sp.frame.is_none()) {
                 use editor::spacing::Axis;
@@ -709,7 +726,19 @@ impl App {
                         self.apply_change(Change::Angle(degrees));
                     }
                 }
+                PanelEvent::Commit(WHOLE_ANGLE, text) => {
+                    if let Some(degrees) = parse_angle(&text) {
+                        let now = self.canvas.tool.whole_angle() as f64 / document::turn::DEGREE as f64;
+                        self.apply_change(Change::WholeAngle(degrees - now));
+                        self.canvas.tool.set_whole_angle((degrees * document::turn::DEGREE as f64).round() as i64);
+                    }
+                }
                 // The angle's label: 1 degree per 4 pixels (Shift 15, Ctrl 0.1).
+                PanelEvent::ScrubStart(WHOLE_ANGLE) => {
+                    self.right.live_step = false;
+                    self.right.angle_scrub = Some(self.canvas.tool.whole_angle() as f64 / document::turn::DEGREE as f64);
+                    self.begin_endless_drag();
+                }
                 PanelEvent::ScrubStart(ANGLE) => {
                     self.right.live_step = false;
                     self.right.angle_scrub = self.selected_props().and_then(|p| match p.angle {
@@ -719,14 +748,20 @@ impl App {
                     });
                     self.begin_endless_drag();
                 }
-                PanelEvent::Scrub(ANGLE, dx) => {
+                PanelEvent::Scrub(id @ (ANGLE | WHOLE_ANGLE), dx) => {
                     let Some(start) = self.right.angle_scrub else { continue };
                     let step = if self.canvas.shift { 15.0 } else if self.canvas.ctrl { 0.1 } else { 1.0 };
                     let steps = (dx / SCRUB_PX).round();
                     let value = if self.canvas.shift { (start / 15.0).round() * 15.0 + steps * step } else { start + steps * step };
-                    self.apply_live(Change::Angle(value));
+                    if id == ANGLE {
+                        self.apply_live(Change::Angle(value));
+                    } else {
+                        // Each step turns from where the drag started.
+                        self.apply_live(Change::WholeAngle(value - start));
+                        self.canvas.tool.set_whole_angle((value * document::turn::DEGREE as f64).round() as i64);
+                    }
                 }
-                PanelEvent::ScrubEnd(ANGLE) => {
+                PanelEvent::ScrubEnd(ANGLE | WHOLE_ANGLE) => {
                     self.right.angle_scrub = None;
                     self.right.live_step = false;
                     self.end_endless_drag();

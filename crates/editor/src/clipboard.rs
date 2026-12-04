@@ -205,7 +205,7 @@ fn svg_path(segments: &[Segment], origin: &Bounds) -> String {
 
 fn svg_object(o: &Object, origin: &Bounds, out: &mut String) {
     // A turned or mirrored shape: its outline as it lies on the page.
-    if crate::rotate::is_turned(o) {
+    if !document::turn::turn_of(&o.kind).is_none() {
         if let Some((segments, style)) = document::bounds::outline(o) {
             out.push_str(&format!("<path d=\"{}\"{}/>\n", svg_path(&segments, origin), svg_style(style)));
         }

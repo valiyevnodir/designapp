@@ -169,15 +169,15 @@ impl App {
     /// point elsewhere).
     fn rotate_cursor(&self, handle: editor::select::Handle) -> Option<winit::cursor::CustomCursor> {
         let doc = &self.session.doc;
-        let [o] = self.canvas.tool.selected(doc)[..] else { return None };
-        let b = editor::rotate::own_outer(o)?;
-        let corners = document::turn::turned_corners(&o.kind, &b);
         let i = match handle {
             editor::select::Handle::TopLeft => 0,
             editor::select::Handle::TopRight => 1,
             editor::select::Handle::BottomRight => 2,
             _ => 3,
         };
+        // Several objects: the upright box around them.
+        let [o] = self.canvas.tool.selected(doc)[..] else { return self.rotate_cursors.get(i).cloned() };
+        let corners = editor::rotate::own_corners(o)?;
         let (mx, my) = (corners.iter().map(|c| c.0).sum::<f64>() / 4.0, corners.iter().map(|c| c.1).sum::<f64>() / 4.0);
         let (dx, dy) = (corners[i].0 - mx, corners[i].1 - my);
         let quadrant = match (dx >= 0.0, dy >= 0.0) {
@@ -434,14 +434,12 @@ impl App {
         let doc = &self.session.doc;
         let id = self.canvas.hovered?;
         let o = doc.find_object(id)?;
-        if !editor::rotate::is_turned(o) {
-            return None;
-        }
-        let b = editor::rotate::own_outer(o)?;
+        // Only for turned objects.
+        editor::rotate::own(o)?;
         let page = document::pages::page_of_object(doc, id)?;
         let (dx, dy) = document::pages::offset_between(doc, page, self.viewport.page);
         let pt = Length::from_units(1).to_pt();
-        Some(document::turn::turned_corners(&o.kind, &b).map(|(x, y)| (x * pt + dx.to_pt(), y * pt + dy.to_pt())))
+        Some(editor::rotate::own_corners(o)?.map(|(x, y)| (x * pt + dx.to_pt(), y * pt + dy.to_pt())))
     }
 
     fn hovered_bounds(&self) -> Option<editor::hit::Bounds> {
@@ -1267,6 +1265,7 @@ impl App {
         if self.canvas.tool.is_moving() {
             return;
         }
+        self.canvas.tool.forget_whole_angle();
         let session = &mut self.session;
         let result = if redo { session.history.redo(&mut session.doc) } else { session.history.undo(&mut session.doc) };
         match result {

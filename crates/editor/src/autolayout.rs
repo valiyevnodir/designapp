@@ -97,7 +97,7 @@ pub fn wrap(doc: &mut Document, ids: &[Id], step: Length) -> Option<(Command, Id
     let top_index = placed.last()?.1;
     let count = placed.len();
     let frame_id = doc.new_id();
-    let frame = Frame {
+    let frame = Frame { turn: Default::default(),
         x: all.left,
         y: all.top,
         width: all.width(),

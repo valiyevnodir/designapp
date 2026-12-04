@@ -1088,9 +1088,10 @@ fn draw_upright(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, view
     match kind {
         ObjectKind::Group(g) => draw_objects(ctx, doc, &g.children, view),
         // A frame: its box, then its contents on top.
+        // The box like a rectangle (turned with the frame); the contents
+        // carry their own turns.
         ObjectKind::Frame(f) => {
-            let b = f.as_box();
-            draw_shape(ctx, doc, kind, &rect_segments(&b), &b.style, view);
+            draw_kind(ctx, doc, &ObjectKind::Rect(f.as_box()), view);
             draw_objects(ctx, doc, &f.children, view);
         }
         ObjectKind::Rect(r) => draw_shape(ctx, doc, kind, &rect_segments(r), &r.style, view),

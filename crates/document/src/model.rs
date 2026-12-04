@@ -371,6 +371,11 @@ pub struct Frame {
     pub layout: Option<Layout>,
     /// Back to front.
     pub children: Vec<Object>,
+    /// The frame's own box turned and/or mirrored round its middle (Step
+    /// 16c-2). The contents carry their own turns (like a group's), and an
+    /// auto layout arranges them along the frame's own directions.
+    #[serde(default, skip_serializing_if = "crate::turn::Turn::is_none")]
+    pub turn: crate::turn::Turn,
 }
 
 impl Frame {
@@ -383,7 +388,7 @@ impl Frame {
             height: self.height,
             corner: self.corner,
             style: self.style.clone(),
-            turn: crate::turn::Turn::default(),
+            turn: self.turn,
         }
     }
 }
@@ -456,6 +461,21 @@ pub enum Sizing {
 pub struct Group {
     /// Back to front, like the objects of a page.
     pub children: Vec<Object>,
+    /// The angle the group was turned to (1/1000 degree, counter-clockwise,
+    /// Step 16c). Only REMEMBERED, so its blue box and handles stay turned:
+    /// the shapes inside carry the real turn (and their places).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub angle: i64,
+    /// Mirrored left to right / top to bottom: also only REMEMBERED (for
+    /// the lit Flip buttons); the shapes inside carry the real mirroring.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip_x: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip_y: bool,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
 }
 
 /// A shape defined by its bounding box: a rectangle, or the ellipse that fits inside it.
@@ -866,6 +886,9 @@ impl Document {
             doc.new_id(),
             ObjectKind::Group(Group {
                 children: vec![ellipse, triangle],
+                angle: 0,
+                flip_x: false,
+                flip_y: false,
             }),
         );
         group.name = Some("Shapes".to_string());

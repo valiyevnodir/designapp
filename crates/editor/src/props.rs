@@ -100,6 +100,9 @@ pub enum Change {
     /// Turn each object to this angle (degrees, counter-clockwise) round
     /// the reference point of its own box.
     Angle(f64),
+    /// Turn the selection as one by this angle, round the reference point
+    /// of the box around it.
+    WholeAngle(f64),
     /// Mirror the selection as one, left to right (true) or top to bottom;
     /// its box stays where it is.
     Flip(bool),
@@ -241,9 +244,9 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
             },
             _ => None,
         },
-        angle: crate::rotate::angles(objects.iter().copied()).map(|t| shared(t.iter().map(|t| t.angle), 0)),
-        flipped: crate::rotate::angles(objects.iter().copied()).map_or((false, false), |t| {
-            (!t.is_empty() && t.iter().all(|t| t.flip_x), !t.is_empty() && t.iter().all(|t| t.flip_y))
+        angle: crate::rotate::angles(objects.iter().copied()).map(|a| shared(a.into_iter(), 0)),
+        flipped: crate::rotate::flips(objects.iter().copied()).map_or((false, false), |f| {
+            (!f.is_empty() && f.iter().all(|f| f.0), !f.is_empty() && f.iter().all(|f| f.1))
         }),
     })
 }
@@ -273,6 +276,23 @@ pub fn apply(
                 }
             }
             Command::Batch(commands)
+        }
+        Change::WholeAngle(degrees) => {
+            let objects: Vec<Object> = ids.iter().filter_map(|id| doc.find_object(*id).cloned()).collect();
+            // The selection as a whole has no angle of its own: the field
+            // always shows 0 and a typed angle turns everything by it.
+            let delta = match crate::rotate::angles(objects.iter()) {
+                Some(_) => document::turn::Turn::default().with_degrees(degrees).angle,
+                None => 0,
+            };
+            Command::Batch(
+                crate::rotate::turned_all(&objects, reference, delta)
+                    .into_iter()
+                    .zip(&objects)
+                    .filter(|(new, old)| new != *old)
+                    .map(|(object, _)| Command::Replace { object })
+                    .collect(),
+            )
         }
         Change::Flip(horizontal) => {
             let objects: Vec<Object> = ids.iter().filter_map(|id| doc.find_object(*id).cloned()).collect();
@@ -534,7 +554,7 @@ fn resize(doc: &Document, ids: &[Id], reference: RefPoint, horizontal: bool, siz
 pub fn resized(originals: &[Object], reference: RefPoint, horizontal: bool, size: Length) -> Result<Vec<Object>, PropError> {
     // One turned shape: along its OWN sides (its own size).
     if let [one] = originals {
-        if crate::rotate::is_turned(one) && document::turn::can_turn(&one.kind) {
+        if crate::rotate::own(one).is_some() {
             return crate::rotate::resized_turned(one, reference, horizontal, size).map(|o| vec![o]);
         }
     }
@@ -608,7 +628,7 @@ pub fn scale_object(o: &mut Object, horizontal: bool, origin: Length, factor: f6
 }
 
 fn scale(o: &mut Object, horizontal: bool, origin: Length, factor: f64) {
-    if crate::rotate::is_turned(o) {
+    if crate::rotate::own(o).is_some() {
         return crate::rotate::scale_turned(o, horizontal, origin, factor);
     }
     let point = |p: &mut Point| {

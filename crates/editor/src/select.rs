@@ -93,11 +93,13 @@ enum Gesture {
 /// Turning one shape with the mouse round the reference point.
 #[derive(Debug, Clone, PartialEq)]
 struct Rotating {
-    original: Object,
+    /// The selected objects as they were (one, or several turning as one).
+    originals: Vec<Object>,
     /// The point it turns round (page points).
     pivot: (f64, f64),
     /// The mouse's direction from the pivot at the press (degrees,
-    /// counter-clockwise), and the shape's angle then.
+    /// counter-clockwise), and the shape's angle then (several: 0, the
+    /// angle shown is how far they turned).
     start_mouse: f64,
     start_angle: f64,
     /// Diagonal guides on the page: the angle is pulled to theirs.
@@ -123,13 +125,15 @@ struct TurnedResize {
     real: Object,
     /// Its own space to the page, in points.
     matrix: kurbo::Affine,
+    /// Its own space (to turn the resized copy back).
+    own: crate::rotate::Own,
 }
 
 /// The one selected object, when it is turned or mirrored (its numbers and
 /// handles then follow its own box).
 fn turned_one<'a>(selected: &[&'a Object]) -> Option<&'a Object> {
     match selected {
-        [o] if crate::rotate::is_turned(o) && document::turn::can_turn(&o.kind) => Some(o),
+        [o] if crate::rotate::own(o).is_some() => Some(o),
         _ => None,
     }
 }
@@ -246,7 +250,7 @@ fn resize_axis(lo: Length, hi: Length, side: i8, raw: Length, how: &EdgeSnap) ->
 /// box, as they lie on the page (none otherwise).
 fn turned_points(selected: &[&Object]) -> Vec<(Length, Length)> {
     let Some(o) = turned_one(selected) else { return Vec::new() };
-    let (Some(b), Some(m)) = (crate::rotate::own_outer(o), document::turn::matrix_units(&o.kind)) else { return Vec::new() };
+    let (Some(b), Some(m)) = (crate::rotate::own_outer(o), crate::rotate::own(o).map(|w| w.matrix)) else { return Vec::new() };
     let mid = |a: Length, z: Length| Length::from_units((a.units() + z.units()).div_euclid(2));
     let xs = [b.left, mid(b.left, b.right), b.right];
     let ys = [b.top, mid(b.top, b.bottom), b.bottom];
@@ -406,6 +410,10 @@ pub struct SelectTool {
     pub duplicated: Option<(Vec<Id>, Length, Length)>,
     /// Which layout aids (margins, bleed, guides) it snaps to: the shown ones.
     pub aids: snap::AidSnap,
+    /// How far several selected objects were turned as one since they were
+    /// selected (Figma: the selection's angle; 0 turns them back): the
+    /// selection it belongs to and the angle (1/1000 degree).
+    whole_turn: (Vec<Id>, i64),
 }
 
 impl Default for SelectTool {
@@ -419,6 +427,7 @@ impl Default for SelectTool {
             last_move: None,
             duplicated: None,
             aids: snap::AidSnap::default(),
+            whole_turn: (Vec::new(), 0),
         }
     }
 }
@@ -496,9 +505,8 @@ impl SelectTool {
     pub fn turned_box(&self, doc: &Document) -> Option<[(f64, f64); 4]> {
         let selected = self.selected(doc);
         let o = turned_one(&selected)?;
-        let b = crate::rotate::own_outer(o)?;
         let pt = Length::from_units(1).to_pt();
-        Some(document::turn::turned_corners(&o.kind, &b).map(|(x, y)| (x * pt, y * pt)))
+        Some(crate::rotate::own_corners(o)?.map(|(x, y)| (x * pt, y * pt)))
     }
 
     /// The corner whose rotate zone is under the point (`px`: points per
@@ -509,17 +517,17 @@ impl SelectTool {
             return None;
         }
         let selected = self.selected(doc);
-        let [o] = selected[..] else { return None };
-        if !document::turn::can_turn(&o.kind) || self.handle_at(doc, at, px * 6.0).is_some() {
+        if selected.is_empty() || !selected.iter().all(|o| crate::rotate::can_turn(o)) || self.handle_at(doc, at, px * 6.0).is_some() {
             return None;
         }
-        // In the shape's own space (turning keeps distances).
-        let (b, p) = match document::turn::matrix_pt(&o.kind) {
-            Some(m) => {
-                let q = m.inverse() * kurbo::Point::new(at.0, at.1);
-                (crate::rotate::own_outer(o)?, (q.x, q.y))
+        // One turned object: in its own space (turning keeps distances);
+        // otherwise the blue box around the selection.
+        let (b, p) = match turned_one(&selected).and_then(crate::rotate::own) {
+            Some(w) => {
+                let q = crate::rotate::in_points(w.matrix).inverse() * kurbo::Point::new(at.0, at.1);
+                (hit::bounds(&w.local)?, (q.x, q.y))
             }
-            None => (hit::bounds(o)?, at),
+            None => (hit::bounds_of_all(selected.iter().copied())?, at),
         };
         let (l, t, r, bt) = (b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt());
         let inside = p.0 >= l && p.0 <= r && p.1 >= t && p.1 <= bt;
@@ -542,14 +550,21 @@ impl SelectTool {
         if self.rotate_zone_at(doc, at, px).is_none() {
             return false;
         }
-        let [o] = self.selected(doc)[..] else { return false };
-        let Some(pivot) = crate::rotate::anchor(o, self.reference) else { return false };
+        let selected = self.selected(doc);
+        // One object: round the reference point of its own box, from its
+        // angle; several: round the reference point of the box around them.
+        let (pivot, start_angle) = match selected[..] {
+            [o] => (crate::rotate::anchor(o, self.reference), crate::rotate::angle_of(o).unwrap_or(0) as f64 / 1000.0),
+            _ => (hit::bounds_of_all(selected.iter().copied()).map(|b| self.reference.of(&b)), 0.0),
+        };
+        let Some(pivot) = pivot else { return false };
         let pivot = (pivot.0.to_pt(), pivot.1.to_pt());
         let start_mouse = (-(at.1 - pivot.1)).atan2(at.0 - pivot.0).to_degrees();
-        let slants = if self.snapping { snap::targets_with(doc, page, &self.selection.ids, self.aids).slants } else { Vec::new() };
-        let start_angle = document::turn::turn_of(&o.kind).degrees();
+        // Pulled to diagonal guides' angles: one object only.
+        let slants = if self.snapping && selected.len() == 1 { snap::targets_with(doc, page, &self.selection.ids, self.aids).slants } else { Vec::new() };
+        let originals: Vec<Object> = selected.into_iter().cloned().collect();
         self.gesture = Gesture::Rotating(Box::new(Rotating {
-            original: o.clone(),
+            originals,
             pivot,
             start_mouse,
             start_angle,
@@ -559,6 +574,27 @@ impl SelectTool {
             changed: false,
         }));
         true
+    }
+
+    /// How far the selected objects were turned as one since they were
+    /// selected (1/1000 degree; another selection starts at 0).
+    pub fn whole_angle(&self) -> i64 {
+        let kept = if self.whole_turn.0 == self.selection.ids { self.whole_turn.1 } else { 0 };
+        // While several objects are being turned with the mouse: live.
+        match &self.gesture {
+            Gesture::Rotating(r) if r.originals.len() > 1 => document::turn::normalize(kept + (r.angle * 1000.0).round() as i64),
+            _ => kept,
+        }
+    }
+
+    /// Remember the selection's angle as a whole (after turning it as one).
+    pub fn set_whole_angle(&mut self, angle: i64) {
+        self.whole_turn = (self.selection.ids.clone(), document::turn::normalize(angle));
+    }
+
+    /// Forget it (undo, redo: the objects may be back where they were).
+    pub fn forget_whole_angle(&mut self) {
+        self.whole_turn = (Vec::new(), 0);
     }
 
     /// While turning with the mouse: the angle now (degrees, counter-clockwise).
@@ -601,17 +637,25 @@ impl SelectTool {
                 r.guide = Some(s);
             }
         }
-        let Some(turned) = crate::rotate::turned_to(&r.original, reference, angle) else { return false };
-        r.angle = document::turn::Turn::default().with_degrees(angle).degrees();
-        let _ = Command::Replace { object: turned.clone() }.apply(doc);
-        r.changed = turned != r.original;
+        let turned = match r.originals.as_slice() {
+            [one] => match crate::rotate::turned_to(one, reference, angle) {
+                Some(t) => vec![t],
+                None => return false,
+            },
+            several => crate::rotate::turned_all(several, reference, (angle * 1000.0).round() as i64),
+        };
+        r.angle = if r.originals.len() == 1 { document::turn::Turn::default().with_degrees(angle).degrees() } else { angle };
+        for t in &turned {
+            let _ = Command::Replace { object: t.clone() }.apply(doc);
+        }
+        r.changed = turned != r.originals;
         true
     }
 
     /// The angle of ONE selected turned shape (its handles turn with it).
     pub fn handle_angle(&self, doc: &Document) -> f64 {
         let selected = self.selected(doc);
-        turned_one(&selected).map_or(0.0, |o| document::turn::turn_of(&o.kind).degrees())
+        turned_one(&selected).and_then(crate::rotate::angle_of).map_or(0.0, |a| a as f64 / 1000.0)
     }
 
     /// The pointer over a handle (standard names): for a turned shape the
@@ -619,7 +663,7 @@ impl SelectTool {
     pub fn handle_cursor(&self, doc: &Document, handle: Handle) -> &'static str {
         let selected = self.selected(doc);
         let Some(o) = turned_one(&selected) else { return handle.cursor() };
-        let (Some(b), Some(m)) = (crate::rotate::own_outer(o), document::turn::matrix_pt(&o.kind)) else { return handle.cursor() };
+        let (Some(b), Some(m)) = (crate::rotate::own_outer(o), crate::rotate::own(o).map(|w| crate::rotate::in_points(w.matrix))) else { return handle.cursor() };
         let (x, y) = handle.position(&b);
         let (cx, cy) = Handle::ALL.iter().fold((0.0, 0.0), |acc, h| {
             let p = h.position(&b);
@@ -641,7 +685,7 @@ impl SelectTool {
         // One turned object: its own box's handles, turned with it.
         let selected = self.selected(doc);
         if let Some(o) = turned_one(&selected) {
-            let (Some(b), Some(m)) = (crate::rotate::own_outer(o), document::turn::matrix_units(&o.kind)) else { return Vec::new() };
+            let (Some(b), Some(m)) = (crate::rotate::own_outer(o), crate::rotate::own(o).map(|w| w.matrix)) else { return Vec::new() };
             return Handle::ALL
                 .iter()
                 .map(|h| {
@@ -677,7 +721,7 @@ impl SelectTool {
         let selected = self.selected(doc);
         let (b, at) = match turned_one(&selected) {
             Some(o) => {
-                let m = document::turn::matrix_pt(&o.kind)?;
+                let m = crate::rotate::in_points(crate::rotate::own(o)?.matrix);
                 let p = m.inverse() * kurbo::Point::new(at.0, at.1);
                 (crate::rotate::own_outer(o)?, (p.x, p.y))
             }
@@ -714,8 +758,10 @@ impl SelectTool {
             // dragged corner or edge snaps in page space (`turned_snap`).
             let selected = self.selected(doc);
             if let Some(o) = turned_one(&selected) {
-                let (Some(b), Some(matrix)) = (crate::rotate::own_outer(o), document::turn::matrix_pt(&o.kind)) else { return };
-                let upright = Object { kind: document::turn::unturned(&o.kind), ..o.clone() };
+                let Some(own) = crate::rotate::own(o) else { return };
+                let Some(b) = hit::bounds(&own.local) else { return };
+                let matrix = crate::rotate::in_points(own.matrix);
+                let upright = own.local.clone();
                 let p = matrix.inverse() * kurbo::Point::new(at.0, at.1);
                 self.gesture = Gesture::Resizing {
                     handle,
@@ -727,7 +773,7 @@ impl SelectTool {
                     guides: Vec::new(),
                     slant: None,
                     ratio: false,
-                    turned: Some(Box::new(TurnedResize { real: o.clone(), matrix })),
+                    turned: Some(Box::new(TurnedResize { real: o.clone(), matrix, own })),
                 };
                 return;
             }
@@ -1339,7 +1385,6 @@ impl SelectTool {
         // A turned shape: turned again, with its fixed side (or middle)
         // put back where it was on the page.
         if let Some(t) = turned {
-            let turn = document::turn::turn_of(&t.real.kind);
             let side = |lo_moved: bool, hi_moved: bool| match (lo_moved, hi_moved) {
                 (true, true) => 1,
                 (true, false) => 2,
@@ -1351,18 +1396,15 @@ impl SelectTool {
             let old_local = fixed.of(b);
             let old = t.matrix * kurbo::Point::new(old_local.0.to_pt(), old_local.1.to_pt());
             for o in &mut objects {
-                // Flipped past an edge in its own space: that flip joins
-                // its own turn. The fixed point seen on the mirrored shape
-                // is then the OTHER side of its own (unflipped) geometry.
+                // Flipped past an edge in its own space: a shape's flip joins
+                // its own turn, and the fixed point seen on the mirrored
+                // shape is the OTHER side of its own (unflipped) geometry.
                 let local = document::turn::turn_of(&o.kind);
-                if let Some(slot) = document::turn::turn_mut(&mut o.kind) {
-                    *slot = document::turn::Turn { angle: turn.angle, flip_x: turn.flip_x ^ local.flip_x, flip_y: turn.flip_y ^ local.flip_y };
-                }
-                // (Two flips that cancel out leave it unturned: no matrix.)
                 let Some(nb) = crate::rotate::own_outer(o) else { continue };
-                let m = document::turn::matrix_pt(&o.kind).unwrap_or(kurbo::Affine::IDENTITY);
                 let new_local = fixed.mirrored(local.flip_x, local.flip_y).of(&nb);
+                let m = crate::rotate::in_points(crate::rotate::placed(&t.own, o));
                 let now = m * kurbo::Point::new(new_local.0.to_pt(), new_local.1.to_pt());
+                *o = crate::rotate::back(&t.own, o.clone());
                 crate::props::translate_object(o, pt(old.x - now.x), pt(old.y - now.y));
             }
             for object in &objects {
@@ -1427,7 +1469,12 @@ impl SelectTool {
             }
             Gesture::Rotating(r) if r.changed => {
                 self.last_move = None;
-                history.record_done(Command::Replace { object: r.original });
+                if r.originals.len() > 1 {
+                    // (The gesture is over, so this is the angle kept so far.)
+                    let now = self.whole_angle();
+                    self.set_whole_angle(now + (r.angle * 1000.0).round() as i64);
+                }
+                history.record_done(Command::Batch(r.originals.into_iter().map(|object| Command::Replace { object }).collect()));
                 true
             }
             // A click on an object inside the selected frame: go in.
@@ -1450,7 +1497,9 @@ impl SelectTool {
                 true
             }
             Gesture::Rotating(r) => {
-                let _ = Command::Replace { object: r.original }.apply(doc);
+                for object in r.originals {
+                    let _ = Command::Replace { object }.apply(doc);
+                }
                 r.changed
             }
             Gesture::Resizing { originals, changed, turned, .. } => {

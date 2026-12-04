@@ -57,7 +57,7 @@ impl App {
             return false;
         }
         // Not yet for turned or mirrored shapes (Step 16 later).
-        if !document::turn::turn_of(&o.kind).is_none() {
+        if !document::turn::turn_of(&o.kind).is_none() || editor::rotate::is_turned(o) {
             return false;
         }
         let Some(b) = editor::images::shape_box(o) else { return false };

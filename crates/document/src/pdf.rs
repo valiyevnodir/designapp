@@ -70,12 +70,23 @@ fn compressed_font_stream(key: &str, bytes: &[u8]) -> Stream {
     stream
 }
 
-/// A picture as PDF image objects: the picture (a JPEG kept byte for byte,
-/// or lossless compressed pixels) and its see-through channel. The picture
-/// carries its key (`DesignAppImage`), so opening finds it again. A picture
-/// is compressed only when it first goes into a file (later saves add to the
-/// end and reuse it; a picture already in the file is copied packed).
-fn image_streams(key: &str, data: &crate::image::ImageData) -> Option<(Stream, Option<Stream>)> {
+/// A picture's PDF objects before they get their colour space: the picture
+/// itself, its see-through channel, and its look (colours, bits, profile),
+/// from which `color_space` and `icc_stream` make the rest.
+#[derive(Clone)]
+struct PictureStreams {
+    main: Stream,
+    mask: Option<Stream>,
+    look: crate::image::Look,
+}
+
+/// A picture as PDF image objects: a JPEG kept byte for byte, a PNG's own
+/// packed data, fax data, or lossless compressed pixels, and its see-through
+/// channel. The picture carries its key (`DesignAppImage`), so opening finds
+/// it again. A picture is compressed only when it first goes into a file
+/// (later saves add to the end and reuse it; a picture already in the file
+/// is copied packed).
+fn image_streams(key: &str, data: &crate::image::ImageData) -> Option<PictureStreams> {
     use crate::image::ImageData;
     use std::sync::{Mutex, OnceLock};
     // A picture already in the working file: its stored (packed) bytes are
@@ -83,117 +94,179 @@ fn image_streams(key: &str, data: &crate::image::ImageData) -> Option<(Stream, O
     if let ImageData::InFile(f) = data {
         return in_file_streams(f);
     }
-    type Done = HashMap<String, (Stream, Option<Stream>)>;
+    type Done = HashMap<String, PictureStreams>;
     static DONE: OnceLock<Mutex<Done>> = OnceLock::new();
     let done = DONE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(found) = done.lock().ok().and_then(|d| d.get(key).cloned()) {
         return Some(found);
     }
-    let space = |channels: u8| if channels == 1 { "DeviceGray" } else { "DeviceRGB" };
     let result = match data {
-        ImageData::Jpeg { bytes, width, height, components, .. } => {
-            let mut stream = Stream::new(
-                dictionary! {
-                    "Type" => "XObject",
-                    "Subtype" => "Image",
-                    "Width" => *width as i64,
-                    "Height" => *height as i64,
-                    "ColorSpace" => space(*components),
-                    "BitsPerComponent" => 8,
-                    "Filter" => "DCTDecode",
-                    "DesignAppImage" => Object::string_literal(key),
-                },
-                bytes.clone(),
-            );
-            stream.allows_compression = false;
-            (stream, None)
-        }
+        ImageData::Jpeg { bytes, width, height, .. } => jpeg_streams(key, *width, *height, bytes.clone())?,
         ImageData::InFile(_) => return None,
-        ImageData::Pixels { width, height, channels, data, alpha } => {
-            let mut main = Stream::new(
-                dictionary! {
-                    "Type" => "XObject",
-                    "Subtype" => "Image",
-                    "Width" => *width as i64,
-                    "Height" => *height as i64,
-                    "ColorSpace" => space(*channels),
-                    "BitsPerComponent" => 8,
-                    "DesignAppImage" => Object::string_literal(key),
-                },
-                data.clone(),
-            );
+        ImageData::Pixels { width, height, look, data, alpha } => {
+            let mut main = Stream::new(picture_dict(key, *width, *height, look.bits), data.clone());
             let _ = main.compress();
             let mask = alpha.as_ref().map(|a| {
-                let mut m = Stream::new(
-                    dictionary! {
-                        "Type" => "XObject",
-                        "Subtype" => "Image",
-                        "Width" => *width as i64,
-                        "Height" => *height as i64,
-                        "ColorSpace" => "DeviceGray",
-                        "BitsPerComponent" => 8,
-                    },
-                    a.clone(),
-                );
+                let mut m = Stream::new(mask_dict(*width, *height, look.alpha_bits()), a.clone());
                 let _ = m.compress();
                 m
             });
-            (main, mask)
+            PictureStreams { main, mask, look: look.clone() }
         }
+        ImageData::Packed { width, height, look, packing, bytes } => packed_streams(key, *width, *height, look, *packing, bytes.clone()),
     };
     Some(result)
 }
 
-/// The streams of a picture kept in the working file, from its packed bytes
-/// there (the same dictionaries `image_streams` writes).
-fn in_file_streams(f: &crate::image::InFile) -> Option<(Stream, Option<Stream>)> {
-    use crate::image::InFileForm;
-    let space = |channels: u8| if channels == 1 { "DeviceGray" } else { "DeviceRGB" };
-    let main_bytes = f.file.read(f.main).ok()?;
-    let mut dict = dictionary! {
+/// The dictionary every stored picture starts with (its colour space and
+/// packing are added after).
+fn picture_dict(key: &str, width: u32, height: u32, bits: u8) -> lopdf::Dictionary {
+    dictionary! {
         "Type" => "XObject",
         "Subtype" => "Image",
-        "Width" => f.width as i64,
-        "Height" => f.height as i64,
-        "BitsPerComponent" => 8,
-        "DesignAppImage" => Object::string_literal(f.key.as_str()),
+        "Width" => width as i64,
+        "Height" => height as i64,
+        "BitsPerComponent" => bits as i64,
+        "DesignAppImage" => Object::string_literal(key),
+    }
+}
+
+/// A see-through channel's dictionary.
+fn mask_dict(width: u32, height: u32, bits: u8) -> lopdf::Dictionary {
+    dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => width as i64,
+        "Height" => height as i64,
+        "ColorSpace" => "DeviceGray",
+        "BitsPerComponent" => bits as i64,
+    }
+}
+
+/// A JPEG byte for byte: gray, color or CMYK (Adobe's CMYK is stored the
+/// other way round: a Decode array turns it back), its profile from inside it.
+fn jpeg_streams(key: &str, width: u32, height: u32, bytes: Vec<u8>) -> Option<PictureStreams> {
+    use crate::image::{Colors, Look};
+    let info = crate::image::jpeg_info(&bytes)?;
+    let colors = match info.components {
+        1 => Colors::Gray,
+        4 => Colors::Cmyk,
+        _ => Colors::Rgb,
     };
-    match f.form {
-        InFileForm::Jpeg { components, .. } => {
-            dict.set("ColorSpace", space(components));
-            dict.set("Filter", "DCTDecode");
+    let mut dict = picture_dict(key, width, height, 8);
+    dict.set("Filter", "DCTDecode");
+    if info.components == 4 && info.adobe {
+        dict.set("Decode", (0..4).flat_map(|_| [Object::Integer(1), Object::Integer(0)]).collect::<Vec<_>>());
+    }
+    let mut main = Stream::new(dict, bytes);
+    main.allows_compression = false;
+    Some(PictureStreams { main, mask: None, look: Look { colors, bits: 8, icc: info.icc.map(std::sync::Arc::new) } })
+}
+
+/// A picture kept packed as the file brought it: a PNG's own data (read
+/// with its PNG predictor) or fax data.
+fn packed_streams(key: &str, width: u32, height: u32, look: &crate::image::Look, packing: crate::image::Packing, bytes: Vec<u8>) -> PictureStreams {
+    use crate::image::Packing;
+    let mut dict = picture_dict(key, width, height, look.bits);
+    match packing {
+        Packing::Png => {
+            dict.set("Filter", "FlateDecode");
+            dict.set(
+                "DecodeParms",
+                dictionary! {
+                    "Predictor" => 15,
+                    "Colors" => look.colors.channels() as i64,
+                    "BitsPerComponent" => look.bits as i64,
+                    "Columns" => width as i64,
+                },
+            );
         }
-        InFileForm::Pixels { channels } => {
-            dict.set("ColorSpace", space(channels));
+        Packing::Fax { black_is_1 } => {
+            dict.set("Filter", "CCITTFaxDecode");
+            dict.set(
+                "DecodeParms",
+                dictionary! {
+                    "K" => -1,
+                    "Columns" => width as i64,
+                    "Rows" => height as i64,
+                    "BlackIs1" => black_is_1,
+                },
+            );
+        }
+    }
+    let mut main = Stream::new(dict, bytes);
+    main.allows_compression = false;
+    PictureStreams { main, mask: None, look: look.clone() }
+}
+
+/// A look's PDF colour space: the device space, or the picture's own
+/// profile (`icc`, its stream); a palette names its colours.
+fn color_space(look: &crate::image::Look, icc: Option<lopdf::ObjectId>) -> Object {
+    use crate::image::Colors;
+    let device = match look.colors {
+        Colors::Gray => "DeviceGray",
+        Colors::Rgb | Colors::Indexed(_) => "DeviceRGB",
+        Colors::Cmyk => "DeviceCMYK",
+    };
+    let base = match icc {
+        Some(id) => Object::Array(vec![Object::Name(b"ICCBased".to_vec()), Object::Reference(id)]),
+        None => Object::Name(device.as_bytes().to_vec()),
+    };
+    match &look.colors {
+        Colors::Indexed(palette) => Object::Array(vec![
+            Object::Name(b"Indexed".to_vec()),
+            base,
+            Object::Integer((palette.len() / 3).saturating_sub(1) as i64),
+            Object::String(palette.clone(), lopdf::StringFormat::Hexadecimal),
+        ]),
+        _ => base,
+    }
+}
+
+/// The stream of a look's colour profile (None when it has none).
+fn icc_stream(look: &crate::image::Look) -> Option<Stream> {
+    use crate::image::Colors;
+    let icc = look.icc.as_ref()?;
+    let (n, alternate) = match look.colors {
+        Colors::Gray => (1, "DeviceGray"),
+        Colors::Cmyk => (4, "DeviceCMYK"),
+        _ => (3, "DeviceRGB"),
+    };
+    let mut stream = Stream::new(dictionary! { "N" => n, "Alternate" => alternate }, icc.to_vec());
+    let _ = stream.compress();
+    Some(stream)
+}
+
+/// The streams of a picture kept in the working file, from its packed bytes
+/// there (the same dictionaries `image_streams` writes).
+fn in_file_streams(f: &crate::image::InFile) -> Option<PictureStreams> {
+    use crate::image::InFileForm;
+    let main_bytes = f.file.read(f.main).ok()?;
+    let streams = match &f.form {
+        InFileForm::Jpeg { .. } => jpeg_streams(&f.key, f.width, f.height, main_bytes)?,
+        InFileForm::Packed { look, packing } => packed_streams(&f.key, f.width, f.height, look, *packing, main_bytes),
+        InFileForm::Pixels { look } => {
+            let mut dict = picture_dict(&f.key, f.width, f.height, look.bits);
             if f.main.packed {
                 dict.set("Filter", "FlateDecode");
             }
+            let mut main = Stream::new(dict, main_bytes);
+            main.allows_compression = false;
+            let mask = match f.mask {
+                Some(span) => {
+                    let mut m = Stream::new(mask_dict(f.width, f.height, look.alpha_bits()), f.file.read(span).ok()?);
+                    if span.packed {
+                        m.dict.set("Filter", "FlateDecode");
+                    }
+                    m.allows_compression = false;
+                    Some(m)
+                }
+                None => None,
+            };
+            PictureStreams { main, mask, look: look.clone() }
         }
-    }
-    let mut main = Stream::new(dict, main_bytes);
-    main.allows_compression = false;
-    let mask = match f.mask {
-        Some(span) => {
-            let mut m = Stream::new(
-                dictionary! {
-                    "Type" => "XObject",
-                    "Subtype" => "Image",
-                    "Width" => f.width as i64,
-                    "Height" => f.height as i64,
-                    "ColorSpace" => "DeviceGray",
-                    "BitsPerComponent" => 8,
-                },
-                f.file.read(span).ok()?,
-            );
-            if span.packed {
-                m.dict.set("Filter", "FlateDecode");
-            }
-            m.allows_compression = false;
-            Some(m)
-        }
-        None => None,
     };
-    Some((main, mask))
+    Some(streams)
 }
 
 /// The file name a stored font is attached under: its original name
@@ -880,8 +953,14 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
             continue;
         }
         let Some(data) = doc.image_data.get(key) else { continue };
-        let (main, smask) = image_streams(key, data).ok_or("a picture could not be read from the working file (is its drive still there?)")?;
+        let PictureStreams { main, mask: smask, look } = image_streams(key, data).ok_or("a picture could not be read from the working file (is its drive still there?)")?;
         let mut main = main;
+        // Its colour space, with its own colour profile when it has one.
+        let icc_id = icc_stream(&look).map(|icc| {
+            blob_bytes += icc.content.len() as u64;
+            pdf.add_object(icc)
+        });
+        main.dict.set("ColorSpace", color_space(&look, icc_id));
         let mut mask_id = None;
         if let Some(mask) = smask {
             blob_bytes += mask.content.len() as u64;

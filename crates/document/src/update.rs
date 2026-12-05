@@ -256,7 +256,7 @@ mod tests {
 
     fn with_picture() -> Document {
         let mut doc = Document::sample_pages(1);
-        let data = ImageData::Pixels { width: 64, height: 32, channels: 3, data: (0..64 * 32 * 3).map(|i| (i * 7 % 251) as u8).collect(), alpha: None };
+        let data = ImageData::Pixels { width: 64, height: 32, look: crate::image::Look::plain(3), data: (0..64 * 32 * 3).map(|i| (i * 7 % 251) as u8).collect(), alpha: None };
         let key = doc.add_image(data);
         let id = doc.new_id();
         let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };

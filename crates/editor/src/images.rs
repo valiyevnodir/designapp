@@ -330,7 +330,7 @@ mod tests {
     use super::*;
 
     fn pixels(w: u32, h: u32) -> ImageData {
-        ImageData::Pixels { width: w, height: h, channels: 1, data: vec![128; (w * h) as usize], alpha: None }
+        ImageData::Pixels { width: w, height: h, look: document::image::Look::plain(1), data: vec![128; (w * h) as usize], alpha: None }
     }
 
     #[test]

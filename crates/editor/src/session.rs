@@ -604,7 +604,7 @@ mod tests {
 
     fn picture_doc() -> Document {
         let mut doc = blank();
-        let data = document::image::ImageData::Pixels { width: 300, height: 200, channels: 3, data: noise(300 * 200 * 3), alpha: None };
+        let data = document::image::ImageData::Pixels { width: 300, height: 200, look: document::image::Look::plain(3), data: noise(300 * 200 * 3), alpha: None };
         let object = crate::images::placed(&mut doc, 0, data, None, Some("photo".into()), None);
         doc.pages[0].objects.push(object);
         doc
@@ -662,7 +662,7 @@ mod tests {
         // A second picture added later goes to the end of the file, then
         // leaves memory too.
         let mut x: u32 = 7;
-        let data = document::image::ImageData::Pixels { width: 40, height: 30, channels: 1, data: (0..1200).map(|_| { x = x.wrapping_mul(1103515245).wrapping_add(12345); (x >> 16) as u8 }).collect(), alpha: Some(vec![200; 1200]) };
+        let data = document::image::ImageData::Pixels { width: 40, height: 30, look: document::image::Look::plain(1), data: (0..1200).map(|_| { x = x.wrapping_mul(1103515245).wrapping_add(12345); (x >> 16) as u8 }).collect(), alpha: Some(vec![200; 1200]) };
         let o = crate::images::placed(&mut s.doc, 0, data.clone(), None, None, None);
         s.doc.pages[0].objects.push(o);
         s.mark_changed();

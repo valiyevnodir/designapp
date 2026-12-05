@@ -20,28 +20,111 @@ use std::sync::Arc;
 use crate::model::{ImageFill, ImageMode};
 use crate::units::Length;
 
+/// What a picture's colours are.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Colors {
+    Gray,
+    Rgb,
+    Cmyk,
+    /// Each pixel is a number into a list of RGB colours (red, green, blue
+    /// bytes, one after another): PNG and GIF palettes.
+    Indexed(Vec<u8>),
+}
+
+impl Colors {
+    /// Values per pixel.
+    pub fn channels(&self) -> u8 {
+        match self {
+            Colors::Gray | Colors::Indexed(_) => 1,
+            Colors::Rgb => 3,
+            Colors::Cmyk => 4,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Colors::Gray => "gray",
+            Colors::Rgb => "rgb",
+            Colors::Cmyk => "cmyk",
+            Colors::Indexed(_) => "indexed",
+        }
+    }
+}
+
+/// How a picture's pixels are kept (Step 15e-1, owner, 4 Dec 2026: nothing a
+/// PDF can hold is lost): its colours, bits per value (1, 2, 4, 8 or 16) and
+/// its colour profile (ICC), as the file brought them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    pub colors: Colors,
+    pub bits: u8,
+    pub icc: Option<Arc<Vec<u8>>>,
+}
+
+impl Look {
+    /// 8-bit gray (1) or RGB (3), no profile: what pictures were before 15e.
+    pub fn plain(channels: u8) -> Look {
+        Look { colors: if channels == 1 { Colors::Gray } else { Colors::Rgb }, bits: 8, icc: None }
+    }
+
+    fn is_plain(&self) -> bool {
+        self.bits == 8 && self.icc.is_none() && matches!(self.colors, Colors::Gray | Colors::Rgb)
+    }
+
+    /// Bytes in one row of pixels (rows end on a whole byte, as in PDF).
+    pub fn row_bytes(&self, width: u32) -> usize {
+        (width as usize * self.colors.channels() as usize * self.bits as usize).div_ceil(8)
+    }
+
+    /// Bits per value of the see-through channel that goes with it.
+    pub fn alpha_bits(&self) -> u8 {
+        if self.bits == 16 { 16 } else { 8 }
+    }
+}
+
+/// A picture kept in a packed form the PDF reads as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Packing {
+    /// A PNG's own packed data (zlib with PNG row filters): the PDF reads it
+    /// with FlateDecode and its PNG predictor, so it is never repacked.
+    Png,
+    /// Black-and-white fax data (CCITT Group 4 from a TIFF), as it is.
+    /// `black_is_1`: the TIFF's white runs are dark (BlackIsZero).
+    Fax { black_is_1: bool },
+}
+
 /// A stored picture.
 #[derive(Debug, Clone)]
 pub enum ImageData {
-    /// A JPEG file kept byte for byte (gray or color).
+    /// A JPEG file kept byte for byte (gray, color or CMYK; its colour
+    /// profile stays inside it).
     Jpeg {
         bytes: Vec<u8>,
         /// Size of the stored pixels (before the orientation is applied).
         width: u32,
         height: u32,
-        /// 1 = gray, 3 = color.
+        /// 1 = gray, 3 = color, 4 = CMYK.
         components: u8,
         /// EXIF orientation, 1 (upright) to 8.
         orientation: u8,
     },
-    /// Upright pixels, 8 bits per channel: 1 channel (gray) or 3 (RGB), plus
-    /// an optional see-through channel (0 = clear, 255 = solid).
+    /// Upright pixels as `look` says (rows end on a whole byte, 16-bit
+    /// values high byte first), plus an optional see-through channel (8 bits,
+    /// or 16 for a 16-bit picture; 0 = clear).
     Pixels {
         width: u32,
         height: u32,
-        channels: u8,
+        look: Look,
         data: Vec<u8>,
         alpha: Option<Vec<u8>>,
+    },
+    /// Upright pixels kept packed as the file brought them (`Packing`).
+    Packed {
+        width: u32,
+        height: u32,
+        look: Look,
+        packing: Packing,
+        bytes: Vec<u8>,
     },
     /// A picture already safely in the working file on disk (Step 15d-2):
     /// its bytes are read from the file when they are needed (drawing,
@@ -57,8 +140,11 @@ impl PartialEq for ImageData {
             (ImageData::Jpeg { bytes: a, width: w1, height: h1, components: c1, orientation: o1 }, ImageData::Jpeg { bytes: b, width: w2, height: h2, components: c2, orientation: o2 }) => {
                 a == b && w1 == w2 && h1 == h2 && c1 == c2 && o1 == o2
             }
-            (ImageData::Pixels { width: w1, height: h1, channels: c1, data: d1, alpha: a1 }, ImageData::Pixels { width: w2, height: h2, channels: c2, data: d2, alpha: a2 }) => {
-                w1 == w2 && h1 == h2 && c1 == c2 && d1 == d2 && a1 == a2
+            (ImageData::Pixels { width: w1, height: h1, look: l1, data: d1, alpha: a1 }, ImageData::Pixels { width: w2, height: h2, look: l2, data: d2, alpha: a2 }) => {
+                w1 == w2 && h1 == h2 && l1 == l2 && d1 == d2 && a1 == a2
+            }
+            (ImageData::Packed { width: w1, height: h1, look: l1, packing: p1, bytes: b1 }, ImageData::Packed { width: w2, height: h2, look: l2, packing: p2, bytes: b2 }) => {
+                w1 == w2 && h1 == h2 && l1 == l2 && p1 == p2 && b1 == b2
             }
             _ => self.key() == other.key() && self.raw_size() == other.raw_size(),
         }
@@ -82,12 +168,14 @@ pub struct InFile {
     pub file: Arc<OpenFile>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InFileForm {
     /// JPEG bytes as they are.
     Jpeg { components: u8, orientation: u8 },
-    /// Pixels (1 = gray, 3 = RGB), Flate-compressed or not (`Span::packed`).
-    Pixels { channels: u8 },
+    /// Pixels, Flate-compressed or not (`Span::packed`).
+    Pixels { look: Look },
+    /// Bytes kept packed as the file brought them (never unpacked here).
+    Packed { look: Look, packing: Packing },
 }
 
 /// Bytes `len` long from `offset` on; `packed` = Flate-compressed (pixels
@@ -156,17 +244,20 @@ impl InFile {
     /// (None when it cannot be read or is not the same picture).
     pub fn read(&self) -> Option<ImageData> {
         let main = self.file.read(self.main).ok()?;
-        let data = match self.form {
-            InFileForm::Jpeg { components, orientation } => ImageData::Jpeg { bytes: main, width: self.width, height: self.height, components, orientation },
-            InFileForm::Pixels { channels } => {
-                let pixels = self.width as usize * self.height as usize;
-                let data = unpack(main, self.main.packed, pixels * channels as usize)?;
+        let data = match &self.form {
+            InFileForm::Jpeg { components, orientation } => ImageData::Jpeg { bytes: main, width: self.width, height: self.height, components: *components, orientation: *orientation },
+            InFileForm::Pixels { look } => {
+                let data = unpack(main, self.main.packed, look.row_bytes(self.width) * self.height as usize)?;
                 let alpha = match self.mask {
-                    Some(span) => Some(unpack(self.file.read(span).ok()?, span.packed, pixels)?),
+                    Some(span) => {
+                        let size = Look { colors: Colors::Gray, bits: look.alpha_bits(), icc: None }.row_bytes(self.width) * self.height as usize;
+                        Some(unpack(self.file.read(span).ok()?, span.packed, size)?)
+                    }
                     None => None,
                 };
-                ImageData::Pixels { width: self.width, height: self.height, channels, data, alpha }
+                ImageData::Pixels { width: self.width, height: self.height, look: look.clone(), data, alpha }
             }
+            InFileForm::Packed { look, packing } => ImageData::Packed { width: self.width, height: self.height, look: look.clone(), packing: *packing, bytes: main },
         };
         (data.key() == self.key).then_some(data)
     }
@@ -182,9 +273,9 @@ fn unpack(bytes: Vec<u8>, packed: bool, size: usize) -> Option<Vec<u8>> {
     (out.len() == size).then_some(out)
 }
 
-/// A picture's stored pixels: channels (1 gray, 3 RGB), the pixels, and the
-/// see-through channel.
-pub type StoredPixels<'a> = (u8, std::borrow::Cow<'a, [u8]>, Option<&'a [u8]>);
+/// A picture's pixels for the screen: channels (1 gray, 3 RGB), 8 bits per
+/// value, and the see-through channel (8 bits).
+pub type StoredPixels<'a> = (u8, std::borrow::Cow<'a, [u8]>, Option<std::borrow::Cow<'a, [u8]>>);
 
 /// A stored picture, shared (the document is copied for undo and saving).
 pub type ImageBytes = Arc<ImageData>;
@@ -208,6 +299,20 @@ fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// A look's part of a key (colours, bits, palette, profile).
+fn look_hash(mut h: u64, look: &Look) -> u64 {
+    h = fnv(h, format!(" {} {}", look.colors.name(), look.bits).as_bytes());
+    if let Colors::Indexed(p) = &look.colors {
+        h = fnv(h, b"palette");
+        h = fnv(h, p);
+    }
+    if let Some(icc) = &look.icc {
+        h = fnv(h, b"icc");
+        h = fnv(h, icc);
+    }
+    h
+}
+
 impl ImageData {
     /// The picture's key: a hash of what is stored plus its length (like
     /// fonts), so the same picture placed twice is stored once, and a file
@@ -217,8 +322,14 @@ impl ImageData {
         match self {
             ImageData::InFile(f) => f.key.clone(),
             ImageData::Jpeg { bytes, .. } => format!("{:016x}-{}", fnv(start, bytes), bytes.len()),
-            ImageData::Pixels { width, height, channels, data, alpha } => {
-                let mut h = fnv(start, format!("pixels {width}x{height}x{channels}").as_bytes());
+            ImageData::Pixels { width, height, look, data, alpha } => {
+                // (8-bit gray and RGB without a profile keep the keys they
+                // had before Step 15e, so older files still match.)
+                let mut h = if look.is_plain() {
+                    fnv(start, format!("pixels {width}x{height}x{}", look.colors.channels()).as_bytes())
+                } else {
+                    look_hash(fnv(start, format!("pixels {width}x{height}").as_bytes()), look)
+                };
                 h = fnv(h, data);
                 if let Some(a) = alpha {
                     h = fnv(h, b"alpha");
@@ -226,13 +337,18 @@ impl ImageData {
                 }
                 format!("{h:016x}-p{}", data.len() + alpha.as_ref().map_or(0, |a| a.len()))
             }
+            ImageData::Packed { width, height, look, packing, bytes } => {
+                let mut h = look_hash(fnv(start, format!("packed {packing:?} {width}x{height}").as_bytes()), look);
+                h = fnv(h, bytes);
+                format!("{h:016x}-k{}", bytes.len())
+            }
         }
     }
 
     /// Size of the stored pixels.
     pub fn raw_size(&self) -> (u32, u32) {
         match self {
-            ImageData::Jpeg { width, height, .. } | ImageData::Pixels { width, height, .. } => (*width, *height),
+            ImageData::Jpeg { width, height, .. } | ImageData::Pixels { width, height, .. } | ImageData::Packed { width, height, .. } => (*width, *height),
             ImageData::InFile(f) => (f.width, f.height),
         }
     }
@@ -240,10 +356,10 @@ impl ImageData {
     pub fn orientation(&self) -> u8 {
         match self {
             ImageData::Jpeg { orientation, .. } => *orientation,
-            ImageData::Pixels { .. } => 1,
+            ImageData::Pixels { .. } | ImageData::Packed { .. } => 1,
             ImageData::InFile(f) => match f.form {
                 InFileForm::Jpeg { orientation, .. } => orientation,
-                InFileForm::Pixels { .. } => 1,
+                _ => 1,
             },
         }
     }
@@ -272,30 +388,87 @@ impl ImageData {
         let (width, height) = self.raw_size();
         let form = match self {
             ImageData::Jpeg { components, orientation, .. } => InFileForm::Jpeg { components: *components, orientation: *orientation },
-            ImageData::Pixels { channels, alpha, .. } => {
+            ImageData::Pixels { look, alpha, .. } => {
                 if alpha.is_some() != mask.is_some() {
                     return None;
                 }
-                InFileForm::Pixels { channels: *channels }
+                InFileForm::Pixels { look: look.clone() }
             }
+            ImageData::Packed { look, packing, .. } => InFileForm::Packed { look: look.clone(), packing: *packing },
             ImageData::InFile(_) => return None,
         };
         Some(ImageData::InFile(InFile { key: self.key(), width, height, form, main, mask, file: file.clone() }))
     }
 
-    /// The stored pixels (not turned upright), without making RGBA: channels
-    /// (1 gray or 3 RGB), the pixels, and the see-through channel. A JPEG is
-    /// decoded; None for a picture in the file (read it with `in_memory`) or
-    /// a JPEG that cannot be read.
+    /// The picture's pixels for the screen (not turned upright): channels
+    /// (1 gray or 3 RGB), 8 bits per value, and the see-through channel.
+    /// 8-bit gray and RGB are lent as they are; everything else (16 bits,
+    /// CMYK, palettes, packed forms, JPEG) is worked out. None for a picture
+    /// in the file (read it with `in_memory`) or one that cannot be read.
     pub fn pixels(&self) -> Option<StoredPixels<'_>> {
         use std::borrow::Cow;
         match self {
-            ImageData::Pixels { channels, data, alpha, .. } => Some((*channels, Cow::Borrowed(data.as_slice()), alpha.as_deref())),
-            ImageData::Jpeg { bytes, width, height, .. } => {
-                let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.to_rgb8();
-                (img.width() == *width && img.height() == *height).then(|| (3, Cow::Owned(img.into_raw()), None))
+            ImageData::Pixels { look, data, alpha, .. } if look.bits == 8 && matches!(look.colors, Colors::Gray | Colors::Rgb) => {
+                Some((look.colors.channels(), Cow::Borrowed(data.as_slice()), alpha.as_deref().map(Cow::Borrowed)))
             }
             ImageData::InFile(_) => None,
+            _ => {
+                let (channels, data, alpha) = self.screen_pixels()?;
+                Some((channels, Cow::Owned(data), alpha.map(Cow::Owned)))
+            }
+        }
+    }
+
+    /// 8-bit gray or RGB pixels (and 8-bit see-through) of any stored form.
+    fn screen_pixels(&self) -> Option<(u8, Vec<u8>, Option<Vec<u8>>)> {
+        let (width, height) = self.raw_size();
+        match self {
+            ImageData::InFile(f) => f.read()?.screen_pixels(),
+            ImageData::Jpeg { bytes, .. } => {
+                let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
+                if img.width() != width || img.height() != height {
+                    return None;
+                }
+                if img.color().channel_count() == 1 {
+                    Some((1, img.to_luma8().into_raw(), None))
+                } else {
+                    Some((3, img.to_rgb8().into_raw(), None))
+                }
+            }
+            ImageData::Pixels { look, data, alpha, .. } => {
+                let (channels, out) = to_screen(look, width, height, data)?;
+                let alpha = match alpha {
+                    Some(a) => Some(to_screen(&Look { colors: Colors::Gray, bits: look.alpha_bits(), icc: None }, width, height, a)?.1),
+                    None => None,
+                };
+                Some((channels, out, alpha))
+            }
+            ImageData::Packed { look, packing: Packing::Png, bytes, .. } => {
+                let file = png_file(width, height, look, bytes);
+                let img = image::load_from_memory_with_format(&file, image::ImageFormat::Png).ok()?;
+                if img.width() != width || img.height() != height {
+                    return None;
+                }
+                if matches!(look.colors, Colors::Gray) {
+                    Some((1, img.to_luma8().into_raw(), None))
+                } else {
+                    Some((3, img.to_rgb8().into_raw(), None))
+                }
+            }
+            ImageData::Packed { packing: Packing::Fax { black_is_1 }, bytes, .. } => {
+                let (w, h) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
+                let mut out = Vec::with_capacity(width as usize * height as usize);
+                fax::decoder::decode_g4(bytes.iter().copied(), w, Some(h), |line| {
+                    out.extend(fax::decoder::pels(line, w).map(|c| {
+                        // The code's black runs are dark unless the TIFF said
+                        // BlackIsZero (then its white runs are).
+                        let black = matches!(c, fax::Color::Black);
+                        if black != *black_is_1 { 0 } else { 255 }
+                    }));
+                })?;
+                out.resize(width as usize * height as usize, if *black_is_1 { 0 } else { 255 });
+                Some((1, out, None))
+            }
         }
     }
 
@@ -305,31 +478,120 @@ impl ImageData {
     }
 
     /// The stored pixels (not turned upright) as RGBA, 8 bits, straight
-    /// (not premultiplied). None when a JPEG cannot be read.
+    /// (not premultiplied). None when the picture cannot be read.
     pub fn rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
-        match self {
-            ImageData::InFile(f) => f.read()?.rgba(),
-            ImageData::Jpeg { bytes, width, height, .. } => {
-                let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
-                let rgba = img.to_rgba8();
-                (rgba.width() == *width && rgba.height() == *height).then(|| (*width, *height, rgba.into_raw()))
+        let (width, height) = self.raw_size();
+        let (channels, data, alpha) = self.screen_pixels()?;
+        let n = width as usize * height as usize;
+        let mut out = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let a = alpha.as_ref().map_or(255, |a| a[i]);
+            if channels == 1 {
+                let g = data[i];
+                out.extend_from_slice(&[g, g, g, a]);
+            } else {
+                out.extend_from_slice(&[data[i * 3], data[i * 3 + 1], data[i * 3 + 2], a]);
             }
-            ImageData::Pixels { width, height, channels, data, alpha } => {
-                let n = (*width as usize) * (*height as usize);
-                let mut out = Vec::with_capacity(n * 4);
-                for i in 0..n {
-                    let a = alpha.as_ref().map_or(255, |a| a[i]);
-                    if *channels == 1 {
-                        let g = data[i];
-                        out.extend_from_slice(&[g, g, g, a]);
-                    } else {
-                        out.extend_from_slice(&[data[i * 3], data[i * 3 + 1], data[i * 3 + 2], a]);
+        }
+        Some((width, height, out))
+    }
+}
+
+/// Pixels as `look` says, as 8-bit gray (1) or RGB (3) for the screen
+/// (16 bits: the high byte; CMYK: a plain conversion; palettes looked up;
+/// fewer than 8 bits: spread over 0..255). Colour profiles are not applied
+/// on screen yet (the colour step).
+fn to_screen(look: &Look, width: u32, height: u32, data: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let row = look.row_bytes(width);
+    if data.len() < row * height as usize {
+        return None;
+    }
+    let bits = look.bits as usize;
+    let max = ((1u32 << bits.min(16)) - 1).max(1);
+    // Value `k` of a row (0-based over all values of the row).
+    let value = |r: &[u8], k: usize| -> u32 {
+        match bits {
+            16 => u16::from_be_bytes([r[k * 2], r[k * 2 + 1]]) as u32,
+            8 => r[k] as u32,
+            _ => {
+                let bit = k * bits;
+                let byte = r[bit / 8] as u32;
+                (byte >> (8 - bits - bit % 8)) & ((1 << bits) - 1)
+            }
+        }
+    };
+    let to8 = |v: u32| ((v * 255 + max / 2) / max) as u8;
+    let out_channels: u8 = match look.colors {
+        Colors::Gray => 1,
+        _ => 3,
+    };
+    let mut out = Vec::with_capacity(width as usize * height as usize * out_channels as usize);
+    for y in 0..height as usize {
+        let r = &data[y * row..(y + 1) * row];
+        for x in 0..width as usize {
+            match &look.colors {
+                Colors::Gray => out.push(to8(value(r, x))),
+                Colors::Rgb => {
+                    for c in 0..3 {
+                        out.push(to8(value(r, x * 3 + c)));
                     }
                 }
-                Some((*width, *height, out))
+                Colors::Cmyk => {
+                    let v: Vec<u32> = (0..4).map(|c| to8(value(r, x * 4 + c)) as u32).collect();
+                    for c in 0..3 {
+                        out.push(((255 - v[c]) * (255 - v[3]) / 255) as u8);
+                    }
+                }
+                Colors::Indexed(palette) => {
+                    let i = value(r, x) as usize * 3;
+                    out.extend_from_slice(palette.get(i..i + 3).unwrap_or(&[0, 0, 0]));
+                }
             }
         }
     }
+    Some((out_channels, out))
+}
+
+/// A PNG file around a PNG's own packed data (for reading it on screen and
+/// for copying it out).
+pub fn png_file(width: u32, height: u32, look: &Look, idat: &[u8]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut crc_data = kind.to_vec();
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc_data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    };
+    let kind = match look.colors {
+        Colors::Gray => 0,
+        Colors::Rgb => 2,
+        Colors::Indexed(_) => 3,
+        Colors::Cmyk => 2,
+    };
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[look.bits, kind, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    if let Colors::Indexed(p) = &look.colors {
+        chunk(b"PLTE", p);
+    }
+    chunk(b"IDAT", idat);
+    chunk(b"IEND", &[]);
+    out
+}
+
+/// The CRC that PNG chunks carry.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
+        }
+    }
+    !crc
 }
 
 /// Where a point of the stored picture appears in the upright picture:
@@ -415,12 +677,16 @@ fn meaningful(ppi: Option<f64>) -> Option<f64> {
 }
 
 /// Reads a picture file (JPEG, PNG, WebP, TIFF, GIF: the first frame).
+/// Nothing a PDF can hold is lost (Step 15e-1): a JPEG is kept byte for byte
+/// (gray, color or CMYK, its colour profile inside); a PNG without
+/// see-through parts keeps its own packed data; a TIFF keeps 16 bits, CMYK,
+/// its colour profile, and fax data as it is; other pictures become lossless
+/// pixels (16 bits kept).
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
     let format = image::guess_format(bytes).map_err(|_| "this is not a picture file DesignApp can read".to_string())?;
     if format == image::ImageFormat::Jpeg {
         let info = jpeg_info(bytes).ok_or_else(|| "this JPEG file is damaged".to_string())?;
-        // Gray and color JPEGs are kept as they are; others (CMYK) become pixels.
-        if (info.components == 1 || info.components == 3) && info.width > 0 && info.height > 0 {
+        if matches!(info.components, 1 | 3 | 4) && info.width > 0 && info.height > 0 {
             let data = ImageData::Jpeg {
                 bytes: bytes.to_vec(),
                 width: info.width,
@@ -439,21 +705,46 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
         image::ImageFormat::Jpeg => jpeg_info(bytes).and_then(|i| i.ppi),
         _ => None,
     };
+    let kept = match format {
+        image::ImageFormat::Png => png_as_it_is(bytes),
+        image::ImageFormat::Tiff => tiff_as_it_is(bytes),
+        _ => None,
+    };
+    if let Some(data) = kept {
+        return Ok(Imported { data, ppi: meaningful(ppi) });
+    }
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .map_err(|e| format!("the picture cannot be read: {e}"))?;
+    let icc = decoder.icc_profile().ok().flatten().map(Arc::new);
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| format!("the picture cannot be read: {e}"))?;
     img.apply_orientation(orientation);
-    Ok(Imported { data: pixels_of(&img), ppi: meaningful(ppi) })
+    Ok(Imported { data: pixels_of(&img, icc), ppi: meaningful(ppi) })
 }
 
-/// Upright pixels: gray stays gray, the see-through channel only when some
-/// pixel is not solid.
-fn pixels_of(img: &image::DynamicImage) -> ImageData {
+/// Upright pixels: gray stays gray, 16 bits stay 16 bits (32-bit floats
+/// become 16 bits), the see-through channel only when some pixel is not
+/// solid; the file's colour profile is kept.
+fn pixels_of(img: &image::DynamicImage, icc: Option<Arc<Vec<u8>>>) -> ImageData {
+    use image::ColorType as C;
     let (width, height) = (img.width(), img.height());
-    let gray = matches!(img.color(), image::ColorType::L8 | image::ColorType::L16 | image::ColorType::La8 | image::ColorType::La16);
+    let gray = matches!(img.color(), C::L8 | C::L16 | C::La8 | C::La16);
+    let deep = matches!(img.color(), C::L16 | C::La16 | C::Rgb16 | C::Rgba16 | C::Rgb32F | C::Rgba32F);
+    let colors = if gray { Colors::Gray } else { Colors::Rgb };
+    if deep {
+        let rgba = img.to_rgba16().into_raw();
+        let pixels = rgba.as_chunks::<4>().0;
+        let solid = pixels.iter().all(|p| p[3] == u16::MAX);
+        let alpha = (!solid).then(|| pixels.iter().flat_map(|p| p[3].to_be_bytes()).collect());
+        let data: Vec<u8> = if gray {
+            pixels.iter().flat_map(|p| p[0].to_be_bytes()).collect()
+        } else {
+            pixels.iter().flat_map(|p| [p[0], p[1], p[2]].into_iter().flat_map(u16::to_be_bytes)).collect()
+        };
+        return ImageData::Pixels { width, height, look: Look { colors, bits: 16, icc }, data, alpha };
+    }
     let rgba = img.to_rgba8().into_raw();
     let pixels = rgba.as_chunks::<4>().0;
     let alpha: Vec<u8> = pixels.iter().map(|p| p[3]).collect();
@@ -463,7 +754,107 @@ fn pixels_of(img: &image::DynamicImage) -> ImageData {
     } else {
         pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
     };
-    ImageData::Pixels { width, height, channels: if gray { 1 } else { 3 }, data, alpha }
+    ImageData::Pixels { width, height, look: Look { colors, bits: 8, icc }, data, alpha }
+}
+
+/// A PNG kept as it is: its own packed data with its colours, bits, palette
+/// and colour profile. Only for pictures a PDF draws straight from that data:
+/// gray, RGB or palette, not interlaced, nothing see-through (a PDF keeps
+/// see-through parts apart), no turn noted (else None: read as pixels).
+fn png_as_it_is(d: &[u8]) -> Option<ImageData> {
+    if !d.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut i = 8;
+    let (mut width, mut height, mut bits, mut kind) = (0u32, 0u32, 0u8, 255u8);
+    let mut palette = None;
+    let mut icc = None;
+    let mut idat = Vec::new();
+    while i + 8 <= d.len() {
+        let len = u32::from_be_bytes(d[i..i + 4].try_into().ok()?) as usize;
+        let name = &d[i + 4..i + 8];
+        let body = d.get(i + 8..i + 8 + len)?;
+        match name {
+            b"IHDR" => {
+                width = u32::from_be_bytes(body.get(0..4)?.try_into().ok()?);
+                height = u32::from_be_bytes(body.get(4..8)?.try_into().ok()?);
+                bits = *body.get(8)?;
+                kind = *body.get(9)?;
+                if body.get(10..13)? != [0, 0, 0] {
+                    return None; // interlaced (or an unknown method)
+                }
+            }
+            b"PLTE" => palette = Some(body.to_vec()),
+            b"tRNS" | b"eXIf" | b"acTL" => return None,
+            b"iCCP" => {
+                // A name, a zero, the method (0 = zlib), then the packed profile.
+                let at = body.iter().position(|b| *b == 0)?;
+                let packed = body.get(at + 2..)?.to_vec();
+                let stream = lopdf::Stream::new(lopdf::dictionary! { "Filter" => "FlateDecode" }, packed);
+                icc = Some(Arc::new(stream.decompressed_content_with_limit(64 << 20).ok()?));
+            }
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        i += 12 + len;
+    }
+    let colors = match kind {
+        0 => Colors::Gray,
+        2 => Colors::Rgb,
+        3 => Colors::Indexed(palette?),
+        _ => return None,
+    };
+    if width == 0 || height == 0 || idat.is_empty() || !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+        return None;
+    }
+    Some(ImageData::Packed { width, height, look: Look { colors, bits, icc }, packing: Packing::Png, bytes: idat })
+}
+
+/// A TIFF kept as it is where a PDF can hold it: gray, RGB or CMYK at 8 or
+/// 16 bits (no extra channels, upright), with its colour profile, and
+/// black-and-white fax data (Group 4, one strip) as it is. Else None (read
+/// as pixels).
+fn tiff_as_it_is(d: &[u8]) -> Option<ImageData> {
+    use tiff::decoder::{Decoder, DecodingResult};
+    use tiff::tags::Tag;
+    use tiff::ColorType as T;
+    let mut dec = Decoder::new(Cursor::new(d)).ok()?;
+    let (width, height) = dec.dimensions().ok()?;
+    let tag = |dec: &mut Decoder<_>, t: Tag| dec.find_tag(t).ok().flatten();
+    let number = |dec: &mut Decoder<_>, t: Tag| tag(dec, t).and_then(|v| v.into_u32().ok());
+    if number(&mut dec, Tag::Orientation).is_some_and(|o| o != 1) || tag(&mut dec, Tag::ExtraSamples).is_some() || number(&mut dec, Tag::PlanarConfiguration).is_some_and(|p| p != 1) {
+        return None;
+    }
+    let icc = tag(&mut dec, Tag::IccProfile).and_then(|v| v.into_u8_vec().ok()).map(Arc::new);
+    let photometric = number(&mut dec, Tag::PhotometricInterpretation)?;
+    let compression = number(&mut dec, Tag::Compression).unwrap_or(1);
+    let color = dec.colortype().ok()?;
+    // Fax (Group 4) in one strip: its data exactly as it is.
+    if compression == 4 && color == T::Gray(1) {
+        let offsets = tag(&mut dec, Tag::StripOffsets).and_then(|v| v.into_u64_vec().ok())?;
+        let counts = tag(&mut dec, Tag::StripByteCounts).and_then(|v| v.into_u64_vec().ok())?;
+        if offsets.len() != 1 || counts.len() != 1 {
+            return None;
+        }
+        let bytes = d.get(offsets[0] as usize..(offsets[0] + counts[0]) as usize)?.to_vec();
+        let look = Look { colors: Colors::Gray, bits: 1, icc: None };
+        return Some(ImageData::Packed { width, height, look, packing: Packing::Fax { black_is_1: photometric == 1 }, bytes });
+    }
+    // Gray must be dark-at-0 (BlackIsZero); RGB; CMYK (separated, ink set CMYK).
+    let (colors, bits) = match (color, photometric) {
+        (T::Gray(b @ (8 | 16)), 1) => (Colors::Gray, b),
+        (T::RGB(b @ (8 | 16)), 2) => (Colors::Rgb, b),
+        (T::CMYK(b @ (8 | 16)), 5) => (Colors::Cmyk, b),
+        _ => return None,
+    };
+    let data = match dec.read_image().ok()? {
+        DecodingResult::U8(v) if bits == 8 => v,
+        DecodingResult::U16(v) if bits == 16 => v.iter().flat_map(|x| x.to_be_bytes()).collect(),
+        _ => return None,
+    };
+    let look = Look { colors, bits, icc };
+    (data.len() == look.row_bytes(width) * height as usize).then_some(ImageData::Pixels { width, height, look, data, alpha: None })
 }
 
 /// What a JPEG's markers say.
@@ -474,6 +865,11 @@ pub struct JpegInfo {
     pub components: u8,
     pub orientation: u8,
     pub ppi: Option<f64>,
+    /// Its colour profile (from its ICC_PROFILE pieces), if it has one.
+    pub icc: Option<Vec<u8>>,
+    /// Written by Adobe software (an Adobe marker): its CMYK values are
+    /// stored the other way round (Photoshop's habit).
+    pub adobe: bool,
 }
 
 /// Walks a JPEG's markers up to the image data: size and color channels
@@ -485,6 +881,7 @@ pub fn jpeg_info(bytes: &[u8]) -> Option<JpegInfo> {
     let mut info = JpegInfo { orientation: 1, ..Default::default() };
     let mut jfif_ppi = None;
     let mut exif_ppi = None;
+    let mut icc_parts: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut i = 2;
     while i + 4 <= bytes.len() {
         if bytes[i] != 0xFF {
@@ -517,6 +914,8 @@ pub fn jpeg_info(bytes: &[u8]) -> Option<JpegInfo> {
                     exif_ppi = t.ppi();
                 }
             }
+            0xE2 if seg.starts_with(b"ICC_PROFILE\0") && seg.len() > 14 => icc_parts.push((seg[12], seg[14..].to_vec())),
+            0xEE if seg.starts_with(b"Adobe") => info.adobe = true,
             0xC0..=0xCF if marker != 0xC4 && marker != 0xC8 && marker != 0xCC && seg.len() >= 6 => {
                 info.height = u16::from_be_bytes([seg[1], seg[2]]) as u32;
                 info.width = u16::from_be_bytes([seg[3], seg[4]]) as u32;
@@ -528,6 +927,10 @@ pub fn jpeg_info(bytes: &[u8]) -> Option<JpegInfo> {
         i += 2 + len;
     }
     info.ppi = jfif_ppi.or(exif_ppi);
+    if !icc_parts.is_empty() {
+        icc_parts.sort_by_key(|p| p.0);
+        info.icc = Some(icc_parts.into_iter().flat_map(|p| p.1).collect());
+    }
     (info.components > 0).then_some(info)
 }
 
@@ -669,8 +1072,8 @@ pub(crate) mod tests {
     #[test]
     fn pngs_become_pixels_with_their_see_through_channel() {
         let imported = import(&png(3, 2)).unwrap();
-        let ImageData::Pixels { width, height, channels, data, alpha } = &imported.data else { panic!() };
-        assert_eq!((*width, *height, *channels), (3, 2, 3));
+        let ImageData::Pixels { width, height, look, data, alpha } = &imported.data else { panic!() };
+        assert_eq!((*width, *height, look.colors.channels(), look.bits), (3, 2, 3, 8));
         assert_eq!(&data[3..6], &[200, 30, 0]);
         assert_eq!(alpha.as_ref().unwrap()[0], 0);
         assert_eq!(alpha.as_ref().unwrap()[1], 255);
@@ -738,5 +1141,154 @@ pub(crate) mod tests {
         bytes.splice(33..33, chunk);
         let ppi = png_ppi(&bytes).unwrap();
         assert!((ppi - 300.0).abs() < 0.01, "{ppi}");
+    }
+
+    // --- Step 15e-1: nothing a PDF can hold is lost ------------------------
+
+    /// The picture saved in a PDF on a page and read back.
+    fn round_trip(data: &ImageData) -> ImageData {
+        use crate::model::{BoxShape, Corner, Document, ImageFill, Object, ObjectKind, Style};
+        let mut doc = Document::new();
+        let key = doc.add_image(data.clone());
+        let id = doc.new_id();
+        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key.clone(), mode: ImageMode::Fill, crop: None, tile_width: None }) };
+        let shape = BoxShape { x: Length::ZERO, y: Length::ZERO, width: Length::from_mm(50.0), height: Length::from_mm(50.0), corner: Corner::default(), style, turn: Default::default() };
+        doc.add_page(Length::from_mm(100.0), Length::from_mm(100.0)).objects.push(Object::new(id, ObjectKind::Rect(shape)));
+        let bytes = crate::pdf::to_pdf_bytes(&doc).unwrap();
+        let back = crate::load::from_pdf_bytes(&bytes).unwrap();
+        // And through a file on disk (kept in the file, read when needed).
+        let dir = std::env::temp_dir().join(format!("designapp-15e-{}-{}", std::process::id(), key));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.pdf");
+        crate::file::save_whole_with_layout(&doc, &path).unwrap();
+        let loaded = crate::file::open_checked_from_path(&path).unwrap();
+        let in_file = loaded.document.image_data[&key].clone();
+        assert!(in_file.is_in_file(), "kept in the file");
+        assert_eq!(in_file.in_memory().unwrap().as_ref(), data, "read back from the file exactly");
+        let _ = std::fs::remove_dir_all(&dir);
+        (*back.image_data[&key]).clone()
+    }
+
+    fn encode(img: image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), format).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_png_without_see_through_keeps_its_own_packed_data() {
+        let img = image::RgbImage::from_fn(7, 5, |x, y| image::Rgb([(x * 30) as u8, (y * 50) as u8, 90]));
+        let file = encode(image::DynamicImage::ImageRgb8(img.clone()), image::ImageFormat::Png);
+        let data = import(&file).unwrap().data;
+        let ImageData::Packed { packing: Packing::Png, look, .. } = &data else { panic!("{data:?}") };
+        assert_eq!((look.colors.clone(), look.bits), (Colors::Rgb, 8));
+        let (_, _, rgba) = data.rgba().unwrap();
+        let expected: Vec<u8> = img.pixels().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        assert_eq!(rgba, expected, "drawn exactly");
+        assert_eq!(round_trip(&data), data);
+    }
+
+    #[test]
+    fn a_palette_png_keeps_its_palette() {
+        // Two colours, one index per pixel (row filter byte 0 first).
+        let palette = vec![255, 0, 0, 0, 0, 255];
+        // (Big enough that packing makes it smaller: tiny data stays unpacked.)
+        let rows: Vec<u8> = (0..60).flat_map(|y| [0u8, (y % 2) as u8, 1, 0]).collect();
+        let mut packed = lopdf::Stream::new(lopdf::dictionary! {}, rows);
+        packed.compress().unwrap();
+        assert!(packed.dict.get(b"Filter").is_ok(), "packed");
+        let look = Look { colors: Colors::Indexed(palette), bits: 8, icc: None };
+        let file = png_file(3, 60, &look, &packed.content);
+        let data = import(&file).unwrap().data;
+        let ImageData::Packed { look: kept, .. } = &data else { panic!("{data:?}") };
+        assert_eq!(kept, &look);
+        let (_, _, rgba) = data.rgba().unwrap();
+        assert_eq!(&rgba[..12], &[255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255]);
+        assert_eq!(round_trip(&data), data);
+    }
+
+    #[test]
+    fn sixteen_bits_and_see_through_are_kept() {
+        let img = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_fn(4, 3, |x, y| image::Rgba([x as u16 * 3000 + 7, y as u16 * 9000 + 1, 65535, if x == 0 { 1000 } else { 65535 }]));
+        let file = encode(image::DynamicImage::ImageRgba16(img), image::ImageFormat::Png);
+        let data = import(&file).unwrap().data;
+        let ImageData::Pixels { look, data: px, alpha, .. } = &data else { panic!("{data:?}") };
+        assert_eq!((look.colors.clone(), look.bits), (Colors::Rgb, 16));
+        assert_eq!(&px[0..2], &7u16.to_be_bytes(), "every bit of the first value");
+        assert_eq!(&alpha.as_ref().unwrap()[0..2], &1000u16.to_be_bytes());
+        assert_eq!(round_trip(&data), data);
+    }
+
+    #[test]
+    fn tiffs_keep_cmyk_and_sixteen_bits() {
+        use tiff::encoder::{colortype, TiffEncoder};
+        let cmyk: Vec<u8> = (0..6 * 4 * 4).map(|i| (i * 7 % 256) as u8).collect();
+        let mut file = Vec::new();
+        TiffEncoder::new(Cursor::new(&mut file)).unwrap().write_image::<colortype::CMYK8>(6, 4, &cmyk).unwrap();
+        let data = import(&file).unwrap().data;
+        let ImageData::Pixels { look, data: px, .. } = &data else { panic!("{data:?}") };
+        assert_eq!((look.colors.clone(), look.bits), (Colors::Cmyk, 8));
+        assert_eq!(px, &cmyk, "the CMYK values as they are");
+        assert_eq!(round_trip(&data), data);
+
+        let rgb16: Vec<u16> = (0..5 * 2 * 3).map(|i| (i * 2003) as u16).collect();
+        let mut file = Vec::new();
+        TiffEncoder::new(Cursor::new(&mut file)).unwrap().write_image::<colortype::RGB16>(5, 2, &rgb16).unwrap();
+        let data = import(&file).unwrap().data;
+        let ImageData::Pixels { look, .. } = &data else { panic!("{data:?}") };
+        assert_eq!((look.colors.clone(), look.bits), (Colors::Rgb, 16));
+        assert_eq!(round_trip(&data), data);
+    }
+
+    #[test]
+    fn fax_data_is_kept_as_it_is() {
+        // A 16 x 4 black-and-white picture, Group 4 coded, in a TIFF.
+        let (w, h) = (16u16, 4u16);
+        let black = |x: u16, y: u16| (x / 4 + y) % 2 == 1;
+        let mut enc = fax::encoder::Encoder::new(fax::VecWriter::new());
+        for y in 0..h {
+            enc.encode_line((0..w).map(|x| if black(x, y) { fax::Color::Black } else { fax::Color::White }), w).unwrap();
+        }
+        let coded = enc.finish().unwrap().finish();
+        let mut t = b"II*\0".to_vec();
+        t.extend_from_slice(&8u32.to_le_bytes());
+        let entries: [(u16, u16, u32); 9] = [
+            (256, 3, w as u32),
+            (257, 3, h as u32),
+            (258, 3, 1),
+            (259, 3, 4),
+            (262, 3, 0),
+            (273, 4, 8 + 2 + 9 * 12 + 4),
+            (277, 3, 1),
+            (278, 3, h as u32),
+            (279, 4, coded.len() as u32),
+        ];
+        t.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, kind, value) in entries {
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&kind.to_le_bytes());
+            t.extend_from_slice(&1u32.to_le_bytes());
+            t.extend_from_slice(&value.to_le_bytes());
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(&coded);
+        let data = import(&t).unwrap().data;
+        let ImageData::Packed { packing: Packing::Fax { black_is_1: false }, bytes, .. } = &data else { panic!("{data:?}") };
+        assert_eq!(bytes, &coded, "the fax data as it is");
+        let (_, _, rgba) = data.rgba().unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let v = rgba[(y as usize * w as usize + x as usize) * 4];
+                assert_eq!(v, if black(x, y) { 0 } else { 255 }, "pixel {x},{y}");
+            }
+        }
+        assert_eq!(round_trip(&data), data);
+    }
+
+    #[test]
+    fn colour_profiles_are_kept() {
+        let look = Look { colors: Colors::Rgb, bits: 8, icc: Some(Arc::new(b"not a real profile, just bytes to keep".to_vec())) };
+        let data = ImageData::Pixels { width: 2, height: 1, look, data: vec![1, 2, 3, 4, 5, 6], alpha: None };
+        assert_eq!(round_trip(&data), data);
     }
 }

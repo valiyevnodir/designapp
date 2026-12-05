@@ -21,7 +21,7 @@ fn main() {
         })
         .collect();
     let mut doc = document::model::Document::sample_pages(1);
-    let picture = document::image::ImageData::Pixels { width: 6000, height: 4000, channels: 3, data, alpha: None };
+    let picture = document::image::ImageData::Pixels { width: 6000, height: 4000, look: document::image::Look::plain(3), data, alpha: None };
     let object = editor::images::placed(&mut doc, 0, picture, None, None, None);
     doc.pages[0].objects.push(object);
     let mut s = Session::new(doc, Some(&lib));

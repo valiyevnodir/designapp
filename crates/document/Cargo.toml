@@ -23,3 +23,9 @@ subsetter = "0.2.6"
 # Reading pictures (JPEG, PNG, WebP, TIFF, GIF) for image fills; pure Rust
 # (image-rs project, MIT OR Apache-2.0). Only the formats we import.
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "tiff", "gif"] }
+# Reading TIFFs directly, so 16 bits, CMYK, colour profiles and fax data are
+# kept as they are (the same library `image` uses; image-rs, MIT).
+tiff = "0.11.3"
+# Black-and-white fax data (CCITT Group 4) for drawing it on screen (the
+# same library `tiff` uses; MIT).
+fax = "0.2.7"

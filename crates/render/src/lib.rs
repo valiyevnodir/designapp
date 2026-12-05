@@ -1427,7 +1427,7 @@ fn reduced_copy(data: &document::image::ImageData, level: usize) -> Option<Vec<O
             for y in y0..y1.max(y0 + 1).min(hh) {
                 for x in x0..x1.max(x0 + 1).min(ww) {
                     let i = y * ww + x;
-                    let a = alpha.map_or(255, |a| a[i]) as u32;
+                    let a = alpha.as_ref().map_or(255, |a| a[i]) as u32;
                     if channels == 1 {
                         let g = pixels[i] as u32;
                         sum[0] += g;

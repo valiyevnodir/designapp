@@ -2189,7 +2189,7 @@ mod tests {
         use document::model::{ImageFill, ImageMode, ObjectKind};
         let (mut doc, ids, mut tool, mut h) = setup();
         // A picture three times as wide as tall.
-        let data = document::image::ImageData::Pixels { width: 300, height: 100, channels: 1, data: vec![9; 30000], alpha: None };
+        let data = document::image::ImageData::Pixels { width: 300, height: 100, look: document::image::Look::plain(1), data: vec![9; 30000], alpha: None };
         let key = doc.add_image(data);
         if let Some(o) = doc.find_object_mut(ids[0]) {
             if let ObjectKind::Rect(r) = &mut o.kind {
@@ -2215,7 +2215,7 @@ mod tests {
         use document::model::{ImageFill, ImageMode, ObjectKind};
         let (mut doc, ids, mut tool, mut h) = setup();
         tool.snapping = false;
-        let data = document::image::ImageData::Pixels { width: 100, height: 50, channels: 1, data: vec![9; 5000], alpha: None };
+        let data = document::image::ImageData::Pixels { width: 100, height: 50, look: document::image::Look::plain(1), data: vec![9; 5000], alpha: None };
         let key = doc.add_image(data);
         if let Some(o) = doc.find_object_mut(ids[0]) {
             if let ObjectKind::Rect(r) = &mut o.kind {

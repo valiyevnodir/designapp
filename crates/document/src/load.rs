@@ -332,9 +332,94 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>) -> R
     Ok(Loaded { document, status, layout, recovered: false, file })
 }
 
+/// How a keyed page picture is stored.
+enum StoredKind {
+    Jpeg,
+    Pixels(crate::image::Look),
+    Packed(crate::image::Look, crate::image::Packing),
+}
+
+/// A dictionary entry with references followed.
+fn resolved<'a>(pdf: &'a PdfDoc, o: &'a Object) -> &'a Object {
+    match o {
+        Object::Reference(id) => pdf.get_object(*id).unwrap_or(o),
+        _ => o,
+    }
+}
+
+/// A picture's look from its colour space and bits (see `pdf::color_space`).
+fn look_of(pdf: &PdfDoc, d: &lopdf::Dictionary) -> Option<crate::image::Look> {
+    use crate::image::{Colors, Look};
+    let bits = d.get(b"BitsPerComponent").ok()?.as_i64().ok()? as u8;
+    // A device space or a profile: its colours and the profile.
+    let base = |o: &Object| -> Option<(Colors, Option<std::sync::Arc<Vec<u8>>>)> {
+        match resolved(pdf, o) {
+            Object::Name(n) => Some((
+                match n.as_slice() {
+                    b"DeviceGray" => Colors::Gray,
+                    b"DeviceRGB" => Colors::Rgb,
+                    b"DeviceCMYK" => Colors::Cmyk,
+                    _ => return None,
+                },
+                None,
+            )),
+            Object::Array(a) if a.first().and_then(|n| n.as_name().ok()) == Some(b"ICCBased".as_slice()) => {
+                let stream = resolved(pdf, a.get(1)?).as_stream().ok()?;
+                let n = stream.dict.get(b"N").ok()?.as_i64().ok()?;
+                let colors = match n {
+                    1 => Colors::Gray,
+                    3 => Colors::Rgb,
+                    4 => Colors::Cmyk,
+                    _ => return None,
+                };
+                let icc = stream.decompressed_content_with_limit(64 << 20).ok()?;
+                Some((colors, Some(std::sync::Arc::new(icc))))
+            }
+            _ => None,
+        }
+    };
+    let space = resolved(pdf, d.get(b"ColorSpace").ok()?);
+    let (colors, icc) = match space {
+        Object::Array(a) if a.first().and_then(|n| n.as_name().ok()) == Some(b"Indexed".as_slice()) => {
+            let (_, icc) = base(a.get(1)?)?;
+            let palette = match resolved(pdf, a.get(3)?) {
+                Object::String(bytes, _) => bytes.clone(),
+                Object::Stream(s) => s.decompressed_content().ok()?,
+                _ => return None,
+            };
+            (Colors::Indexed(palette), icc)
+        }
+        other => base(other)?,
+    };
+    Some(Look { colors, bits, icc })
+}
+
+/// How a keyed page picture is stored (None: not a form DesignApp writes).
+fn stored_kind(pdf: &PdfDoc, d: &lopdf::Dictionary) -> Option<StoredKind> {
+    use crate::image::Packing;
+    let filter = d.get(b"Filter").ok().and_then(|f| f.as_name().ok());
+    if filter == Some(b"DCTDecode".as_slice()) {
+        return Some(StoredKind::Jpeg);
+    }
+    let look = look_of(pdf, d)?;
+    let parms = d.get(b"DecodeParms").ok().map(|p| resolved(pdf, p)).and_then(|p| p.as_dict().ok());
+    match filter {
+        None => Some(StoredKind::Pixels(look)),
+        Some(b"FlateDecode") => match parms.and_then(|p| p.get(b"Predictor").ok()).and_then(|p| p.as_i64().ok()) {
+            Some(p) if p >= 10 => Some(StoredKind::Packed(look, Packing::Png)),
+            _ => Some(StoredKind::Pixels(look)),
+        },
+        Some(b"CCITTFaxDecode") => {
+            let black_is_1 = parms.and_then(|p| p.get(b"BlackIs1").ok()).and_then(|b| b.as_bool().ok()).unwrap_or(false);
+            Some(StoredKind::Packed(look, Packing::Fax { black_is_1 }))
+        }
+        _ => None,
+    }
+}
+
 /// Every picture DesignApp saved in the file (keyed page pictures).
 fn stored_images(pdf: &PdfDoc) -> Vec<(String, crate::image::ImageData)> {
-    use crate::image::ImageData;
+    use crate::image::{Colors, ImageData, Look};
     let mut out = Vec::new();
     for object in pdf.objects.values() {
         let Ok(stream) = object.as_stream() else { continue };
@@ -343,30 +428,36 @@ fn stored_images(pdf: &PdfDoc) -> Vec<(String, crate::image::ImageData)> {
         let key = String::from_utf8_lossy(key).to_string();
         let number = |name: &[u8]| d.get(name).ok().and_then(|v| v.as_i64().ok()).unwrap_or(0) as u32;
         let (width, height) = (number(b"Width"), number(b"Height"));
-        let gray = d.get(b"ColorSpace").ok().and_then(|c| c.as_name().ok()) == Some(b"DeviceGray".as_slice());
-        let jpeg = d.get(b"Filter").ok().and_then(|f| f.as_name().ok()) == Some(b"DCTDecode".as_slice());
-        if jpeg {
-            let Some(info) = crate::image::jpeg_info(&stream.content) else { continue };
-            out.push((key, ImageData::Jpeg { bytes: stream.content.clone(), width, height, components: info.components, orientation: info.orientation }));
-            continue;
-        }
+        let Some(kind) = stored_kind(pdf, d) else { continue };
+        let look = match kind {
+            StoredKind::Jpeg => {
+                let Some(info) = crate::image::jpeg_info(&stream.content) else { continue };
+                out.push((key, ImageData::Jpeg { bytes: stream.content.clone(), width, height, components: info.components, orientation: info.orientation }));
+                continue;
+            }
+            StoredKind::Packed(look, packing) => {
+                out.push((key, ImageData::Packed { width, height, look, packing, bytes: stream.content.clone() }));
+                continue;
+            }
+            StoredKind::Pixels(look) => look,
+        };
         // Exactly the expected number of bytes (a damaged or edited file is
         // never trusted further; this also stops oversized unpacking).
-        let channels: usize = if gray { 1 } else { 3 };
-        let pixels = width as usize * height as usize;
-        let Ok(data) = stream.decompressed_content_with_limit(pixels * channels) else { continue };
-        if data.len() != pixels * channels {
+        let size = look.row_bytes(width) * height as usize;
+        let Ok(data) = stream.decompressed_content_with_limit(size) else { continue };
+        if data.len() != size {
             continue;
         }
+        let alpha_size = Look { colors: Colors::Gray, bits: look.alpha_bits(), icc: None }.row_bytes(width) * height as usize;
         let alpha = d
             .get(b"SMask")
             .ok()
             .and_then(|r| r.as_reference().ok())
             .and_then(|id| pdf.get_object(id).ok())
             .and_then(|o| o.as_stream().ok())
-            .and_then(|m| m.decompressed_content_with_limit(pixels).ok())
-            .filter(|a| a.len() == pixels);
-        out.push((key, ImageData::Pixels { width, height, channels: if gray { 1 } else { 3 }, data, alpha }));
+            .and_then(|m| m.decompressed_content_with_limit(alpha_size).ok())
+            .filter(|a| a.len() == alpha_size);
+        out.push((key, ImageData::Pixels { width, height, look, data, alpha }));
     }
     out
 }
@@ -383,15 +474,14 @@ fn pictures_in_file(pdf: &PdfDoc, bytes: &[u8], file: &std::sync::Arc<crate::ima
         let key = String::from_utf8_lossy(key).to_string();
         let number = |name: &[u8]| d.get(name).ok().and_then(|v| v.as_i64().ok()).unwrap_or(0) as u32;
         let (width, height) = (number(b"Width"), number(b"Height"));
-        let gray = d.get(b"ColorSpace").ok().and_then(|c| c.as_name().ok()) == Some(b"DeviceGray".as_slice());
-        let filter = d.get(b"Filter").ok().and_then(|f| f.as_name().ok());
-        let form = match filter {
-            Some(b"DCTDecode") => {
+        let form = match stored_kind(pdf, d) {
+            Some(StoredKind::Jpeg) => {
                 let Some(info) = crate::image::jpeg_info(&stream.content) else { continue };
                 InFileForm::Jpeg { components: info.components, orientation: info.orientation }
             }
-            Some(b"FlateDecode") | None => InFileForm::Pixels { channels: if gray { 1 } else { 3 } },
-            _ => continue,
+            Some(StoredKind::Pixels(look)) => InFileForm::Pixels { look },
+            Some(StoredKind::Packed(look, packing)) => InFileForm::Packed { look, packing },
+            None => continue,
         };
         let Some(main) = stream_span(pdf, bytes, id, &stream.content) else { continue };
         let mask = match d.get(b"SMask").ok().and_then(|r| r.as_reference().ok()) {
@@ -425,7 +515,7 @@ fn stream_span(pdf: &PdfDoc, bytes: &[u8], id: ObjectId, content: &[u8]) -> Opti
     let packed = match pdf.get_object(id).ok()?.as_stream().ok()?.dict.get(b"Filter").ok().map(|f| f.as_name()) {
         None => false,
         Some(Ok(b"FlateDecode")) => true,
-        Some(Ok(b"DCTDecode")) => false,
+        Some(Ok(b"DCTDecode")) | Some(Ok(b"CCITTFaxDecode")) => false,
         _ => return None,
     };
     (bytes.get(start..start + content.len())? == content).then_some(crate::image::Span { offset: start as u64, len: content.len() as u64, packed })

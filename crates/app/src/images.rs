@@ -41,6 +41,7 @@ impl App {
         let center = self.visible_area().map(|v| {
             (Length::from_units((v.left.units() + v.right.units()) / 2), Length::from_units((v.top.units() + v.bottom.units()) / 2))
         });
+        self.session.doc.remember_import(&imported, name.as_deref());
         let object = editor::images::placed(&mut self.session.doc, page, imported.data, imported.ppi, name, center);
         let id = object.id;
         let index = self.session.doc.pages[page].objects.len();
@@ -108,7 +109,8 @@ impl App {
     /// One undo step.
     pub fn receive_pictures(&mut self, pictures: Vec<(document::image::Imported, Option<String>)>, arrival: Arrival) {
         if let (Some(id), [_]) = (arrival.fill, pictures.as_slice()) {
-            let (imported, _) = pictures.into_iter().next().expect("one picture");
+            let (imported, name) = pictures.into_iter().next().expect("one picture");
+            self.session.doc.remember_import(&imported, name.as_deref());
             let key = self.session.doc.add_image(imported.data);
             let doc = &self.session.doc;
             let Some(object) = doc.find_object(id).and_then(|o| editor::images::with_picture(doc, o, &key)) else { return };
@@ -137,6 +139,9 @@ impl App {
             }
         };
         let Some(page_id) = self.session.doc.pages.get(page).map(|p| p.id) else { return };
+        for (imported, name) in &pictures {
+            self.session.doc.remember_import(imported, name.as_deref());
+        }
         let list = pictures.into_iter().map(|(i, name)| (i.data, i.ppi, name)).collect();
         let objects = editor::images::placed_row(&mut self.session.doc, page, list, center);
         let ids: Vec<Id> = objects.iter().map(|o| o.id).collect();

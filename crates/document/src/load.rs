@@ -151,6 +151,9 @@ pub(crate) fn embedded_files(pdf: &PdfDoc) -> Vec<(String, Vec<u8>, Option<Objec
         let Some(file_ref) = ef.get(b"F").ok().or_else(|| ef.get(b"UF").ok()) else { continue };
         let Ok((id, file_obj)) = pdf.dereference(file_ref) else { continue };
         let Ok(stream) = file_obj.as_stream() else { continue };
+        if stream.dict.has(b"DesignAppOriginal") {
+            continue;
+        }
         let bytes = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
         out.push((String::from_utf8_lossy(name).into_owned(), bytes, id));
     }
@@ -323,6 +326,22 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>) -> R
             }
         }
     }
+    // The kind of file each picture came from (Step 15e-2).
+    for object in pdf.objects.values() {
+        let Ok(d) = object.as_stream().map(|s| &s.dict) else { continue };
+        let text = |name: &[u8]| d.get(name).ok().and_then(|k| k.as_str().ok()).map(|k| String::from_utf8_lossy(k).to_string());
+        if let (Some(key), Some(kind)) = (text(b"DesignAppImage"), text(b"DesignAppKind")) {
+            if document.image_data.contains_key(&key) && kind.len() <= 8 && kind.chars().all(|c| c.is_ascii_alphanumeric()) {
+                document.picture_kinds.insert(key, kind);
+            }
+        }
+    }
+    // The pictures' original files (Step 15e-2), checked against their keys.
+    for (key, original) in stored_originals(&pdf, bytes, file.as_ref()) {
+        if document.image_data.contains_key(&key) {
+            document.originals.insert(key, std::sync::Arc::new(original));
+        }
+    }
     let status = if content_unchanged(&pdf, &document, stored_fingerprint.as_deref()) {
         ContentStatus::Unchanged
     } else {
@@ -493,6 +512,32 @@ fn pictures_in_file(pdf: &PdfDoc, bytes: &[u8], file: &std::sync::Arc<crate::ima
             None => None,
         };
         out.push((key.clone(), ImageData::InFile(InFile { key, width, height, form, main, mask, file: file.clone() })));
+    }
+    out
+}
+
+/// The pictures' original files DesignApp saved (by picture key): places in
+/// the file when it was read from disk, else their bytes (checked).
+fn stored_originals(pdf: &PdfDoc, bytes: &[u8], file: Option<&std::sync::Arc<crate::image::OpenFile>>) -> Vec<(String, crate::image::Original)> {
+    use crate::image::{Original, OriginalData};
+    let mut out = Vec::new();
+    for (&id, object) in &pdf.objects {
+        let Ok(stream) = object.as_stream() else { continue };
+        let d = &stream.dict;
+        let text = |name: &[u8]| d.get(name).ok().and_then(|k| k.as_str().ok()).map(|k| String::from_utf8_lossy(k).to_string());
+        let (Some(key), Some(name), Some(bytes_key)) = (text(b"DesignAppOriginal"), text(b"DesignAppName"), text(b"DesignAppBytes")) else { continue };
+        let data = match file {
+            Some(f) => {
+                let Some(span) = stream_span(pdf, bytes, id, &stream.content) else { continue };
+                OriginalData::InFile { key: bytes_key, span, file: f.clone() }
+            }
+            None => {
+                let content = if d.get(b"Filter").is_ok() { stream.decompressed_content().ok() } else { Some(stream.content.clone()) };
+                let Some(content) = content.filter(|c| crate::image::bytes_key(c) == bytes_key) else { continue };
+                OriginalData::Memory(std::sync::Arc::new(content))
+            }
+        };
+        out.push((key, Original { name, data }));
     }
     out
 }

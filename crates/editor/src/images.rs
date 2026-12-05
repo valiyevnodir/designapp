@@ -118,15 +118,15 @@ pub fn file_uri(path: &std::path::Path) -> String {
 
 /// A file name for a copied picture: the object's own name (a picture
 /// file's ending replaced by .png), else `fallback`; never a path.
-pub fn picture_file_name(name: Option<&str>, fallback: &str) -> String {
+pub fn picture_file_name(name: Option<&str>, fallback: &str, extension: &str) -> String {
     let base = name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(fallback);
     let base = match base.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && ["png", "jpg", "jpeg", "webp", "tif", "tiff", "gif"].contains(&ext.to_ascii_lowercase().as_str()) => stem,
+        Some((stem, ext)) if !stem.is_empty() && ["png", "jpg", "jpeg", "webp", "tif", "tiff", "gif", "bmp"].contains(&ext.to_ascii_lowercase().as_str()) => stem,
         _ => base,
     };
     let clean: String = base.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c }).collect();
     let clean = clean.trim_start_matches('.');
-    format!("{}.png", if clean.is_empty() { fallback } else { clean })
+    format!("{}.{extension}", if clean.is_empty() { fallback } else { clean })
 }
 
 /// The path of a `file:` address from a file list (text/uri-list), with
@@ -235,6 +235,43 @@ pub fn effective_ppi(doc: &Document, object: &Object) -> Option<f64> {
     (inches > 0.0).then(|| data.shown_size().0 as f64 / inches)
 }
 
+/// What copying one shape with a picture gives as the picture file
+/// (Step 15e-2, owner: what is seen, never losing quality).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyView {
+    /// The part of the upright picture seen: [left, top, right, bottom] in
+    /// 0..1 of the picture (the whole picture = [0, 0, 1, 1]). Cut from the
+    /// stored pixels.
+    Part([f64; 4]),
+    /// Seen through a turn, a mirror, an ellipse, round or cut corners or as
+    /// tiles: only a drawing of it shows it as seen.
+    Drawn,
+}
+
+/// What a copy of `object` (a shape with a picture) shows of it.
+pub fn copy_view(doc: &Document, object: &Object) -> Option<CopyView> {
+    let fill = image_fill(object)?;
+    let plain_box = match &object.kind {
+        ObjectKind::Rect(b) => b.corner.is_sharp(),
+        // A frame's contents are drawn over its picture: only a drawing shows that.
+        ObjectKind::Frame(f) => f.corner.is_sharp() && f.children.is_empty(),
+        _ => false,
+    };
+    if !plain_box || fill.mode == ImageMode::Tile || !document::turn::turn_of(&object.kind).is_none() {
+        return Some(CopyView::Drawn);
+    }
+    if let ObjectKind::Frame(f) = &object.kind {
+        if !f.turn.is_none() {
+            return Some(CopyView::Drawn);
+        }
+    }
+    let b = shape_box(object)?;
+    let r = picture_rect(doc, object)?;
+    let (w, h) = ((r[2] - r[0]).max(1e-9), (r[3] - r[1]).max(1e-9));
+    let f = |v: f64, from: f64, size: f64| ((v - from) / size).clamp(0.0, 1.0);
+    Some(CopyView::Part([f(b.left.to_pt(), r[0], w), f(b.top.to_pt(), r[1], h), f(b.right.to_pt(), r[0], w), f(b.bottom.to_pt(), r[1], h)]))
+}
+
 /// The picture's size in pixels.
 pub fn pixel_size(doc: &Document, object: &Object) -> Option<(u32, u32)> {
     Some(doc.image_data.get(&image_fill(object)?.image)?.shown_size())
@@ -334,6 +371,27 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_shows_the_part_of_the_picture_that_is_seen() {
+        let mut doc = Document::sample_pages(1);
+        doc.pages[0].objects.clear();
+        let o = placed(&mut doc, 0, pixels(600, 300), None, None, None);
+        assert_eq!(copy_view(&doc, &o), Some(CopyView::Part([0.0, 0.0, 1.0, 1.0])));
+        // Made half as wide: the picture is never stretched, so its middle half shows.
+        let mut crop = with_mode(&doc, &o, ImageMode::Crop).unwrap();
+        let ObjectKind::Rect(b) = &mut crop.kind else { panic!() };
+        b.width = Length::from_units(b.width.units() / 2);
+        let Some(CopyView::Part(p)) = copy_view(&doc, &crop) else { panic!() };
+        assert!(p.iter().zip([0.25, 0.0, 0.75, 1.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{p:?}");
+        // Turned, round corners or an ellipse: only a drawing shows it.
+        let mut turned = o.clone();
+        document::turn::turn_object(&mut turned, 30_000, (0.0, 0.0));
+        assert_eq!(copy_view(&doc, &turned), Some(CopyView::Drawn));
+        let ObjectKind::Rect(b) = &o.kind else { panic!() };
+        let ellipse = Object::new(o.id, ObjectKind::Ellipse(b.clone()));
+        assert_eq!(copy_view(&doc, &ellipse), Some(CopyView::Drawn));
+    }
+
+    #[test]
     fn typing_a_ppi_resizes_and_modes_keep_the_picture() {
         let mut doc = Document::sample_pages(1);
         doc.pages[0].objects.clear();
@@ -388,10 +446,11 @@ mod tests {
 
     #[test]
     fn copied_pictures_get_a_file_name_and_address() {
-        assert_eq!(picture_file_name(Some("sky photo.JPG"), "Image"), "sky photo.png");
-        assert_eq!(picture_file_name(Some("a/b"), "Image"), "a_b.png");
-        assert_eq!(picture_file_name(None, "Image"), "Image.png");
-        assert_eq!(picture_file_name(Some("v1.2 poster"), "Image"), "v1.2 poster.png");
+        assert_eq!(picture_file_name(Some("sky photo.JPG"), "Image", "png"), "sky photo.png");
+        assert_eq!(picture_file_name(Some("a/b"), "Image", "png"), "a_b.png");
+        assert_eq!(picture_file_name(None, "Image", "png"), "Image.png");
+        assert_eq!(picture_file_name(Some("v1.2 poster"), "Image", "png"), "v1.2 poster.png");
+        assert_eq!(picture_file_name(Some("scan.tif"), "Image", "tif"), "scan.tif");
         let p = std::path::Path::new("/tmp/My photo к.png");
         assert_eq!(file_uri(p), "file:///tmp/My%20photo%20%D0%BA.png");
         assert_eq!(file_uri_path(&file_uri(p)).as_deref(), Some(p));

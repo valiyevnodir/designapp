@@ -90,6 +90,7 @@ pub struct Session {
 /// the file) and the open file.
 struct Checked {
     images: std::collections::BTreeMap<String, document::image::ImageBytes>,
+    originals: std::collections::BTreeMap<String, Arc<document::image::Original>>,
     file: Option<Arc<OpenFile>>,
 }
 
@@ -309,6 +310,16 @@ impl Session {
                 self.doc.image_data.insert(key.clone(), Arc::new(in_file));
             }
         }
+        for (key, id) in &update_layout.originals {
+            if before.originals.contains_key(key) {
+                continue;
+            }
+            let (Some(original), Some(&span)) = (self.doc.originals.get(key), streams.get(id)) else { continue };
+            if !original.is_in_file() {
+                let in_file = original.in_file(&file, span);
+                self.doc.originals.insert(key.clone(), Arc::new(in_file));
+            }
+        }
     }
 
     /// A file was written whole and read back: from now on it is the open
@@ -317,6 +328,11 @@ impl Session {
         for (key, data) in checked.images {
             if self.doc.image_data.contains_key(&key) {
                 self.doc.image_data.insert(key, data);
+            }
+        }
+        for (key, original) in checked.originals {
+            if self.doc.originals.contains_key(&key) {
+                self.doc.originals.insert(key, original);
             }
         }
         self.open_file = checked.file;
@@ -432,6 +448,8 @@ fn confirm(path: &Path, doc: &Document) -> Result<Checked, SaveProblem> {
     let mut loaded_doc = loaded.document;
     let loaded_fonts = std::mem::take(&mut loaded_doc.font_data);
     let loaded_images = std::mem::take(&mut loaded_doc.image_data);
+    let loaded_originals = std::mem::take(&mut loaded_doc.originals);
+    loaded_doc.picture_kinds.clear();
     if loaded_doc != without_bytes(doc) {
         return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
     }
@@ -447,8 +465,15 @@ fn confirm(path: &Path, doc: &Document) -> Result<Checked, SaveProblem> {
         if doc.image_data.contains_key(&key) && !loaded_images.get(&key).is_some_and(|d| d.in_memory().is_some_and(|m| m.key() == key)) {
             return Err(SaveProblem::NotConfirmed("a picture did not come back exactly".to_string()));
         }
+        // Its original file too, when it keeps one (read and checked).
+        if let Some(original) = doc.originals.get(&key) {
+            let back = loaded_originals.get(&key).filter(|o| o.name == original.name).and_then(|o| o.bytes());
+            if !back.is_some_and(|b| document::image::bytes_key(&b) == original.key()) {
+                return Err(SaveProblem::NotConfirmed("a picture's original file did not come back exactly".to_string()));
+            }
+        }
     }
-    Ok(Checked { images: loaded_images, file: loaded.file })
+    Ok(Checked { images: loaded_images, originals: loaded_originals, file: loaded.file })
 }
 
 /// The document without its font and picture bytes (which are not part of
@@ -458,6 +483,8 @@ fn without_bytes(doc: &Document) -> Document {
     let mut d = doc.clone();
     d.font_data.clear();
     d.image_data.clear();
+    d.originals.clear();
+    d.picture_kinds.clear();
     d
 }
 
@@ -678,6 +705,48 @@ mod tests {
         let back = document::file::open_from_path(&file).unwrap();
         assert_eq!(back.image_data.get(&data.key()).unwrap().in_memory().unwrap().as_ref(), &data);
         assert_eq!(back.image_data.get(&original.key()).unwrap().in_memory().unwrap().as_ref(), original.as_ref());
+    }
+
+    #[test]
+    fn original_files_are_kept_beside_their_pictures_and_read_from_the_file() {
+        use document::image::{ImageData, Imported, Look};
+        let lib = test_dir::fresh("originals");
+        let mut s = Session::new(blank(), Some(&lib));
+        let picture = |seed: u32| ImageData::Pixels { width: 8, height: 8, look: Look::plain(1), data: (0..64).map(|i| (i * seed) as u8).collect(), alpha: None };
+        let mut x: u32 = 3;
+        let noise: Vec<u8> = (0..5000).map(|_| { x = x.wrapping_mul(1103515245).wrapping_add(12345); (x >> 16) as u8 }).collect();
+        let first = Imported { data: picture(3), ppi: None, original: Some(Arc::new(noise.clone())), extension: "gif" };
+        s.doc.remember_import(&first, Some("kätzchen.gif"));
+        let o = crate::images::placed(&mut s.doc, 0, first.data.clone(), None, None, None);
+        s.doc.pages[0].objects.push(o);
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let key = first.data.key();
+        let kept = s.doc.originals.get(&key).unwrap();
+        assert!(kept.is_in_file(), "saved whole: read from the file from now on");
+        assert_eq!(kept.bytes().unwrap().as_slice(), noise.as_slice());
+        // A second one goes to the end of the file (packed: it is all zeros).
+        let second = Imported { data: picture(5), ppi: None, original: Some(Arc::new(vec![0; 9000])), extension: "webp" };
+        s.doc.remember_import(&second, None);
+        let o = crate::images::placed(&mut s.doc, 0, second.data.clone(), None, None, None);
+        s.doc.pages[0].objects.push(o);
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let kept2 = s.doc.originals.get(&second.data.key()).unwrap();
+        assert!(kept2.is_in_file());
+        assert_eq!((kept2.name.as_str(), kept2.bytes().unwrap().len()), ("Picture.webp", 9000));
+        // Opened again: both originals, with their names and kinds.
+        let back = document::file::open_from_path(s.file().unwrap()).unwrap();
+        assert_eq!(back.originals.get(&key).unwrap().name, "kätzchen.gif");
+        assert_eq!(back.originals.get(&key).unwrap().bytes().unwrap().as_slice(), noise.as_slice());
+        assert_eq!(back.picture_kinds.get(&second.data.key()).map(String::as_str), Some("webp"));
+        // Copying the picture out gives the original file back.
+        let (bytes, ext) = document::picture_file::own_file(&back, &key, 300.0).unwrap();
+        assert_eq!((bytes, ext.as_str()), (noise, "gif"));
+        // A tidy-up keeps them.
+        s.tidy_now();
+        let back = document::file::open_from_path(s.file().unwrap()).unwrap();
+        assert_eq!(back.originals.len(), 2);
     }
 
     #[test]

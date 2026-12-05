@@ -91,6 +91,8 @@ fn sample_image(path: &str, picture: &str) -> ExitCode {
     };
     let mut doc = Document::sample_pages(1);
     doc.pages[0].objects.clear();
+    let file_name = std::path::Path::new(picture).file_name().map(|n| n.to_string_lossy().to_string());
+    doc.remember_import(&imported, file_name.as_deref());
     let template = editor::images::placed(&mut doc, 0, imported.data, imported.ppi, None, None);
     let ObjectKind::Rect(base) = &template.kind else { return ExitCode::FAILURE };
     let modes = [(ImageMode::Fill, 15.0, 15.0), (ImageMode::Fit, 110.0, 15.0), (ImageMode::Crop, 15.0, 110.0), (ImageMode::Tile, 110.0, 110.0)];

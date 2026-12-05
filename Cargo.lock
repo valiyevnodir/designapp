@@ -797,11 +797,14 @@ dependencies = [
  "kurbo",
  "lopdf",
  "parley",
+ "png",
  "serde",
  "serde_json",
  "skrifa 0.49.0",
  "subsetter",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

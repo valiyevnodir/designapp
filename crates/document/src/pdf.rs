@@ -890,7 +890,7 @@ fn classic_table(pdf: &mut PdfDoc) {
 /// saves can add only the changes (`crate::update`).
 pub fn to_pdf_with_layout(doc: &Document) -> Result<(Vec<u8>, crate::update::FileLayout)> {
     let built = build(doc, None)?;
-    let (images, fonts, blob_bytes) = (built.images, built.fonts, built.blob_bytes);
+    let (images, fonts, originals, blob_bytes) = (built.images, built.fonts, built.originals, built.blob_bytes);
     let mut pdf = built.pdf;
     let mut out = Vec::new();
     classic_table(&mut pdf);
@@ -902,6 +902,7 @@ pub fn to_pdf_with_layout(doc: &Document) -> Result<(Vec<u8>, crate::update::Fil
         next_id: pdf.max_id + 1,
         images,
         fonts,
+        originals,
         tail: len.saturating_sub(blob_bytes),
         dead: 0,
     };
@@ -917,6 +918,8 @@ pub(crate) struct Built {
     /// written now and those reused from `reuse`.
     pub images: std::collections::BTreeMap<String, (lopdf::ObjectId, Option<lopdf::ObjectId>)>,
     pub fonts: std::collections::BTreeMap<String, lopdf::ObjectId>,
+    /// The pictures' original files (by picture key): embedded-file streams.
+    pub originals: std::collections::BTreeMap<String, lopdf::ObjectId>,
     /// About how many bytes the pictures and font files written NOW take.
     pub blob_bytes: u64,
 }
@@ -961,6 +964,9 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
             pdf.add_object(icc)
         });
         main.dict.set("ColorSpace", color_space(&look, icc_id));
+        if let Some(kind) = doc.picture_kinds.get(key) {
+            main.dict.set("DesignAppKind", Object::string_literal(kind.as_str()));
+        }
         let mut mask_id = None;
         if let Some(mask) = smask {
             blob_bytes += mask.content.len() as u64;
@@ -1080,6 +1086,35 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
         });
         files.push((name, spec));
     }
+    // The original files of pictures the PDF does not hold completely (Step
+    // 15e-2), each an embedded file under its own name, marked with its
+    // picture's key (`/DesignAppOriginal`) and its name (`/DesignAppName`,
+    // UTF-8) so opening finds them. Already saved ones are referred to.
+    let mut original_files = reuse.map(|r| r.originals.clone()).unwrap_or_default();
+    original_files.retain(|key, _| doc.originals.contains_key(key));
+    for key in crate::image::used_images(doc) {
+        let Some(original) = doc.originals.get(&key) else { continue };
+        let stream_id = match original_files.get(&key) {
+            Some(&id) => id,
+            None => {
+                let stream = original_stream(&key, original).ok_or("a picture's original file could not be read from the working file (is its drive still there?)")?;
+                blob_bytes += stream.content.len() as u64;
+                let id = pdf.add_object(stream);
+                original_files.insert(key.clone(), id);
+                id
+            }
+        };
+        let name = unique_name(&files, &original.name);
+        let spec = pdf.add_object(dictionary! {
+            "Type" => "Filespec",
+            "F" => Object::string_literal(ascii_only(&name)),
+            "UF" => text_string(&name),
+            "Desc" => text_string(&format!("The original file of a picture ({})", original.name)),
+            "AFRelationship" => "Supplement",
+            "EF" => dictionary! { "F" => stream_id, "UF" => stream_id },
+        });
+        files.push((name, spec));
+    }
     // A name tree's names must be in order.
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let names: Vec<Object> = files
@@ -1099,7 +1134,50 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
         },
     });
     pdf.trailer.set("Root", catalog_id);
-    Ok(Built { pdf, json, images, fonts: font_files, blob_bytes })
+    Ok(Built { pdf, json, images, fonts: font_files, originals: original_files, blob_bytes })
+}
+
+/// A picture's original file as an embedded-file stream: packed when that
+/// makes it smaller; one already in the working file is copied as it lies
+/// there (never unpacked and packed again).
+fn original_stream(key: &str, original: &crate::image::Original) -> Option<Stream> {
+    use crate::image::OriginalData;
+    let name = original.name.as_str();
+    let mime = match name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        Some("tif" | "tiff") => "image/tiff",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => "application/octet-stream",
+    };
+    let mut dict = dictionary! {
+        "Type" => "EmbeddedFile",
+        "Subtype" => mime,
+        "DesignAppOriginal" => Object::string_literal(key),
+        "DesignAppName" => Object::String(name.as_bytes().to_vec(), lopdf::StringFormat::Hexadecimal),
+        "DesignAppBytes" => Object::string_literal(original.key()),
+    };
+    match &original.data {
+        OriginalData::Memory(bytes) => {
+            dict.set("Params", dictionary! { "Size" => bytes.len() as i64 });
+            let mut stream = Stream::new(dict, bytes.to_vec());
+            let plain = stream.content.len();
+            let _ = stream.compress();
+            if stream.content.len() >= plain {
+                stream = Stream::new(stream.dict.clone(), bytes.to_vec());
+                stream.dict.remove(b"Filter");
+            }
+            Some(stream)
+        }
+        OriginalData::InFile { span, file, .. } => {
+            let raw = file.read(*span).ok()?;
+            if span.packed {
+                dict.set("Filter", "FlateDecode");
+            }
+            Some(Stream::new(dict, raw).with_compression(false))
+        }
+    }
 }
 
 #[cfg(test)]

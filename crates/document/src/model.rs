@@ -63,6 +63,17 @@ pub struct Document {
     /// the shape back) and are left out when saving.
     #[serde(skip)]
     pub image_data: std::collections::BTreeMap<String, crate::image::ImageBytes>,
+    /// The original files of pictures the PDF cannot hold completely (Step
+    /// 15e-2: layered or several-page TIFFs, WebP, GIF ...), by picture key.
+    /// Saved as embedded files of the PDF beside the picture, not in this JSON;
+    /// copying the picture out gives them back as they came in.
+    #[serde(skip)]
+    pub originals: std::collections::BTreeMap<String, std::sync::Arc<crate::image::Original>>,
+    /// The kind of file each picture came from ("jpg", "png", "tif" ...), by
+    /// picture key, so copying it out gives the same kind (Step 15e-2).
+    /// Saved on the picture in the PDF (`/DesignAppKind`), not in this JSON.
+    #[serde(skip)]
+    pub picture_kinds: std::collections::BTreeMap<String, String>,
 }
 
 /// A font used in a document. Its details are always kept (so the document
@@ -721,6 +732,8 @@ impl Document {
             fonts: Vec::new(),
             font_data: Default::default(),
             image_data: Default::default(),
+            originals: Default::default(),
+            picture_kinds: Default::default(),
         }
     }
 

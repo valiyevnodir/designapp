@@ -285,6 +285,82 @@ pub type ImageBytes = Arc<ImageData>;
 pub struct Imported {
     pub data: ImageData,
     pub ppi: Option<f64>,
+    /// The file as it came in, when the PDF version does not hold all of it
+    /// (Step 15e-2: kept beside the picture, given back on copy).
+    pub original: Option<Arc<Vec<u8>>>,
+    /// The usual ending of its kind of file ("jpg", "png", "tif", "webp", "gif").
+    pub extension: &'static str,
+}
+
+/// A picture's original file, kept beside it (Step 15e-2): its name and its
+/// bytes, in memory or (once saved) in the working file.
+#[derive(Debug, Clone)]
+pub struct Original {
+    /// The file name it came with (or "Picture.<ending>").
+    pub name: String,
+    pub data: OriginalData,
+}
+
+#[derive(Debug, Clone)]
+pub enum OriginalData {
+    Memory(Arc<Vec<u8>>),
+    /// In the working file: its embedded file's stream (`packed` = Flate),
+    /// checked against `key` whenever it is read.
+    InFile { key: String, span: Span, file: Arc<OpenFile> },
+}
+
+/// Two originals are the same when they have the same name and bytes.
+impl PartialEq for Original {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.key() == other.key()
+    }
+}
+
+impl Eq for Original {}
+
+/// A key for any bytes (a hash plus the length).
+pub fn bytes_key(bytes: &[u8]) -> String {
+    format!("{:016x}-o{}", fnv(0xcbf2_9ce4_8422_2325, bytes), bytes.len())
+}
+
+impl Original {
+    pub fn new(name: String, bytes: Arc<Vec<u8>>) -> Original {
+        Original { name, data: OriginalData::Memory(bytes) }
+    }
+
+    /// A key covering every byte (to check it came back exactly).
+    pub fn key(&self) -> String {
+        match &self.data {
+            OriginalData::Memory(b) => bytes_key(b),
+            OriginalData::InFile { key, .. } => key.clone(),
+        }
+    }
+
+    /// Its bytes (read from the file and checked; None when they cannot be read).
+    pub fn bytes(&self) -> Option<Arc<Vec<u8>>> {
+        match &self.data {
+            OriginalData::Memory(b) => Some(b.clone()),
+            OriginalData::InFile { key, span, file } => {
+                let raw = file.read(*span).ok()?;
+                let bytes = if span.packed {
+                    let stream = lopdf::Stream::new(lopdf::dictionary! { "Filter" => "FlateDecode" }, raw);
+                    stream.decompressed_content().ok()?
+                } else {
+                    raw
+                };
+                (bytes_key(&bytes) == *key).then(|| Arc::new(bytes))
+            }
+        }
+    }
+
+    /// The same original as kept in `file` at `span`.
+    pub fn in_file(&self, file: &Arc<OpenFile>, span: Span) -> Original {
+        Original { name: self.name.clone(), data: OriginalData::InFile { key: self.key(), span, file: file.clone() } }
+    }
+
+    pub fn is_in_file(&self) -> bool {
+        matches!(self.data, OriginalData::InFile { .. })
+    }
 }
 
 /// The pixels per inch used when a file sets none (owner: 300 is the usual
@@ -583,7 +659,7 @@ pub fn png_file(width: u32, height: u32, look: &Look, idat: &[u8]) -> Vec<u8> {
 }
 
 /// The CRC that PNG chunks carry.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         crc ^= b as u32;
@@ -696,7 +772,7 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
             };
             // Reading all its pixels would take long for big photos (0.75 s
             // for 58 megapixels); the screen reads it in the background.
-            return Ok(Imported { data, ppi: meaningful(info.ppi) });
+            return Ok(Imported { data, ppi: meaningful(info.ppi), original: None, extension: "jpg" });
         }
     }
     let ppi = match format {
@@ -710,8 +786,27 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
         image::ImageFormat::Tiff => tiff_as_it_is(bytes),
         _ => None,
     };
+    let extension = match format {
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::Tiff => "tif",
+        f => f.extensions_str().first().copied().unwrap_or("bin"),
+    };
+    // The original file is kept beside the picture only when the PDF version
+    // loses something (owner, 4 Dec): moving WebPs and GIFs (only their
+    // first frame is shown), TIFFs with several pages or Photoshop layers,
+    // or TIFFs not held as they are (floats, extra channels, JPEG or
+    // several-strip fax inside ...). JPEG and PNG never. A still WebP or GIF
+    // is held as its exact pixels (owner, 5 Dec: no attachment): nothing is
+    // lost, a lossy WebP is only copied out bigger (as a lossless WebP).
+    let needs_original = match format {
+        image::ImageFormat::WebP => webp_moves(bytes),
+        image::ImageFormat::Gif => gif_moves(bytes),
+        image::ImageFormat::Tiff => kept.is_none() || tiff_has_more(bytes),
+        _ => false,
+    };
+    let original = needs_original.then(|| Arc::new(bytes.to_vec()));
     if let Some(data) = kept {
-        return Ok(Imported { data, ppi: meaningful(ppi) });
+        return Ok(Imported { data, ppi: meaningful(ppi), original, extension });
     }
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
@@ -721,7 +816,32 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| format!("the picture cannot be read: {e}"))?;
     img.apply_orientation(orientation);
-    Ok(Imported { data: pixels_of(&img, icc), ppi: meaningful(ppi) })
+    Ok(Imported { data: pixels_of(&img, icc), ppi: meaningful(ppi), original, extension })
+}
+
+/// Is this WebP a moving picture (the "animation" flag of its VP8X part)?
+fn webp_moves(d: &[u8]) -> bool {
+    d.len() >= 21 && &d[0..4] == b"RIFF" && &d[8..12] == b"WEBP" && &d[12..16] == b"VP8X" && d[20] & 0x02 != 0
+}
+
+/// Does this GIF hold more than one frame?
+fn gif_moves(d: &[u8]) -> bool {
+    use image::AnimationDecoder;
+    image::codecs::gif::GifDecoder::new(Cursor::new(d)).map_or(true, |g| g.into_frames().take(2).count() > 1)
+}
+
+/// Does a TIFF hold more than its first picture: more pages, or Photoshop's
+/// layers (tag 37724) and resources (tag 34377)?
+fn tiff_has_more(d: &[u8]) -> bool {
+    use tiff::tags::Tag;
+    let Ok(mut dec) = tiff::decoder::Decoder::new(Cursor::new(d)) else { return true };
+    let layers = [37724u16, 34377].iter().any(|t| dec.find_tag(Tag::Unknown(*t)).ok().flatten().is_some());
+    layers || dec.more_images()
+}
+
+/// `pixels_of` for the picture-file maker.
+pub(crate) fn pixels_of_pub(img: &image::DynamicImage, icc: Option<Arc<Vec<u8>>>) -> ImageData {
+    pixels_of(img, icc)
 }
 
 /// Upright pixels: gray stays gray, 16 bits stay 16 bits (32-bit floats
@@ -816,6 +936,42 @@ fn png_as_it_is(d: &[u8]) -> Option<ImageData> {
 /// black-and-white fax data (Group 4, one strip) as it is. Else None (read
 /// as pixels).
 fn tiff_as_it_is(d: &[u8]) -> Option<ImageData> {
+    match palette_as_gray(d) {
+        Some(gray) => tiff_as_it_is_inner(&gray, true),
+        None => tiff_as_it_is_inner(d, false),
+    }
+}
+
+/// A copy of a TIFF whose first picture says Photometric = 1 (gray) instead
+/// of 3 (palette), so the TIFF reader (which cannot read palettes) gives the
+/// colour numbers as gray values. None when it is not a palette TIFF.
+fn palette_as_gray(d: &[u8]) -> Option<Vec<u8>> {
+    let big = match d.get(0..2)? {
+        b"II" => false,
+        b"MM" => true,
+        _ => return None,
+    };
+    let u16_at = |i: usize| d.get(i..i + 2).map(|b| if big { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) });
+    let u32_at = |i: usize| d.get(i..i + 4).map(|b| if big { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) });
+    if u16_at(2)? != 42 {
+        return None; // BigTIFF and others: not handled
+    }
+    let ifd = u32_at(4)? as usize;
+    let count = u16_at(ifd)? as usize;
+    for k in 0..count {
+        let e = ifd + 2 + k * 12;
+        if u16_at(e)? == 262 && u16_at(e + 2)? == 3 && u16_at(e + 8)? == 3 {
+            let mut copy = d.to_vec();
+            let one: [u8; 2] = if big { 1u16.to_be_bytes() } else { 1u16.to_le_bytes() };
+            copy[e + 8..e + 10].copy_from_slice(&one);
+            return Some(copy);
+        }
+    }
+    None
+}
+
+/// `palette`: `d` is a palette TIFF marked as gray (`palette_as_gray`).
+fn tiff_as_it_is_inner(d: &[u8], palette: bool) -> Option<ImageData> {
     use tiff::decoder::{Decoder, DecodingResult};
     use tiff::tags::Tag;
     use tiff::ColorType as T;
@@ -823,13 +979,27 @@ fn tiff_as_it_is(d: &[u8]) -> Option<ImageData> {
     let (width, height) = dec.dimensions().ok()?;
     let tag = |dec: &mut Decoder<_>, t: Tag| dec.find_tag(t).ok().flatten();
     let number = |dec: &mut Decoder<_>, t: Tag| tag(dec, t).and_then(|v| v.into_u32().ok());
-    if number(&mut dec, Tag::Orientation).is_some_and(|o| o != 1) || tag(&mut dec, Tag::ExtraSamples).is_some() || number(&mut dec, Tag::PlanarConfiguration).is_some_and(|p| p != 1) {
+    // One extra channel is fine when it is plain (unassociated) see-through:
+    // the PDF keeps it apart as it is. Pre-multiplied see-through only when
+    // every pixel is solid (then nothing is multiplied); other extras: no.
+    let extras = tag(&mut dec, Tag::ExtraSamples).and_then(|v| v.into_u16_vec().ok());
+    let (see_through, premultiplied) = match extras.as_deref() {
+        None => (false, false),
+        Some([2]) => (true, false),
+        Some([1]) => (true, true),
+        Some(_) => return None,
+    };
+    if number(&mut dec, Tag::Orientation).is_some_and(|o| o != 1) || number(&mut dec, Tag::PlanarConfiguration).is_some_and(|p| p != 1) {
         return None;
     }
     let icc = tag(&mut dec, Tag::IccProfile).and_then(|v| v.into_u8_vec().ok()).map(Arc::new);
-    let photometric = number(&mut dec, Tag::PhotometricInterpretation)?;
+    let mut photometric = number(&mut dec, Tag::PhotometricInterpretation)?;
     let compression = number(&mut dec, Tag::Compression).unwrap_or(1);
-    let color = dec.colortype().ok()?;
+    let mut color = dec.colortype().ok()?;
+    if palette {
+        let T::Gray(b) = color else { return None };
+        (photometric, color) = (3, T::Palette(b));
+    }
     // Fax (Group 4) in one strip: its data exactly as it is.
     if compression == 4 && color == T::Gray(1) {
         let offsets = tag(&mut dec, Tag::StripOffsets).and_then(|v| v.into_u64_vec().ok())?;
@@ -841,19 +1011,58 @@ fn tiff_as_it_is(d: &[u8]) -> Option<ImageData> {
         let look = Look { colors: Colors::Gray, bits: 1, icc: None };
         return Some(ImageData::Packed { width, height, look, packing: Packing::Fax { black_is_1: photometric == 1 }, bytes });
     }
-    // Gray must be dark-at-0 (BlackIsZero); RGB; CMYK (separated, ink set CMYK).
+    // Gray at 1-16 bits (WhiteIsZero read as BlackIsZero: the same
+    // picture), RGB, CMYK (separated), palettes whose
+    // 16-bit colours are exact 8-bit ones.
     let (colors, bits) = match (color, photometric) {
-        (T::Gray(b @ (8 | 16)), 1) => (Colors::Gray, b),
-        (T::RGB(b @ (8 | 16)), 2) => (Colors::Rgb, b),
-        (T::CMYK(b @ (8 | 16)), 5) => (Colors::Cmyk, b),
+        (T::Gray(b @ (1 | 2 | 4 | 8 | 16)), 0 | 1) if !see_through => (Colors::Gray, b),
+        (T::GrayA(b @ (8 | 16)), 1) if see_through => (Colors::Gray, b),
+        (T::RGBA(b @ (8 | 16)), 2) if see_through => (Colors::Rgb, b),
+        (T::RGB(b @ (8 | 16)), 2) if !see_through => (Colors::Rgb, b),
+        (T::CMYK(b @ (8 | 16)), 5) if !see_through => (Colors::Cmyk, b),
+        (T::Palette(b @ (1 | 2 | 4 | 8)), 3) if !see_through => {
+            let map = tag(&mut dec, Tag::ColorMap).and_then(|v| v.into_u16_vec().ok())?;
+            let n = 1usize << b;
+            // Exact 8-bit colours are stored as v * 257 or v * 256.
+            if map.len() != 3 * n || map.iter().any(|v| v & 0xff != 0 && v & 0xff != v >> 8) {
+                return None;
+            }
+            // TIFF lists all reds, then greens, then blues; PDF wants RGB triples.
+            let palette = (0..n).flat_map(|i| [map[i], map[n + i], map[2 * n + i]].map(|v| (v >> 8) as u8)).collect();
+            (Colors::Indexed(palette), b)
+        }
         _ => return None,
     };
+
+    // (The reader turns WhiteIsZero into BlackIsZero itself.)
     let data = match dec.read_image().ok()? {
-        DecodingResult::U8(v) if bits == 8 => v,
+        DecodingResult::U8(v) if bits <= 8 => v,
         DecodingResult::U16(v) if bits == 16 => v.iter().flat_map(|x| x.to_be_bytes()).collect(),
         _ => return None,
     };
+
     let look = Look { colors, bits, icc };
+    if see_through {
+        // Colour samples and the see-through sample side by side: apart.
+        let size = bits as usize / 8;
+        let color = look.colors.channels() as usize * size;
+        let n = width as usize * height as usize;
+        if data.len() != n * (color + size) {
+            return None;
+        }
+        let (mut c, mut a) = (Vec::with_capacity(n * color), Vec::with_capacity(n * size));
+        for p in data.chunks_exact(color + size) {
+            c.extend_from_slice(&p[..color]);
+            a.extend_from_slice(&p[color..]);
+        }
+        // Fully solid: no see-through channel at all.
+        let solid = a.iter().all(|v| *v == 255);
+        if premultiplied && !solid {
+            return None;
+        }
+        let alpha = (!solid).then_some(a);
+        return Some(ImageData::Pixels { width, height, look, data: c, alpha });
+    }
     (data.len() == look.row_bytes(width) * height as usize).then_some(ImageData::Pixels { width, height, look, data, alpha: None })
 }
 
@@ -1013,6 +1222,18 @@ impl crate::model::Document {
         let key = data.key();
         self.image_data.entry(key.clone()).or_insert_with(|| Arc::new(data));
         key
+    }
+
+    /// Remembers where an imported picture came from (Step 15e-2): the kind
+    /// of file, and its original file when it has one (`Imported::original`),
+    /// under its file name or "Picture.<ending>". Call before the picture data
+    /// is handed on.
+    pub fn remember_import(&mut self, imported: &Imported, name: Option<&str>) {
+        let key = imported.data.key();
+        self.picture_kinds.entry(key.clone()).or_insert_with(|| imported.extension.to_string());
+        let Some(bytes) = &imported.original else { return };
+        let name = name.filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| format!("Picture.{}", imported.extension));
+        self.originals.entry(key).or_insert_with(|| Arc::new(Original::new(name, bytes.clone())));
     }
 }
 
@@ -1240,9 +1461,8 @@ pub(crate) mod tests {
         assert_eq!(round_trip(&data), data);
     }
 
-    #[test]
-    fn fax_data_is_kept_as_it_is() {
-        // A 16 x 4 black-and-white picture, Group 4 coded, in a TIFF.
+    /// A 16 x 4 black-and-white picture, Group 4 coded, in a TIFF.
+    pub fn fax_tiff() -> Vec<u8> {
         let (w, h) = (16u16, 4u16);
         let black = |x: u16, y: u16| (x / 4 + y) % 2 == 1;
         let mut enc = fax::encoder::Encoder::new(fax::VecWriter::new());
@@ -1272,6 +1492,21 @@ pub(crate) mod tests {
         }
         t.extend_from_slice(&0u32.to_le_bytes());
         t.extend_from_slice(&coded);
+        t
+    }
+
+    #[test]
+    fn fax_data_is_kept_as_it_is() {
+        let (w, h) = (16u16, 4u16);
+        let black = |x: u16, y: u16| (x / 4 + y) % 2 == 1;
+        let t = fax_tiff();
+        let coded = {
+            let mut enc = fax::encoder::Encoder::new(fax::VecWriter::new());
+            for y in 0..h {
+                enc.encode_line((0..w).map(|x| if black(x, y) { fax::Color::Black } else { fax::Color::White }), w).unwrap();
+            }
+            enc.finish().unwrap().finish()
+        };
         let data = import(&t).unwrap().data;
         let ImageData::Packed { packing: Packing::Fax { black_is_1: false }, bytes, .. } = &data else { panic!("{data:?}") };
         assert_eq!(bytes, &coded, "the fax data as it is");

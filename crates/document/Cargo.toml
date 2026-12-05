@@ -29,3 +29,10 @@ tiff = "0.11.3"
 # Black-and-white fax data (CCITT Group 4) for drawing it on screen (the
 # same library `tiff` uses; MIT).
 fax = "0.2.7"
+# Writing PNG files when pictures are copied out: its fast packing makes a
+# big photo in about a second (the library `image` uses; MIT OR Apache-2.0).
+png = "0.18.1"
+# Reading a JPEG's own colours (gray, RGB or CMYK) when a cropped part of
+# it is copied out (the JPEG reader `image` uses; MIT OR Apache-2.0 OR Zlib).
+zune-jpeg = "0.5.15"
+zune-core = "0.5.3"

@@ -15,6 +15,10 @@ opt-level = 3
 [profile.dev.package.render]
 opt-level = 3
 
+# Pictures are cut, turned and packed pixel by pixel when copied out.
+[profile.dev.package.document]
+opt-level = 3
+
 # The window converts every pixel each frame: optimized too, or it lags.
 [profile.dev.package.designapp]
 opt-level = 3

@@ -40,6 +40,9 @@ const PICTURE_SCALE: f64 = 300.0 / 72.0;
 const PICTURE_MAX: f64 = 4000.0;
 const OWN_PICTURE_MAX: f64 = 8000.0;
 
+/// How many earlier copied picture files are kept in the cache.
+const KEEP_COPIES: usize = 5;
+
 /// A list of files (copied in a file manager).
 const URI_LIST: &str = "text/uri-list";
 /// Pictures from other programs we can read, the best first.
@@ -73,24 +76,29 @@ fn read(mime: Option<&str>) -> Option<Vec<u8>> {
 }
 
 /// Writes a copied picture as a file for the clipboard: in its own new
-/// folder under ~/.cache/designapp/clipboard (earlier copies' folders are
-/// removed: only the latest copy is on the clipboard).
-fn picture_file(name: &str, png: &[u8]) -> Option<std::path::PathBuf> {
+/// folder under ~/.cache/designapp/clipboard (only the latest
+/// `KEEP_COPIES` copies' folders are kept).
+fn picture_file(name: &str, bytes: &[u8]) -> Option<std::path::PathBuf> {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
     let root = cache.join("designapp").join("clipboard");
+    // Earlier copies' folders go, but the latest few stay: a file manager
+    // or Klipper may still paste one of them a moment later.
     if let Ok(entries) = std::fs::read_dir(&root) {
-        for e in entries.flatten() {
-            let _ = std::fs::remove_dir_all(e.path());
+        let mut folders: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        folders.sort();
+        let old = folders.len().saturating_sub(KEEP_COPIES);
+        for f in &folders[..old] {
+            let _ = std::fs::remove_dir_all(f);
         }
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let dir = root.join(stamp.to_string());
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(name);
-    std::fs::write(&path, png).ok()?;
+    std::fs::write(&path, bytes).ok()?;
     Some(path)
 }
 
@@ -101,6 +109,8 @@ fn png_of(width: u32, height: u32, pixels: &[u8], ppi: f64) -> Option<Vec<u8>> {
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        // Big copies must be quick (the file managers wait for them).
+        encoder.set_compression(png::Compression::Fast);
         // Programs that care show it at its real size.
         let per_metre = (ppi / 0.0254).round() as u32;
         encoder.set_pixel_dims(Some(png::PixelDimensions { xppu: per_metre, yppu: per_metre, unit: png::Unit::Meter }));
@@ -108,6 +118,98 @@ fn png_of(width: u32, height: u32, pixels: &[u8], ppi: f64) -> Option<Vec<u8>> {
         writer.write_image_data(pixels).ok()?;
     }
     Some(out)
+}
+
+/// Counts copies, so a slow picture never replaces a newer copy.
+static COPY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Puts `base` plus these picture formats on the clipboard, unless a newer
+/// copy was made meanwhile.
+fn offer(generation: u64, base: &[(Option<&'static str>, Vec<u8>)], extra: Vec<(Option<&'static str>, Vec<u8>)>) {
+    if COPY_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+        return;
+    }
+    let mut all = base.to_vec();
+    all.extend(extra);
+    if let Err(e) = put(all) {
+        eprintln!("Could not copy the picture: {e}");
+    }
+}
+
+/// The clipboard entries naming a file (file managers paste it at once;
+/// with only picture data they ask for a file name).
+fn file_items(name: &str, bytes: &[u8]) -> Vec<(Option<&'static str>, Vec<u8>)> {
+    let Some(path) = picture_file(name, bytes) else { return Vec::new() };
+    let uri = editor::images::file_uri(&path);
+    vec![
+        (Some(URI_LIST), format!("{uri}\r\n").into_bytes()),
+        (Some("x-special/gnome-copied-files"), format!("copy\n{uri}").into_bytes()),
+    ]
+}
+
+/// Makes the picture formats of copied objects in steps and offers them as
+/// soon as they are ready (runs in a background thread): a PNG of what is
+/// seen (see-through around them) and a file for file managers. One shape
+/// with a picture: the file is what is seen in the picture's own kind and
+/// quality (Step 15e-2): the whole picture = its original file / the JPEG
+/// as it is / ...; a cropped one = the part seen, cut from the stored pixels
+/// (TIFF stays TIFF, WebP stays WebP, others PNG); turned, round or tiled =
+/// the drawing. The file comes FIRST (a whole JPEG takes milliseconds), the
+/// PNG of what is seen (seconds for a big photo) after it.
+fn offer_pictures(generation: u64, base: Vec<(Option<&'static str>, Vec<u8>)>, doc: &document::model::Document, objects: &[Object], names: &(String, String)) {
+    let timing = std::env::var_os("DESIGNAPP_COPY_TIMING").is_some();
+    let started = std::time::Instant::now();
+    let Some(b) = editor::hit::bounds_of_all(objects.iter()) else { return };
+    let name = match objects {
+        [o] => o.name.as_deref(),
+        _ => None,
+    };
+    let single = match objects {
+        [o] => editor::images::image_fill(o).map(|fill| (o, fill)),
+        _ => None,
+    };
+    let fallback = if single.is_some() { &names.0 } else { &names.1 };
+    // Step 1: the picture's own file, when it can be made without drawing.
+    let mut file = Vec::new();
+    if let Some((o, fill)) = single {
+        let ppi = editor::images::effective_ppi(doc, o).unwrap_or(300.0);
+        if let Some(editor::images::CopyView::Part(part)) = editor::images::copy_view(doc, o) {
+            if let Some((bytes, ext)) = document::picture_file::part_file(doc, &fill.image, part, ppi) {
+                file = file_items(&editor::images::picture_file_name(name, fallback, &ext), &bytes);
+                if timing {
+                    eprintln!("copy: {} file ({} bytes) after {:?}", ext, bytes.len(), started.elapsed());
+                }
+                offer(generation, &base, file.clone());
+            }
+        }
+    }
+    // Step 2: what is seen, drawn.
+    let box_pt = [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
+    let long = (box_pt[2] - box_pt[0]).max(box_pt[3] - box_pt[1]).max(0.001);
+    let scale = match single {
+        Some((o, _)) => editor::images::effective_ppi(doc, o).map_or(PICTURE_SCALE, |ppi| ppi / 72.0).min(OWN_PICTURE_MAX / long),
+        None => PICTURE_SCALE.min(PICTURE_MAX / long),
+    };
+    if COPY_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+        return;
+    }
+    let (w, h, pixels) = render::render_objects(doc, objects, box_pt, scale);
+    let Some(png) = png_of(w, h, &pixels, scale * 72.0) else { return };
+    if timing {
+        eprintln!("copy: drawn {w} x {h} after {:?}", started.elapsed());
+    }
+    if file.is_empty() {
+        let drawn = single.and_then(|(_, fill)| document::picture_file::rgba_file(doc, &fill.image, w, h, &pixels, scale * 72.0));
+        file = match &drawn {
+            Some((bytes, ext)) => file_items(&editor::images::picture_file_name(name, fallback, ext), bytes),
+            None => file_items(&editor::images::picture_file_name(name, fallback, "png"), &png),
+        };
+    }
+    file.push((Some("image/png"), png));
+    offer(generation, &base, file);
+    if timing {
+        eprintln!("copy: all offered after {:?}", started.elapsed());
+    }
 }
 
 impl App {
@@ -123,38 +225,6 @@ impl App {
             let ids = &self.canvas.tool.selection.ids;
             let Some((json, svg)) = clip::copy(doc, ids) else { return false };
             let mut items = vec![(Some(clip::MIME), json.into_bytes()), (Some(clip::SVG_MIME), svg.into_bytes())];
-            // A picture of the objects, see-through around them.
-            let objects: Vec<Object> = ids.iter().filter_map(|id| doc.find_object(*id).cloned()).collect();
-            if let Some(b) = editor::hit::bounds_of_all(objects.iter()) {
-                let box_pt = [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
-                let long = (box_pt[2] - box_pt[0]).max(box_pt[3] - box_pt[1]).max(0.001);
-                // One shape with a picture: what is seen (cropped), at the
-                // picture's own resolution.
-                let own = match objects.as_slice() {
-                    [o] => editor::images::effective_ppi(doc, o).map(|ppi| ppi / 72.0),
-                    _ => None,
-                };
-                let scale = match own {
-                    Some(s) => s.min(OWN_PICTURE_MAX / long),
-                    None => PICTURE_SCALE.min(PICTURE_MAX / long),
-                };
-                let (w, h, pixels) = render::render_objects(doc, &objects, box_pt, scale);
-                if let Some(png) = png_of(w, h, &pixels, scale * 72.0) {
-                    // Also as a file, so file managers paste it at once
-                    // (with only picture data they ask for a file name).
-                    let name = match objects.as_slice() {
-                        [o] => o.name.as_deref(),
-                        _ => None,
-                    };
-                    let fallback = if objects.len() == 1 && editor::images::image_fill(&objects[0]).is_some() { ui::tr!("copied-picture-name") } else { ui::tr!("copied-objects-name") };
-                    if let Some(path) = picture_file(&editor::images::picture_file_name(name, &fallback), &png) {
-                        let uri = editor::images::file_uri(&path);
-                        items.push((Some(URI_LIST), format!("{uri}\r\n").into_bytes()));
-                        items.push((Some("x-special/gnome-copied-files"), format!("copy\n{uri}").into_bytes()));
-                    }
-                    items.push((Some("image/png"), png));
-                }
-            }
             // Their text, plain and formatted.
             if let Some((plain, html)) = clip::objects_text(doc, ids) {
                 items.push((Some(clip::HTML_MIME), html.into_bytes()));
@@ -162,10 +232,25 @@ impl App {
             }
             items
         };
-        match put(items) {
+        let objects: Option<Vec<Object>> = self.typing.edit.is_none().then(|| {
+            let doc = &self.session.doc;
+            self.canvas.tool.selection.ids.iter().filter_map(|id| doc.find_object(*id).cloned()).collect()
+        });
+        let generation = COPY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        match put(items.clone()) {
             Ok(()) => {
                 // Something new on the clipboard: pasting starts at the original place again.
                 self.canvas.paste_memory = None;
+                // Pictures take a while for big photos: the window goes on
+                // while a background thread makes them and offers them
+                // (with everything above) as they get ready. Started only
+                // after the first offer, so it can never be overwritten by
+                // it; a newer copy made meanwhile wins.
+                if let Some(objects) = objects {
+                    let doc = self.session.doc.clone();
+                    let names = (ui::tr!("copied-picture-name"), ui::tr!("copied-objects-name"));
+                    std::thread::spawn(move || offer_pictures(generation, items, &doc, &objects, &names));
+                }
                 true
             }
             Err(e) => {

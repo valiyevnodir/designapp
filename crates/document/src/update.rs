@@ -37,6 +37,8 @@ pub struct FileLayout {
     pub images: BTreeMap<String, (ObjectId, Option<ObjectId>)>,
     /// The whole font files in the file (by font key).
     pub fonts: BTreeMap<String, ObjectId>,
+    /// The pictures' original files in the file (by picture key, Step 15e-2).
+    pub originals: BTreeMap<String, ObjectId>,
     /// About how many bytes the newest small parts take (they become dead
     /// with the next save).
     pub tail: u64,
@@ -116,6 +118,7 @@ pub fn update_bytes(doc: &Document, layout: &FileLayout) -> Result<Update> {
         next_id,
         images: built.images,
         fonts: built.fonts,
+        originals: built.originals,
         tail: (out.len() as u64).saturating_sub(built.blob_bytes),
         dead: layout.dead + layout.tail,
     };
@@ -217,6 +220,12 @@ pub(crate) fn layout_of(pdf: &PdfDoc, bytes: &[u8], fonts: BTreeMap<String, Obje
         let mask = stream.dict.get(b"SMask").ok().and_then(|r| r.as_reference().ok());
         images.insert(String::from_utf8_lossy(key).to_string(), (*id, mask));
     }
+    let mut originals = BTreeMap::new();
+    for (id, object) in &pdf.objects {
+        let Ok(stream) = object.as_stream() else { continue };
+        let Ok(key) = stream.dict.get(b"DesignAppOriginal").and_then(|k| k.as_str()) else { continue };
+        originals.insert(String::from_utf8_lossy(key).to_string(), *id);
+    }
     // Each object's size on disk: up to the next object (or the end).
     let mut starts: Vec<(u64, u32)> = pdf
         .reference_table
@@ -233,7 +242,7 @@ pub(crate) fn layout_of(pdf: &PdfDoc, bytes: &[u8], fonts: BTreeMap<String, Obje
         let end = starts.get(k + 1).map_or(bytes.len() as u64, |n| n.0);
         size.insert(id, end.saturating_sub(offset));
     }
-    let blob_ids = images.values().flat_map(|&(a, b)| [Some(a), b]).flatten().chain(fonts.values().copied());
+    let blob_ids = images.values().flat_map(|&(a, b)| [Some(a), b]).flatten().chain(fonts.values().copied()).chain(originals.values().copied());
     let blob_bytes: u64 = blob_ids.map(|id: ObjectId| size.get(&id.0).copied().unwrap_or(0)).sum();
     let max_id = pdf.max_id.max(pdf.trailer.get(b"Size").ok().and_then(|s| s.as_i64().ok()).unwrap_or(0).saturating_sub(1) as u32);
     Some(FileLayout {
@@ -242,6 +251,7 @@ pub(crate) fn layout_of(pdf: &PdfDoc, bytes: &[u8], fonts: BTreeMap<String, Obje
         next_id: max_id + 1,
         images,
         fonts,
+        originals,
         tail: (bytes.len() as u64).saturating_sub(blob_bytes),
         dead: 0,
     })

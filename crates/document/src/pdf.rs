@@ -540,6 +540,14 @@ impl PageWriter<'_> {
 
     fn objects(&mut self, objects: &[DocObject]) {
         for object in objects.iter().filter(|o| !o.hidden) {
+            // A see-through object (Step 17a): its opacity as a graphics
+            // state, and the object as one transparency group, so it fades
+            // as one piece (an outline does not show the fill through it).
+            let faded = object.faded();
+            if faded {
+                let n = self.fonts.alpha(object.opacity);
+                self.out.push_str(&format!("q\n/GS{n} gs\n"));
+            }
             // A turned or mirrored shape: drawn upright inside a matrix that
             // turns it (text and pictures turn with it, exactly).
             let turned = crate::turn::matrix_pt(&object.kind);
@@ -552,8 +560,16 @@ impl PageWriter<'_> {
                 let n: Vec<String> = c.iter().enumerate().map(|(i, v)| if i < 4 { fmt_coef(*v) } else { fmt_num(*v) }).collect();
                 self.out.push_str(&format!("q\n{} cm\n", n.join(" ")));
             }
-            self.object(object);
+            let own_group = matches!(object.kind, ObjectKind::Group(_) | ObjectKind::Frame(_));
+            if faded && !own_group {
+                self.as_group(|w| w.object(object));
+            } else {
+                self.object(object);
+            }
             if turned.is_some() {
+                self.out.push_str("Q\n");
+            }
+            if faded {
                 self.out.push_str("Q\n");
             }
         }
@@ -981,12 +997,25 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     let contents: Vec<Vec<u8>> =
         (0..doc.pages.len()).map(|index| page_content(doc, index, &mut fonts).into_bytes()).collect();
     let groups = std::mem::take(&mut fonts.groups);
+    let alphas = std::mem::take(&mut fonts.alphas);
     let font_list = fonts.write(&mut pdf)?;
     let mut resources = if font_list.is_empty() {
         dictionary! {}
     } else {
         dictionary! { "Font" => font_list }
     };
+    // Opacities (Step 17a): /GS1, /GS2 ... set the fill and outline alpha.
+    if !alphas.is_empty() {
+        let mut states = lopdf::Dictionary::new();
+        for (i, a) in alphas.iter().enumerate() {
+            let v = real(*a as f64 / crate::model::FULL_OPACITY as f64);
+            states.set(
+                format!("GS{}", i + 1),
+                dictionary! { "Type" => "ExtGState", "ca" => v.clone(), "CA" => v },
+            );
+        }
+        resources.set("ExtGState", states);
+    }
     // The pictures: /Im1, /Im2 ... in the order `used_images` gives.
     let mut pictures = lopdf::Dictionary::new();
     let used = crate::image::used_images(doc);
@@ -1361,6 +1390,32 @@ mod tests {
         assert_eq!(group.get(b"S").unwrap().as_name().unwrap(), b"Transparency");
         let loaded = crate::load::from_pdf_bytes(&bytes).unwrap();
         assert_eq!(loaded.pages[0].objects.len(), doc.pages[0].objects.len());
+    }
+
+    #[test]
+    fn a_see_through_object_fades_as_one_group() {
+        // Step 17a: a half see-through rectangle is one transparency group
+        // painted with alpha 0.5; the opacity survives saving.
+        let mut doc = Document::sample();
+        doc.pages[0].objects[0].opacity = 500;
+        doc.pages[0].objects[0].locked = true;
+        let mut fonts = FontSet::default();
+        let page = doc.pages[0].clone();
+        let text = objects_content(&doc, &page, &mut fonts);
+        assert!(text.starts_with("q\n/GS1 gs\n/Gr1 Do\nQ\n"), "page content was: {text}");
+        assert_eq!(fonts.alphas, vec![500]);
+        let bytes = to_pdf_bytes(&doc).unwrap();
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let page_id = *pdf.get_pages().values().next().unwrap();
+        let resources = pdf.get_dictionary(page_id).unwrap().get(b"Resources").unwrap().as_reference().unwrap();
+        let states = pdf.get_dictionary(resources).unwrap().get(b"ExtGState").unwrap().as_dict().unwrap();
+        let gs = states.get(b"GS1").unwrap().as_dict().unwrap();
+        assert_eq!(gs.get(b"ca").unwrap().as_float().unwrap(), 0.5);
+        assert_eq!(gs.get(b"CA").unwrap().as_float().unwrap(), 0.5);
+        let loaded = crate::load::from_pdf_bytes(&bytes).unwrap();
+        assert_eq!(loaded.pages[0].objects[0].opacity, 500);
+        assert!(loaded.pages[0].objects[0].locked);
+        assert_eq!(loaded.pages[0].objects[1].opacity, crate::model::FULL_OPACITY, "solid objects stay solid");
     }
 
     #[test]

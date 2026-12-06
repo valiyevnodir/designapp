@@ -356,8 +356,28 @@ pub struct Object {
     /// 6 Dec: blending comes with the raster tools).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blend: Option<String>,
+    /// Opacity in 1/1000 (1000 = solid, 500 = half see-through; Step 17a,
+    /// Figma's layer opacity): the whole object fades as one piece (a
+    /// group's contents do not show through each other).
+    #[serde(default = "full_opacity", skip_serializing_if = "is_full_opacity")]
+    pub opacity: u16,
+    /// Locked (Step 17a): cannot be clicked, box-selected or moved on the
+    /// page; still selectable in the layers list and changeable in the panel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
     #[serde(flatten)]
     pub kind: ObjectKind,
+}
+
+/// Opacity of a solid object, in 1/1000.
+pub const FULL_OPACITY: u16 = 1000;
+
+fn full_opacity() -> u16 {
+    FULL_OPACITY
+}
+
+fn is_full_opacity(v: &u16) -> bool {
+    *v >= FULL_OPACITY
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -668,8 +688,20 @@ impl Object {
             name: None,
             hidden: false,
             blend: None,
+            opacity: FULL_OPACITY,
+            locked: false,
             kind,
         }
+    }
+
+    /// Partly see-through (opacity below 100%)?
+    pub fn faded(&self) -> bool {
+        self.opacity < FULL_OPACITY
+    }
+
+    /// The opacity as a fraction (0.0 to 1.0).
+    pub fn alpha(&self) -> f32 {
+        self.opacity.min(FULL_OPACITY) as f32 / FULL_OPACITY as f32
     }
 
     /// The objects inside this one (empty unless it is a group or a frame).

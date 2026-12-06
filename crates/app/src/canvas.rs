@@ -1043,6 +1043,13 @@ impl App {
             self.auto_layout();
             return true;
         }
+        // Ctrl+Shift+H / Ctrl+Shift+L: hide/show, lock/unlock (Figma).
+        if shift && ctrl && !alt && matches!(letter, Some('h' | 'l')) && !self.canvas.tool.selection.ids.is_empty() {
+            let switch = if letter == Some('h') { editor::layers::Switch::Hidden } else { editor::layers::Switch::Locked };
+            let ids = self.canvas.tool.selection.ids.clone();
+            self.toggle_layers(&ids, switch);
+            return true;
+        }
         // Shift+H / Shift+V: flip the selection (Figma).
         if shift && !ctrl && !alt && matches!(letter, Some('h' | 'v')) && !self.canvas.tool.selection.ids.is_empty() {
             self.flip_selection(letter == Some('h'));
@@ -1161,7 +1168,7 @@ impl App {
         if let [id] = tool.selection.ids[..] {
             if let Some(o) = doc.find_object(id).filter(|o| !o.children().is_empty()) {
                 tool.selection.scope = Some(id);
-                tool.selection.ids = o.children().iter().map(|c| c.id).collect();
+                tool.selection.ids = o.children().iter().filter(|c| !c.locked && !c.hidden).map(|c| c.id).collect();
                 self.update_overlay();
                 return;
             }
@@ -1170,7 +1177,8 @@ impl App {
             Some(group) => group.children(),
             None => doc.pages.get(page).map_or(&[][..], |p| &p.objects),
         };
-        tool.selection.ids = objects.iter().map(|o| o.id).collect();
+        // Not what is locked or hidden (Figma).
+        tool.selection.ids = objects.iter().filter(|o| !o.locked && !o.hidden).map(|o| o.id).collect();
         self.update_overlay();
     }
 

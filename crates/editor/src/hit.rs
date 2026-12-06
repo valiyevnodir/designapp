@@ -28,13 +28,15 @@ fn kurbo_path(segments: &[Segment]) -> BezPath {
 const LINE_REACH_FACTOR: f64 = 2.0;
 
 /// Is the page point (x, y) on the object? Everything in PDF points.
+/// - Hidden and locked objects: never (Step 17a).
 /// - Rectangles: anywhere in their box, or within `tolerance` of it.
 /// - Lines (paths that are not closed): within twice `tolerance` (plus half
 ///   the outline width) of the line.
 /// - Ellipses and closed paths: only painted parts: inside a fill, or within
 ///   `tolerance` (plus half the outline width) of the outline, on either side.
 pub fn hits(object: &Object, x: f64, y: f64, tolerance: f64) -> bool {
-    if object.hidden {
+    // Hidden and locked objects (and their contents) are never clicked.
+    if object.hidden || object.locked {
         return false;
     }
     // A turned rectangle or text frame: the point is taken into the shape's

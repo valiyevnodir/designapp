@@ -40,6 +40,10 @@ impl App {
 
     /// Start typing in a text frame (the cursor at `index`, or all selected).
     pub fn begin_text_edit(&mut self, id: Id, index: usize, select_all: bool) {
+        // Locked text is not typed in on the page (Step 17a).
+        if editor::layers::is_locked(&self.session.doc, id) {
+            return;
+        }
         let Some(edit) = TextEdit::new(&self.session.doc, id, index, select_all) else { return };
         self.typing.edit = Some(edit);
         self.canvas.tool.clear();

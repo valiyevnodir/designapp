@@ -49,6 +49,8 @@ const DISTRIBUTE_V: u32 = 3051;
 const AUTO_LAYOUT: u32 = 3052;
 const FLIP_H: u32 = 3053;
 const FLIP_V: u32 = 3054;
+const HIDE: u32 = 3055;
+const LOCK: u32 = 3056;
 const BOLD: u32 = 3060;
 const ITALIC: u32 = 3061;
 const BIGGER: u32 = 3062;
@@ -183,6 +185,8 @@ impl App {
                     E::action(AUTO_LAYOUT, &tr!("menu-add-auto-layout"), "Shift+A", selected && !typing),
                     E::action(FLIP_H, &tr!("menu-flip-horizontal"), "Shift+H", selected && !typing),
                     E::action(FLIP_V, &tr!("menu-flip-vertical"), "Shift+V", selected && !typing),
+                    E::action(HIDE, &tr!("menu-hide-show"), "Ctrl+Shift+H", selected && !typing).line(),
+                    E::action(LOCK, &tr!("menu-lock-unlock"), "Ctrl+Shift+L", selected && !typing),
                 ],
             ),
             E::group(
@@ -409,6 +413,8 @@ impl App {
             AUTO_LAYOUT => self.auto_layout(),
             FLIP_H => self.flip_selection(true),
             FLIP_V => self.flip_selection(false),
+            HIDE => self.press_shortcut(true, true, false, 'h'),
+            LOCK => self.press_shortcut(true, true, false, 'l'),
             BOLD => self.press_shortcut(true, false, false, 'b'),
             ITALIC => self.press_shortcut(true, false, false, 'i'),
             BIGGER => self.press_shortcut(true, true, false, '>'),

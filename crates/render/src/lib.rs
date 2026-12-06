@@ -1066,7 +1066,15 @@ fn shift_objects(objects: &mut [Object], slides: &[(document::model::Id, f64, f6
 
 fn draw_objects(ctx: &mut RenderContext, doc: &Document, objects: &[Object], view: &View) {
     for object in objects.iter().filter(|o| !o.hidden) {
-        draw_kind(ctx, doc, &object.kind, view);
+        // A see-through object fades as one piece (Step 17a): drawn into a
+        // layer that is then laid on the picture at its opacity.
+        if object.faded() {
+            ctx.push_opacity_layer(object.alpha());
+            draw_kind(ctx, doc, &object.kind, view);
+            ctx.pop_layer();
+        } else {
+            draw_kind(ctx, doc, &object.kind, view);
+        }
     }
 }
 

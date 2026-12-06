@@ -480,6 +480,10 @@ impl SelectTool {
     /// directly on the page.
     fn level<'a>(&self, doc: &'a Document, page: usize) -> &'a [Object] {
         if let Some(scope) = self.selection.scope {
+            // Inside a locked group nothing can be clicked (a click leaves it).
+            if crate::layers::is_locked(doc, scope) {
+                return &[];
+            }
             if let Some(group) = doc.find_object(scope) {
                 return group.children();
             }
@@ -513,7 +517,7 @@ impl SelectTool {
     /// window pixel): just outside a corner of ONE selected shape that can
     /// turn (groups and several objects: Step 16c).
     pub fn rotate_zone_at(&self, doc: &Document, at: (f64, f64), px: f64) -> Option<Handle> {
-        if !matches!(self.gesture, Gesture::Idle) {
+        if !matches!(self.gesture, Gesture::Idle) || self.locked(doc) {
             return None;
         }
         let selected = self.selected(doc);
@@ -682,6 +686,10 @@ impl SelectTool {
 
     /// The handles of the selection's box, if anything is selected.
     pub fn handles(&self, doc: &Document) -> Vec<(Handle, (Length, Length))> {
+        // Locked objects (picked in the layers list) have no handles.
+        if self.locked(doc) {
+            return Vec::new();
+        }
         // One turned object: its own box's handles, turned with it.
         let selected = self.selected(doc);
         if let Some(o) = turned_one(&selected) {
@@ -1117,7 +1125,7 @@ impl SelectTool {
                 let touched: Vec<Id> = self
                     .level(doc, page)
                     .iter()
-                    .filter(|o| hit::bounds(o).is_some_and(|b| b.touches(&area)))
+                    .filter(|o| !o.locked && hit::bounds(o).is_some_and(|b| b.touches(&area)))
                     .map(|o| o.id)
                     .collect();
                 let mut ids = if shift { before } else { Vec::new() };
@@ -1583,6 +1591,9 @@ impl SelectTool {
     /// If the point is inside the blue box around the selection (widened by
     /// `tol`): one of the selected objects, standing for the whole selection.
     fn selection_box_at(&self, doc: &Document, at: (f64, f64), tol: f64) -> Option<Id> {
+        if self.locked(doc) {
+            return None;
+        }
         let (b, _) = self.selection_bounds(doc)?;
         let inside = at.0 >= b.left.to_pt() - tol
             && at.0 <= b.right.to_pt() + tol
@@ -1607,6 +1618,12 @@ impl SelectTool {
         // Over a selected frame, the object a click would go into.
         let id = if self.selection.ids == [object.id] { item_in_frame(object, at, tol).unwrap_or(object.id) } else { object.id };
         (!self.selection.ids.contains(&id)).then_some(id)
+    }
+
+    /// Is a selected object locked (or inside a locked group)? Then it
+    /// cannot be moved, resized or turned on the page (Step 17a).
+    pub fn locked(&self, doc: &Document) -> bool {
+        self.selection.ids.iter().any(|id| crate::layers::is_locked(doc, *id))
     }
 
     /// The diagonal guide the moving selection is snapped onto, if any.
@@ -1677,7 +1694,7 @@ impl SelectTool {
 
     /// Arrow keys: move the selection by an exact distance, as one undo step.
     pub fn nudge(&mut self, doc: &mut Document, history: &mut History, dx: Length, dy: Length) -> bool {
-        if self.selection.ids.is_empty() || self.is_moving() {
+        if self.selection.ids.is_empty() || self.is_moving() || self.locked(doc) {
             return false;
         }
         let command = Command::Move {
@@ -1850,6 +1867,54 @@ mod tests {
         assert!(tool.escape(&mut doc));
         assert_eq!(doc.pages, start.pages);
         assert_eq!(tool.selection.ids, vec![ids[0]]);
+    }
+
+    #[test]
+    fn locked_objects_cannot_be_clicked_boxed_or_moved() {
+        let (mut doc, ids, mut tool, mut h) = setup();
+        let lock = crate::layers::toggle(&doc, &[ids[0]], crate::layers::Switch::Locked).unwrap();
+        h.execute(&mut doc, lock).unwrap();
+        // A click on the locked rectangle selects nothing.
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        assert!(tool.selection.ids.is_empty());
+        // A selection box over it leaves it out.
+        tool.press(&doc, 0, p(5.0, 100.0), TOL, false, false);
+        tool.drag(&mut doc, 0, p(25.0, 230.0), THRESHOLD, SNAP, false);
+        tool.release(&mut h);
+        assert!(!tool.selection.ids.contains(&ids[0]));
+        // Picked in the layers list: no handles, no drag, no nudge.
+        tool.selection.ids = vec![ids[0]];
+        assert!(tool.locked(&doc));
+        assert!(tool.handles(&doc).is_empty());
+        let before = doc.clone();
+        tool.press(&doc, 0, p(70.0, 240.0), TOL, false, false);
+        tool.drag(&mut doc, 0, p(90.0, 250.0), THRESHOLD, SNAP, false);
+        tool.release(&mut h);
+        assert!(!tool.nudge(&mut doc, &mut h, Length::from_mm(1.0), Length::ZERO));
+        assert_eq!(doc.pages, before.pages);
+        // Unlocked again (one undo step), it is clicked as before.
+        let unlock = crate::layers::toggle(&doc, &[ids[0]], crate::layers::Switch::Locked).unwrap();
+        h.execute(&mut doc, unlock).unwrap();
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        assert_eq!(tool.selection.ids, vec![ids[0]]);
+    }
+
+    #[test]
+    fn hiding_toggles_all_together() {
+        let (mut doc, ids, _, mut h) = setup();
+        let c = crate::layers::toggle(&doc, &[ids[0]], crate::layers::Switch::Hidden).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        // One hidden, one not: both get hidden; then both shown again.
+        let c = crate::layers::toggle(&doc, &[ids[0], ids[4]], crate::layers::Switch::Hidden).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        assert!(doc.find_object(ids[0]).unwrap().hidden && doc.find_object(ids[4]).unwrap().hidden);
+        let c = crate::layers::toggle(&doc, &[ids[0], ids[4]], crate::layers::Switch::Hidden).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        assert!(!doc.find_object(ids[0]).unwrap().hidden && !doc.find_object(ids[4]).unwrap().hidden);
+        // Inside a hidden group counts as hidden.
+        let c = crate::layers::toggle(&doc, &[ids[1]], crate::layers::Switch::Hidden).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        assert!(crate::layers::is_hidden(&doc, ids[2]));
     }
 
     #[test]

@@ -111,6 +111,61 @@ pub fn ancestors(doc: &Document, id: Id) -> Vec<Id> {
     out
 }
 
+/// Locked, or inside a locked group or frame (Step 17a): it cannot be
+/// clicked, box-selected, moved, resized or turned on the page.
+pub fn is_locked(doc: &Document, id: Id) -> bool {
+    std::iter::once(id).chain(ancestors(doc, id)).any(|i| doc.find_object(i).is_some_and(|o| o.locked))
+}
+
+/// Hidden, or inside a hidden group or frame.
+pub fn is_hidden(doc: &Document, id: Id) -> bool {
+    std::iter::once(id).chain(ancestors(doc, id)).any(|i| doc.find_object(i).is_some_and(|o| o.hidden))
+}
+
+/// Which switch of a layer row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    Hidden,
+    Locked,
+}
+
+fn switch_of(o: &Object, switch: Switch) -> bool {
+    match switch {
+        Switch::Hidden => o.hidden,
+        Switch::Locked => o.locked,
+    }
+}
+
+/// Hide or show / lock or unlock the objects (Figma's Ctrl+Shift+H / L):
+/// when every one of them is already on, all are switched off; otherwise
+/// all are switched on. One undo step; None when nothing changes.
+pub fn toggle(doc: &Document, ids: &[Id], switch: Switch) -> Option<Command> {
+    let objects: Vec<&Object> = ids.iter().filter_map(|id| doc.find_object(*id)).collect();
+    if objects.is_empty() {
+        return None;
+    }
+    let on = !objects.iter().all(|o| switch_of(o, switch));
+    set(doc, ids, switch, on)
+}
+
+/// Set the switch on the objects. One undo step; None when nothing changes.
+pub fn set(doc: &Document, ids: &[Id], switch: Switch, on: bool) -> Option<Command> {
+    let commands: Vec<Command> = ids
+        .iter()
+        .filter_map(|id| doc.find_object(*id))
+        .filter(|o| switch_of(o, switch) != on)
+        .map(|o| {
+            let mut changed = o.clone();
+            match switch {
+                Switch::Hidden => changed.hidden = on,
+                Switch::Locked => changed.locked = on,
+            }
+            Command::Replace { object: changed }
+        })
+        .collect();
+    (!commands.is_empty()).then_some(Command::Batch(commands))
+}
+
 /// Give an object a name (one undo step). An empty name (or the type name)
 /// goes back to no name of its own. None if nothing changes.
 pub fn rename(doc: &Document, id: Id, name: &str) -> Option<Command> {

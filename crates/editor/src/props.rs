@@ -63,6 +63,8 @@ pub struct Props {
     pub angle: Option<Shared<i64>>,
     /// Every selected shape is mirrored left to right / top to bottom.
     pub flipped: (bool, bool),
+    /// Each selected object's opacity (1/1000; Step 17a).
+    pub opacity: Shared<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +108,8 @@ pub enum Change {
     /// Mirror the selection as one, left to right (true) or top to bottom;
     /// its box stays where it is.
     Flip(bool),
+    /// Each selected object's opacity, in 1/1000 (0 to 1000).
+    Opacity(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -245,6 +249,7 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
             _ => None,
         },
         angle: crate::rotate::angles(objects.iter().copied()).map(|a| shared(a.into_iter(), 0)),
+        opacity: shared(objects.iter().map(|o| o.opacity.min(document::model::FULL_OPACITY)), document::model::FULL_OPACITY),
         flipped: crate::rotate::flips(objects.iter().copied()).map_or((false, false), |f| {
             (!f.is_empty() && f.iter().all(|f| f.0), !f.is_empty() && f.iter().all(|f| f.1))
         }),
@@ -291,6 +296,16 @@ pub fn apply(
                     .zip(&objects)
                     .filter(|(new, old)| new != *old)
                     .map(|(object, _)| Command::Replace { object })
+                    .collect(),
+            )
+        }
+        Change::Opacity(v) => {
+            let v = v.min(document::model::FULL_OPACITY);
+            Command::Batch(
+                ids.iter()
+                    .filter_map(|id| doc.find_object(*id))
+                    .filter(|o| o.opacity != v)
+                    .map(|o| Command::Replace { object: document::model::Object { opacity: v, ..o.clone() } })
                     .collect(),
             )
         }

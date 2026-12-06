@@ -41,6 +41,7 @@ const ANGLE: u32 = 15;
 const FLIP_H: u32 = 16;
 const FLIP_V: u32 = 17;
 const WHOLE_ANGLE: u32 = 26;
+const OPACITY: u32 = 18;
 const WHOLE_X: u32 = 20;
 const WHOLE_Y: u32 = 21;
 const WHOLE_W: u32 = 22;
@@ -71,6 +72,8 @@ pub struct RightPanel {
     scrub_count: Option<u32>,
     /// A label drag of the angle: the angle (degrees) when it started.
     angle_scrub: Option<f64>,
+    /// A label drag of the opacity: the opacity (percent) when it started.
+    opacity_scrub: Option<f64>,
     /// A label drag of the picture's ppi or tile size: the value when it started.
     pub image_scrub: Option<f64>,
     /// The endless label drag: how far the mouse has moved in all, where it
@@ -274,6 +277,20 @@ impl App {
             let x0 = fx + k as f64 * 32.0;
             c.push(Control::IconButton { id, rect: [x0, r[1], x0 + 26.0, r[3]], icon: icon(glyph), active, tip });
         }
+        y += ROW;
+        // Opacity (Step 17a): each object fades as one piece.
+        let r = row(y);
+        let text = match p.opacity {
+            Shared::Same(v) => format_percent(v),
+            Shared::Mixed => tr!("mixed"),
+        };
+        c.push(Control::Field {
+            id: OPACITY,
+            rect: [r[0] + 60.0, r[1], r[0] + half, r[3]],
+            text,
+            label: Some((tr!("panel-opacity"), [r[0], r[1], r[0] + 58.0, r[3]])),
+            scrub: true,
+        });
         y += ROW;
         if let Some(whole) = p.whole {
             heading(&tr!("panel-whole"), y, &mut c);
@@ -721,6 +738,31 @@ impl App {
                 PanelEvent::Choose(id, i) if crate::layout_panel::is_layout_id(id) => self.layout_choose(id, i),
                 PanelEvent::Click(id) if crate::page_panel::is_page_id(id) => self.page_click(id),
                 PanelEvent::Choose(id, i) if crate::page_panel::is_page_id(id) => self.page_choose(id, i),
+                PanelEvent::Commit(OPACITY, text) => {
+                    if let Some(v) = parse_percent(&text) {
+                        self.apply_change(Change::Opacity(v));
+                    }
+                }
+                // The opacity's label: 1% per 4 pixels (Shift 10, Ctrl 0.1).
+                PanelEvent::ScrubStart(OPACITY) => {
+                    self.right.live_step = false;
+                    self.right.opacity_scrub = self.selected_props().map(|p| match p.opacity {
+                        Shared::Same(v) => v as f64 / 10.0,
+                        Shared::Mixed => 100.0,
+                    });
+                    self.begin_endless_drag();
+                }
+                PanelEvent::Scrub(OPACITY, dx) => {
+                    let Some(start) = self.right.opacity_scrub else { continue };
+                    let step = if self.canvas.shift { 10.0 } else if self.canvas.ctrl { 0.1 } else { 1.0 };
+                    let value = (start + (dx / SCRUB_PX).round() * step).clamp(0.0, 100.0);
+                    self.apply_live(Change::Opacity((value * 10.0).round() as u16));
+                }
+                PanelEvent::ScrubEnd(OPACITY) => {
+                    self.right.opacity_scrub = None;
+                    self.right.live_step = false;
+                    self.end_endless_drag();
+                }
                 PanelEvent::Commit(ANGLE, text) => {
                     if let Some(degrees) = parse_angle(&text) {
                         self.apply_change(Change::Angle(degrees));
@@ -1003,6 +1045,19 @@ pub fn format_angle(angle: i64) -> String {
     let s = format!("{d:.3}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{}°", if s == "-0" { "0" } else { s })
+}
+
+/// An opacity (1/1000) as the panel shows it: "50%", "33.3%".
+pub fn format_percent(v: u16) -> String {
+    let s = format!("{:.1}", v as f64 / 10.0);
+    format!("{}%", s.trim_end_matches(".0"))
+}
+
+/// A typed opacity in percent ("50", "50%", "100-25"), limited to 0-100%,
+/// in 1/1000. Text that is not understood gives None.
+pub fn parse_percent(text: &str) -> Option<u16> {
+    let v = editor::input::parse_number(&text.replace('%', "")).filter(|v| v.is_finite())?;
+    Some((v.clamp(0.0, 100.0) * 10.0).round() as u16)
 }
 
 /// A typed angle in degrees: a number or a sum ("90+45"), the degree sign

@@ -64,9 +64,22 @@ pub(crate) struct FontSet {
     by_face: HashMap<FaceKey, usize>,
     /// The groups' drawings, collected the same way (`/Gr1`, `/Gr2` ...).
     pub(crate) groups: Vec<String>,
+    /// The opacities used (1/1000), each a graphics state `/GSn` (Step 17a).
+    pub(crate) alphas: Vec<u16>,
 }
 
 impl FontSet {
+    /// The number n of the graphics state `/GSn` with this opacity.
+    pub(crate) fn alpha(&mut self, opacity: u16) -> usize {
+        match self.alphas.iter().position(|a| *a == opacity) {
+            Some(i) => i + 1,
+            None => {
+                self.alphas.push(opacity);
+                self.alphas.len()
+            }
+        }
+    }
+
     /// The PDF font for a run's face and setting (made on first use).
     pub(crate) fn face(&mut self, doc: &Document, run: &GlyphRun) -> FaceUse {
         let key: FaceKey = (run.font_key.clone(), run.font_index, run.coords.clone());

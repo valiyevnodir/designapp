@@ -157,6 +157,20 @@ enum Hit {
     Page(usize),
     Chevron(Id),
     Layer(usize, Id),
+    /// The eye / lock at a layer row's end (Step 17a).
+    Switch(Id, editor::layers::Switch),
+}
+
+/// Width of the eye and lock buttons at a layer row's end.
+const SWITCH_W: f64 = 18.0;
+
+/// Where a layer row's eye (rightmost) and lock sit.
+fn switch_rects(rect: &[f64; 4], width: f64) -> [(editor::layers::Switch, [f64; 4]); 2] {
+    let r = width - 8.0;
+    [
+        (editor::layers::Switch::Hidden, [r - SWITCH_W, rect[1], r, rect[3]]),
+        (editor::layers::Switch::Locked, [r - 2.0 * SWITCH_W, rect[1], r - SWITCH_W, rect[3]]),
+    ]
 }
 
 fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
@@ -298,6 +312,11 @@ impl App {
                     return Some(Hit::Chevron(line.row.id));
                 }
                 if inside(&line.rect, p) {
+                    for (switch, rect) in switch_rects(&line.rect, self.left_width()) {
+                        if inside(&rect, p) {
+                            return Some(Hit::Switch(line.row.id, switch));
+                        }
+                    }
                     return Some(Hit::Layer(i, line.row.id));
                 }
             }
@@ -412,6 +431,11 @@ impl App {
                 self.pages.focused = true;
                 self.pages.press = Some(PagePress { page, start: p, dragging: false });
             }
+            Some(Hit::Switch(id, switch)) => {
+                // Hide/show or lock/unlock that row's object (one undo step).
+                self.pages.focused = false;
+                self.toggle_layers(&[id], switch);
+            }
             Some(Hit::Chevron(id)) => {
                 if !self.pages.open_groups.remove(&id) {
                     self.pages.open_groups.insert(id);
@@ -470,7 +494,7 @@ impl App {
         } else {
             // Just moving over the list: a layer row shows its object's box.
             let row = match self.hit(p) {
-                Some(Hit::Layer(_, id) | Hit::Chevron(id)) => Some(id),
+                Some(Hit::Layer(_, id) | Hit::Chevron(id) | Hit::Switch(id, _)) => Some(id),
                 _ => None,
             };
             if row != self.pages.hovered_row || row != self.canvas.hovered {
@@ -658,6 +682,16 @@ impl App {
 
     /// Dragged layers were dropped (one undo step). They stay selected;
     /// their page becomes the current page.
+    /// Hide/show or lock/unlock objects (layer row buttons, Ctrl+Shift+H /
+    /// L, the Object menu): one undo step.
+    pub fn toggle_layers(&mut self, ids: &[Id], switch: layers::Switch) {
+        let session = &mut self.session;
+        let done = layers::toggle(&session.doc, ids, switch).is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok());
+        if done {
+            self.changed();
+        }
+    }
+
     fn move_layers(&mut self, ids: &[Id], drop: Drop) {
         let session = &mut self.session;
         let done = layers::move_layers(&session.doc, ids, drop).is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok());
@@ -996,22 +1030,32 @@ impl App {
                     let ch = icon(if line.row.open { Icon::ChevronDown } else { Icon::ChevronRight });
                     out.icons.push((ch, c[0], line.rect[1] + (LAYER_H - 12.0) / 2.0, 12.0, true));
                 }
-                // Hidden objects (Step 15f-2: hidden Photoshop layers): name
-                // dimmed, a crossed-out eye at the row's end.
-                let hidden = doc.find_object(line.row.id).is_some_and(|o| o.hidden);
+                // Hidden and locked objects (Step 17a): a crossed-out eye
+                // and a closed lock at the row's end, always shown; an open
+                // eye and lock only while the mouse is over the row (Figma).
+                // Hidden ones (also inside a hidden group) are dimmed.
+                let (own_hidden, own_locked) = doc.find_object(line.row.id).map_or((false, false), |o| (o.hidden, o.locked));
+                let dim = editor::layers::is_hidden(doc, line.row.id);
                 if let Some(object) = doc.find_object(line.row.id) {
-                    out.icons.push((kind_icon(&object.kind), line.icon_x, iy, 14.0, hidden));
+                    out.icons.push((kind_icon(&object.kind), line.icon_x, iy, 14.0, dim));
                 }
+                let over = self.pages.hovered_row == Some(line.row.id) && self.mouse.0 >= 0.0 && self.mouse.0 < width;
                 let mut right = width - 8.0;
-                if hidden {
-                    right -= 18.0;
-                    out.icons.push((icon(Icon::EyeOff), right + 2.0, iy, 14.0, true));
+                for (switch, rect) in switch_rects(&line.rect, width) {
+                    let (on, on_icon, off_icon) = match switch {
+                        editor::layers::Switch::Hidden => (own_hidden, Icon::EyeOff, Icon::Eye),
+                        editor::layers::Switch::Locked => (own_locked, Icon::Lock, Icon::LockOpen),
+                    };
+                    if on || over {
+                        out.icons.push((icon(if on { on_icon } else { off_icon }), rect[0] + 2.0, iy, 14.0, !on));
+                        right = right.min(rect[0]);
+                    }
                 }
                 if renaming == Some(line.row.id) {
                     continue;
                 }
                 let name = fitted(&line.row.name, right - line.text_x);
-                out.labels.push(Label { x: line.text_x, y: text_y(&line.rect), text: name, dim: hidden });
+                out.labels.push(Label { x: line.text_x, y: text_y(&line.rect), text: name, dim });
             }
         }
         // The blue line where a dragged page would land.

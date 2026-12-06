@@ -26,7 +26,7 @@ pub fn own_file(doc: &Document, key: &str, ppi: f64) -> Option<(Vec<u8>, String)
         ImageData::Packed { width, height, packing: Packing::Fax { black_is_1 }, bytes, .. } => {
             // The same photometric value the TIFF came with (see `import`).
             let photometric = if *black_is_1 { 1 } else { 0 };
-            let fields = Tiff { width: *width, height: *height, bits: 1, samples: 1, extra: false, photometric, compression: 4, icc: None, ppi, colormap: None };
+            let fields = Tiff { width: *width, height: *height, bits: 1, samples: 1, extra: false, photometric, compression: 4, icc: None, ppi, colormap: None, tags: Vec::new() };
             Some((fields.file(bytes), "tif".to_string()))
         }
         ImageData::Pixels { width, height, look, data, alpha } => pixels_file(*width, *height, look, data, alpha.as_deref(), ppi, doc.picture_kinds.get(key).map(String::as_str)),
@@ -112,7 +112,7 @@ fn tiff_of(width: u32, height: u32, look: &Look, data: &[u8], alpha: Option<&[u8
         return None;
     }
     let body = interleave(look, width, height, data, alpha)?;
-    let fields = Tiff { width, height, bits: look.bits as u16, samples: samples + alpha.is_some() as u16, extra: alpha.is_some(), photometric, compression: 1, icc: look.icc.as_deref().map(|v| v.as_slice()), ppi, colormap };
+    let fields = Tiff { width, height, bits: look.bits as u16, samples: samples + alpha.is_some() as u16, extra: alpha.is_some(), photometric, compression: 1, icc: look.icc.as_deref().map(|v| v.as_slice()), ppi, colormap, tags: Vec::new() };
     Some(fields.file(&body))
 }
 
@@ -312,6 +312,8 @@ struct Tiff<'a> {
     ppi: f64,
     /// A palette: all reds, then greens, then blues (16 bits each).
     colormap: Option<Vec<u16>>,
+    /// More fields as plain bytes (tag, bytes), e.g. Photoshop's layers.
+    tags: Vec<(u16, Vec<u8>)>,
 }
 
 impl Tiff<'_> {
@@ -347,6 +349,9 @@ impl Tiff<'_> {
         }
         if let Some(icc) = self.icc {
             fields.push((34675, V::Bytes(icc.to_vec())));
+        }
+        for (tag, bytes) in &self.tags {
+            fields.push((*tag, V::Bytes(bytes.clone())));
         }
         fields.sort_by_key(|f| f.0);
         // Layout: header (8), the strip, then the field list, then values
@@ -390,6 +395,15 @@ impl Tiff<'_> {
     }
 }
 
+/// An 8-bit RGB TIFF (big-endian), all pixels mid gray, with one more
+/// field of plain bytes (for tests of Photoshop's layers).
+#[cfg(test)]
+pub(crate) fn tiff_with_tag(width: u32, height: u32, tag: u16, bytes: &[u8]) -> Vec<u8> {
+    let strip = vec![128u8; (width * height * 3) as usize];
+    let fields = Tiff { width, height, bits: 8, samples: 3, extra: false, photometric: 2, compression: 1, icc: None, ppi: 300.0, colormap: None, tags: vec![(tag, bytes.to_vec())] };
+    fields.file(&strip)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,7 +429,7 @@ mod tests {
         let (w, h) = (3u32, 2u32);
         let data: Vec<u8> = (0..w * h * 8).map(|i| (i * 7) as u8).collect();
         let look = Look { colors: Colors::Cmyk, bits: 16, icc: Some(Arc::new(vec![1, 2, 3, 4, 5])) };
-        let imported = crate::image::Imported { data: ImageData::Pixels { width: w, height: h, look, data: data.clone(), alpha: None }, ppi: None, original: None, extension: "tif" };
+        let imported = crate::image::Imported { data: ImageData::Pixels { width: w, height: h, look, data: data.clone(), alpha: None }, ppi: None, original: None, extension: "tif", layers: None };
         let (doc, key) = doc_with(imported, None);
         let (file, ext) = own_file(&doc, &key, 300.0).unwrap();
         assert_eq!(ext, "tif");
@@ -423,7 +437,7 @@ mod tests {
         assert_eq!(again.data.key(), key, "the TIFF holds exactly the same picture");
         // An RGB picture from a TIFF goes back out as a TIFF too.
         let rgb = Look { colors: Colors::Rgb, bits: 8, icc: None };
-        let imported = crate::image::Imported { data: ImageData::Pixels { width: w, height: h, look: rgb, data: data[..18].to_vec(), alpha: None }, ppi: None, original: None, extension: "tif" };
+        let imported = crate::image::Imported { data: ImageData::Pixels { width: w, height: h, look: rgb, data: data[..18].to_vec(), alpha: None }, ppi: None, original: None, extension: "tif", layers: None };
         let (doc, key) = doc_with(imported, None);
         let (file, ext) = own_file(&doc, &key, 300.0).unwrap();
         assert_eq!(ext, "tif");
@@ -437,7 +451,7 @@ mod tests {
         let data: Vec<u8> = (0..w * h * 6).map(|i| (i * 13) as u8).collect();
         let alpha: Vec<u8> = (0..w * h * 2).map(|i| (i * 31) as u8).collect();
         let picture = ImageData::Pixels { width: w, height: h, look, data, alpha: Some(alpha) };
-        let imported = crate::image::Imported { data: picture, ppi: None, original: None, extension: "png" };
+        let imported = crate::image::Imported { data: picture, ppi: None, original: None, extension: "png", layers: None };
         let (doc, key) = doc_with(imported, None);
         let (file, ext) = own_file(&doc, &key, 300.0).unwrap();
         assert_eq!(ext, "png");
@@ -486,7 +500,7 @@ mod tests {
                 data[bit / 8] |= index(x, y) << (6 - bit % 8);
             }
         }
-        let imported = crate::image::Imported { data: ImageData::Pixels { width: w, height: h, look: look.clone(), data, alpha: None }, ppi: None, original: None, extension: "tif" };
+        let imported = crate::image::Imported { data: ImageData::Pixels { width: w, height: h, look: look.clone(), data, alpha: None }, ppi: None, original: None, extension: "tif", layers: None };
         let (doc, key) = doc_with(imported, None);
         let (file, ext) = part_file(&doc, &key, [0.2, 1.0 / 3.0, 1.0, 1.0], 300.0).unwrap();
         assert_eq!(ext, "tif", "a palette TIFF stays a palette TIFF");
@@ -506,7 +520,7 @@ mod tests {
         // 1-bit, WhiteIsZero (a 1 bit is black), uncompressed.
         let (w, h) = (10u32, 2u32);
         let bits = [0b1010_0000u8, 0b0100_0000, 0b0000_0000, 0b1100_0000];
-        let fields = Tiff { width: w, height: h, bits: 1, samples: 1, extra: false, photometric: 0, compression: 1, icc: None, ppi: 300.0, colormap: None };
+        let fields = Tiff { width: w, height: h, bits: 1, samples: 1, extra: false, photometric: 0, compression: 1, icc: None, ppi: 300.0, colormap: None, tags: Vec::new() };
         let data = crate::image::import(&fields.file(&bits)).unwrap();
         assert!(data.original.is_none(), "nothing lost: no original kept");
         let ImageData::Pixels { look, data, .. } = &data.data else { panic!() };
@@ -586,7 +600,7 @@ mod tests {
     fn a_kept_original_is_given_back_as_it_came() {
         let bytes = vec![b'G', b'I', b'F', 1, 2, 3];
         let picture = ImageData::Pixels { width: 1, height: 1, look: Look { colors: Colors::Gray, bits: 8, icc: None }, data: vec![7], alpha: None };
-        let imported = crate::image::Imported { data: picture, ppi: None, original: Some(Arc::new(bytes.clone())), extension: "gif" };
+        let imported = crate::image::Imported { data: picture, ppi: None, original: Some(Arc::new(bytes.clone())), extension: "gif", layers: None };
         let (doc, key) = doc_with(imported, Some("cat.gif"));
         assert_eq!(own_file(&doc, &key, 300.0).unwrap(), (bytes, "gif".to_string()));
     }

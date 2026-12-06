@@ -715,7 +715,7 @@ mod tests {
         let picture = |seed: u32| ImageData::Pixels { width: 8, height: 8, look: Look::plain(1), data: (0..64).map(|i| (i * seed) as u8).collect(), alpha: None };
         let mut x: u32 = 3;
         let noise: Vec<u8> = (0..5000).map(|_| { x = x.wrapping_mul(1103515245).wrapping_add(12345); (x >> 16) as u8 }).collect();
-        let first = Imported { data: picture(3), ppi: None, original: Some(Arc::new(noise.clone())), extension: "gif" };
+        let first = Imported { data: picture(3), ppi: None, original: Some(Arc::new(noise.clone())), extension: "gif", layers: None };
         s.doc.remember_import(&first, Some("kätzchen.gif"));
         let o = crate::images::placed(&mut s.doc, 0, first.data.clone(), None, None, None);
         s.doc.pages[0].objects.push(o);
@@ -726,7 +726,7 @@ mod tests {
         assert!(kept.is_in_file(), "saved whole: read from the file from now on");
         assert_eq!(kept.bytes().unwrap().as_slice(), noise.as_slice());
         // A second one goes to the end of the file (packed: it is all zeros).
-        let second = Imported { data: picture(5), ppi: None, original: Some(Arc::new(vec![0; 9000])), extension: "webp" };
+        let second = Imported { data: picture(5), ppi: None, original: Some(Arc::new(vec![0; 9000])), extension: "webp", layers: None };
         s.doc.remember_import(&second, None);
         let o = crate::images::placed(&mut s.doc, 0, second.data.clone(), None, None, None);
         s.doc.pages[0].objects.push(o);
@@ -747,6 +747,44 @@ mod tests {
         s.tidy_now();
         let back = document::file::open_from_path(s.file().unwrap()).unwrap();
         assert_eq!(back.originals.len(), 2);
+    }
+
+    #[test]
+    fn a_layered_picture_saves_as_a_group_with_its_original() {
+        use document::image::{ImageData, Imported, Look};
+        use document::layers::{LayerItem, Layered};
+        use document::model::ObjectKind;
+        let lib = test_dir::fresh("layered");
+        let pixels = |seed: u8| ImageData::Pixels { width: 4, height: 4, look: Look::plain(3), data: (0..48).map(|i| i as u8 ^ seed).collect(), alpha: None };
+        let layer = |name: &str, seed: u8, hidden: bool| LayerItem::Picture { name: name.into(), left: 2, top: 2, data: pixels(seed), hidden, blend: "norm".into() };
+        let layers = Layered {
+            width: 8,
+            height: 8,
+            items: vec![layer("Back", 1, false), LayerItem::Folder { name: "Folder".into(), hidden: false, blend: "pass".into(), items: vec![layer("Shade", 2, true)] }],
+        };
+        // A .psd original: no kind of its own ("application/octet-stream"
+        // once held the word "stream" that reading back looked for).
+        let original: Vec<u8> = (0..3000).map(|i| (i * 7) as u8).collect();
+        let imported = Imported {
+            data: ImageData::Pixels { width: 8, height: 8, look: Look::plain(3), data: vec![9; 192], alpha: None },
+            ppi: None,
+            original: Some(Arc::new(original.clone())),
+            extension: "psd",
+            layers: Some(Arc::new(layers)),
+        };
+        let doc = crate::images::picture_document(vec![(imported, Some("art.bin".into()))]);
+        let group = &doc.pages[0].objects[0];
+        let ObjectKind::Group(g) = &group.kind else { panic!("a group") };
+        assert_eq!(g.children.len(), 3);
+        assert!(g.children[0].hidden, "the merged picture is kept hidden");
+        let ObjectKind::Group(folder) = &g.children[2].kind else { panic!("the folder is a group") };
+        assert!(folder.children[0].hidden);
+        let mut s = Session::new(doc, Some(&lib));
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let back = document::file::open_from_path(s.file().unwrap()).unwrap();
+        let kept = back.originals.values().next().expect("the original came back");
+        assert_eq!(kept.bytes().unwrap().as_slice(), original.as_slice());
     }
 
     #[test]

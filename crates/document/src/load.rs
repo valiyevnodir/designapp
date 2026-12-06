@@ -549,7 +549,9 @@ fn stream_span(pdf: &PdfDoc, bytes: &[u8], id: ObjectId, content: &[u8]) -> Opti
     let lopdf::xref::XrefEntry::Normal { offset, .. } = pdf.reference_table.get(id.0)? else { return None };
     let from = *offset as usize;
     let window = bytes.get(from..)?;
-    let at = window.windows(6).position(|w| w == b"stream")?;
+    // The keyword "stream" ends a line ("application/octet-stream" in an
+    // embedded file's Subtype is not it: Step 15f-2).
+    let at = window.windows(7).position(|w| &w[..6] == b"stream" && matches!(w[6], b'\r' | b'\n'))?;
     let mut start = from + at + 6;
     if bytes.get(start) == Some(&b'\r') {
         start += 1;

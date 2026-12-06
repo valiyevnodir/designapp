@@ -793,6 +793,7 @@ name = "document"
 version = "0.1.0"
 dependencies = [
  "fax",
+ "flate2",
  "image",
  "kurbo",
  "lopdf",

@@ -347,6 +347,15 @@ pub struct Object {
     /// Optional name for a future layers panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Hidden (Step 15f-2, a hidden Photoshop layer): not drawn, not
+    /// printed, not clicked, not measured; kept and listed in the layers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The blend mode it came with (Photoshop's four-letter key, e.g.
+    /// "mul " = Multiply). Only remembered for now: drawn as Normal (owner,
+    /// 6 Dec: blending comes with the raster tools).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<String>,
     #[serde(flatten)]
     pub kind: ObjectKind,
 }
@@ -657,6 +666,8 @@ impl Object {
         Object {
             id,
             name: None,
+            hidden: false,
+            blend: None,
             kind,
         }
     }

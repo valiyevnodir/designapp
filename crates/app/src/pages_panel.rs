@@ -996,14 +996,22 @@ impl App {
                     let ch = icon(if line.row.open { Icon::ChevronDown } else { Icon::ChevronRight });
                     out.icons.push((ch, c[0], line.rect[1] + (LAYER_H - 12.0) / 2.0, 12.0, true));
                 }
+                // Hidden objects (Step 15f-2: hidden Photoshop layers): name
+                // dimmed, a crossed-out eye at the row's end.
+                let hidden = doc.find_object(line.row.id).is_some_and(|o| o.hidden);
                 if let Some(object) = doc.find_object(line.row.id) {
-                    out.icons.push((kind_icon(&object.kind), line.icon_x, iy, 14.0, false));
+                    out.icons.push((kind_icon(&object.kind), line.icon_x, iy, 14.0, hidden));
+                }
+                let mut right = width - 8.0;
+                if hidden {
+                    right -= 18.0;
+                    out.icons.push((icon(Icon::EyeOff), right + 2.0, iy, 14.0, true));
                 }
                 if renaming == Some(line.row.id) {
                     continue;
                 }
-                let name = fitted(&line.row.name, width - line.text_x - 8.0);
-                out.labels.push(Label { x: line.text_x, y: text_y(&line.rect), text: name, dim: false });
+                let name = fitted(&line.row.name, right - line.text_x);
+                out.labels.push(Label { x: line.text_x, y: text_y(&line.rect), text: name, dim: hidden });
             }
         }
         // The blue line where a dragged page would land.

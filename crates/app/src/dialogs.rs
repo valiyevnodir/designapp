@@ -264,11 +264,11 @@ impl App {
             }
             let result = match what {
                 Pick::Open => dialog
-                    .add_filter(tr!("file-filter-open"), &["pdf", "PDF", "jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "JPG", "JPEG", "PNG", "TIF", "TIFF"])
+                    .add_filter(tr!("file-filter-open"), &["pdf", "PDF", "jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "psd", "JPG", "JPEG", "PNG", "TIF", "TIFF", "PSD"])
                     .add_filter(&pdfs, &["pdf"])
-                    .add_filter(&pictures, &["jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "JPG", "JPEG", "PNG"])
+                    .add_filter(&pictures, &["jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "psd", "JPG", "JPEG", "PNG", "PSD"])
                     .pick_file(),
-                Pick::Image => dialog.add_filter(&pictures, &["jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "JPG", "JPEG", "PNG"]).pick_file(),
+                Pick::Image => dialog.add_filter(&pictures, &["jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "psd", "JPG", "JPEG", "PNG", "PSD"]).pick_file(),
                 Pick::SaveAs(name) => dialog.add_filter(&pdfs, &["pdf"]).set_file_name(name).save_file(),
                 Pick::Folder => dialog.pick_folder(),
             };

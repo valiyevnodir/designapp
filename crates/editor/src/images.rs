@@ -50,6 +50,79 @@ pub fn placed(doc: &mut Document, page: usize, data: ImageData, file_ppi: Option
     object
 }
 
+/// A placed picture (`composite`, a rectangle from `placed`) turned into a
+/// GROUP of its Photoshop layers (Step 15f-2), named after the file: bottom
+/// first the whole picture itself, hidden (it holds the original file and
+/// comes back when the layers are deleted), then each layer as a rectangle
+/// filled with its pixels at its own place, folders as groups. Hidden layers
+/// stay hidden; blend modes are only remembered (drawn as Normal).
+pub fn with_layers(doc: &mut Document, mut composite: Object, layers: &document::layers::Layered) -> Object {
+    let ObjectKind::Rect(r) = &composite.kind else { return composite };
+    let (x0, y0) = (r.x.units() as f64, r.y.units() as f64);
+    let sx = r.width.units() as f64 / layers.width.max(1) as f64;
+    let sy = r.height.units() as f64 / layers.height.max(1) as f64;
+    let name = composite.name.clone();
+    composite.name = Some("Merged picture".into());
+    composite.hidden = true;
+    let mut children = vec![composite];
+    children.extend(layer_objects(doc, &layers.items, (x0, y0, sx, sy)));
+    let id = doc.new_id();
+    let mut group = Object::new(id, ObjectKind::Group(document::model::Group { children, angle: 0, flip_x: false, flip_y: false }));
+    group.name = name;
+    group
+}
+
+fn layer_objects(doc: &mut Document, items: &[document::layers::LayerItem], at: (f64, f64, f64, f64)) -> Vec<Object> {
+    use document::layers::LayerItem;
+    let (x0, y0, sx, sy) = at;
+    let blend_of = |b: &str| (!matches!(b, "norm" | "pass")).then(|| b.to_string());
+    let mut out = Vec::new();
+    for item in items {
+        let id = doc.new_id();
+        let mut object = match item {
+            LayerItem::Picture { name, left, top, data, hidden, blend } => {
+                let (w, h) = match data {
+                    ImageData::Pixels { width, height, .. } => (*width, *height),
+                    _ => continue,
+                };
+                let u = |v: f64| Length::from_units(v.round() as i64);
+                let key = doc.add_image(data.clone());
+                let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };
+                let shape = BoxShape {
+                    turn: Default::default(),
+                    x: u(x0 + *left as f64 * sx),
+                    y: u(y0 + *top as f64 * sy),
+                    width: u(w as f64 * sx),
+                    height: u(h as f64 * sy),
+                    corner: Default::default(),
+                    style,
+                };
+                let mut o = Object::new(id, ObjectKind::Rect(shape));
+                o.name = Some(name.clone());
+                o.hidden = *hidden;
+                o.blend = blend_of(blend);
+                o
+            }
+            LayerItem::Folder { name, hidden, blend, items } => {
+                let children = layer_objects(doc, items, at);
+                if children.is_empty() {
+                    continue;
+                }
+                let mut o = Object::new(id, ObjectKind::Group(document::model::Group { children, angle: 0, flip_x: false, flip_y: false }));
+                o.name = Some(name.clone());
+                o.hidden = *hidden;
+                o.blend = blend_of(blend);
+                o
+            }
+        };
+        if object.name.as_deref() == Some("") {
+            object.name = None;
+        }
+        out.push(object);
+    }
+    out
+}
+
 /// A new document made of pictures (Step 15f-1: a TIFF's pages, or one
 /// picture opened as a document): one page per picture, each page exactly
 /// the picture's size at its pixels per inch (kept within PDF's page sizes
@@ -82,6 +155,9 @@ pub fn picture_document(pictures: Vec<(document::image::Imported, Option<String>
         let id = doc.new_id();
         let mut object = Object::new(id, ObjectKind::Rect(BoxShape { turn: Default::default(), x: Length::ZERO, y: Length::ZERO, width: w, height: h, corner: Default::default(), style }));
         object.name = name;
+        if let Some(layers) = &imported.layers {
+            object = with_layers(&mut doc, object, layers);
+        }
         doc.pages[page].objects.push(object);
     }
     doc
@@ -410,6 +486,7 @@ mod tests {
             ppi,
             original: None,
             extension: "tif",
+            layers: None,
         };
         let doc = picture_document(vec![(picture(300, Some(150.0)), Some("a, page 1.tif".into())), (picture(200, None), None)]);
         assert_eq!(doc.pages.len(), 2);

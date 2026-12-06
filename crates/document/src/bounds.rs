@@ -95,6 +95,9 @@ fn text_box(t: &crate::text::TextFrame) -> Bounds {
 /// The outer box of an object's shape (outlines not included, like Figma's
 /// measurements). None for an empty group or path.
 pub fn bounds(object: &Object) -> Option<Bounds> {
+    if object.hidden {
+        return None;
+    }
     kind_bounds(&object.kind)
 }
 

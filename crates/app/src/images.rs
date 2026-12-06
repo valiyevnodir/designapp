@@ -72,7 +72,10 @@ impl App {
             (Length::from_units((v.left.units() + v.right.units()) / 2), Length::from_units((v.top.units() + v.bottom.units()) / 2))
         });
         self.session.doc.remember_import(&imported, name.as_deref());
-        let object = editor::images::placed(&mut self.session.doc, page, imported.data, imported.ppi, name, center);
+        let mut object = editor::images::placed(&mut self.session.doc, page, imported.data, imported.ppi, name, center);
+        if let Some(layers) = &imported.layers {
+            object = editor::images::with_layers(&mut self.session.doc, object, layers);
+        }
         let id = object.id;
         let index = self.session.doc.pages[page].objects.len();
         let command = Command::Insert { parent: Parent::Page(page_id), index, object };
@@ -223,8 +226,17 @@ impl App {
         for (imported, name) in &pictures {
             self.session.doc.remember_import(imported, name.as_deref());
         }
+        let layers: Vec<_> = pictures.iter().map(|(i, _)| i.layers.clone()).collect();
         let list = pictures.into_iter().map(|(i, name)| (i.data, i.ppi, name)).collect();
-        let objects = editor::images::placed_row(&mut self.session.doc, page, list, center);
+        let placed = editor::images::placed_row(&mut self.session.doc, page, list, center);
+        let objects: Vec<_> = placed
+            .into_iter()
+            .zip(layers)
+            .map(|(object, layers)| match layers {
+                Some(layers) => editor::images::with_layers(&mut self.session.doc, object, &layers),
+                None => object,
+            })
+            .collect();
         let ids: Vec<Id> = objects.iter().map(|o| o.id).collect();
         let start = self.session.doc.pages[page].objects.len();
         let commands = objects.into_iter().enumerate().map(|(k, object)| Command::Insert { parent: Parent::Page(page_id), index: start + k, object }).collect();

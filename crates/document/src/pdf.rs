@@ -86,6 +86,45 @@ struct PictureStreams {
 /// it again. A picture is compressed only when it first goes into a file
 /// (later saves add to the end and reuse it; a picture already in the file
 /// is copied packed).
+/// `image_streams` of several pictures, packed on several cores at once
+/// (Step 15f-2: a layered file brings dozens of big pictures).
+fn picture_streams_at_once(todo: &[(&String, &crate::image::ImageData)]) -> HashMap<String, Option<PictureStreams>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4).min(todo.len().max(1));
+    let next = AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(HashMap::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((key, data)) = todo.get(i) else { break };
+                let made = image_streams(key, data);
+                if let Ok(mut out) = out.lock() {
+                    out.insert((*key).clone(), made);
+                }
+            });
+        }
+    });
+    out.into_inner().unwrap_or_default()
+}
+
+/// Packs a picture's pixels with Flate at the FAST level (Step 15f-2: about
+/// 3x quicker than the usual level for photos, a little bigger); kept
+/// unpacked when packing does not make it smaller.
+fn pack_pixels(stream: &mut Stream) {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::with_capacity(stream.content.len() / 2), flate2::Compression::fast());
+    if encoder.write_all(&stream.content).is_err() {
+        return;
+    }
+    if let Ok(packed) = encoder.finish() {
+        if packed.len() < stream.content.len() {
+            stream.set_content(packed);
+            stream.dict.set("Filter", "FlateDecode");
+        }
+    }
+}
+
 fn image_streams(key: &str, data: &crate::image::ImageData) -> Option<PictureStreams> {
     use crate::image::ImageData;
     use std::sync::{Mutex, OnceLock};
@@ -105,10 +144,10 @@ fn image_streams(key: &str, data: &crate::image::ImageData) -> Option<PictureStr
         ImageData::InFile(_) => return None,
         ImageData::Pixels { width, height, look, data, alpha } => {
             let mut main = Stream::new(picture_dict(key, *width, *height, look.bits), data.clone());
-            let _ = main.compress();
+            pack_pixels(&mut main);
             let mask = alpha.as_ref().map(|a| {
                 let mut m = Stream::new(mask_dict(*width, *height, look.alpha_bits()), a.clone());
-                let _ = m.compress();
+                pack_pixels(&mut m);
                 m
             });
             PictureStreams { main, mask, look: look.clone() }
@@ -500,7 +539,7 @@ impl PageWriter<'_> {
     }
 
     fn objects(&mut self, objects: &[DocObject]) {
-        for object in objects {
+        for object in objects.iter().filter(|o| !o.hidden) {
             // A turned or mirrored shape: drawn upright inside a matrix that
             // turns it (text and pictures turn with it, exactly).
             let turned = crate::turn::matrix_pt(&object.kind);
@@ -950,13 +989,17 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     };
     // The pictures: /Im1, /Im2 ... in the order `used_images` gives.
     let mut pictures = lopdf::Dictionary::new();
-    for (i, key) in crate::image::used_images(doc).iter().enumerate() {
+    let used = crate::image::used_images(doc);
+    let todo: Vec<(&String, &crate::image::ImageData)> =
+        used.iter().filter(|k| !images.contains_key(*k)).filter_map(|k| doc.image_data.get(k).map(|d| (k, d.as_ref()))).collect();
+    let mut made = picture_streams_at_once(&todo);
+    for (i, key) in used.iter().enumerate() {
         if let Some(&(id, _)) = images.get(key) {
             pictures.set(format!("Im{}", i + 1), id);
             continue;
         }
-        let Some(data) = doc.image_data.get(key) else { continue };
-        let PictureStreams { main, mask: smask, look } = image_streams(key, data).ok_or("a picture could not be read from the working file (is its drive still there?)")?;
+        let Some(made) = made.remove(key) else { continue };
+        let PictureStreams { main, mask: smask, look } = made.ok_or("a picture could not be read from the working file (is its drive still there?)")?;
         let mut main = main;
         // Its colour space, with its own colour profile when it has one.
         let icc_id = icc_stream(&look).map(|icc| {
@@ -1149,6 +1192,7 @@ fn original_stream(key: &str, original: &crate::image::Original) -> Option<Strea
         Some("gif") => "image/gif",
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
+        Some("psd") => "image/vnd.adobe.photoshop",
         _ => "application/octet-stream",
     };
     let mut dict = dictionary! {

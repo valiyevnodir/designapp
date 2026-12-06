@@ -1065,7 +1065,7 @@ fn shift_objects(objects: &mut [Object], slides: &[(document::model::Id, f64, f6
 }
 
 fn draw_objects(ctx: &mut RenderContext, doc: &Document, objects: &[Object], view: &View) {
-    for object in objects {
+    for object in objects.iter().filter(|o| !o.hidden) {
         draw_kind(ctx, doc, &object.kind, view);
     }
 }

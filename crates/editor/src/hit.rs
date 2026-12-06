@@ -34,6 +34,9 @@ const LINE_REACH_FACTOR: f64 = 2.0;
 /// - Ellipses and closed paths: only painted parts: inside a fill, or within
 ///   `tolerance` (plus half the outline width) of the outline, on either side.
 pub fn hits(object: &Object, x: f64, y: f64, tolerance: f64) -> bool {
+    if object.hidden {
+        return false;
+    }
     // A turned rectangle or text frame: the point is taken into the shape's
     // own upright space (turning keeps distances, so the tolerance holds).
     if matches!(object.kind, ObjectKind::Rect(_) | ObjectKind::Text(_)) {

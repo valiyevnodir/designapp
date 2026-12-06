@@ -290,6 +290,9 @@ pub struct Imported {
     pub original: Option<Arc<Vec<u8>>>,
     /// The usual ending of its kind of file ("jpg", "png", "tif", "webp", "gif").
     pub extension: &'static str,
+    /// Photoshop layers (layered TIFF or .psd, Step 15f-2): placed as a
+    /// group of layer pictures instead of the one picture.
+    pub layers: Option<Arc<crate::layers::Layered>>,
 }
 
 /// A picture's original file, kept beside it (Step 15e-2): its name and its
@@ -759,6 +762,20 @@ fn meaningful(ppi: Option<f64>) -> Option<f64> {
 /// its colour profile, and fax data as it is; other pictures become lossless
 /// pixels (16 bits kept).
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
+    if bytes.starts_with(b"8BPS") {
+        let (data, ppi) = crate::layers::psd_picture(bytes).ok_or_else(|| "this Photoshop file cannot be read".to_string())?;
+        let layers = crate::layers::read(bytes).map(Arc::new);
+        // A .psd always keeps its original: the PDF holds only its pixels.
+        return Ok(Imported { data, ppi: meaningful(ppi), original: Some(Arc::new(bytes.to_vec())), extension: "psd", layers });
+    }
+    let mut imported = import_flat(bytes)?;
+    if imported.extension == "tif" && imported.original.is_some() {
+        imported.layers = crate::layers::read(bytes).map(Arc::new);
+    }
+    Ok(imported)
+}
+
+fn import_flat(bytes: &[u8]) -> Result<Imported, String> {
     // (The image library does not know BigTIFF's signature.)
     let format = match tiff_directories(bytes) {
         Some(_) => image::ImageFormat::Tiff,
@@ -776,7 +793,7 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
             };
             // Reading all its pixels would take long for big photos (0.75 s
             // for 58 megapixels); the screen reads it in the background.
-            return Ok(Imported { data, ppi: meaningful(info.ppi), original: None, extension: "jpg" });
+            return Ok(Imported { data, ppi: meaningful(info.ppi), original: None, extension: "jpg", layers: None });
         }
     }
     let ppi = match format {
@@ -810,7 +827,7 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
     };
     let original = needs_original.then(|| Arc::new(bytes.to_vec()));
     if let Some(data) = kept {
-        return Ok(Imported { data, ppi: meaningful(ppi), original, extension });
+        return Ok(Imported { data, ppi: meaningful(ppi), original, extension, layers: None });
     }
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
@@ -820,12 +837,13 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| format!("the picture cannot be read: {e}"))?;
     img.apply_orientation(orientation);
-    Ok(Imported { data: pixels_of(&img, icc), ppi: meaningful(ppi), original, extension })
+    Ok(Imported { data: pixels_of(&img, icc), ppi: meaningful(ppi), original, extension, layers: None })
 }
 
 /// Is this a picture file DesignApp can read (by its first bytes)?
 pub fn is_picture(bytes: &[u8]) -> bool {
     tiff_directories(bytes).is_some()
+        || bytes.starts_with(b"8BPS")
         || image::guess_format(bytes).is_ok_and(|f| {
             use image::ImageFormat as F;
             matches!(f, F::Jpeg | F::Png | F::WebP | F::Tiff | F::Gif)

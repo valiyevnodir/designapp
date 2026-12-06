@@ -21,6 +21,43 @@ impl Rgba {
     }
 }
 
+/// A small picture for the interface (a page of a picture file in the page
+/// chooser), ready to draw.
+#[derive(Clone)]
+pub struct Thumb(pub(crate) std::sync::Arc<vello_cpu::Pixmap>);
+
+impl Thumb {
+    pub fn size(&self) -> (u32, u32) {
+        (self.0.width() as u32, self.0.height() as u32)
+    }
+}
+
+impl PartialEq for Thumb {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for Thumb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Thumb({} x {})", self.0.width(), self.0.height())
+    }
+}
+
+/// A small copy of a picture, at most `max` pixels on its long side (halved
+/// down from the stored pixels, then drawn smoothly).
+pub fn thumbnail(data: &document::image::ImageData, max: u32) -> Option<Thumb> {
+    let (mut w, mut h, mut px) = data.rgba()?;
+    while w.max(h) >= 2 * max {
+        (w, h, px) = crate::halve(w, h, &px);
+    }
+    if w > u16::MAX as u32 || h > u16::MAX as u32 {
+        return None;
+    }
+    let meta = vello_cpu::PixelMetadata { may_have_transparency: data.has_alpha(), alpha_type: vello_cpu::peniko::ImageAlphaType::Alpha };
+    Some(Thumb(std::sync::Arc::new(vello_cpu::Pixmap::from_parts(px, w as u16, h as u16, meta))))
+}
+
 /// One piece of the window's controls, in window pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiItem {
@@ -32,6 +69,9 @@ pub enum UiItem {
     /// filling `rect`: white paper with its objects, cut at the page edges
     /// and at `clip` (a scrolled list's visible part).
     Page { page: usize, rect: [f64; 4], clip: [f64; 4] },
+    /// A small picture (`Thumb`) filling `rect`, keeping its proportions
+    /// (centered); None = not ready yet (a light box).
+    Picture { rect: [f64; 4], thumb: Option<Thumb> },
     /// A color picker's square for one hue: white at the left, the pure hue
     /// at the right, darker downwards to black (`hue` in degrees).
     ColorSquare { rect: [f64; 4], hue: f64 },
@@ -107,6 +147,29 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                     .with_stops([AlphaColor::<Srgb>::from_rgba8(0, 0, 0, 0), AlphaColor::<Srgb>::from_rgba8(0, 0, 0, 255)]);
                 ctx.set_paint(down);
                 ctx.fill_rect(&r);
+            }
+            UiItem::Picture { rect, thumb } => {
+                let r = kurbo::Rect::new(rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor);
+                ctx.set_fill_rule(Fill::NonZero);
+                let Some(Thumb(pixmap)) = thumb else {
+                    ctx.set_paint(AlphaColor::<Srgb>::from_rgba8(128, 128, 128, 60));
+                    ctx.fill_rect(&r);
+                    continue;
+                };
+                let (pw, ph) = (pixmap.width() as f64, pixmap.height() as f64);
+                let scale = (r.width() / pw).min(r.height() / ph);
+                let (w, h) = (pw * scale, ph * scale);
+                let (x, y) = (r.x0 + (r.width() - w) / 2.0, r.y0 + (r.height() - h) / 2.0);
+                // Paper under see-through parts.
+                ctx.set_paint(crate::PAPER);
+                ctx.fill_rect(&kurbo::Rect::new(x, y, x + w, y + h));
+                ctx.set_paint_transform(Affine::new([scale, 0.0, 0.0, scale, x, y]));
+                ctx.set_paint(vello_cpu::Image {
+                    image: vello_cpu::ImageSource::Pixmap(pixmap.clone()),
+                    sampler: vello_cpu::peniko::ImageSampler { quality: vello_cpu::peniko::ImageQuality::Medium, ..Default::default() },
+                });
+                ctx.fill_rect(&kurbo::Rect::new(x, y, x + w, y + h));
+                ctx.reset_paint_transform();
             }
             UiItem::HueStrip { rect } => {
                 use vello_cpu::peniko::Gradient;

@@ -240,16 +240,12 @@ impl App {
     /// The selected shapes get the picture in this file (their own settings
     /// kept; shapes without a picture get it as Fill), as one undo step.
     pub fn fill_with_picture_file(&mut self, path: &std::path::Path) {
-        let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| document::image::import(&bytes));
-        let imported = match result {
-            Ok(i) => i,
-            Err(e) => return self.tell(&tr!("ask-could-not-place"), &e),
-        };
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string());
-        self.session.doc.remember_import(&imported, name.as_deref());
-        let key = self.session.doc.add_image(imported.data);
-        let doc = &self.session.doc;
-        let objects: Vec<Object> = self.picture_shapes().into_iter().filter_map(|o| editor::images::with_picture(doc, o, &key)).collect();
-        self.apply_objects(objects, false);
+        self.read_picture(path, |app, imported, name| {
+            app.session.doc.remember_import(&imported, name.as_deref());
+            let key = app.session.doc.add_image(imported.data);
+            let doc = &app.session.doc;
+            let objects: Vec<Object> = app.picture_shapes().into_iter().filter_map(|o| editor::images::with_picture(doc, o, &key)).collect();
+            app.apply_objects(objects, false);
+        });
     }
 }

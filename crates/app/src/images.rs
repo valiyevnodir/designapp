@@ -24,13 +24,43 @@ impl App {
 
     /// Reads a picture file and places it.
     pub fn place_image_file(&mut self, path: &Path) {
-        let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| document::image::import(&bytes));
-        let imported = match result {
-            Ok(i) => i,
-            Err(e) => return self.tell(&tr!("ask-could-not-place"), &e),
-        };
+        self.read_picture(path, |app, imported, name| app.place_picture(imported, name));
+    }
+
+    /// Reads a picture file; a TIFF with several pages first asks which page
+    /// (Step 15f-1). `then` gets the picture and its name ("scan, page
+    /// 3.tif" for a page); problems are explained in a message.
+    pub fn read_picture(&mut self, path: &Path, then: impl FnOnce(&mut App, document::image::Imported, Option<String>) + 'static) {
         let name = path.file_name().map(|n| n.to_string_lossy().to_string());
-        self.place_picture(imported, name);
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => return self.tell(&tr!("ask-could-not-place"), &e.to_string()),
+        };
+        if document::image::page_count(&bytes) <= 1 {
+            return match document::image::import(&bytes) {
+                Ok(imported) => then(self, imported, name),
+                Err(e) => self.tell(&tr!("ask-could-not-place"), &e),
+            };
+        }
+        self.ask_which_page(std::sync::Arc::new(bytes), name, move |app, result| match result {
+            Some(Ok((imported, name))) => then(app, imported, name),
+            Some(Err(e)) => app.tell(&tr!("ask-could-not-place"), &e),
+            None => {}
+        });
+    }
+
+    /// The page chooser for a file with several pages: `then` gets the
+    /// chosen page read (with its name), or None when cancelled.
+    #[allow(clippy::type_complexity)]
+    fn ask_which_page(&mut self, bytes: std::sync::Arc<Vec<u8>>, name: Option<String>, then: impl FnOnce(&mut App, Option<Result<(document::image::Imported, Option<String>), String>>) + 'static) {
+        let count = document::image::page_count(&bytes);
+        let file = name.clone().unwrap_or_default();
+        let text = tr!("ask-which-page-text", name = file.as_str(), count = count as i64);
+        self.ask_page(&tr!("ask-which-page"), &text, bytes.clone(), move |app, page| {
+            let Some(page) = page else { return then(app, None) };
+            let result = document::image::import_page(&bytes, page).map(|imported| (imported, Some(page_name(name.as_deref(), page))));
+            then(app, Some(result));
+        });
     }
 
     /// Places an imported picture in the middle of the view.
@@ -56,6 +86,16 @@ impl App {
     }
 }
 
+/// The name of page `page` (from 0) of a picture file: "scan, page 3.tif".
+pub fn page_name(file: Option<&str>, page: usize) -> String {
+    let file = file.unwrap_or("");
+    let (stem, ext) = match file.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (file, String::new()),
+    };
+    format!("{}{ext}", tr!("picture-page-name", name = stem, page = (page + 1) as i64))
+}
+
 /// The usual pictures folder (~/Pictures), when there is one.
 fn dirs_pictures() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
@@ -79,6 +119,7 @@ impl App {
     /// the files was a PDF or a picture.
     pub fn receive_files(&mut self, paths: Vec<PathBuf>, arrival: Arrival) -> bool {
         let mut pictures = Vec::new();
+        let mut several_pages = Vec::new();
         let mut problems = Vec::new();
         let mut used = false;
         for path in paths {
@@ -88,19 +129,59 @@ impl App {
                 used = true;
                 continue;
             }
-            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| document::image::import(&b)) {
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    problems.push(format!("{}: {e}", name.unwrap_or_default()));
+                    continue;
+                }
+            };
+            if document::image::page_count(&bytes) > 1 {
+                several_pages.push((std::sync::Arc::new(bytes), name));
+                continue;
+            }
+            match document::image::import(&bytes) {
                 Ok(imported) => pictures.push((imported, name)),
                 Err(e) => problems.push(format!("{}: {e}", name.unwrap_or_default())),
             }
         }
-        used |= !pictures.is_empty();
+        used |= !pictures.is_empty() || !several_pages.is_empty();
+        if used {
+            self.choose_pages(several_pages, pictures, arrival, problems);
+        }
+        used
+    }
+
+    /// Asks for the page of each file with several pages, one after the
+    /// other (Cancel = that file is left out), then places all the pictures
+    /// together and reports the files that could not be read.
+    #[allow(clippy::type_complexity)]
+    fn choose_pages(
+        &mut self,
+        mut several_pages: Vec<(std::sync::Arc<Vec<u8>>, Option<String>)>,
+        mut pictures: Vec<(document::image::Imported, Option<String>)>,
+        arrival: Arrival,
+        mut problems: Vec<String>,
+    ) {
+        if !several_pages.is_empty() {
+            let (bytes, name) = several_pages.remove(0);
+            let file = name.clone().unwrap_or_default();
+            self.ask_which_page(bytes, name, move |app, result| {
+                match result {
+                    Some(Ok(picture)) => pictures.push(picture),
+                    Some(Err(e)) => problems.push(format!("{file}: {e}")),
+                    None => {}
+                }
+                app.choose_pages(several_pages, pictures, arrival, problems);
+            });
+            return;
+        }
         if !pictures.is_empty() {
             self.receive_pictures(pictures, arrival);
         }
-        if used && !problems.is_empty() {
+        if !problems.is_empty() {
             self.tell(&tr!("ask-could-not-place-some"), &problems.join("\n"));
         }
-        used
     }
 
     /// Pictures arriving: one picture with a shape to fill fills it (the

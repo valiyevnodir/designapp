@@ -50,6 +50,43 @@ pub fn placed(doc: &mut Document, page: usize, data: ImageData, file_ppi: Option
     object
 }
 
+/// A new document made of pictures (Step 15f-1: a TIFF's pages, or one
+/// picture opened as a document): one page per picture, each page exactly
+/// the picture's size at its pixels per inch (kept within PDF's page sizes
+/// by changing the size, never the proportions), the picture filling it.
+pub fn picture_document(pictures: Vec<(document::image::Imported, Option<String>)>) -> Document {
+    let mut doc = Document::new();
+    for (imported, name) in pictures {
+        doc.remember_import(&imported, name.as_deref());
+        let ppi = placing_ppi(&doc, imported.ppi);
+        let (w, h) = natural_size(&imported.data, ppi);
+        let (wu, hu) = (w.units().max(1) as f64, h.units().max(1) as f64);
+        let (min, max) = (crate::pagesize::MIN_SIDE.units() as f64, crate::pagesize::MAX_SIDE.units() as f64);
+        let scale = if wu.max(hu) > max {
+            max / wu.max(hu)
+        } else if wu.min(hu) < min {
+            (min / wu.min(hu)).min(max / wu.max(hu))
+        } else {
+            1.0
+        };
+        let (w, h) = (Length::from_units((wu * scale).round() as i64), Length::from_units((hu * scale).round() as i64));
+        // The first page's size is the document's size (pages of the same
+        // size then have no size of their own).
+        if doc.pages.is_empty() {
+            doc.page_size = document::model::Size { width: w, height: h };
+        }
+        doc.add_page(w, h);
+        let page = doc.pages.len() - 1;
+        let key = doc.add_image(imported.data);
+        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };
+        let id = doc.new_id();
+        let mut object = Object::new(id, ObjectKind::Rect(BoxShape { turn: Default::default(), x: Length::ZERO, y: Length::ZERO, width: w, height: h, corner: Default::default(), style }));
+        object.name = name;
+        doc.pages[page].objects.push(object);
+    }
+    doc
+}
+
 /// Several pictures side by side in a row (5 mm apart), the whole row
 /// centered on `center` (page coordinates; None = the middle of the
 /// margins), each its own size as in `placed`; tops lined up on the
@@ -365,6 +402,26 @@ pub fn can_hold_picture(object: &Object) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_document_has_a_page_of_each_pictures_own_size() {
+        let picture = |w: u32, ppi: Option<f64>| document::image::Imported {
+            data: ImageData::Pixels { width: w, height: 100, look: document::image::Look::plain(1), data: vec![9; w as usize * 100], alpha: None },
+            ppi,
+            original: None,
+            extension: "tif",
+        };
+        let doc = picture_document(vec![(picture(300, Some(150.0)), Some("a, page 1.tif".into())), (picture(200, None), None)]);
+        assert_eq!(doc.pages.len(), 2);
+        // 300 px at 150 ppi = 2 in; 100 px = 2/3 in.
+        assert_eq!((doc.pages[0].width, doc.pages[0].height), (Length::from_inch(2.0), Length::from_units(9_144_000 * 2 / 3)));
+        // No ppi in the file: 300 ppi.
+        assert_eq!(doc.pages[1].width, Length::from_units(9_144_000 * 2 / 3));
+        let ObjectKind::Rect(r) = &doc.pages[0].objects[0].kind else { panic!() };
+        assert_eq!((r.x, r.y, r.width, r.height), (Length::ZERO, Length::ZERO, doc.pages[0].width, doc.pages[0].height));
+        assert_eq!(doc.pages[0].objects[0].name.as_deref(), Some("a, page 1.tif"));
+        assert!(!doc.pages[0].own_size && doc.pages[1].own_size, "the document's size is the first page's");
+    }
 
     fn pixels(w: u32, h: u32) -> ImageData {
         ImageData::Pixels { width: w, height: h, look: document::image::Look::plain(1), data: vec![128; (w * h) as usize], alpha: None }

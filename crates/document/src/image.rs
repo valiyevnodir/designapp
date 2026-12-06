@@ -759,7 +759,11 @@ fn meaningful(ppi: Option<f64>) -> Option<f64> {
 /// its colour profile, and fax data as it is; other pictures become lossless
 /// pixels (16 bits kept).
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
-    let format = image::guess_format(bytes).map_err(|_| "this is not a picture file DesignApp can read".to_string())?;
+    // (The image library does not know BigTIFF's signature.)
+    let format = match tiff_directories(bytes) {
+        Some(_) => image::ImageFormat::Tiff,
+        None => image::guess_format(bytes).map_err(|_| "this is not a picture file DesignApp can read".to_string())?,
+    };
     if format == image::ImageFormat::Jpeg {
         let info = jpeg_info(bytes).ok_or_else(|| "this JPEG file is damaged".to_string())?;
         if matches!(info.components, 1 | 3 | 4) && info.width > 0 && info.height > 0 {
@@ -817,6 +821,100 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| format!("the picture cannot be read: {e}"))?;
     img.apply_orientation(orientation);
     Ok(Imported { data: pixels_of(&img, icc), ppi: meaningful(ppi), original, extension })
+}
+
+/// Is this a picture file DesignApp can read (by its first bytes)?
+pub fn is_picture(bytes: &[u8]) -> bool {
+    tiff_directories(bytes).is_some()
+        || image::guess_format(bytes).is_ok_and(|f| {
+            use image::ImageFormat as F;
+            matches!(f, F::Jpeg | F::Png | F::WebP | F::Tiff | F::Gif)
+        })
+}
+
+/// How many pages (pictures) a TIFF file holds; 1 for anything else.
+pub fn page_count(bytes: &[u8]) -> usize {
+    tiff_directories(bytes).map_or(1, |d| d.offsets.len().max(1))
+}
+
+/// Where a TIFF's page directories are, and how to read them.
+struct TiffDirectories {
+    big_endian: bool,
+    /// BigTIFF: 8-byte offsets and counts, 20-byte entries.
+    big_tiff: bool,
+    offsets: Vec<usize>,
+}
+
+fn tiff_directories(d: &[u8]) -> Option<TiffDirectories> {
+    let big_endian = match d.get(0..2)? {
+        b"II" => false,
+        b"MM" => true,
+        _ => return None,
+    };
+    let num = |at: usize, len: usize| -> Option<u64> {
+        let b = d.get(at..at + len)?;
+        let mut v = 0u64;
+        for k in 0..len {
+            let byte = if big_endian { b[k] } else { b[len - 1 - k] };
+            v = (v << 8) | byte as u64;
+        }
+        Some(v)
+    };
+    let big_tiff = match num(2, 2)? {
+        42 => false,
+        43 => true,
+        _ => return None,
+    };
+    let (mut at, count_len, entry_len, offset_len) = if big_tiff { (num(8, 8)?, 8, 20, 8) } else { (num(4, 4)?, 2, 12, 4) };
+    let mut offsets = Vec::new();
+    // A damaged file could point back at an earlier page: stop there.
+    while at != 0 && !offsets.contains(&(at as usize)) && offsets.len() < 100_000 {
+        let ifd = at as usize;
+        let count = num(ifd, count_len)? as usize;
+        offsets.push(ifd);
+        at = num(ifd + count_len + count * entry_len, offset_len).unwrap_or(0);
+    }
+    Some(TiffDirectories { big_endian, big_tiff, offsets })
+}
+
+/// Page `page` (counted from 0) of a TIFF file as a TIFF file of its own:
+/// the same bytes with the header pointing at that page's directory and
+/// that directory ending the list (so every reader sees just that page; the
+/// other pages' data stays inside, unused). None when there is no such page.
+pub fn tiff_page(bytes: &[u8], page: usize) -> Option<Vec<u8>> {
+    let dirs = tiff_directories(bytes)?;
+    let ifd = *dirs.offsets.get(page)?;
+    let put = |out: &mut Vec<u8>, at: usize, len: usize, v: u64| {
+        for k in 0..len {
+            let shift = 8 * if dirs.big_endian { len - 1 - k } else { k };
+            out[at + k] = (v >> shift) as u8;
+        }
+    };
+    let mut out = bytes.to_vec();
+    let (count_len, entry_len, offset_len, first_at) = if dirs.big_tiff { (8, 20, 8, 8) } else { (2, 12, 4, 4) };
+    let count = {
+        let b = out.get(ifd..ifd + count_len)?;
+        let mut v = 0usize;
+        for k in 0..count_len {
+            v = (v << 8) | if dirs.big_endian { b[k] } else { b[count_len - 1 - k] } as usize;
+        }
+        v
+    };
+    let next_at = ifd + count_len + count * entry_len;
+    out.get(next_at..next_at + offset_len)?;
+    put(&mut out, first_at, offset_len, ifd as u64);
+    put(&mut out, next_at, offset_len, 0);
+    Some(out)
+}
+
+/// `import` of one page of a file (TIFF pages: `tiff_page`; any other file
+/// has only page 0).
+pub fn import_page(bytes: &[u8], page: usize) -> Result<Imported, String> {
+    if page_count(bytes) <= 1 {
+        return import(bytes);
+    }
+    let one = tiff_page(bytes, page).ok_or_else(|| "this page cannot be read".to_string())?;
+    import(&one)
 }
 
 /// Is this WebP a moving picture (the "animation" flag of its VP8X part)?
@@ -1459,6 +1557,45 @@ pub(crate) mod tests {
         let ImageData::Pixels { look, .. } = &data else { panic!("{data:?}") };
         assert_eq!((look.colors.clone(), look.bits), (Colors::Rgb, 16));
         assert_eq!(round_trip(&data), data);
+    }
+
+    /// A TIFF with `pages` pages, each 3 x 2 gray pixels all set to its
+    /// page number times 40 (BigTIFF when `big`).
+    pub fn pages_tiff(pages: u8, big: bool) -> Vec<u8> {
+        use tiff::encoder::{colortype, TiffEncoder};
+        let mut file = Vec::new();
+        if big {
+            let mut enc = TiffEncoder::new_big(Cursor::new(&mut file)).unwrap();
+            for p in 0..pages {
+                enc.write_image::<colortype::Gray8>(3, 2, &[p * 40; 6]).unwrap();
+            }
+        } else {
+            let mut enc = TiffEncoder::new(Cursor::new(&mut file)).unwrap();
+            for p in 0..pages {
+                enc.write_image::<colortype::Gray8>(3, 2, &[p * 40; 6]).unwrap();
+            }
+        }
+        file
+    }
+
+    #[test]
+    fn every_page_of_a_tiff_can_be_placed_on_its_own() {
+        for big in [false, true] {
+            let file = pages_tiff(3, big);
+            assert_eq!(page_count(&file), 3);
+            for page in 0..3 {
+                let imported = import_page(&file, page).unwrap();
+                assert!(imported.original.is_none(), "the page is held as it is: nothing lost");
+                let ImageData::Pixels { data, .. } = &imported.data else { panic!("{:?}", imported.data) };
+                assert_eq!(data, &vec![page as u8 * 40; 6], "page {page} (big {big})");
+                // The one-page file shows just that page to other readers too.
+                let one = tiff_page(&file, page).unwrap();
+                assert_eq!(page_count(&one), 1);
+                assert_eq!(image::load_from_memory_with_format(&one, image::ImageFormat::Tiff).unwrap().to_luma8().into_raw(), vec![page as u8 * 40; 6]);
+            }
+            assert!(import_page(&file, 3).is_err());
+        }
+        assert_eq!(page_count(&png(2, 2)), 1);
     }
 
     /// A 16 x 4 black-and-white picture, Group 4 coded, in a TIFF.

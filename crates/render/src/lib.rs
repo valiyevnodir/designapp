@@ -1353,7 +1353,7 @@ fn with_pictures<T>(f: impl FnOnce(&mut Pictures) -> T) -> T {
 
 /// Halves straight RGBA pixels (each new pixel = the average of 2 x 2; an
 /// odd last row or column is averaged with itself).
-fn halve(w: u32, h: u32, px: &[u8]) -> (u32, u32, Vec<u8>) {
+pub(crate) fn halve(w: u32, h: u32, px: &[u8]) -> (u32, u32, Vec<u8>) {
     let (w, h) = (w as usize, h as usize);
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
     let mut out = vec![0u8; nw * nh * 4];

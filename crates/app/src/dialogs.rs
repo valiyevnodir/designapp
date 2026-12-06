@@ -35,14 +35,54 @@ pub struct Dialogs {
     /// The file given at start could not be opened: why (told once the
     /// window is there; a new document is shown instead).
     pub startup_problem: Option<String>,
+    /// The page chooser's small pictures, made in the background.
+    page_pictures: Option<Receiver<(usize, render::ui::Thumb)>>,
+    /// Tells the thread making them to stop (the box closed).
+    page_pictures_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Pixels scrolled over the page chooser not yet a whole row.
+    page_scroll: f64,
 }
 
 /// What a file dialog asks for.
 pub enum Pick {
-    Pdf,
+    /// File > Open: our PDFs and pictures (opened as new documents).
+    Open,
     Image,
     SaveAs(String),
     Folder,
+}
+
+/// Is this file a picture (not one of our PDFs)? By its first bytes.
+pub fn is_picture_path(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = vec![0u8; 64];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    head.truncate(n);
+    !head.starts_with(b"%PDF") && document::image::is_picture(&head)
+}
+
+/// A new document made of a picture file's pages (Step 15f-1), named after
+/// the file ("scan 2" when "scan" is taken), with changes to save.
+pub fn picture_session(path: &Path, library: Option<&Path>) -> Result<Session, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let file = path.file_name().map(|n| n.to_string_lossy().to_string());
+    let count = document::image::page_count(&bytes);
+    let mut pictures = Vec::new();
+    for page in 0..count {
+        let imported = document::image::import_page(&bytes, page)?;
+        let name = if count > 1 { crate::images::page_name(file.as_deref(), page) } else { file.clone().unwrap_or_default() };
+        pictures.push((imported, Some(name)));
+    }
+    let mut session = Session::new(editor::images::picture_document(pictures), library);
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    for k in 1..1000 {
+        let name = if k == 1 { stem.clone() } else { format!("{stem} {k}") };
+        if session.rename(&name, library).is_ok() {
+            break;
+        }
+    }
+    session.mark_changed();
+    Ok(session)
 }
 
 /// A new document: one A4 page.
@@ -74,6 +114,69 @@ impl App {
         self.redraw();
     }
 
+    /// Asks which page of a picture file to use (Step 15f-1): a box with a
+    /// small picture of every page (made in the background); `then` gets
+    /// the page (counted from 0), or None (Cancel, Esc).
+    pub fn ask_page(&mut self, title: &str, text: &str, bytes: std::sync::Arc<Vec<u8>>, then: impl FnOnce(&mut App, Option<usize>) + 'static) {
+        let count = document::image::page_count(&bytes);
+        self.ask(title, text, &[tr!("button-cancel")], move |app, choice| {
+            then(app, choice.and_then(|c| c.checked_sub(ui::PAGE_CHOICE)));
+        });
+        let size = self.window_size();
+        self.dialogs.message = Some(ui::MessageBox::with_pages(title, text, &[&tr!("button-cancel")], size, count));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.dialogs.page_pictures = Some(rx);
+        self.dialogs.page_pictures_stop = Some(stop.clone());
+        self.dialogs.page_scroll = 0.0;
+        let proxy = self.dialogs.proxy.clone();
+        std::thread::spawn(move || {
+            for page in 0..count {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let thumb = document::image::import_page(&bytes, page).ok().and_then(|i| render::ui::thumbnail(&i.data, 240));
+                if let Some(thumb) = thumb {
+                    if tx.send((page, thumb)).is_err() {
+                        return;
+                    }
+                    if let Some(p) = &proxy {
+                        p.wake_up();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Small pictures for the page chooser arrived.
+    pub fn page_pictures_ready(&mut self) {
+        let Some(rx) = &self.dialogs.page_pictures else { return };
+        let mut any = false;
+        while let Ok((page, thumb)) = rx.try_recv() {
+            if let Some(slot) = self.dialogs.message.as_mut().and_then(|m| m.pages.get_mut(page)) {
+                *slot = Some(thumb);
+                any = true;
+            }
+        }
+        if any {
+            self.redraw();
+        }
+    }
+
+    /// Scrolling over a message box (pages: by whole rows).
+    pub fn message_scroll(&mut self, dy: f64) {
+        self.dialogs.page_scroll += dy;
+        let rows = (self.dialogs.page_scroll / 60.0).trunc();
+        if rows != 0.0 {
+            self.dialogs.page_scroll -= rows * 60.0;
+            if self.dialogs.message.as_mut().is_some_and(|m| m.scroll_rows(rows as i64)) {
+                let p = self.mouse;
+                self.message_hover(p);
+                self.redraw();
+            }
+        }
+    }
+
     /// Just a message with an OK button.
     pub fn tell(&mut self, title: &str, text: &str) {
         self.ask(title, text, &[tr!("button-ok")], |_, _| {});
@@ -101,14 +204,33 @@ impl App {
         }
         if let Some(i) = self.dialogs.message.as_ref().and_then(|m| m.button_at(p)) {
             self.answer(Some(i));
+        } else if let Some(page) = self.dialogs.message.as_ref().and_then(|m| m.page_at(p)) {
+            self.answer(Some(ui::PAGE_CHOICE + page));
         }
     }
 
-    /// Enter = the main (first) button, Esc = no choice.
+    /// Enter = the main (first) button (with pages: the picked page),
+    /// Esc = no choice, arrows pick a page.
     pub fn message_key(&mut self, key: &winit::keyboard::Key<&str>) {
         use winit::keyboard::{Key, NamedKey};
+        let step = self.dialogs.message.as_ref().map_or(1, |m| m.row_step());
+        let arrow = match key {
+            Key::Named(NamedKey::ArrowLeft) => Some(-1),
+            Key::Named(NamedKey::ArrowRight) => Some(1),
+            Key::Named(NamedKey::ArrowUp) => Some(-step),
+            Key::Named(NamedKey::ArrowDown) => Some(step),
+            _ => None,
+        };
+        if let (Some(a), Some(m)) = (arrow, self.dialogs.message.as_mut()) {
+            m.move_page(a);
+            self.redraw();
+            return;
+        }
         match key {
-            Key::Named(NamedKey::Enter) => self.answer(Some(0)),
+            Key::Named(NamedKey::Enter) => match self.dialogs.message.as_ref().and_then(|m| m.page_hot) {
+                Some(page) => self.answer(Some(ui::PAGE_CHOICE + page)),
+                None => self.answer(Some(0)),
+            },
             Key::Named(NamedKey::Escape) => self.answer(None),
             _ => {}
         }
@@ -116,6 +238,10 @@ impl App {
 
     fn answer(&mut self, choice: Option<usize>) {
         self.dialogs.message = None;
+        self.dialogs.page_pictures = None;
+        if let Some(stop) = self.dialogs.page_pictures_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(then) = self.dialogs.answer.take() {
             then(self, choice);
         }
@@ -137,7 +263,11 @@ impl App {
                 dialog = dialog.set_directory(dir);
             }
             let result = match what {
-                Pick::Pdf => dialog.add_filter(&pdfs, &["pdf"]).pick_file(),
+                Pick::Open => dialog
+                    .add_filter(tr!("file-filter-open"), &["pdf", "PDF", "jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "JPG", "JPEG", "PNG", "TIF", "TIFF"])
+                    .add_filter(&pdfs, &["pdf"])
+                    .add_filter(&pictures, &["jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "JPG", "JPEG", "PNG"])
+                    .pick_file(),
                 Pick::Image => dialog.add_filter(&pictures, &["jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "JPG", "JPEG", "PNG"]).pick_file(),
                 Pick::SaveAs(name) => dialog.add_filter(&pdfs, &["pdf"]).set_file_name(name).save_file(),
                 Pick::Folder => dialog.pick_folder(),
@@ -385,7 +515,7 @@ impl App {
     pub fn open_document(&mut self) {
         self.when_saved(&tr!("action-open-document"), |app| {
             let start = app.library();
-            app.pick(Pick::Pdf, &tr!("file-open"), start, |app, path| {
+            app.pick(Pick::Open, &tr!("file-open"), start, |app, path| {
                 if let Some(path) = path {
                     app.open_path(&path);
                 }
@@ -397,6 +527,14 @@ impl App {
     /// program changed its pages, ask first.
     pub fn open_path(&mut self, path: &Path) {
         let library = self.library();
+        // A picture (Step 15f-1): a new document, one page per page of the
+        // file (a TIFF's several pages), each the picture's own size.
+        if is_picture_path(path) {
+            return match picture_session(path, library.as_deref()) {
+                Ok(session) => self.install(session),
+                Err(e) => self.tell(&tr!("ask-could-not-open"), &e),
+            };
+        }
         match session::open(path, library.as_deref()) {
             Ok(opened) if !opened.changed_outside => self.install(opened.session),
             Ok(opened) => self.ask_changed_outside(opened.session),

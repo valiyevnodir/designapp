@@ -472,6 +472,8 @@ impl ApplicationHandler for App {
         }
         // A file dialog answered.
         self.file_dialog_answered();
+        // Small pictures for the page chooser are ready.
+        self.page_pictures_ready();
         // A screen reader asked or pressed something.
         self.access_wake();
         // The fonts of this computer are found: fonts the text needs come back.
@@ -776,6 +778,13 @@ impl ApplicationHandler for App {
             // While something is held, scrolling and pinching are ignored
             // (a touchpad could move the page under a held object).
             WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if self.canvas.held.is_some() || self.panel_holding() || self.right_holding() => {}
+            // A message box waits: only its pages scroll.
+            WindowEvent::MouseWheel { delta, .. } if self.message_open() => match delta {
+                MouseScrollDelta::LineDelta(_, y) => self.message_scroll(-y as f64 * 60.0),
+                MouseScrollDelta::PixelDelta(p) => self.message_scroll(-p.y / factor),
+                _ => {}
+            },
+            WindowEvent::PinchGesture { .. } if self.message_open() => {}
             // Over the right panel: it scrolls.
             WindowEvent::MouseWheel { delta, .. } if self.on_font_list(self.mouse) => match delta {
                 MouseScrollDelta::LineDelta(_, y) => self.font_list_scroll(y as f64 * 60.0),
@@ -932,6 +941,12 @@ fn open(path: Option<PathBuf>) -> Result<Start, Box<dyn Error>> {
         Some(p) => {
             // A file that cannot be opened: a new document, and the reason
             // in a message once the window is there.
+            if dialogs::is_picture_path(&p) {
+                return Ok(match dialogs::picture_session(&p, library.as_deref()) {
+                    Ok(session) => (session, None, None),
+                    Err(e) => (blank(), None, Some(format!("{}: {e}", p.display()))),
+                });
+            }
             let opened = match session::open(&p, library.as_deref()) {
                 Ok(o) => o,
                 Err(e) => return Ok((blank(), None, Some(format!("{}: {e}", p.display())))),

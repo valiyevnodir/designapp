@@ -214,6 +214,11 @@ impl App {
     /// Timers: auto-save and the check of the saved file. Returns when to wake next.
     pub fn run_timers(&mut self) -> Option<Instant> {
         let now = Instant::now();
+        // A document that arrived with changes to save (a picture opened as
+        // a document, a recovered file) is saved like a changed one.
+        if self.canvas.save_at.is_none() && matches!(self.session.state(), SaveState::Pending) {
+            self.canvas.save_at = Some(now + SAVE_DELAY);
+        }
         if self.canvas.save_at.is_some_and(|t| t <= now) && self.canvas.held.is_none() {
             self.save_now();
         }

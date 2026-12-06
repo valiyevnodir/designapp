@@ -164,6 +164,9 @@ ask-could-not-open-window = Could not open a new window
 ask-could-not-open = Could not open the file
 ask-could-not-place = Could not place the picture
 ask-could-not-place-some = Some files could not be placed
+ask-which-page = Which page?
+ask-which-page-text = “{ $name }” has { $count } pages. Click the page to place.
+picture-page-name = { $name }, page { $page }
 # File names of copied pictures (pasted into a file manager).
 copied-picture-name = Picture
 copied-objects-name = Copied objects
@@ -176,6 +179,7 @@ action-open-document = open another document
 action-close = close DesignApp
 file-filter-pdf = PDF documents
 file-filter-images = Pictures (JPEG, PNG, WebP, TIFF, GIF)
+file-filter-open = PDF documents and pictures
 file-choose-library = Choose your library folder
 file-open = Open
 file-place-image = Place image

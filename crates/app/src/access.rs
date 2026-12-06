@@ -50,6 +50,7 @@ enum Act {
     MenuRow((f64, f64)),
     PageMenu((f64, f64)),
     Message(usize),
+    MessagePage([f64; 4]),
 }
 
 #[derive(Default)]
@@ -223,6 +224,7 @@ impl App {
                     self.menu_hover(p);
                     self.menu_release(p);
                 }
+                Act::MessagePage(r) => self.message_press(center(r)),
                 Act::Message(i) => {
                     if let Some(b) = self.dialogs.message.as_ref().and_then(|m| m.button_rects().get(i).copied()) {
                         self.message_press(center(b));
@@ -481,6 +483,15 @@ impl App {
                 acts.insert(bid, Act::Message(i));
                 nodes.push((bid, n));
                 kids.push(bid);
+            }
+            // Pages to choose from (only those shown can be pressed).
+            for (i, r) in m.page_rects() {
+                let pid = id(DIALOG_BUTTONS + 1000 + i as u64);
+                let mut n = node(Role::Button, &ui::tr!("access-page", page = (i + 1) as i64), r, f);
+                n.add_action(Action::Click);
+                acts.insert(pid, Act::MessagePage(r));
+                nodes.push((pid, n));
+                kids.push(pid);
             }
             d.set_children(kids);
             nodes.push((id(POPUP), d));

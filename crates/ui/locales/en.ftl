@@ -46,6 +46,7 @@ menu-open = Open…
 menu-place-image = Place image…
 menu-save-now = Save now
 menu-save-a-copy = Save a copy…
+menu-export = Export…
 menu-choose-library-folder = Choose library folder…
 menu-quit = Quit
 menu-undo = Undo
@@ -465,3 +466,30 @@ name-taken = Another document in your library already has this name.
 ## The title row
 
 window-app-name = DesignApp
+
+## Export (Step 18a)
+export-title = Export
+export-this-page = This page
+export-all-pages = All pages
+export-selection = Selection
+export-resolution = Resolution
+export-quality = Quality
+export-see-through = See-through background
+export-button = Export…
+export-pixels = { $width } × { $height } px
+export-too-big = Too big: at most { $most } pixels on a side
+export-pages = { $count } pages
+export-page-word = page
+export-choose-folder = Choose a folder for the pictures
+export-replace = Replace
+ask-export-replace = { $count ->
+    [one] A file with the same name is already there. Replace it?
+   *[other] { $count } files with the same names are already there. Replace them?
+}
+export-done = Exported
+export-failed = Not exported
+export-done-one = Saved as { $file }
+export-done-many = { $count } pictures saved in { $folder }
+export-could-not-pack = The picture could not be packed.
+export-one-tiff = One file with all pages
+export-done-tiff = { $count } pages saved in { $file }

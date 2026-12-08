@@ -245,7 +245,8 @@ impl App {
         let tip = self.widgets.tooltip_due(&self.widget_state);
         let spring = self.panel_timers();
         let tidy = self.tidy_timer(now);
-        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring, tidy].into_iter().flatten().min()
+        let toast = self.toast_timer(now);
+        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring, tidy, toast].into_iter().flatten().min()
     }
 
     /// Tidying up the library file (the whole file written anew without the
@@ -1071,6 +1072,7 @@ impl App {
                 Some('z') => self.undo(shift),
                 Some('s') if !shift => self.save_or_explain(),
                 Some('s') if shift => self.save_copy(),
+                Some('e') if shift => self.open_export(),
                 Some('n') if !shift => self.new_document(),
                 Some('o') if !shift => self.open_document(),
                 Some('k') if shift => self.place_image(),

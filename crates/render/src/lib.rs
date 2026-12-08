@@ -444,6 +444,78 @@ pub fn render_objects(doc: &Document, objects: &[Object], b: [f64; 4], scale: f6
     (w as u32, h as u32, data)
 }
 
+/// The largest picture side `render_page` makes (pixels).
+pub const MAX_EXPORT_SIDE: u32 = 16000;
+
+/// A page as a picture (Step 18a): `scale` pixels per point, white paper
+/// (or see-through), its objects cut at the page edges; with facing pages
+/// the other page's objects that reach onto it too (as in the PDF). Returns
+/// the size and the pixels (red, green, blue, alpha; see-through not
+/// multiplied in). None when it would be bigger than `MAX_EXPORT_SIDE`.
+pub fn render_page(doc: &Document, index: usize, scale: f64, see_through: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let page = doc.pages.get(index)?;
+    let (w, h) = export_size(page.width.to_pt(), page.height.to_pt(), scale)?;
+    let mut ctx = RenderContext::new_with(w as u16, h as u16, RenderSettings::default());
+    if !see_through {
+        ctx.set_paint(PAPER);
+        ctx.fill_rect(&kurbo::Rect::new(0.0, 0.0, w as f64, h as f64));
+    }
+    PICTURES_NOW.with(|n| n.set(true));
+    let own = View { scale, left: 0.0, top: 0.0 };
+    let partner = document::pages::partner(doc, index);
+    let left_page = document::pages::side(doc, index) == document::pages::Side::Left;
+    if let (Some((other, _)), false) = (partner, left_page) {
+        let dx = partner.map_or(0.0, |p| p.1.to_pt());
+        draw_objects(&mut ctx, doc, &doc.pages[other].objects, &View { scale, left: dx * scale, top: 0.0 });
+    }
+    draw_objects(&mut ctx, doc, &page.objects, &own);
+    if let (Some((other, dx)), true) = (partner, left_page) {
+        draw_objects(&mut ctx, doc, &doc.pages[other].objects, &View { scale, left: dx.to_pt() * scale, top: 0.0 });
+    }
+    PICTURES_NOW.with(|n| n.set(false));
+    Some((w, h, finish_export(ctx, w, h)))
+}
+
+/// Objects alone as a picture (Step 18a): the box `b` (points: left, top,
+/// right, bottom) at `scale` pixels per point, on white paper or
+/// see-through. None when bigger than `MAX_EXPORT_SIDE`.
+pub fn render_selection(doc: &Document, objects: &[Object], b: [f64; 4], scale: f64, see_through: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h) = export_size(b[2] - b[0], b[3] - b[1], scale)?;
+    let mut ctx = RenderContext::new_with(w as u16, h as u16, RenderSettings::default());
+    if !see_through {
+        ctx.set_paint(PAPER);
+        ctx.fill_rect(&kurbo::Rect::new(0.0, 0.0, w as f64, h as f64));
+    }
+    PICTURES_NOW.with(|n| n.set(true));
+    draw_objects(&mut ctx, doc, objects, &View { scale, left: -b[0] * scale, top: -b[1] * scale });
+    PICTURES_NOW.with(|n| n.set(false));
+    Some((w, h, finish_export(ctx, w, h)))
+}
+
+/// The pixel size of an area (points) at `scale` pixels per point: whole
+/// pixels, rounded (an A4 page at 300 ppi = 2480 x 3508); None when too big.
+pub fn export_size(width: f64, height: f64, scale: f64) -> Option<(u32, u32)> {
+    let px = |v: f64| (v * scale).round().max(1.0);
+    let (w, h) = (px(width), px(height));
+    (w <= MAX_EXPORT_SIDE as f64 && h <= MAX_EXPORT_SIDE as f64).then_some((w as u32, h as u32))
+}
+
+fn finish_export(mut ctx: RenderContext, w: u32, h: u32) -> Vec<u8> {
+    ctx.flush();
+    let mut pixmap = Pixmap::new(w as u16, h as u16);
+    ctx.render(&mut pixmap, &mut Resources::new());
+    let mut data = pixmap.data_as_u8_slice().to_vec();
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    data
+}
+
 /// The mouse pointer for turning (Step 16b): a curved double arrow round
 /// the corner, black with a white edge. `corner` 0 top-left, 1 top-right,
 /// 2 bottom-right, 3 bottom-left (where the arrow sits round the shape);
@@ -1815,6 +1887,24 @@ mod tests {
 
     const RED: Color = Color { r: 255, g: 0, b: 0 };
     const BLUE: Color = Color { r: 0, g: 0, b: 255 };
+
+    #[test]
+    fn a_page_picture_has_the_pages_size_and_paper() {
+        // Step 18a: A4 at 300 ppi = 2480 x 3508 pixels, white paper; the
+        // sample's blue rectangle (20 mm in, 217 mm down) is there.
+        let doc = Document::sample();
+        let (w, h, px) = render_page(&doc, 0, 300.0 / 72.0, false).unwrap();
+        assert_eq!((w, h), (2480, 3508));
+        let at = |x: f64, y: f64| {
+            let i = (((y / 25.4 * 300.0) as usize) * w as usize + (x / 25.4 * 300.0) as usize) * 4;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        assert_eq!(at(5.0, 5.0), [255, 255, 255, 255], "paper");
+        assert_eq!(at(30.0, 230.0), [40, 90, 200, 255], "the rectangle");
+        let (_, _, clear) = render_page(&doc, 0, 0.5, true).unwrap();
+        assert_eq!(clear[3], 0, "see-through background");
+        assert!(render_page(&doc, 0, 100.0, false).is_none(), "too big");
+    }
 
     /// A 100 x 200 pt page drawn at 1 pixel per point, 10 pixels from the corner,
     /// into a 120 x 220 pixel picture.

@@ -16,6 +16,7 @@ mod image_panel;
 mod images;
 mod dialogs;
 mod drop;
+mod export;
 mod focus;
 mod layout_panel;
 mod line_panel;
@@ -474,6 +475,8 @@ impl ApplicationHandler for App {
         }
         // A file dialog answered.
         self.file_dialog_answered();
+        // An export finished.
+        self.export_finished();
         // Small pictures for the page chooser are ready.
         self.page_pictures_ready();
         // A screen reader asked or pressed something.
@@ -718,6 +721,9 @@ impl ApplicationHandler for App {
                 if state == ElementState::Pressed && self.line_style_press(self.mouse) {
                     return;
                 }
+                if state == ElementState::Pressed && self.export_press(self.mouse) {
+                    return;
+                }
                 if self.right_typing() && state == ElementState::Pressed && !self.on_right_panel(self.mouse) {
                     self.right_commit();
                 }
@@ -893,6 +899,10 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if key == Key::Named(winit::keyboard::NamedKey::Escape) && self.close_line_style() {
+                    self.redraw();
+                    return;
+                }
+                if key == Key::Named(winit::keyboard::NamedKey::Escape) && self.close_export() {
                     self.redraw();
                     return;
                 }

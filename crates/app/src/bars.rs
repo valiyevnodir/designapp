@@ -179,6 +179,15 @@ impl App {
             out.panel.push(render::ui::UiItem::Rect { rect: [x, y, x + w, y + h], color: self.theme.popup, radius: 4.0 });
             out.panel.push(render::ui::UiItem::Text { x: x + 6.0, y: y + (h - size * 1.2) / 2.0, size, weight: 400, color: self.theme.text, text });
         }
+        // A short message at the bottom (a toast): it goes away by itself.
+        if let Some((text, _)) = &self.dialogs.toast {
+            let size = ui::text_size();
+            let (ww, wh) = self.window_size();
+            let (w, h) = ((ui::label_width(text) + 32.0).min(ww - 16.0), size * 1.2 + 20.0);
+            let (x, y) = ((ww - w) / 2.0, wh - h - 24.0);
+            out.panel.push(render::ui::UiItem::Rect { rect: [x, y, x + w, y + h], color: self.theme.tip, radius: 8.0 });
+            out.panel.push(render::ui::UiItem::Text { x: x + 16.0, y: y + 10.0, size, weight: 400, color: self.theme.tip_text, text: text.clone() });
+        }
         out
     }
 

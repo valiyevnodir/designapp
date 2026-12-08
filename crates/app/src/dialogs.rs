@@ -19,9 +19,14 @@ type Answer = Box<dyn FnOnce(&mut App, Option<usize>)>;
 /// What happens after a file dialog: gets the chosen path (None = cancelled).
 type Picked = Box<dyn FnOnce(&mut App, Option<PathBuf>)>;
 
+/// How long a toast stays.
+const TOAST_TIME: std::time::Duration = std::time::Duration::from_secs(4);
+
 #[derive(Default)]
 pub struct Dialogs {
     pub message: Option<ui::MessageBox>,
+    /// A short message at the bottom of the window and when it goes away.
+    pub toast: Option<(String, std::time::Instant)>,
     answer: Option<Answer>,
     /// A file dialog is open: its result arrives here.
     pending: Option<(Receiver<Option<PathBuf>>, Picked)>,
@@ -49,6 +54,8 @@ pub enum Pick {
     Open,
     Image,
     SaveAs(String),
+    /// Export: a picture file (name, ending).
+    SavePicture(String, String),
     Folder,
 }
 
@@ -182,6 +189,24 @@ impl App {
         self.ask(title, text, &[tr!("button-ok")], |_, _| {});
     }
 
+    /// A short message at the bottom of the window that goes away by itself
+    /// (for news that needs no answer, like a finished export).
+    pub fn toast(&mut self, text: &str) {
+        self.dialogs.toast = Some((text.to_string(), std::time::Instant::now() + TOAST_TIME));
+        self.update_overlay();
+    }
+
+    /// The toast's time is over: it goes. When to look again.
+    pub fn toast_timer(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let until = self.dialogs.toast.as_ref()?.1;
+        if until <= now {
+            self.dialogs.toast = None;
+            self.update_overlay();
+            return None;
+        }
+        Some(until)
+    }
+
     pub fn message_open(&self) -> bool {
         self.dialogs.message.is_some()
     }
@@ -270,6 +295,7 @@ impl App {
                     .pick_file(),
                 Pick::Image => dialog.add_filter(&pictures, &["jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "psd", "JPG", "JPEG", "PNG", "PSD"]).pick_file(),
                 Pick::SaveAs(name) => dialog.add_filter(&pdfs, &["pdf"]).set_file_name(name).save_file(),
+                Pick::SavePicture(name, ext) => dialog.add_filter(ext.to_uppercase(), &[ext.as_str()]).set_file_name(name).save_file(),
                 Pick::Folder => dialog.pick_folder(),
             };
             let _ = tx.send(result);

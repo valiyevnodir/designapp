@@ -33,3 +33,7 @@ rfd = "0.18.0"
 accesskit = "0.25.2"
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
 accesskit_unix = "0.24.1"
+
+[dev-dependencies]
+# Reading exported pictures back in tests (already used by document).
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "tiff"] }

@@ -100,6 +100,8 @@ pub struct RightPanel {
     pub line_scrub: Option<f64>,
     /// The arrowheads' sizes are set separately (off = both together).
     pub arrow_unlinked: bool,
+    /// File > Export… (Step 18a).
+    pub export: crate::export::ExportState,
     /// Its page (0 Letters, 1 Paragraph), the paragraph spacing split into
     /// Before / After, and the indents shown.
     pub typo_page: usize,
@@ -149,11 +151,11 @@ impl App {
 
     pub fn on_right_panel(&self, p: (f64, f64)) -> bool {
         let w = self.right_width();
-        (w > 0.0 && p.1 >= TOOLBAR_H && p.0 >= self.right_left() - EDGE_GRAB_PX) || self.on_typography(p) || self.on_line_style(p)
+        (w > 0.0 && p.1 >= TOOLBAR_H && p.0 >= self.right_left() - EDGE_GRAB_PX) || self.on_typography(p) || self.on_line_style(p) || self.on_export(p)
     }
 
     fn on_right_edge(&self, p: (f64, f64)) -> bool {
-        !self.on_typography(p) && !self.on_line_style(p)
+        !self.on_typography(p) && !self.on_line_style(p) && !self.on_export(p)
             && self.right_width() > 0.0 && p.1 >= TOOLBAR_H && (p.0 - self.right_left()).abs() <= EDGE_GRAB_PX
     }
 
@@ -203,7 +205,9 @@ impl App {
         let mut c = Vec::new();
         let width = self.right_width();
         if width <= 0.0 {
-            return Panel::default();
+            // The panels are hidden: only the Export window.
+            self.export_controls(&mut c);
+            return Panel { controls: c };
         }
         let left = self.right_left() + PAD;
         let right = self.right_left() + width - PAD;
@@ -242,6 +246,7 @@ impl App {
             // Nothing selected: the page settings.
             self.page_controls(&mut c, y, left, right);
             ui::fit_labels(&mut c);
+            self.export_controls(&mut c);
             return Panel { controls: c };
         };
 
@@ -345,6 +350,7 @@ impl App {
         y = self.text_controls(&mut c, y + 4.0, left, right);
         self.typography_controls(&mut c);
         self.line_controls(&mut c);
+        self.export_controls(&mut c);
         if !self.is_editing_text() {
             y = self.layout_controls(&mut c, y + 4.0, left, right);
         }
@@ -687,6 +693,12 @@ impl App {
                     }
                     self.changed();
                 }
+                PanelEvent::Commit(id, text) if crate::export::is_export_id(id) => self.export_commit(id, &text),
+                PanelEvent::ScrubStart(id) if crate::export::is_export_id(id) => self.export_scrub_start(id),
+                PanelEvent::Scrub(id, dx) if crate::export::is_export_id(id) => self.export_scrub(id, dx),
+                PanelEvent::ScrubEnd(id) if crate::export::is_export_id(id) => self.export_scrub_end(),
+                PanelEvent::Click(id) if crate::export::is_export_id(id) => self.export_click(id),
+                PanelEvent::Choose(id, i) if crate::export::is_export_id(id) => self.export_choose(id, i),
                 PanelEvent::Commit(id, text) if crate::line_panel::is_line_id(id) => self.line_commit(id, &text),
                 PanelEvent::ScrubStart(id) if crate::line_panel::is_line_id(id) => self.line_scrub_start(id),
                 PanelEvent::Scrub(id, dx) if crate::line_panel::is_line_id(id) => self.line_scrub(id, dx),
@@ -1040,6 +1052,11 @@ impl App {
     pub fn right_widgets(&self, out: &mut Widgets) {
         let width = self.right_width();
         if width <= 0.0 {
+            // The panels are hidden: only the Export window.
+            if let Some(r) = self.export_rect() {
+                out.popups.push(r);
+                out.panel.extend(self.right_controls().draw(&self.right.state, &self.theme));
+            }
             return;
         }
         let (w, h) = self.window_size();
@@ -1053,6 +1070,9 @@ impl App {
             out.popups.push(r);
         }
         if let Some(r) = self.line_rect() {
+            out.popups.push(r);
+        }
+        if let Some(r) = self.export_rect() {
             out.popups.push(r);
         }
         let visible = Panel {

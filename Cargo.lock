@@ -733,6 +733,7 @@ dependencies = [
  "dark-light",
  "document",
  "editor",
+ "image",
  "png",
  "pollster",
  "render",

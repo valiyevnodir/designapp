@@ -20,6 +20,7 @@ const LIBRARY: u32 = 3005;
 const QUIT: u32 = 3006;
 const SEARCH: u32 = 3007;
 const NEW_WINDOW: u32 = 3008;
+const EXPORT: u32 = 3009;
 const UNDO: u32 = 3010;
 const REDO: u32 = 3011;
 const CUT: u32 = 3012;
@@ -110,6 +111,7 @@ impl App {
                     E::action(PLACE_IMAGE, &tr!("menu-place-image"), "Ctrl+Shift+K", true).line(),
                     E::action(SAVE, &tr!("menu-save-now"), "Ctrl+S", true).line(),
                     E::action(SAVE_COPY, &tr!("menu-save-a-copy"), "Ctrl+Shift+S", true),
+                    E::action(EXPORT, &tr!("menu-export"), "Ctrl+Shift+E", true),
                     E::action(LIBRARY, &tr!("menu-choose-library-folder"), "", true),
                     E::action(QUIT, &tr!("menu-quit"), "Ctrl+Q", true).line(),
                 ],
@@ -375,6 +377,7 @@ impl App {
             OPEN => self.open_document(),
             PLACE_IMAGE => self.place_image(),
             SAVE_COPY => self.save_copy(),
+            EXPORT => self.open_export(),
             LIBRARY => self.choose_library(|_, _| {}),
             QUIT => self.quit_requested = true,
             UNDO => self.undo(false),

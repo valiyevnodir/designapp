@@ -318,6 +318,12 @@ struct Tiff<'a> {
 
 impl Tiff<'_> {
     fn file(&self, strip: &[u8]) -> Vec<u8> {
+        tiff_pages(&[(self, strip)])
+    }
+
+    /// This page's field list written at the end of `out` (its strip at
+    /// `strip_at`); returns where its "next page" pointer lies.
+    fn write_fields(&self, out: &mut Vec<u8>, strip_at: usize, strip_len: usize) -> usize {
         // Field: tag, type (3 short, 4 long, 5 rational, 7 undefined), count, value.
         enum V {
             Short(Vec<u16>),
@@ -332,10 +338,10 @@ impl Tiff<'_> {
             (258, V::Short(vec![self.bits; self.samples as usize])),
             (259, V::Short(vec![self.compression])),
             (262, V::Short(vec![self.photometric])),
-            (273, V::Long(0)), // strip offset, filled in below
+            (273, V::Long(strip_at as u32)),
             (277, V::Short(vec![self.samples])),
             (278, V::Long(self.height)),
-            (279, V::Long(strip.len() as u32)),
+            (279, V::Long(strip_len as u32)),
             (282, V::Rational(ppi, 100)),
             (283, V::Rational(ppi, 100)),
             (284, V::Short(vec![1])),
@@ -354,22 +360,14 @@ impl Tiff<'_> {
             fields.push((*tag, V::Bytes(bytes.clone())));
         }
         fields.sort_by_key(|f| f.0);
-        // Layout: header (8), the strip, then the field list, then values
-        // that do not fit in 4 bytes.
-        let mut out = b"MM\0\x2a".to_vec();
-        let ifd_at = 8 + strip.len() + (strip.len() & 1);
-        out.extend_from_slice(&(ifd_at as u32).to_be_bytes());
-        out.extend_from_slice(strip);
-        if strip.len() & 1 == 1 {
-            out.push(0);
-        }
+        let ifd_at = out.len();
         let extra_at = ifd_at + 2 + fields.len() * 12 + 4;
         let mut extra: Vec<u8> = Vec::new();
         let mut ifd: Vec<u8> = (fields.len() as u16).to_be_bytes().to_vec();
         for (tag, value) in &fields {
             let (kind, count, bytes): (u16, u32, Vec<u8>) = match value {
                 V::Short(v) => (3, v.len() as u32, v.iter().flat_map(|x| x.to_be_bytes()).collect()),
-                V::Long(v) => (4, 1, if *tag == 273 { 8u32.to_be_bytes().to_vec() } else { v.to_be_bytes().to_vec() }),
+                V::Long(v) => (4, 1, v.to_be_bytes().to_vec()),
                 V::Rational(a, b) => (5, 1, [a.to_be_bytes(), b.to_be_bytes()].concat()),
                 V::Bytes(v) => (7, v.len() as u32, v.clone()),
             };
@@ -388,11 +386,73 @@ impl Tiff<'_> {
                 }
             }
         }
+        let next = ifd_at + ifd.len();
         ifd.extend_from_slice(&0u32.to_be_bytes());
         out.extend_from_slice(&ifd);
         out.extend_from_slice(&extra);
-        out
+        next
     }
+}
+
+/// A TIFF (big-endian) of one or more pages, each one strip: per page its
+/// strip, then its field list; each page's list points to the next.
+fn tiff_pages(pages: &[(&Tiff, &[u8])]) -> Vec<u8> {
+    let mut out = b"MM\0\x2a\0\0\0\0".to_vec();
+    let mut pointer = 4;
+    for (fields, strip) in pages {
+        let strip_at = out.len();
+        out.extend_from_slice(strip);
+        if out.len() & 1 == 1 {
+            out.push(0);
+        }
+        let ifd_at = out.len() as u32;
+        out[pointer..pointer + 4].copy_from_slice(&ifd_at.to_be_bytes());
+        pointer = fields.write_fields(&mut out, strip_at, strip.len());
+    }
+    out
+}
+
+/// Drawn pages (8-bit RGBA, see-through not multiplied in) as ONE TIFF with
+/// a page each (Step 18a, owner): RGB, plus see-through as an extra channel
+/// when a page has any; packed with Deflate (TIFF compression 8). Pages are
+/// packed as they are added, so only one page's pixels are held at a time.
+#[derive(Default)]
+pub struct TiffPages {
+    pages: Vec<(Tiff<'static>, Vec<u8>)>,
+}
+
+impl TiffPages {
+    pub fn add(&mut self, width: u32, height: u32, rgba: &[u8], ppi: f64) -> Option<()> {
+        use std::io::Write;
+        let n = width as usize * height as usize;
+        let pixels = rgba.get(..n * 4)?.as_chunks::<4>().0;
+        let solid = pixels.iter().all(|p| p[3] == 255);
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        if solid {
+            let body: Vec<u8> = pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            z.write_all(&body).ok()?;
+        } else {
+            z.write_all(&rgba[..n * 4]).ok()?;
+        }
+        let strip = z.finish().ok()?;
+        let samples = if solid { 3 } else { 4 };
+        self.pages.push((Tiff { width, height, bits: 8, samples, extra: !solid, photometric: 2, compression: 8, icc: None, ppi, colormap: None, tags: Vec::new() }, strip));
+        Some(())
+    }
+
+    pub fn finish(&self) -> Vec<u8> {
+        let refs: Vec<(&Tiff, &[u8])> = self.pages.iter().map(|(t, s)| (t, s.as_slice())).collect();
+        tiff_pages(&refs)
+    }
+}
+
+/// Several drawn pages as one TIFF (see `TiffPages`).
+pub fn export_tiff_pages(pages: &[(u32, u32, Vec<u8>)], ppi: f64) -> Option<Vec<u8>> {
+    let mut out = TiffPages::default();
+    for (w, h, rgba) in pages {
+        out.add(*w, *h, rgba, ppi)?;
+    }
+    Some(out.finish())
 }
 
 /// An 8-bit RGB TIFF (big-endian), all pixels mid gray, with one more
@@ -603,5 +663,109 @@ mod tests {
         let imported = crate::image::Imported { data: picture, ppi: None, original: Some(Arc::new(bytes.clone())), extension: "gif", layers: None };
         let (doc, key) = doc_with(imported, Some("cat.gif"));
         assert_eq!(own_file(&doc, &key, 300.0).unwrap(), (bytes, "gif".to_string()));
+    }
+}
+
+/// The picture formats of Export (Step 18a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ExportFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+    Tiff,
+}
+
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 4] = [ExportFormat::Png, ExportFormat::Jpeg, ExportFormat::Webp, ExportFormat::Tiff];
+
+    /// The file ending.
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "png",
+            ExportFormat::Jpeg => "jpg",
+            ExportFormat::Webp => "webp",
+            ExportFormat::Tiff => "tif",
+        }
+    }
+
+    /// Can the format hold see-through parts (JPEG cannot)?
+    pub fn has_see_through(self) -> bool {
+        self != ExportFormat::Jpeg
+    }
+}
+
+/// A drawn picture (8-bit RGBA, see-through not multiplied in) as a file:
+/// PNG, lossless WebP and TIFF keep see-through parts (left out when every
+/// pixel is solid); JPEG lies them on white, packed at `quality` (1-100).
+/// `ppi` is written where the format has a place for it (WebP has none).
+pub fn export_file(width: u32, height: u32, rgba: &[u8], ppi: f64, format: ExportFormat, quality: u8) -> Option<Vec<u8>> {
+    let n = width as usize * height as usize;
+    let pixels = rgba.get(..n * 4)?.as_chunks::<4>().0;
+    let solid = pixels.iter().all(|p| p[3] == 255);
+    let rgb: Vec<u8> = if format == ExportFormat::Jpeg {
+        // On white paper.
+        pixels.iter().flat_map(|p| {
+            let a = p[3] as u32;
+            [0, 1, 2].map(|c| ((p[c] as u32 * a + 255 * (255 - a) + 127) / 255) as u8)
+        }).collect()
+    } else {
+        pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
+    };
+    let alpha: Option<Vec<u8>> = (!solid && format.has_see_through()).then(|| pixels.iter().map(|p| p[3]).collect());
+    let look = Look { colors: Colors::Rgb, bits: 8, icc: None };
+    match format {
+        ExportFormat::Png => png_of(width, height, &look, &rgb, alpha.as_deref(), ppi),
+        // Packed with Deflate (the same writer as several-page TIFFs).
+        ExportFormat::Tiff => export_tiff_pages(&[(width, height, rgba[..n * 4].to_vec())], ppi),
+        ExportFormat::Webp => webp_of(width, height, &look, &rgb, alpha.as_deref()),
+        ExportFormat::Jpeg => {
+            use image::codecs::jpeg::{JpegEncoder, PixelDensity};
+            let mut out = Vec::new();
+            let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+            encoder.set_pixel_density(PixelDensity::dpi(ppi.round().clamp(1.0, 65535.0) as u16));
+            encoder.encode(&rgb, width, height, image::ExtendedColorType::Rgb8).ok()?;
+            Some(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn every_format_reads_back_with_its_pixels() {
+        // 3 x 2: a see-through pixel, the rest solid colours.
+        let mut rgba = [200u8, 40, 30, 255].repeat(6);
+        rgba[3] = 0;
+        for format in ExportFormat::ALL {
+            let file = export_file(3, 2, &rgba, 300.0, format, 95).unwrap();
+            let back = image::load_from_memory(&file).unwrap().to_rgba8();
+            assert_eq!(back.dimensions(), (3, 2), "{format:?}");
+            let p = back.get_pixel(2, 1).0;
+            if format == ExportFormat::Jpeg {
+                assert!(p[0].abs_diff(200) < 12 && p[1].abs_diff(40) < 12, "{p:?}");
+                assert_eq!(back.get_pixel(0, 0).0[3], 255, "JPEG has no see-through");
+            } else {
+                assert_eq!(p, [200, 40, 30, 255], "{format:?}");
+                assert_eq!(back.get_pixel(0, 0).0[3], 0, "{format:?} keeps see-through");
+            }
+        }
+        // Several pages in one TIFF: each page reads back, see-through kept.
+        let red = [255u8, 0, 0, 255].repeat(12);
+        let file = export_tiff_pages(&[(3, 2, rgba.clone()), (4, 3, red)], 150.0).unwrap();
+        assert_eq!(crate::image::page_count(&file), 2);
+        let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(file.clone())).unwrap();
+        assert_eq!(decoder.dimensions().unwrap(), (3, 2));
+        decoder.next_image().unwrap();
+        assert_eq!(decoder.dimensions().unwrap(), (4, 3));
+        let first = image::load_from_memory(&file).unwrap().to_rgba8();
+        assert_eq!(first.get_pixel(0, 0).0[3], 0);
+        assert_eq!(first.get_pixel(2, 1).0, [200, 40, 30, 255]);
+        // A PNG says its ppi.
+        let file = export_file(3, 2, &rgba, 300.0, ExportFormat::Png, 90).unwrap();
+        let reader = png::Decoder::new(std::io::Cursor::new(file)).read_info().unwrap();
+        assert_eq!(reader.info().pixel_dims.unwrap().xppu, 11811);
     }
 }

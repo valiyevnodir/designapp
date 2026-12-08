@@ -635,13 +635,141 @@ pub fn style_of(kind: &ObjectKind) -> Option<&Style> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Stroke {
     pub color: Color,
     pub width: Length,
     /// How corners are drawn. Older files without it get sharp corners.
     #[serde(default)]
     pub join: Join,
+    /// Solid or dashed (Step 17b).
+    #[serde(default, skip_serializing_if = "Dash::is_solid")]
+    pub dash: Dash,
+    /// Dashes at their exact lengths, running on round the shape like a
+    /// tape (PDF's own way). Off (the default): each side between corners
+    /// holds whole dashes, stretched or squeezed a little, with a dash
+    /// centred on every corner and full dashes at a line's ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dash_exact: bool,
+    /// How the line (and each dash) ends.
+    #[serde(default, skip_serializing_if = "Cap::is_flat")]
+    pub cap: Cap,
+    /// Where the outline lies on a closed shape's edge (open lines: always
+    /// centred).
+    #[serde(default, skip_serializing_if = "StrokePlace::is_centre")]
+    pub place: StrokePlace,
+}
+
+/// Dashes of an outline. The ready-made patterns follow the line width (a
+/// thick dotted line stays dotted); your own lengths are fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Dash {
+    #[default]
+    Solid,
+    /// Dashes 3 widths long, 3 widths apart.
+    Dashed,
+    /// Dots (round unless the ends are square) 2 widths apart.
+    Dotted,
+    /// A dash 4 widths long, a gap of 2, a dot, a gap of 2.
+    DashDot,
+    /// Own lengths.
+    Own { dash: Length, gap: Length },
+}
+
+impl Dash {
+    pub fn is_solid(&self) -> bool {
+        *self == Dash::Solid
+    }
+}
+
+/// The ends of a line and of each dash (PDF line cap: 0, 1, 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Cap {
+    /// Cut off exactly at the end.
+    #[default]
+    Flat,
+    /// A half circle beyond the end.
+    Round,
+    /// A half square beyond the end.
+    Square,
+}
+
+impl Cap {
+    pub fn is_flat(&self) -> bool {
+        *self == Cap::Flat
+    }
+}
+
+/// Where an outline lies on the edge of a closed shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StrokePlace {
+    /// Half inside, half outside (PDF's own kind).
+    #[default]
+    Centre,
+    /// All inside the shape: drawn twice as wide and cut to the shape.
+    Inside,
+    /// All outside: drawn twice as wide and cut to the area around it.
+    Outside,
+}
+
+impl StrokePlace {
+    pub fn is_centre(&self) -> bool {
+        *self == StrokePlace::Centre
+    }
+}
+
+/// Does the outline close on itself (a rectangle, an ellipse, a closed path)?
+pub fn is_closed(segments: &[Segment]) -> bool {
+    segments.iter().any(|s| matches!(s, Segment::Close))
+}
+
+impl Stroke {
+    /// Where it lies on these segments (open lines: always centred).
+    pub fn place_on(&self, segments: &[Segment]) -> StrokePlace {
+        if is_closed(segments) {
+            self.place
+        } else {
+            StrokePlace::Centre
+        }
+    }
+
+    /// The width of the line as drawn: twice the width when it lies inside
+    /// or outside (half of it is then cut away by the shape's edge).
+    pub fn drawn_width(&self, segments: &[Segment]) -> Length {
+        match self.place_on(segments) {
+            StrokePlace::Centre => self.width,
+            _ => Length::from_units(self.width.units() * 2),
+        }
+    }
+
+    /// The ends as drawn: a dotted line with flat ends gets round dots
+    /// (a dot of no length with flat ends would not show).
+    pub fn drawn_cap(&self) -> Cap {
+        let dots = matches!(self.dash, Dash::Dotted) || matches!(self.dash, Dash::Own { dash, .. } if dash.units() == 0);
+        if dots && self.cap == Cap::Flat {
+            Cap::Round
+        } else {
+            self.cap
+        }
+    }
+
+    /// Dashes fitted to the corners (drawn as separate pieces)?
+    pub fn fits_dashes(&self) -> bool {
+        !self.dash_exact && !self.dash_pattern().is_empty()
+    }
+
+    /// The dash pattern in points (on, off, on, off ...); empty = solid.
+    pub fn dash_pattern(&self) -> Vec<f64> {
+        let w = self.width.to_pt();
+        match self.dash {
+            Dash::Solid => Vec::new(),
+            Dash::Dashed => vec![3.0 * w, 3.0 * w],
+            Dash::Dotted => vec![0.0, 2.0 * w],
+            Dash::DashDot => vec![4.0 * w, 2.0 * w, 0.0, 2.0 * w],
+            Dash::Own { dash, gap } if gap.units() > 0 => vec![dash.to_pt(), gap.to_pt()],
+            Dash::Own { .. } => Vec::new(),
+        }
+    }
 }
 
 /// The corner style of an outline (PDF line join: 0, 1, 2).
@@ -655,7 +783,7 @@ pub enum Join {
     Cut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -895,7 +1023,7 @@ impl Document {
         let outline = Stroke {
             color: dark,
             width: Length::from_mm(0.35),
-            join: Join::Sharp,
+            join: Join::Sharp, ..Default::default()
         };
 
         let mut doc = Document::new();

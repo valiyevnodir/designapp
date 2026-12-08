@@ -7,7 +7,7 @@ pub mod viewport;
 pub use viewport::Viewport;
 
 use document::geometry::{ellipse_segments, rect_segments};
-use document::model::{Color, Document, Object, ObjectKind, Page, Point, Segment, Style};
+use document::model::{Color, Document, Object, ObjectKind, Page, Point, Segment, StrokePlace, Style};
 use document::units::Length;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{self, BezPath, Cap, Join, Rect};
@@ -29,7 +29,6 @@ const MARGIN_COLOR: AlphaColor<Srgb> = AlphaColor::from_rgb8(214, 0, 214);
 const BLEED_COLOR: AlphaColor<Srgb> = AlphaColor::from_rgb8(255, 140, 0);
 const GUIDE_COLOR: AlphaColor<Srgb> = AlphaColor::from_rgb8(0, 190, 230);
 /// PDF's default for sharp corners, so outlines look the same on screen and on paper.
-const PDF_MITER_LIMIT: f64 = 10.0;
 /// Selection marks.
 const SELECTION_BLUE: AlphaColor<Srgb> = AlphaColor::from_rgb8(13, 153, 255);
 const SELECTION_AREA: AlphaColor<Srgb> = AlphaColor::from_rgba8(13, 153, 255, 30);
@@ -1221,20 +1220,45 @@ fn draw_shape(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, segmen
         draw_image(ctx, doc, kind, fill, &path, view);
     }
     if let Some(stroke) = style.stroke {
-        let width = stroke.width.to_pt() * view.scale;
-        let join = match stroke.join {
-            document::model::Join::Sharp => Join::Miter,
-            document::model::Join::Round => Join::Round,
-            document::model::Join::Cut => Join::Bevel,
-        };
-        ctx.set_stroke(
-            kurbo::Stroke::new(width)
-                .with_join(join)
-                .with_miter_limit(PDF_MITER_LIMIT)
-                .with_caps(Cap::Butt),
-        );
+        ctx.set_stroke(document::geometry::kurbo_stroke(&stroke, segments, view.scale));
         ctx.set_paint(color(stroke.color));
-        ctx.stroke_path(&path);
+        // Inside / outside (Step 17b): drawn twice as wide and cut by the
+        // shape's edge, so exactly the width lies on the chosen side.
+        let place = stroke.place_on(segments);
+        if place != StrokePlace::Centre && !stroke.dash_pattern().is_empty() {
+            // Dashes on an outline lying inside / outside: a line of the
+            // normal width along the edge moved by half the width (as the PDF).
+            let centred = document::model::Stroke { place: StrokePlace::Centre, ..stroke };
+            ctx.set_stroke(document::geometry::kurbo_stroke(&centred, segments, view.scale));
+            let half = stroke.width.to_pt() * view.scale / 2.0;
+            let outward = if place == StrokePlace::Outside { half } else { -half };
+            let moved = document::geometry::offset_closed(&path, outward, stroke.join);
+            ctx.stroke_path(&document::geometry::dash_pieces(&stroke, &moved, view.scale).unwrap_or(moved));
+            return;
+        }
+        match place {
+            // Dashes fitted to the corners are drawn as separate pieces.
+            StrokePlace::Centre => match document::geometry::dash_pieces(&stroke, &path, view.scale) {
+                Some(pieces) => ctx.stroke_path(&pieces),
+                None => ctx.stroke_path(&path),
+            },
+            StrokePlace::Inside => {
+                ctx.set_fill_rule(Fill::NonZero);
+                ctx.push_clip_layer(&path);
+                ctx.stroke_path(&path);
+                ctx.pop_layer();
+            }
+            StrokePlace::Outside => {
+                // Everything but the shape: a huge box with the shape cut out.
+                let mut outside = kurbo::Shape::to_path(&kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7), 0.1);
+                outside.extend(path.iter());
+                ctx.set_fill_rule(Fill::EvenOdd);
+                ctx.push_clip_layer(&outside);
+                ctx.stroke_path(&path);
+                ctx.pop_layer();
+                ctx.set_fill_rule(Fill::NonZero);
+            }
+        }
     }
 }
 
@@ -1840,7 +1864,7 @@ mod tests {
                 stroke: Some(Stroke {
                     color: BLUE,
                     width: Length::from_pt(4.0),
-                    join: document::model::Join::Sharp,
+                    join: document::model::Join::Sharp, ..Default::default()
                 }),
                 image: None,
             },

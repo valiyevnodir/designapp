@@ -18,6 +18,7 @@ mod dialogs;
 mod drop;
 mod focus;
 mod layout_panel;
+mod line_panel;
 mod main_menu;
 mod page_panel;
 mod pages_panel;
@@ -293,6 +294,7 @@ impl App {
 
     fn draw(&mut self) {
         self.forget_typography();
+        self.forget_line_style();
         // Things that move by themselves: edge scrolling, sliding items,
         // the page list while a page is dragged at its edge.
         self.edge_scroll_step();
@@ -713,6 +715,9 @@ impl ApplicationHandler for App {
                 if state == ElementState::Pressed && self.typography_press(self.mouse) {
                     return;
                 }
+                if state == ElementState::Pressed && self.line_style_press(self.mouse) {
+                    return;
+                }
                 if self.right_typing() && state == ElementState::Pressed && !self.on_right_panel(self.mouse) {
                     self.right_commit();
                 }
@@ -884,6 +889,10 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if key == Key::Named(winit::keyboard::NamedKey::Escape) && !self.is_editing_text() && self.close_typography() {
+                    self.redraw();
+                    return;
+                }
+                if key == Key::Named(winit::keyboard::NamedKey::Escape) && self.close_line_style() {
                     self.redraw();
                     return;
                 }

@@ -65,6 +65,14 @@ pub struct Props {
     pub flipped: (bool, bool),
     /// Each selected object's opacity (1/1000; Step 17a).
     pub opacity: Shared<u16>,
+    /// The outlines' dashes, ends and place (Step 17b; of shapes with an outline).
+    pub dash: Shared<document::model::Dash>,
+    pub cap: Shared<document::model::Cap>,
+    /// Dashes at their exact lengths (false = fitted to the corners).
+    pub dash_exact: Shared<bool>,
+    pub place: Shared<document::model::StrokePlace>,
+    /// A closed shape with an outline is selected (Position applies).
+    pub closed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +118,12 @@ pub enum Change {
     Flip(bool),
     /// Each selected object's opacity, in 1/1000 (0 to 1000).
     Opacity(u16),
+    /// The outlines' dashes, ends, place (shapes with an outline only).
+    Dash(document::model::Dash),
+    Cap(document::model::Cap),
+    /// Dashes at their exact lengths (true) or fitted to the corners.
+    DashExact(bool),
+    Place(document::model::StrokePlace),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -250,6 +264,14 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
         },
         angle: crate::rotate::angles(objects.iter().copied()).map(|a| shared(a.into_iter(), 0)),
         opacity: shared(objects.iter().map(|o| o.opacity.min(document::model::FULL_OPACITY)), document::model::FULL_OPACITY),
+        dash: shared(styles.iter().filter_map(|s| s.stroke.map(|k| k.dash)), Default::default()),
+        cap: shared(styles.iter().filter_map(|s| s.stroke.map(|k| k.cap)), Default::default()),
+        dash_exact: shared(styles.iter().filter_map(|s| s.stroke.map(|k| k.dash_exact)), false),
+        place: shared(styles.iter().filter_map(|s| s.stroke.map(|k| k.place)), Default::default()),
+        closed: shapes.iter().any(|o| {
+            style_of(o).is_some_and(|s| s.stroke.is_some())
+                && document::bounds::outline_of(&o.kind).is_some_and(|(seg, _)| document::model::is_closed(&seg))
+        }),
         flipped: crate::rotate::flips(objects.iter().copied()).map_or((false, false), |f| {
             (!f.is_empty() && f.iter().all(|f| f.0), !f.is_empty() && f.iter().all(|f| f.1))
         }),
@@ -333,20 +355,35 @@ pub fn apply(
         }),
         Change::Outline(color) => restyle(doc, ids, |o| {
             if let Some(s) = style_of_mut(o) {
-                s.stroke = color.map(|color| Stroke {
-                    color,
-                    width: s.stroke.map_or(Length::from_mm(DEFAULT_OUTLINE_MM), |k| k.width),
-                    join: s.stroke.map_or(Join::Sharp, |k| k.join),
-                });
+                // Changing the color keeps the rest of the outline's look.
+                let old = s.stroke.unwrap_or(Stroke { width: Length::from_mm(DEFAULT_OUTLINE_MM), ..Default::default() });
+                s.stroke = color.map(|color| Stroke { color, ..old });
+            }
+        }),
+        Change::Dash(dash) => restyle(doc, ids, |o| {
+            if let Some(Some(k)) = style_of_mut(o).map(|s| s.stroke.as_mut()) {
+                k.dash = dash;
+            }
+        }),
+        Change::DashExact(exact) => restyle(doc, ids, |o| {
+            if let Some(Some(k)) = style_of_mut(o).map(|s| s.stroke.as_mut()) {
+                k.dash_exact = exact;
+            }
+        }),
+        Change::Cap(cap) => restyle(doc, ids, |o| {
+            if let Some(Some(k)) = style_of_mut(o).map(|s| s.stroke.as_mut()) {
+                k.cap = cap;
+            }
+        }),
+        Change::Place(place) => restyle(doc, ids, |o| {
+            if let Some(Some(k)) = style_of_mut(o).map(|s| s.stroke.as_mut()) {
+                k.place = place;
             }
         }),
         Change::Width(width) => restyle(doc, ids, |o| {
             if let Some(s) = style_of_mut(o) {
-                s.stroke = Some(Stroke {
-                    color: s.stroke.map_or(BLACK, |k| k.color),
-                    width,
-                    join: s.stroke.map_or(Join::Sharp, |k| k.join),
-                });
+                let old = s.stroke.unwrap_or(Stroke { color: BLACK, ..Default::default() });
+                s.stroke = Some(Stroke { width, ..old });
             }
         }),
         Change::Corner(kind) => restyle(doc, ids, |o| {

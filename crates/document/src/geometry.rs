@@ -73,6 +73,486 @@ pub fn rect_segments(r: &BoxShape) -> Vec<Segment> {
     out
 }
 
+/// PDF's default limit for sharp corners (as drawn on screen and in the PDF).
+pub const PDF_MITER_LIMIT: f64 = 10.0;
+
+/// An outline as kurbo draws it (screen, measuring, hit-testing), with
+/// lengths multiplied by `scale` (`scale` = window pixels per point for the
+/// screen; length units per point for measuring): width (twice for Inside /
+/// Outside), corners, ends and dashes, exactly like the PDF.
+pub fn kurbo_stroke(stroke: &crate::model::Stroke, segments: &[Segment], scale: f64) -> kurbo::Stroke {
+    use crate::model::Cap;
+    let join = match stroke.join {
+        Join::Sharp => kurbo::Join::Miter,
+        Join::Round => kurbo::Join::Round,
+        Join::Cut => kurbo::Join::Bevel,
+    };
+    let cap = match stroke.drawn_cap() {
+        Cap::Flat => kurbo::Cap::Butt,
+        Cap::Round => kurbo::Cap::Round,
+        Cap::Square => kurbo::Cap::Square,
+    };
+    let style = kurbo::Stroke::new(stroke.drawn_width(segments).to_pt() * scale)
+        .with_join(join)
+        .with_miter_limit(PDF_MITER_LIMIT)
+        .with_caps(cap);
+    let mut pattern = stroke.dash_pattern();
+    // kurbo leaves out dashes of no length (PDF draws them as dots): give
+    // them a tiny length, taken from the gap after them (same rhythm).
+    let tiny = stroke.width.to_pt() * 0.001;
+    for i in (0..pattern.len()).step_by(2) {
+        if pattern[i] < tiny {
+            let take = tiny - pattern[i];
+            pattern[i] = tiny;
+            if let Some(gap) = pattern.get_mut(i + 1) {
+                *gap = (*gap - take).max(0.0);
+            }
+        }
+    }
+    if pattern.is_empty() || stroke.fits_dashes() {
+        style
+    } else {
+        style.with_dashes(0.0, pattern.into_iter().map(|d| d * scale))
+    }
+}
+
+// The direction at a side's start and end (skipping control points
+// that sit on the end points).
+fn ends_of(s: &kurbo::PathSeg) -> (kurbo::Vec2, kurbo::Vec2) {
+    use kurbo::{PathSeg, Vec2};
+    let pick = |c: [Vec2; 3]| c.into_iter().find(|v| v.hypot() > 1e-12).unwrap_or_default();
+    match *s {
+        PathSeg::Line(l) => (l.p1 - l.p0, l.p1 - l.p0),
+        PathSeg::Quad(q) => (pick([q.p1 - q.p0, q.p2 - q.p0, q.p2 - q.p0]), pick([q.p2 - q.p1, q.p2 - q.p0, q.p2 - q.p0])),
+        PathSeg::Cubic(c) => (pick([c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0]), pick([c.p3 - c.p2, c.p3 - c.p1, c.p3 - c.p0])),
+    }
+}
+
+/// The dashes of an outline drawn along `path` (in the path's own units,
+/// `scale` per point) as separate pieces, when they are fitted to the
+/// corners; None when the outline is solid or keeps its exact dashes.
+pub fn dash_pieces(stroke: &crate::model::Stroke, path: &kurbo::BezPath, scale: f64) -> Option<kurbo::BezPath> {
+    if !stroke.fits_dashes() {
+        return None;
+    }
+    let pattern: Vec<f64> = stroke.dash_pattern().iter().map(|v| v * scale).collect();
+    Some(fitted_dashes(path, &pattern, stroke.width.to_pt() * scale * 0.001))
+}
+
+/// Dashes fitted to the corners (Step 17b, owner's answers 8 Dec): the
+/// outline is cut at its corners (sharp turns, and the middle of each
+/// rounded corner between two straight sides); each side holds a whole
+/// number of dash patterns, all lengths on it stretched or squeezed by the
+/// same small factor, so a dash is centred on every corner (it bends round
+/// it), and an open line starts and ends with a full dash. A shape without
+/// corners (an ellipse) holds a whole number of patterns all round. A side
+/// too short for one pattern is drawn whole. The result is the dashes as
+/// separate open pieces, to be stroked solid with the outline's ends and
+/// corners. `pattern` is in the path's own units (on, off, on, off ...);
+/// dashes of no length (dots) become pieces `tiny` long, so their ends show.
+pub fn fitted_dashes(path: &kurbo::BezPath, pattern: &[f64], tiny: f64) -> kurbo::BezPath {
+    use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Point};
+    let mut pattern: Vec<f64> = pattern.iter().map(|v| v.max(0.0)).collect();
+    if pattern.len() % 2 == 1 {
+        pattern.extend(pattern.clone());
+    }
+    let period: f64 = pattern.iter().sum();
+    if pattern.is_empty() || period <= 0.0 {
+        return path.clone();
+    }
+    let acc = (period * 1e-6).max(1e-9);
+    let eps = (period * 1e-6).max(1e-9);
+    // The path's own pieces (each start to end, closed or open).
+    let mut subpaths: Vec<(Vec<PathSeg>, bool)> = Vec::new();
+    let (mut start, mut last) = (Point::ZERO, Point::ZERO);
+    let add = |subpaths: &mut Vec<(Vec<PathSeg>, bool)>, seg: PathSeg| {
+        if seg.arclen(acc) > eps {
+            if subpaths.is_empty() {
+                subpaths.push((Vec::new(), false));
+            }
+            if let Some(sp) = subpaths.last_mut() {
+                sp.0.push(seg);
+            }
+        }
+    };
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                subpaths.push((Vec::new(), false));
+                start = p;
+                last = p;
+            }
+            PathEl::LineTo(p) => {
+                add(&mut subpaths, PathSeg::Line(kurbo::Line::new(last, p)));
+                last = p;
+            }
+            PathEl::QuadTo(a, p) => {
+                add(&mut subpaths, PathSeg::Quad(kurbo::QuadBez::new(last, a, p)));
+                last = p;
+            }
+            PathEl::CurveTo(a, b, p) => {
+                add(&mut subpaths, PathSeg::Cubic(kurbo::CubicBez::new(last, a, b, p)));
+                last = p;
+            }
+            PathEl::ClosePath => {
+                add(&mut subpaths, PathSeg::Line(kurbo::Line::new(last, start)));
+                if let Some(sp) = subpaths.last_mut() {
+                    sp.1 = true;
+                }
+                last = start;
+            }
+        }
+    }
+    let mut out = BezPath::new();
+    for (segs, closed) in subpaths {
+        if segs.is_empty() {
+            continue;
+        }
+        let n = segs.len();
+        let lens: Vec<f64> = segs.iter().map(|s| s.arclen(acc)).collect();
+        let mut cum = vec![0.0];
+        for l in &lens {
+            cum.push(cum.last().copied().unwrap_or(0.0) + l);
+        }
+        let total = cum[n];
+        // Joins: is the turn from segment i to the next one sharp?
+        let sharp = |i: usize| -> bool {
+            let (_, a) = ends_of(&segs[i]);
+            let (b, _) = ends_of(&segs[(i + 1) % n]);
+            let angle = a.cross(b).atan2(a.dot(b)).abs();
+            angle > 1f64.to_radians()
+        };
+        let joins = if closed { n } else { n.saturating_sub(1) };
+        let mut corners: Vec<f64> = (0..joins).filter(|&i| sharp(i)).map(|i| if i + 1 == n { 0.0 } else { cum[i + 1] }).collect();
+        // Rounded corners: a run of curves joined smoothly to straight sides
+        // at both ends has its corner in its middle.
+        let is_line = |i: usize| matches!(segs[i], PathSeg::Line(_));
+        for i in 0..n {
+            let prev = if i == 0 {
+                if !closed {
+                    continue;
+                }
+                n - 1
+            } else {
+                i - 1
+            };
+            if is_line(i) || !is_line(prev) || sharp(prev) {
+                continue;
+            }
+            let mut j = i;
+            let mut len = lens[i];
+            let mut ends_well = false;
+            for _ in 0..n {
+                let next = (j + 1) % n;
+                if !closed && j + 1 == n {
+                    break;
+                }
+                if sharp(j) {
+                    break;
+                }
+                if is_line(next) {
+                    ends_well = true;
+                    break;
+                }
+                j = next;
+                len += lens[j];
+            }
+            if ends_well {
+                corners.push((cum[i] + len / 2.0) % total);
+            }
+        }
+        corners.sort_by(f64::total_cmp);
+        corners.dedup_by(|a, b| (*a - *b).abs() < eps);
+        // Sides: (from, to, starts at a corner, ends at a corner).
+        let mut sides: Vec<(f64, f64, bool, bool)> = Vec::new();
+        if closed {
+            if corners.is_empty() {
+                sides.push((0.0, total, true, true));
+            } else {
+                for k in 0..corners.len() {
+                    let to = if k + 1 < corners.len() { corners[k + 1] } else { corners[0] + total };
+                    sides.push((corners[k], to, true, true));
+                }
+            }
+        } else {
+            let mut stops = vec![0.0];
+            stops.extend(corners.iter().copied().filter(|c| *c > eps && *c < total - eps));
+            stops.push(total);
+            for k in 0..stops.len() - 1 {
+                sides.push((stops[k], stops[k + 1], k > 0, k + 2 < stops.len()));
+            }
+        }
+        // The dashes along each side, as (from, to) along the outline.
+        let d0 = pattern[0];
+        let mut dashes: Vec<(f64, f64)> = Vec::new();
+        for &(from, to, corner_a, corner_b) in &sides {
+            let length = to - from;
+            let a = if corner_a { d0 / 2.0 } else { d0 };
+            let b = if corner_b { d0 / 2.0 } else { d0 };
+            let base = a + b - d0;
+            let least = if base <= eps { 1.0 } else { 0.0 };
+            let count = ((length - base) / period).round();
+            if count < least {
+                dashes.push((from, to));
+                continue;
+            }
+            let nominal = base + count * period;
+            let scale = length / nominal;
+            let phase = if corner_a { d0 / 2.0 } else { 0.0 };
+            let mut offset = -phase;
+            'side: loop {
+                for (j, v) in pattern.iter().enumerate() {
+                    if offset > nominal + eps {
+                        break 'side;
+                    }
+                    if j % 2 == 0 {
+                        let (s, e) = (offset.max(0.0), (offset + v).min(nominal));
+                        if e > s - eps && offset + v >= -eps {
+                            dashes.push((from + s * scale, from + e.max(s) * scale));
+                        }
+                    }
+                    offset += v;
+                }
+            }
+        }
+        // Join dashes that meet at a corner into one piece (it bends round
+        // the corner); drop dots counted twice.
+        dashes.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (s, e) in dashes {
+            if let Some(lastd) = merged.last_mut() {
+                if s <= lastd.1 + eps {
+                    let dot = e - s < eps;
+                    let last_dot = lastd.1 - lastd.0 < eps;
+                    if dot || last_dot {
+                        if !dot {
+                            *lastd = (s, e);
+                        }
+                        continue;
+                    }
+                    lastd.1 = lastd.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        if closed && merged.len() > 1 {
+            let first = merged[0];
+            let lastd = merged[merged.len() - 1];
+            if lastd.1 >= first.0 + total - eps {
+                let dot = |d: (f64, f64)| d.1 - d.0 < eps;
+                merged.pop();
+                if dot(first) && !dot(lastd) {
+                    merged[0] = lastd;
+                } else if !dot(first) && !dot(lastd) {
+                    merged[0] = (lastd.0, first.1 + total);
+                }
+            }
+        }
+        if closed && merged.len() == 1 && merged[0].1 - merged[0].0 >= total - eps {
+            // Nothing but solid sides: the outline as it is.
+            out.move_to(segs[0].start());
+            for seg in &segs {
+                push_seg(&mut out, seg);
+            }
+            out.close_path();
+            continue;
+        }
+        // Cut the pieces out of the outline (closed outlines go round twice
+        // so a piece may run over the start).
+        let laps = if closed { 2 } else { 1 };
+        for (s, e) in merged {
+            let (mut s, mut e) = (s, e);
+            if e - s < tiny {
+                e = s + tiny;
+                if !closed && e > total {
+                    e = total;
+                    s = (total - tiny).max(0.0);
+                }
+            }
+            let mut first = true;
+            for lap in 0..laps {
+                for i in 0..n {
+                    let (c0, c1) = (cum[i] + lap as f64 * total, cum[i + 1] + lap as f64 * total);
+                    let (a, b) = (s.max(c0), e.min(c1));
+                    if b - a <= 0.0 {
+                        continue;
+                    }
+                    let seg = segs[i];
+                    let t0 = if a - c0 <= eps { 0.0 } else { seg.inv_arclen(a - c0, acc) };
+                    let t1 = if c1 - b <= eps { 1.0 } else { seg.inv_arclen(b - c0, acc) };
+                    let piece = seg.subsegment(t0..t1);
+                    if first {
+                        out.move_to(piece.start());
+                        first = false;
+                    }
+                    push_seg(&mut out, &piece);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_seg(out: &mut kurbo::BezPath, seg: &kurbo::PathSeg) {
+    match *seg {
+        kurbo::PathSeg::Line(l) => out.line_to(l.p1),
+        kurbo::PathSeg::Quad(q) => out.quad_to(q.p1, q.p2),
+        kurbo::PathSeg::Cubic(c) => out.curve_to(c.p1, c.p2, c.p3),
+    }
+}
+
+/// A closed outline moved outward (`outward` > 0) or inward by a distance,
+/// each side moved parallel; at corners the moved sides meet with the
+/// outline's corner style (Step 17b: dashes and round or square ends on an
+/// outline lying inside or outside are drawn centred on this path). Only
+/// corners between straight sides are worked out exactly (rectangles,
+/// cut corners, polygons); smooth joins (ellipses, round corners) need none.
+pub fn offset_closed(path: &kurbo::BezPath, outward: f64, join: Join) -> kurbo::BezPath {
+    use kurbo::{BezPath, ParamCurve, ParamCurveArea, ParamCurveDeriv, PathSeg, Point, Vec2};
+    let mut result = BezPath::new();
+    // One closed piece at a time.
+    let mut pieces: Vec<Vec<PathSeg>> = Vec::new();
+    for seg in path.segments() {
+        let new_piece = match pieces.last().and_then(|p| p.last()) {
+            Some(last) => (last.end() - seg.start()).hypot() > 1e-9,
+            None => true,
+        };
+        if new_piece {
+            pieces.push(Vec::new());
+        }
+        if let Some(p) = pieces.last_mut() {
+            p.push(seg);
+        }
+    }
+    for segs in pieces {
+        // Which sign moves outward: the one that makes the area bigger.
+        let area: f64 = segs.iter().map(|s| s.signed_area()).sum();
+        let d = if area >= 0.0 { -outward } else { outward };
+        let normal = |t: Vec2| {
+            let t = t.normalize();
+            Vec2::new(-t.y, t.x)
+        };
+        // Each side moved: lines exactly, curves fitted by kurbo.
+        let mut moved: Vec<Vec<PathSeg>> = Vec::new();
+        let mut tangents: Vec<(Vec2, Vec2)> = Vec::new();
+        for s in &segs {
+            let (t0, t1) = ends_of(s);
+            if t0.hypot() < 1e-12 || t1.hypot() < 1e-12 {
+                continue;
+            }
+            tangents.push((t0.normalize(), t1.normalize()));
+            match *s {
+                PathSeg::Line(l) => {
+                    let n = normal(l.p1 - l.p0) * d;
+                    moved.push(vec![PathSeg::Line(kurbo::Line::new(l.p0 + n, l.p1 + n))]);
+                }
+                other => {
+                    let c = match other {
+                        PathSeg::Quad(q) => q.raise(),
+                        PathSeg::Cubic(c) => c,
+                        PathSeg::Line(_) => unreachable!(),
+                    };
+                    let mut out = BezPath::new();
+                    kurbo::offset::offset_cubic(c, d, 1e-5, &mut out);
+                    let parts: Vec<PathSeg> = out.segments().collect();
+                    if parts.is_empty() {
+                        // Too short to move: as a line between the moved ends.
+                        let a = c.p0 + normal(c.deriv().eval(0.0).to_vec2()) * d;
+                        let b = c.p3 + normal(c.deriv().eval(1.0).to_vec2()) * d;
+                        moved.push(vec![PathSeg::Line(kurbo::Line::new(a, b))]);
+                    } else {
+                        moved.push(parts);
+                    }
+                }
+            }
+        }
+        let n = moved.len();
+        if n == 0 {
+            continue;
+        }
+        let corners: Vec<Point> = segs.iter().filter(|s| ends_of(s).0.hypot() >= 1e-12).map(|s| s.end()).collect();
+        // Where two moved sides meet: straight sides that overlap (inner
+        // corner) are both cut at their crossing; a gap (outer corner) is
+        // closed with the corner style.
+        let cross = |p: Point, u: Vec2, q: Point, v: Vec2| -> Option<(f64, Point)> {
+            let den = u.cross(v);
+            if den.abs() < 1e-12 {
+                return None;
+            }
+            let t = (q - p).cross(v) / den;
+            Some((t, p + u * t))
+        };
+        let mut joins: Vec<Vec<PathSeg>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let end = moved[i].last().map(|s| s.end()).unwrap_or_default();
+            let start = moved[j].first().map(|s| s.start()).unwrap_or_default();
+            if (end - start).hypot() < 1e-9 {
+                continue;
+            }
+            let (u, v) = (tangents[i].1, tangents[j].0);
+            let both_lines = matches!(moved[i].last(), Some(PathSeg::Line(_))) && matches!(moved[j].first(), Some(PathSeg::Line(_)));
+            match cross(end, u, start, v) {
+                Some((t, x)) if t < 0.0 && both_lines => {
+                    // Inner corner: cut both sides where they cross.
+                    if let Some(PathSeg::Line(l)) = moved[i].last_mut() {
+                        l.p1 = x;
+                    }
+                    if let Some(PathSeg::Line(l)) = moved[j].first_mut() {
+                        l.p0 = x;
+                    }
+                }
+                Some((t, x)) if t >= 0.0 => match join {
+                    // PDF's miter limit, for a line twice the distance wide.
+                    Join::Sharp if (x - corners[i]).hypot() <= PDF_MITER_LIMIT * d.abs() => {
+                        joins[i] = vec![PathSeg::Line(kurbo::Line::new(end, x)), PathSeg::Line(kurbo::Line::new(x, start))];
+                    }
+                    Join::Round => {
+                        let arc = kurbo::Arc {
+                            center: corners[i],
+                            radii: Vec2::new(d.abs(), d.abs()),
+                            start_angle: (end - corners[i]).atan2(),
+                            sweep_angle: {
+                                let mut s = (start - corners[i]).atan2() - (end - corners[i]).atan2();
+                                while s > std::f64::consts::PI {
+                                    s -= 2.0 * std::f64::consts::PI;
+                                }
+                                while s < -std::f64::consts::PI {
+                                    s += 2.0 * std::f64::consts::PI;
+                                }
+                                s
+                            },
+                            x_rotation: 0.0,
+                        };
+                        let mut at = end;
+                        arc.to_cubic_beziers(1e-5, |c1, c2, p| {
+                            joins[i].push(PathSeg::Cubic(kurbo::CubicBez::new(at, c1, c2, p)));
+                            at = p;
+                        });
+                    }
+                    _ => joins[i] = vec![PathSeg::Line(kurbo::Line::new(end, start))],
+                },
+                _ => joins[i] = vec![PathSeg::Line(kurbo::Line::new(end, start))],
+            }
+        }
+        let first = moved[0].first().map(|s| s.start()).unwrap_or_default();
+        result.move_to(first);
+        for i in 0..n {
+            for s in moved[i].iter().chain(joins[i].iter()) {
+                match *s {
+                    PathSeg::Line(l) => result.line_to(l.p1),
+                    PathSeg::Quad(q) => result.quad_to(q.p1, q.p2),
+                    PathSeg::Cubic(c) => result.curve_to(c.p1, c.p2, c.p3),
+                }
+            }
+        }
+        result.close_path();
+    }
+    result
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +590,120 @@ mod tests {
         let big = rect_segments(&rect(Join::Round, 50.0));
         // The 20 mm high rectangle allows at most 10 mm.
         assert_eq!(big[0], Segment::Move { to: Point::mm(10.0, 0.0) });
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use super::*;
+    use kurbo::{BezPath, Shape};
+
+    fn square() -> BezPath {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((10.0, 0.0));
+        p.line_to((10.0, 10.0));
+        p.line_to((0.0, 10.0));
+        p.close_path();
+        p
+    }
+
+    #[test]
+    fn moved_outlines_keep_their_corners() {
+        // Outward with sharp corners: a 12 x 12 square.
+        let out = offset_closed(&square(), 1.0, Join::Sharp);
+        let b = out.bounding_box();
+        assert!((b.x0 + 1.0).abs() < 1e-9 && (b.x1 - 11.0).abs() < 1e-9 && (b.y0 + 1.0).abs() < 1e-9);
+        assert!((out.area().abs() - 144.0).abs() < 1e-6);
+        // Round corners: same reach, quarter circles of radius 1 at the corners.
+        let round = offset_closed(&square(), 1.0, Join::Round);
+        assert!((round.bounding_box().x1 - 11.0).abs() < 1e-6);
+        assert!((round.area().abs() - (100.0 + 40.0 + std::f64::consts::PI)).abs() < 1e-3);
+        // Inward: an exact 8 x 8 square (the sides cut where they cross).
+        let inner = offset_closed(&square(), -1.0, Join::Sharp);
+        let b = inner.bounding_box();
+        assert!((b.x0 - 1.0).abs() < 1e-9 && (b.x1 - 9.0).abs() < 1e-9);
+        assert!((inner.area().abs() - 64.0).abs() < 1e-6);
+        // The direction of drawing does not matter.
+        let reversed = offset_closed(&square().reverse_subpaths(), 1.0, Join::Sharp);
+        assert!((reversed.area().abs() - 144.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod dash_tests {
+    use super::*;
+    use kurbo::{BezPath, PathEl, Point, Shape};
+
+    fn pieces(p: &BezPath) -> Vec<Vec<Point>> {
+        let mut out: Vec<Vec<Point>> = Vec::new();
+        for el in p.elements() {
+            match *el {
+                PathEl::MoveTo(a) => out.push(vec![a]),
+                PathEl::LineTo(a) | PathEl::QuadTo(_, a) | PathEl::CurveTo(_, _, a) => out.last_mut().unwrap().push(a),
+                PathEl::ClosePath => {}
+            }
+        }
+        out
+    }
+
+    fn rect(w: f64, h: f64) -> BezPath {
+        kurbo::Rect::new(0.0, 0.0, w, h).to_path(0.1)
+    }
+
+    fn near(a: Point, b: Point) -> bool {
+        (a - b).hypot() < 1e-6
+    }
+
+    #[test]
+    fn dashes_bend_round_every_corner_and_sides_hold_whole_patterns() {
+        // 100 x 100, dash 10 gap 10: a dash centred on each corner (5 + 5,
+        // bent) and 4 whole dashes in between on each side.
+        let p = pieces(&fitted_dashes(&rect(100.0, 100.0), &[10.0, 10.0], 0.001));
+        assert_eq!(p.len(), 20);
+        for corner in [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)] {
+            let c = Point::new(corner.0, corner.1);
+            assert!(p.iter().any(|piece| piece.len() == 3 && near(piece[1], c)), "a dash bends round {c:?}");
+        }
+        // A side of 90 with the same pattern: 5 patterns squeezed to 18.
+        let p = pieces(&fitted_dashes(&rect(90.0, 100.0), &[10.0, 10.0], 0.001));
+        assert_eq!(p.len(), 20);
+        let top: Vec<_> = p.iter().filter(|piece| piece.iter().all(|q| q.y.abs() < 1e-6)).collect();
+        assert_eq!(top.len(), 4);
+        assert!(top.iter().all(|piece| ((piece[1].x - piece[0].x) - 9.0).abs() < 1e-6));
+        // Your "4 gaps on a square": dash + gap as long as a side.
+        let p = pieces(&fitted_dashes(&rect(100.0, 100.0), &[60.0, 40.0], 0.001));
+        assert_eq!(p.len(), 4);
+    }
+
+    #[test]
+    fn lines_end_in_full_dashes_and_dots_sit_on_corners() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((95.0, 0.0));
+        let p = pieces(&fitted_dashes(&line, &[10.0, 10.0], 0.001));
+        assert_eq!(p.len(), 5);
+        assert!(near(p[0][0], Point::ZERO) && near(p[4][1], Point::new(95.0, 0.0)));
+        // Dots 10 apart: one on each corner, 9 between.
+        let p = pieces(&fitted_dashes(&rect(100.0, 100.0), &[0.0, 10.0], 0.001));
+        assert_eq!(p.len(), 40);
+        assert!(p.iter().any(|piece| near(piece[0], Point::new(100.0, 0.0))));
+    }
+
+    #[test]
+    fn round_shapes_hold_whole_patterns_and_round_corners_count_as_corners() {
+        // A circle: no stub where the pattern meets its start.
+        let circle = kurbo::Circle::new((0.0, 0.0), 50.0).to_path(0.01);
+        let p = pieces(&fitted_dashes(&circle, &[10.0, 10.0], 0.001));
+        let around = 2.0 * std::f64::consts::PI * 50.0;
+        assert_eq!(p.len(), (around / 20.0).round() as usize);
+        // A rounded square: a dash centred on the middle of each round corner.
+        let rounded = kurbo::RoundedRect::new(0.0, 0.0, 100.0, 100.0, 10.0).to_path(0.01);
+        let p = pieces(&fitted_dashes(&rounded, &[6.0, 6.0], 0.001));
+        let middle = Point::new(10.0 - 10.0 / 2f64.sqrt(), 10.0 - 10.0 / 2f64.sqrt());
+        let path = fitted_dashes(&rounded, &[6.0, 6.0], 0.001);
+        let corner_piece = p.iter().position(|piece| piece.first().unwrap().x < middle.x && piece.last().unwrap().y < middle.y);
+        assert!(corner_piece.is_some(), "a dash spans the top-left round corner");
+        assert!(path.bounding_box().width() > 99.0);
     }
 }

@@ -119,7 +119,7 @@ fn sample_image(path: &str, picture: &str) -> ExitCode {
     e.y = Length::from_mm(200.0);
     e.width = Length::from_mm(110.0);
     e.height = Length::from_mm(80.0);
-    e.style.stroke = Some(Stroke { color: Color { r: 0, g: 0, b: 0 }, width: Length::from_mm(1.0), join: Default::default() });
+    e.style.stroke = Some(Stroke { color: Color { r: 0, g: 0, b: 0 }, width: Length::from_mm(1.0), join: Default::default(), ..Default::default() });
     let id = doc.new_id();
     doc.pages[0].objects.push(Object::new(id, ObjectKind::Ellipse(e)));
     saved(save_to_path(&doc, Path::new(path)), path, "")

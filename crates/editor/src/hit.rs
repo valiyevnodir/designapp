@@ -84,7 +84,9 @@ pub fn hits(object: &Object, x: f64, y: f64, tolerance: f64) -> bool {
     if (style.fill.is_some() || style.image.is_some()) && path.contains(point) {
         return true;
     }
-    let reach = tolerance + style.stroke.map_or(0.0, |s| s.width.to_pt() / 2.0);
+    // How far the painted outline reaches from the edge (inside or
+    // outside: its whole width on that side).
+    let reach = tolerance + style.stroke.map_or(0.0, |s| s.drawn_width(&segments).to_pt() / 2.0);
     let near_outline = path
         .segments()
         .any(|seg| seg.nearest(point, 1e-6).distance_sq.sqrt() <= reach);
@@ -172,7 +174,7 @@ mod tests {
                     stroke: Some(document::model::Stroke {
                         color: Color { r: 0, g: 0, b: 0 },
                         width: Length::from_pt(1.0),
-                        join: document::model::Join::Sharp,
+                        join: document::model::Join::Sharp, ..Default::default()
                     }),
                     image: None,
                 },
@@ -231,7 +233,7 @@ mod tests {
                     stroke: Some(document::model::Stroke {
                         color: Color { r: 0, g: 0, b: 0 },
                         width: Length::from_pt(1.0),
-                        join: document::model::Join::Sharp,
+                        join: document::model::Join::Sharp, ..Default::default()
                     }),
                     image: None,
                 },
@@ -258,7 +260,7 @@ mod tests {
                     stroke: Some(document::model::Stroke {
                         color: Color { r: 0, g: 0, b: 0 },
                         width: Length::from_mm(1.0),
-                        join: document::model::Join::Sharp,
+                        join: document::model::Join::Sharp, ..Default::default()
                     }),
                     image: None,
                 },

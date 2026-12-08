@@ -468,6 +468,7 @@ impl App {
         self.canvas.document_replaced();
         self.pages = Default::default();
         self.right.typography = false;
+        self.right.line_style = false;
         self.right.font_list = None;
         self.viewport.page = 0;
         self.viewport.fit();

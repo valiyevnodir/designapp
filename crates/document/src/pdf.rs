@@ -380,6 +380,21 @@ fn text_string(s: &str) -> Object {
 /// Simple error type for now: any underlying error, boxed.
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Model segments as a kurbo path in points (y down, like the model).
+fn pt_path(segments: &[Segment]) -> kurbo::BezPath {
+    let pt = |p: Point| kurbo::Point::new(p.x.to_pt(), p.y.to_pt());
+    let mut path = kurbo::BezPath::new();
+    for segment in segments {
+        match *segment {
+            Segment::Move { to } => path.move_to(pt(to)),
+            Segment::Line { to } => path.line_to(pt(to)),
+            Segment::Curve { c1, c2, to } => path.curve_to(pt(c1), pt(c2), pt(to)),
+            Segment::Close => path.close_path(),
+        }
+    }
+    path
+}
+
 /// The one place where we turn a number into a PDF real number.
 fn real(pt: f64) -> Object {
     Object::Real(pt as f32)
@@ -475,13 +490,13 @@ impl PageWriter<'_> {
 
     /// A shape: its color fill, then its picture (clipped to the shape),
     /// then its outline on top. `kind` gives the box the picture sits in.
-    fn painted(&mut self, style: &Style, kind: &ObjectKind, shape: impl Fn(&mut Self)) {
+    fn painted(&mut self, style: &Style, kind: &ObjectKind, segments: &[Segment], shape: impl Fn(&mut Self)) {
         let Some(fill) = &style.image else {
-            return self.painted_plain(style, shape);
+            return self.painted_plain(style, segments, &shape);
         };
-        self.painted_plain(&Style { fill: style.fill, stroke: None, image: None }, &shape);
+        self.painted_plain(&Style { fill: style.fill, stroke: None, image: None }, segments, &shape);
         self.image(fill, kind, &shape);
-        self.painted_plain(&Style { fill: None, stroke: style.stroke, image: None }, &shape);
+        self.painted_plain(&Style { fill: None, stroke: style.stroke, image: None }, segments, &shape);
     }
 
     /// A picture inside the shape's outline (the outline is the clip).
@@ -512,7 +527,61 @@ impl PageWriter<'_> {
     }
 
     /// Set the colors, let `shape` write the outline, then fill and/or stroke it.
-    fn painted_plain(&mut self, style: &Style, shape: impl FnOnce(&mut Self)) {
+    /// An outline lying inside or outside (Step 17b) is stroked twice as wide
+    /// on its own, cut by the shape's edge (inside: the shape; outside: a
+    /// huge box with the shape cut out, even-odd).
+    fn painted_plain(&mut self, style: &Style, segments: &[Segment], shape: &dyn Fn(&mut Self)) {
+        use crate::model::StrokePlace;
+        let place = style.stroke.map_or(StrokePlace::Centre, |k| k.place_on(segments));
+        if let (Some(stroke), true) = (style.stroke, place != StrokePlace::Centre) {
+            if style.fill.is_some() {
+                self.painted_plain(&Style { fill: style.fill, stroke: None, image: None }, segments, shape);
+            }
+            // Dashes (and their ends): a line of the normal width along the
+            // edge moved inward or outward by half the width, so dots stay
+            // round and dashes are measured along the line itself.
+            if !stroke.dash_pattern().is_empty() {
+                let half = stroke.width.to_pt() / 2.0;
+                let outward = if place == StrokePlace::Outside { half } else { -half };
+                let moved = crate::geometry::offset_closed(&pt_path(segments), outward, stroke.join);
+                let moved = crate::geometry::dash_pieces(&stroke, &moved, 1.0).unwrap_or(moved);
+                self.out.push_str("q\n");
+                self.stroke_settings(&stroke, stroke.width);
+                self.bez_path(&moved, Length::ZERO, Length::ZERO);
+                self.out.push_str("S\nQ\n");
+                return;
+            }
+            self.out.push_str("q\n");
+            if place == StrokePlace::Outside {
+                let r = fmt_num(GROUP_REACH);
+                let d = fmt_num(2.0 * GROUP_REACH);
+                self.out.push_str(&format!("-{r} -{r} {d} {d} re\n"));
+            }
+            shape(self);
+            self.out.push_str(if place == StrokePlace::Outside { "W* n\n" } else { "W n\n" });
+            self.stroke_settings(&stroke, Length::from_units(stroke.width.units() * 2));
+            shape(self);
+            self.out.push_str("S\nQ\n");
+            return;
+        }
+        // Dashed outlines are written from the shape's own points, so the
+        // dashes run the same way round as on screen (a rectangle's "re"
+        // would start at another corner); fitted to the corners they are
+        // separate pieces (each side has its own lengths, which PDF's one
+        // dash pattern cannot say).
+        let dashed = style.stroke.filter(|k| !k.dash_pattern().is_empty());
+        if let Some(pieces) = dashed.map(|k| crate::geometry::dash_pieces(&k, &pt_path(segments), 1.0).unwrap_or_else(|| pt_path(segments))) {
+            if style.fill.is_some() {
+                self.painted_plain(&Style { fill: style.fill, stroke: None, image: None }, segments, shape);
+            }
+            if let Some(stroke) = style.stroke {
+                self.out.push_str("q\n");
+                self.stroke_settings(&stroke, stroke.width);
+                self.bez_path(&pieces, Length::ZERO, Length::ZERO);
+                self.out.push_str("S\nQ\n");
+            }
+            return;
+        }
         let op = match (style.fill.is_some(), style.stroke.is_some()) {
             (true, true) => "B",
             (true, false) => "f",
@@ -524,18 +593,34 @@ impl PageWriter<'_> {
             self.color(fill, "rg");
         }
         if let Some(stroke) = style.stroke {
-            self.color(stroke.color, "RG");
-            self.out.push_str(&format!("{} w\n", fmt_pt(stroke.width)));
-            // Sharp corners are PDF's default, so they need no instruction.
-            match stroke.join {
-                Join::Sharp => {}
-                Join::Round => self.out.push_str("1 j\n"),
-                Join::Cut => self.out.push_str("2 j\n"),
-            }
+            self.stroke_settings(&stroke, stroke.width);
         }
         shape(self);
         self.out.push_str(op);
         self.out.push_str("\nQ\n");
+    }
+
+    /// An outline's color, width, corners, ends and dashes. PDF's defaults
+    /// (sharp corners, flat ends, solid) need no instruction.
+    fn stroke_settings(&mut self, stroke: &crate::model::Stroke, width: Length) {
+        use crate::model::Cap;
+        self.color(stroke.color, "RG");
+        self.out.push_str(&format!("{} w\n", fmt_pt(width)));
+        match stroke.join {
+            Join::Sharp => {}
+            Join::Round => self.out.push_str("1 j\n"),
+            Join::Cut => self.out.push_str("2 j\n"),
+        }
+        match stroke.drawn_cap() {
+            Cap::Flat => {}
+            Cap::Round => self.out.push_str("1 J\n"),
+            Cap::Square => self.out.push_str("2 J\n"),
+        }
+        let pattern = stroke.dash_pattern();
+        if !pattern.is_empty() && stroke.dash_exact {
+            let n: Vec<String> = pattern.iter().map(|v| fmt_num(*v)).collect();
+            self.out.push_str(&format!("[{}] 0 d\n", n.join(" ")));
+        }
     }
 
     fn objects(&mut self, objects: &[DocObject]) {
@@ -589,9 +674,9 @@ impl PageWriter<'_> {
                     w.objects(&f.children);
                 }),
                 ObjectKind::Rect(r) if !r.corner.is_sharp() => {
-                    self.painted(&r.style, &object.kind, |w| w.segments(&rect_segments(r)))
+                    self.painted(&r.style, &object.kind, &rect_segments(r), |w| w.segments(&rect_segments(r)))
                 }
-                ObjectKind::Rect(r) => self.painted(&r.style, &object.kind, |w| {
+                ObjectKind::Rect(r) => self.painted(&r.style, &object.kind, &rect_segments(r), |w| {
                     let bottom = w.y(Length::from_units(r.y.units() + r.height.units()));
                     w.out.push_str(&format!(
                         "{} {} {} {} re\n",
@@ -602,9 +687,9 @@ impl PageWriter<'_> {
                     ));
                 }),
                 ObjectKind::Ellipse(e) => {
-                    self.painted(&e.style, &object.kind, |w| w.segments(&ellipse_segments(e)))
+                    self.painted(&e.style, &object.kind, &ellipse_segments(e), |w| w.segments(&ellipse_segments(e)))
                 }
-                ObjectKind::Path(p) => self.painted(&p.style, &object.kind, |w| w.segments(&p.segments)),
+                ObjectKind::Path(p) => self.painted(&p.style, &object.kind, &p.segments, |w| w.segments(&p.segments)),
                 ObjectKind::Text(t) => self.text(t),
             }
         }
@@ -1393,6 +1478,74 @@ mod tests {
     }
 
     #[test]
+    fn dashes_ends_and_outlines_inside_or_outside() {
+        use crate::model::{Cap, Dash, Stroke, StrokePlace};
+        let with = |place, dash, cap| {
+            let mut kind = rect(0.0, RED);
+            if let ObjectKind::Rect(b) = &mut kind {
+                b.style.stroke = Some(Stroke { color: BLUE, width: Length::from_pt(1.0), dash, cap, place, dash_exact: true, ..Default::default() });
+            }
+            kind
+        };
+        let mut doc = Document::new();
+        // Centre, dashed, round ends: the fill, then the outline from the
+        // shape's own points (starting top-left, like the screen).
+        let page = page_with(&mut doc, vec![with(StrokePlace::Centre, Dash::Dashed, Cap::Round)]);
+        let text = page_text(&page);
+        assert!(text.contains("0 190 10 10 re\nf\n"), "page content was: {text}");
+        assert!(text.contains("1 w\n1 J\n[3 3] 0 d\n0 200 m\n"), "page content was: {text}");
+        // Fitted to the corners (the default): the fill, then the dashes as
+        // separate pieces with no PDF dash pattern (a 10 pt side holds one
+        // pattern of 3 + 3 stretched: half dashes bend round each corner).
+        let mut fitted = with(StrokePlace::Centre, Dash::Dashed, Cap::Flat);
+        if let ObjectKind::Rect(b) = &mut fitted {
+            b.style.stroke.as_mut().unwrap().dash_exact = false;
+        }
+        let page = page_with(&mut doc, vec![fitted]);
+        let text = page_text(&page);
+        assert!(text.contains("0 190 10 10 re\nf\n"), "page content was: {text}");
+        assert!(!text.contains(" d\n"), "page content was: {text}");
+        assert_eq!(text.matches(" m\n").count(), 8, "page content was: {text}");
+        // Outside: filled first, then stroked twice as wide, cut to the
+        // area around the shape (even-odd).
+        let page = page_with(&mut doc, vec![with(StrokePlace::Outside, Dash::Solid, Cap::Flat)]);
+        let text = page_text(&page);
+        assert!(text.contains("0 190 10 10 re\nf\n"), "page content was: {text}");
+        assert!(text.contains("-30000 -30000 60000 60000 re\n0 190 10 10 re\nW* n\n"), "page content was: {text}");
+        assert!(text.contains("2 w\n0 190 10 10 re\nS\n"), "page content was: {text}");
+        // Inside, solid: cut to the shape.
+        let page = page_with(&mut doc, vec![with(StrokePlace::Inside, Dash::Solid, Cap::Flat)]);
+        let text = page_text(&page);
+        assert!(text.contains("0 190 10 10 re\nW n\n"), "page content was: {text}");
+        // Inside, dotted (flat ends give round dots): the normal width along
+        // the edge moved half a width inward (a 9 pt square).
+        let page = page_with(&mut doc, vec![with(StrokePlace::Inside, Dash::Dotted, Cap::Flat)]);
+        let text = page_text(&page);
+        assert!(text.contains("1 w\n1 J\n[0 2] 0 d\n"), "page content was: {text}");
+        assert!(!text.contains("W n"), "page content was: {text}");
+        for corner in ["0.5 199.5", "9.5 199.5", "9.5 190.5", "0.5 190.5"] {
+            assert!(text.contains(corner), "missing {corner}; page content was: {text}");
+        }
+    }
+
+    #[test]
+    fn the_outline_place_decides_the_measured_size() {
+        use crate::model::{Stroke, StrokePlace};
+        let size = |place| {
+            let mut kind = rect(0.0, RED);
+            if let ObjectKind::Rect(b) = &mut kind {
+                b.style.stroke = Some(Stroke { color: BLUE, width: Length::from_pt(1.0), place, ..Default::default() });
+            }
+            crate::bounds::kind_bounds(&kind).unwrap().width()
+        };
+        // A 10 pt square with a 1 pt outline: centred = half on each side,
+        // inside = nothing added, outside = the whole width on each side.
+        assert_eq!(size(StrokePlace::Centre), Length::from_pt(11.0));
+        assert_eq!(size(StrokePlace::Inside), Length::from_pt(10.0));
+        assert_eq!(size(StrokePlace::Outside), Length::from_pt(12.0));
+    }
+
+    #[test]
     fn a_see_through_object_fades_as_one_group() {
         // Step 17a: a half see-through rectangle is one transparency group
         // painted with alpha 0.5; the opacity survives saving.
@@ -1457,7 +1610,7 @@ mod tests {
                 ],
                 style: Style {
                     fill: Some(RED),
-                    stroke: Some(Stroke { color: BLUE, width: Length::from_pt(0.5), join: Join::Sharp }),
+                    stroke: Some(Stroke { color: BLUE, width: Length::from_pt(0.5), join: Join::Sharp, ..Default::default() }),
                     image: None,
                 },
             })],
@@ -1503,7 +1656,7 @@ mod tests {
         let mut doc = Document::new();
         let stroke = |join| Style {
             fill: None,
-            stroke: Some(Stroke { color: BLUE, width: Length::from_pt(1.0), join }),
+            stroke: Some(Stroke { color: BLUE, width: Length::from_pt(1.0), join, ..Default::default() }),
             image: None,
         };
         let rect = |style| ObjectKind::Rect(BoxShape { turn: Default::default(),

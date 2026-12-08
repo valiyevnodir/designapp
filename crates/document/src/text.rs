@@ -557,7 +557,7 @@ pub fn sample_document() -> crate::model::Document {
     }
     // A thin gray box shows the fixed frame's size (60 x 15 mm).
     let id = doc.new_id();
-    let outline = Stroke { color: Color { r: 160, g: 160, b: 160 }, width: mm(0.1), join: Join::Sharp };
+    let outline = Stroke { color: Color { r: 160, g: 160, b: 160 }, width: mm(0.1), join: Join::Sharp, ..Default::default() };
     let shape = BoxShape { turn: Default::default(),
         x: mm(20.0),
         y: mm(140.0),

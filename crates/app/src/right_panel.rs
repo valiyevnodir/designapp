@@ -93,6 +93,11 @@ pub struct RightPanel {
     pub font_list: Option<crate::text_panel::FontList>,
     /// The Typography list, open beside the panel.
     pub typography: bool,
+    /// The Line style window, open beside the panel (Step 17b); where its
+    /// button was last placed; a label drag's starting length (pt).
+    pub line_style: bool,
+    pub line_y: std::cell::Cell<f64>,
+    pub line_scrub: Option<f64>,
     /// Its page (0 Letters, 1 Paragraph), the paragraph spacing split into
     /// Before / After, and the indents shown.
     pub typo_page: usize,
@@ -142,11 +147,11 @@ impl App {
 
     pub fn on_right_panel(&self, p: (f64, f64)) -> bool {
         let w = self.right_width();
-        (w > 0.0 && p.1 >= TOOLBAR_H && p.0 >= self.right_left() - EDGE_GRAB_PX) || self.on_typography(p)
+        (w > 0.0 && p.1 >= TOOLBAR_H && p.0 >= self.right_left() - EDGE_GRAB_PX) || self.on_typography(p) || self.on_line_style(p)
     }
 
     fn on_right_edge(&self, p: (f64, f64)) -> bool {
-        !self.on_typography(p)
+        !self.on_typography(p) && !self.on_line_style(p)
             && self.right_width() > 0.0 && p.1 >= TOOLBAR_H && (p.0 - self.right_left()).abs() <= EDGE_GRAB_PX
     }
 
@@ -174,7 +179,7 @@ impl App {
         self.session.doc.display_unit
     }
 
-    fn selected_props(&self) -> Option<props::Props> {
+    pub fn selected_props(&self) -> Option<props::Props> {
         props::read(&self.session.doc, &self.canvas.tool.selection.ids, self.canvas.tool.reference)
     }
 
@@ -337,6 +342,7 @@ impl App {
         // Text, then auto layout (or the button that adds it).
         y = self.text_controls(&mut c, y + 4.0, left, right);
         self.typography_controls(&mut c);
+        self.line_controls(&mut c);
         if !self.is_editing_text() {
             y = self.layout_controls(&mut c, y + 4.0, left, right);
         }
@@ -377,7 +383,15 @@ impl App {
                 label: Some((tr!("panel-outline-width"), [r[0], r[1], r[0] + 100.0, r[3]])),
                 scrub: true,
             });
-            y += ROW + 4.0;
+            y += ROW;
+            // Dashes, ends and place (Step 17b), in a window beside the panel.
+            if !matches!(p.outline, Shared::Same(None)) {
+                let r = row(y);
+                self.right.line_y.set(r[1]);
+                c.push(Control::Button { id: crate::line_panel::OPEN, rect: [r[0] + 104.0, r[1], r[2], r[3]], text: tr!("line-style-button") });
+                y += ROW;
+            }
+            y += 4.0;
             // Corners.
             let joins = [Join::Sharp, Join::Round, Join::Cut];
             let options = [tr!("panel-sharp"), tr!("panel-round"), tr!("panel-cut")]
@@ -671,6 +685,12 @@ impl App {
                     }
                     self.changed();
                 }
+                PanelEvent::Commit(id, text) if crate::line_panel::is_line_id(id) => self.line_commit(id, &text),
+                PanelEvent::ScrubStart(id) if crate::line_panel::is_line_id(id) => self.line_scrub_start(id),
+                PanelEvent::Scrub(id, dx) if crate::line_panel::is_line_id(id) => self.line_scrub(id, dx),
+                PanelEvent::ScrubEnd(id) if crate::line_panel::is_line_id(id) => self.line_scrub_end(),
+                PanelEvent::Click(id) if crate::line_panel::is_line_id(id) => self.line_click(id),
+                PanelEvent::Choose(id, i) if crate::line_panel::is_line_id(id) => self.line_choose(id, i),
                 PanelEvent::Commit(id, text) if crate::image_panel::is_image_id(id) => self.image_commit(id, &text),
                 PanelEvent::ScrubStart(id) if crate::image_panel::is_image_id(id) => self.image_scrub_start(id),
                 PanelEvent::Scrub(id, dx) if crate::image_panel::is_image_id(id) => self.image_scrub(id, dx),
@@ -969,6 +989,16 @@ impl App {
         self.apply_change(Change::Flip(horizontal));
     }
 
+    /// One change as one undo step (for the other panel parts).
+    pub fn apply_props_change(&mut self, change: Change) {
+        self.apply_change(change);
+    }
+
+    /// A change while dragging (one undo step per drag).
+    pub fn apply_props_live(&mut self, change: Change) {
+        self.apply_live(change);
+    }
+
     /// One change as one undo step.
     fn apply_change(&mut self, change: Change) {
         let ids: Vec<Id> = self.canvas.tool.selection.ids.clone();
@@ -1018,6 +1048,9 @@ impl App {
         let panel = self.right_controls();
         // Controls scrolled up under the toolbar are left out.
         if let Some(r) = self.typography_rect() {
+            out.popups.push(r);
+        }
+        if let Some(r) = self.line_rect() {
             out.popups.push(r);
         }
         let visible = Panel {

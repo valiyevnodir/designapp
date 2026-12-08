@@ -110,7 +110,9 @@ pub fn kind_bounds(kind: &ObjectKind) -> Option<Bounds> {
         (Some((segments, style)), _) => {
             let shape = segment_bounds(&segments)?;
             Some(match style.stroke.filter(|s| s.width.units() > 0) {
-                Some(stroke) => stroke_bounds(&segments, stroke.width, stroke.join)
+                // An inside outline stays within the shape (Step 17b).
+                Some(stroke) if stroke.place_on(&segments) == crate::model::StrokePlace::Inside => shape,
+                Some(stroke) => stroke_bounds(&segments, &stroke)
                     .map_or(shape, |outline| shape.union(outline)),
                 None => shape,
             })
@@ -142,13 +144,12 @@ pub fn geometry_bounds(kind: &ObjectKind) -> Option<Bounds> {
     }
 }
 
-/// PDF's default for sharp corners (as drawn on screen and in the PDF).
-const PDF_MITER_LIMIT: f64 = 10.0;
-
 /// The box around the painted outline, worked out in length units: the outline
-/// shape is built with the same corners and ends as the PDF (sharp corners,
-/// flat ends) and measured, then rounded to the nearest unit.
-fn stroke_bounds(segments: &[Segment], width: Length, join: crate::model::Join) -> Option<Bounds> {
+/// shape is built with the same width, corners and ends as the PDF (dashes
+/// left out: the box is that of the whole line) and measured, then rounded
+/// to the nearest unit. An outside outline is twice as wide here: its inner
+/// half lies on the shape, which the box covers anyway.
+fn stroke_bounds(segments: &[Segment], stroke: &crate::model::Stroke) -> Option<Bounds> {
     let u = |p: crate::model::Point| kurbo::Point::new(p.x.units() as f64, p.y.units() as f64);
     let mut path = BezPath::new();
     for segment in segments {
@@ -159,14 +160,8 @@ fn stroke_bounds(segments: &[Segment], width: Length, join: crate::model::Join) 
             Segment::Close => path.close_path(),
         }
     }
-    let style = kurbo::Stroke::new(width.units() as f64)
-        .with_join(match join {
-            crate::model::Join::Sharp => kurbo::Join::Miter,
-            crate::model::Join::Round => kurbo::Join::Round,
-            crate::model::Join::Cut => kurbo::Join::Bevel,
-        })
-        .with_miter_limit(PDF_MITER_LIMIT)
-        .with_caps(kurbo::Cap::Butt);
+    let solid = crate::model::Stroke { dash: crate::model::Dash::Solid, ..*stroke };
+    let style = crate::geometry::kurbo_stroke(&solid, segments, Length::UNITS_PER_POINT as f64);
     let outline = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.25);
     if outline.elements().is_empty() {
         return None;

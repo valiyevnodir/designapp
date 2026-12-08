@@ -631,6 +631,28 @@ impl PageWriter<'_> {
             self.out.push_str("S\nQ\n");
             return;
         }
+        // Arrowheads (Step 17c): the line, stopping under the heads, then
+        // each head filled in the line's color.
+        if let Some(arrows) = style.stroke.and_then(|k| crate::geometry::arrows(&k, &pt_path(segments), 1.0)) {
+            let stroke = style.stroke.expect("arrows come from the stroke");
+            if style.fill.is_some() {
+                self.painted_plain(&Style { fill: style.fill, stroke: None, image: None }, segments, shape);
+            }
+            self.out.push_str("q\n");
+            if !arrows.line.elements().is_empty() {
+                let line = crate::geometry::dash_pieces(&stroke, &arrows.line, 1.0).unwrap_or(arrows.line);
+                self.stroke_settings(&stroke, stroke.width);
+                self.bez_path(&line, Length::ZERO, Length::ZERO);
+                self.out.push_str("S\n");
+            }
+            self.color(stroke.color, "rg");
+            for head in &arrows.heads {
+                self.bez_path(head, Length::ZERO, Length::ZERO);
+                self.out.push_str("f\n");
+            }
+            self.out.push_str("Q\n");
+            return;
+        }
         // Dashed outlines are written from the shape's own points, so the
         // dashes run the same way round as on screen (a rectangle's "re"
         // would start at another corner); fitted to the corners they are
@@ -1644,6 +1666,32 @@ mod tests {
         let mut stroke = Stroke { width: Length::from_pt(1.0), ..Default::default() };
         stroke.set_sides([Some(Length::from_pt(3.0)); 4]);
         assert_eq!((stroke.sides, stroke.width), (None, Length::from_pt(3.0)));
+    }
+
+    #[test]
+    fn arrowheads_are_filled_and_the_line_stops_under_them() {
+        use crate::model::{Arrowhead, Head, PathShape, Stroke, Style};
+        // Step 17c: a 2 pt line from (0, 10) to (100, 10) pt with a triangle
+        // at its end (8 pt long, 7.2 pt wide at 100%).
+        let pt = |x: f64, y: f64| Point { x: Length::from_pt(x), y: Length::from_pt(y) };
+        let stroke = Stroke { color: BLUE, width: Length::from_pt(2.0), end_arrow: Some(Arrowhead::new(Head::Triangle)), ..Default::default() };
+        let kind = ObjectKind::Path(PathShape {
+            segments: vec![Segment::Move { to: pt(0.0, 10.0) }, Segment::Line { to: pt(100.0, 10.0) }],
+            style: Style { fill: None, stroke: Some(stroke), image: None },
+            turn: Default::default(),
+        });
+        // The head counts in the size: 3.6 pt either side of the line.
+        let b = crate::bounds::kind_bounds(&kind).unwrap();
+        assert_eq!((b.left, b.right, b.top, b.bottom), (Length::ZERO, Length::from_pt(100.0), Length::from_pt(6.4), Length::from_pt(13.6)));
+        let mut doc = Document::new();
+        let page = page_with(&mut doc, vec![kind]);
+        let text = page_text(&page);
+        // The tip at the end point, the head filled in the line's color, and
+        // the line stopping 2.22 pt short of the tip.
+        assert!(text.contains("0.0000 0.0000 1.0000 rg\n100 "), "page content was: {text}");
+        assert!(text.contains(" l\nS\n"), "page content was: {text}");
+        assert!(text.contains("97.77778 "), "page content was: {text}");
+        assert!(text.contains("\nf\n"), "page content was: {text}");
     }
 
     #[test]

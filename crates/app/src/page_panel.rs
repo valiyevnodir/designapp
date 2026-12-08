@@ -371,11 +371,11 @@ impl App {
                 let base = if id == DOC_PRESET { MENU_DOC } else { MENU_PAGE };
                 let unit = self.session.doc.display_unit;
                 let items = (0..PRESETS.len())
-                    .map(|i| MenuItem { id: base + i as u32, label: pagesize::preset_label(i, unit), shortcut: String::new(), enabled: true })
+                    .map(|i| MenuItem { id: base + i as u32, label: pagesize::preset_label(i, unit), shortcut: String::new(), enabled: true, picture: None })
                     .collect();
                 let rect = self.right_controls().controls.iter().find(|c| matches!(c, Control::Button { id: b, .. } if *b == id)).map(|c| c.rect());
-                let at = rect.map_or(self.mouse, |r| (r[0], r[3] + 2.0));
-                self.pages.menu = Some(Menu::new(at, items, self.window_size()));
+                let rect = rect.unwrap_or([self.mouse.0, self.mouse.1, self.mouse.0, self.mouse.1]);
+                self.pages.menu = Some(Menu::at_button(rect, items, self.window_size()));
                 self.redraw();
             }
             PAGE_RESET => {

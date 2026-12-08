@@ -82,6 +82,9 @@ pub enum UiItem {
     /// top of the line. Falls back to the interface font when the font lacks
     /// a letter.
     FontText { x: f64, y: f64, size: f64, max_width: f64, color: Rgba, text: String, font: std::sync::Arc<Vec<u8>>, index: u32 },
+    /// A filled shape (window pixels; nonzero), e.g. a line with an
+    /// arrowhead in a list.
+    Shape { path: BezPath, color: Rgba },
     /// An icon (a character of an icon font) centered in a square box.
     Icon { x: f64, y: f64, size: f64, color: Rgba, ch: char, font: &'static [u8] },
 }
@@ -201,6 +204,11 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                 crate::draw_objects(ctx, doc, &p.objects, &view);
                 ctx.pop_layer();
             }
+            UiItem::Shape { path, color } => {
+                ctx.set_fill_rule(Fill::NonZero);
+                ctx.set_paint(color.paint());
+                ctx.fill_path(&(Affine::scale(factor) * path.clone()));
+            }
             UiItem::Rect { rect, color, radius } => {
                 let r = kurbo::Rect::new(rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor);
                 ctx.set_fill_rule(Fill::NonZero);
@@ -281,4 +289,32 @@ pub fn hue_rgb(hue: f64) -> (u8, u8, u8) {
     };
     let byte = |v: f64| (v * 255.0).round() as u8;
     (byte(r), byte(g), byte(b))
+}
+
+/// A small picture of a line with an arrowhead (Step 17c) filling `rect`
+/// (window pixels): the head at the left for a line's start, at the right
+/// for its end; no head = the plain line.
+pub fn arrow_picture(head: Option<document::model::Head>, start: bool, rect: [f64; 4], color: Rgba) -> Vec<UiItem> {
+    use document::model::{Arrowhead, Stroke};
+    let y = (rect[1] + rect[3]) / 2.0;
+    let mut line = BezPath::new();
+    line.move_to((rect[0] + 2.0, y));
+    line.line_to((rect[2] - 2.0, y));
+    let width = 1.6;
+    let arrow = head.map(|head| Arrowhead { head, size: 225 });
+    let stroke = Stroke {
+        width: document::units::Length::from_pt(width),
+        start_arrow: if start { arrow } else { None },
+        end_arrow: if start { None } else { arrow },
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let (line, heads) = match document::geometry::arrows(&stroke, &line, 1.0) {
+        Some(a) => (a.line, a.heads),
+        None => (line, Vec::new()),
+    };
+    let outline = kurbo::stroke(line, &kurbo::Stroke::new(width), &kurbo::StrokeOpts::default(), 0.01);
+    out.push(UiItem::Shape { path: outline, color });
+    out.extend(heads.into_iter().map(|path| UiItem::Shape { path, color }));
+    out
 }

@@ -86,6 +86,12 @@ pub fn hits(object: &Object, x: f64, y: f64, tolerance: f64) -> bool {
     }
     // How far the painted outline reaches from the edge (inside or
     // outside: its whole width on that side).
+    // Arrowheads (Step 17c) are hit anywhere on them.
+    if let Some(arrows) = style.stroke.and_then(|s| document::geometry::arrows(&s, &path, 1.0)) {
+        if arrows.heads.iter().any(|h| kurbo::Shape::contains(h, point)) {
+            return true;
+        }
+    }
     let reach = tolerance + style.stroke.map_or(0.0, |s| s.drawn_width(&segments).to_pt() / 2.0);
     let near_outline = path
         .segments()

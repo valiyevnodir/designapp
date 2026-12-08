@@ -177,11 +177,15 @@ fn stroke_bounds(segments: &[Segment], stroke: &crate::model::Stroke) -> Option<
     }
     let solid = crate::model::Stroke { dash: crate::model::Dash::Solid, ..*stroke };
     let style = crate::geometry::kurbo_stroke(&solid, segments, Length::UNITS_PER_POINT as f64);
-    let outline = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.25);
-    if outline.elements().is_empty() {
-        return None;
+    // Arrowheads (Step 17c) count too; the line stops under them.
+    let arrows = crate::geometry::arrows(stroke, &path, Length::UNITS_PER_POINT as f64);
+    let line = arrows.as_ref().map_or(path, |a| a.line.clone());
+    let outline = kurbo::stroke(line, &style, &kurbo::StrokeOpts::default(), 0.25);
+    let mut boxes: Vec<kurbo::Rect> = arrows.iter().flat_map(|a| a.heads.iter().map(|h| h.bounding_box())).collect();
+    if !outline.elements().is_empty() {
+        boxes.push(outline.bounding_box());
     }
-    let r = outline.bounding_box();
+    let r = boxes.into_iter().reduce(|a, b| a.union(b))?;
     let unit = |v: f64| Length::from_units(v.round() as i64);
     Some(Bounds {
         left: unit(r.x0),

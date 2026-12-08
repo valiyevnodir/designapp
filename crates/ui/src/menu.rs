@@ -14,7 +14,18 @@ pub struct MenuItem {
     pub label: String,
     pub shortcut: String,
     pub enabled: bool,
+    /// A small picture before the label (arrowhead lists, Step 17c).
+    pub picture: Option<MenuPicture>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MenuPicture {
+    /// A line with this head (None = no head) at its start or end.
+    Arrow { head: Option<document::model::Head>, start: bool },
+}
+
+/// The width a picture takes before the label.
+const PICTURE_W: f64 = 48.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Menu {
@@ -39,11 +50,27 @@ impl Menu {
         menu
     }
 
+    /// A list opening under a button (`button` = its rectangle), or above
+    /// it when there is no room below, so it never covers the button (the
+    /// release of the press that opened it would choose an entry).
+    pub fn at_button(button: [f64; 4], items: Vec<MenuItem>, window: (f64, f64)) -> Menu {
+        let mut menu = Menu::new((button[0], button[3] + 2.0), items, window);
+        let (_, h) = menu.size();
+        if button[3] + 2.0 + h + 4.0 > window.1 && button[1] - 2.0 - h >= 4.0 {
+            menu.at.1 = button[1] - 2.0 - h;
+        }
+        menu
+    }
+
     fn size(&self) -> (f64, f64) {
         let label = self.items.iter().map(|i| label_width(&i.label)).fold(0.0, f64::max);
         let key = self.items.iter().map(|i| label_width(&i.shortcut)).fold(0.0, f64::max);
-        let w = SIDE * 2.0 + label + if key > 0.0 { KEY_GAP + key } else { 0.0 };
+        let w = SIDE * 2.0 + self.picture_room() + label + if key > 0.0 { KEY_GAP + key } else { 0.0 };
         (w.max(140.0), PAD * 2.0 + ROW_H * self.items.len() as f64)
+    }
+
+    fn picture_room(&self) -> f64 {
+        if self.items.iter().any(|i| i.picture.is_some()) { PICTURE_W + 10.0 } else { 0.0 }
     }
 
     /// The whole menu (left, top, right, bottom).
@@ -122,7 +149,11 @@ impl Menu {
                 theme.text
             };
             let y = top + (ROW_H - text_size() * 1.2) / 2.0;
-            out.push(UiItem::Text { x: r[0] + SIDE, y, size: text_size(), weight: 400, color: ink, text: item.label.clone() });
+            if let Some(MenuPicture::Arrow { head, start }) = item.picture {
+                let mid = top + ROW_H / 2.0;
+                out.extend(render::ui::arrow_picture(head, start, [r[0] + SIDE, mid - 8.0, r[0] + SIDE + PICTURE_W, mid + 8.0], ink));
+            }
+            out.push(UiItem::Text { x: r[0] + SIDE + self.picture_room(), y, size: text_size(), weight: 400, color: ink, text: item.label.clone() });
             if !item.shortcut.is_empty() {
                 let key_ink = if self.hot == Some(i) { theme.active_text } else { theme.dim };
                 let x = r[2] - SIDE - label_width(&item.shortcut);
@@ -138,7 +169,7 @@ mod tests {
     use super::*;
 
     fn item(id: u32, enabled: bool) -> MenuItem {
-        MenuItem { id, label: format!("Entry {id}"), shortcut: "Ctrl+Shift+N".into(), enabled }
+        MenuItem { id, label: format!("Entry {id}"), shortcut: "Ctrl+Shift+N".into(), enabled, picture: None }
     }
 
     #[test]

@@ -14,7 +14,7 @@ mod message;
 mod panel;
 pub use panel::{choice_segments, fit, fit_labels, hex_text, hsv_to_rgb, rgb_to_hsv, ChoiceOption, Control, Panel, PanelEvent, PanelState, Picker};
 pub use main_menu::{MainMenu, MenuEntry, MenuMode};
-pub use menu::{Menu, MenuItem};
+pub use menu::{Menu, MenuItem, MenuPicture};
 pub use message::{MessageBox, PAGE_CHOICE};
 pub use field::{FieldKey, TextField, PAD as FIELD_PAD};
 use render::ui::{text_width, Rgba, UiItem};

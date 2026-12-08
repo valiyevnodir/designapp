@@ -98,6 +98,8 @@ pub struct RightPanel {
     pub line_style: bool,
     pub line_y: std::cell::Cell<f64>,
     pub line_scrub: Option<f64>,
+    /// The arrowheads' sizes are set separately (off = both together).
+    pub arrow_unlinked: bool,
     /// Its page (0 Letters, 1 Paragraph), the paragraph spacing split into
     /// Before / After, and the indents shown.
     pub typo_page: usize,

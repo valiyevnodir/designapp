@@ -1233,6 +1233,18 @@ fn draw_outline(ctx: &mut RenderContext, stroke: &document::model::Stroke, segme
     let stroke = *stroke;
     ctx.set_stroke(document::geometry::kurbo_stroke(&stroke, segments, scale));
     ctx.set_paint(color(stroke.color));
+    // Arrowheads (Step 17c): the line stops under them; each head filled.
+    if let Some(arrows) = document::geometry::arrows(&stroke, path, scale) {
+        if !arrows.line.elements().is_empty() {
+            let line = document::geometry::dash_pieces(&stroke, &arrows.line, scale).unwrap_or(arrows.line);
+            ctx.stroke_path(&line);
+        }
+        ctx.set_fill_rule(Fill::NonZero);
+        for head in &arrows.heads {
+            ctx.fill_path(head);
+        }
+        return;
+    }
     // Inside / outside (Step 17b): drawn twice as wide and cut by the
     // shape's edge, so exactly the width lies on the chosen side.
     let place = stroke.place_on(segments);

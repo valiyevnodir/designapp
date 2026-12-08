@@ -26,7 +26,7 @@ fn main() {
         for exact in [false, true] {
             let x = if exact { 115.0 } else { 15.0 };
             let y = 10.0 + i as f64 * 57.0;
-            let mut stroke = Stroke { color: blue, width: mm(width), dash, cap, place, dash_exact: exact, join: corner, sides: None };
+            let mut stroke = Stroke { color: blue, width: mm(width), dash, cap, place, dash_exact: exact, join: corner, sides: None, start_arrow: None, end_arrow: None };
             if exact {
                 // Exact lengths are for own lengths: the pattern as its own.
                 if let [on, off] = stroke.dash_pattern()[..] {

@@ -253,7 +253,8 @@ fn svg_shape(kind: &ObjectKind, segments: &[Segment], style: &Style, origin: &Bo
         return format!("<path d=\"{}\" style=\"fill:{fill};stroke:none\"/>\n", d_of(&path));
     };
     let place = stroke.place_on(segments);
-    let plain = place == StrokePlace::Centre && !stroke.fits_dashes() && (stroke.sides.is_none() || corner.is_none());
+    let arrows = document::geometry::arrows(&stroke, &path, PX_PER_PT).is_some();
+    let plain = place == StrokePlace::Centre && !stroke.fits_dashes() && (stroke.sides.is_none() || corner.is_none()) && !arrows;
     if plain {
         let css = stroke_css(&stroke, stroke.width.to_pt() * PX_PER_PT, true);
         return format!("<path d=\"{}\" style=\"fill:{fill};{css}\"/>\n", d_of(&path));
@@ -274,6 +275,21 @@ fn svg_shape(kind: &ObjectKind, segments: &[Segment], style: &Style, origin: &Bo
 fn svg_outline(stroke: &document::model::Stroke, segments: &[Segment], path: &kurbo::BezPath) -> String {
     use document::model::StrokePlace;
     let w = stroke.width.to_pt() * PX_PER_PT;
+    // Arrowheads (Step 17c): the line stopping under them, each head filled.
+    if let Some(arrows) = document::geometry::arrows(stroke, path, PX_PER_PT) {
+        let mut out = String::new();
+        if !arrows.line.elements().is_empty() {
+            let (line, exact) = match document::geometry::dash_pieces(stroke, &arrows.line, PX_PER_PT) {
+                Some(pieces) => (pieces, false),
+                None => (arrows.line, true),
+            };
+            out.push_str(&format!("<path d=\"{}\" style=\"fill:none;{}\"/>\n", d_of(&line), stroke_css(stroke, w, exact)));
+        }
+        for head in &arrows.heads {
+            out.push_str(&format!("<path d=\"{}\" style=\"fill:{};stroke:none\"/>\n", d_of(head), crate::input::hex_of(stroke.color)));
+        }
+        return out;
+    }
     let along = match stroke.place_on(segments) {
         StrokePlace::Centre => path.clone(),
         StrokePlace::Inside => document::geometry::offset_closed(path, -w / 2.0, stroke.join),
@@ -468,6 +484,21 @@ mod tests {
         assert!(svg.contains("viewBox=\"0 0 377.952756 188.976378\""), "{svg}");
         assert!(svg.contains("M0 0 L377.952756 0 L377.952756 188.976378 L0 188.976378 Z"), "{svg}");
         assert!(svg.contains("style=\"fill:#285AC8;stroke:none\""), "{svg}");
+    }
+
+    #[test]
+    fn arrowheads_reach_other_programs_as_filled_shapes() {
+        use document::model::{Arrowhead, Head, ObjectKind};
+        let (mut doc, ids) = sample();
+        if let ObjectKind::Path(p) = &mut doc.find_object_mut(ids[2]).unwrap().kind {
+            let k = p.style.stroke.as_mut().unwrap();
+            k.end_arrow = Some(Arrowhead::new(Head::Arrow));
+            k.start_arrow = Some(Arrowhead::new(Head::Circle));
+        }
+        let (_, svg) = copy(&doc, &[ids[2]]).unwrap();
+        // The line (stroked), then the two heads filled in its color.
+        assert_eq!(svg.matches("<path").count(), 3, "{svg}");
+        assert_eq!(svg.matches(";stroke:none\"").count(), 2, "{svg}");
     }
 
     #[test]

@@ -663,6 +663,53 @@ pub struct Stroke {
     /// widest side's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sides: Option<Sides>,
+    /// Arrowheads at the start and end of an open line (Step 17c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_arrow: Option<Arrowhead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_arrow: Option<Arrowhead>,
+}
+
+/// An arrowhead at one end of an open line (Step 17c): its tip lands
+/// exactly on the line's end point; the line stops under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Arrowhead {
+    pub head: Head,
+    /// Size in percent: at 100% the head is 4 line widths long.
+    #[serde(default = "Arrowhead::full")]
+    pub size: u16,
+}
+
+impl Arrowhead {
+    pub const MIN_SIZE: u16 = 10;
+    pub const MAX_SIZE: u16 = 1000;
+
+    fn full() -> u16 {
+        100
+    }
+
+    pub fn new(head: Head) -> Self {
+        Arrowhead { head, size: 100 }
+    }
+}
+
+/// The arrowhead shapes. All are filled in the line's color except the open
+/// arrow, which is two strokes of the line's width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Head {
+    /// A filled arrow with a notch at its back.
+    Arrow,
+    /// Two strokes meeting at the tip.
+    OpenArrow,
+    Triangle,
+    Circle,
+    Square,
+    /// A short bar across the end.
+    Bar,
+}
+
+impl Head {
+    pub const ALL: [Head; 6] = [Head::Arrow, Head::OpenArrow, Head::Triangle, Head::Circle, Head::Square, Head::Bar];
 }
 
 /// The sides of a rectangle or frame that have an outline, each with its
@@ -815,6 +862,11 @@ impl Stroke {
             self.width = *widest;
         }
         self.sides = if sides.iter().all(|s| *s == Some(self.width)) { None } else { Some(Sides::from_all(sides)) };
+    }
+
+    /// Has arrowheads (they show only on open lines)?
+    pub fn has_arrows(&self) -> bool {
+        self.start_arrow.is_some() || self.end_arrow.is_some()
     }
 
     /// Ready-made patterns are always fitted; own lengths unless exact.

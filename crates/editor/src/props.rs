@@ -78,6 +78,8 @@ pub struct Props {
     /// Each side's outline width (top, right, bottom, left; None = off),
     /// when every outlined shape selected is a rectangle or frame.
     pub sides: Option<[Shared<Option<Length>>; 4]>,
+    /// The open lines' arrowheads at their start and end (Step 17c).
+    pub arrows: [Shared<Option<document::model::Arrowhead>>; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +134,13 @@ pub enum Change {
     /// or its width (rectangles and frames).
     Side(usize, Option<Length>),
     Place(document::model::StrokePlace),
+    /// An open line's arrowhead at its start (0) or end (1); None = none.
+    /// The size stays as it was; a new head gets the given size (else 100%).
+    Arrow(usize, Option<document::model::Head>, Option<u16>),
+    /// The size (percent) of the arrowheads at the chosen ends (start, end).
+    ArrowSize([bool; 2], u16),
+    /// The start's and end's arrowheads change places.
+    SwapArrows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -284,6 +293,14 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
             style_of(o).is_some_and(|s| s.stroke.is_some())
                 && document::bounds::outline_of(&o.kind).is_some_and(|(seg, _)| !document::model::is_closed(&seg))
         }),
+        arrows: {
+            let lines: Vec<document::model::Stroke> = shapes
+                .iter()
+                .filter(|o| document::bounds::outline_of(&o.kind).is_some_and(|(seg, _)| !document::model::is_closed(&seg)))
+                .filter_map(|o| style_of(o).and_then(|s| s.stroke))
+                .collect();
+            [shared(lines.iter().map(|k| k.start_arrow), None), shared(lines.iter().map(|k| k.end_arrow), None)]
+        },
         sides: {
             let outlined: Vec<&&Object> = shapes.iter().filter(|o| style_of(o).is_some_and(|s| s.stroke.is_some())).collect();
             let boxes = !outlined.is_empty() && outlined.iter().all(|o| document::model::box_corner(&o.kind).is_some());
@@ -294,6 +311,15 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
             (!f.is_empty() && f.iter().all(|f| f.0), !f.is_empty() && f.iter().all(|f| f.1))
         }),
     })
+}
+
+/// An open line's outline (arrowheads apply only to open lines).
+fn line_stroke(o: &mut Object) -> Option<&mut document::model::Stroke> {
+    let open = document::bounds::outline_of(&o.kind).is_some_and(|(seg, _)| !document::model::is_closed(&seg));
+    if !open {
+        return None;
+    }
+    style_of_mut(o).and_then(|s| s.stroke.as_mut())
 }
 
 /// Make the change, as one undo step. Returns false if nothing changed.
@@ -396,6 +422,28 @@ pub fn apply(
         Change::Cap(cap) => restyle(doc, ids, |o| {
             if let Some(Some(k)) = style_of_mut(o).map(|s| s.stroke.as_mut()) {
                 k.cap = cap;
+            }
+        }),
+        Change::Arrow(end, head, size) => restyle(doc, ids, |o| {
+            if let Some(k) = line_stroke(o) {
+                let slot = if end == 0 { &mut k.start_arrow } else { &mut k.end_arrow };
+                let size = slot.map(|a| a.size).or(size).unwrap_or(100);
+                *slot = head.map(|head| document::model::Arrowhead { head, size });
+            }
+        }),
+        Change::ArrowSize(ends, size) => restyle(doc, ids, |o| {
+            if let Some(k) = line_stroke(o) {
+                let size = size.clamp(document::model::Arrowhead::MIN_SIZE, document::model::Arrowhead::MAX_SIZE);
+                for (on, slot) in ends.into_iter().zip([&mut k.start_arrow, &mut k.end_arrow]) {
+                    if let (true, Some(a)) = (on, slot.as_mut()) {
+                        a.size = size;
+                    }
+                }
+            }
+        }),
+        Change::SwapArrows => restyle(doc, ids, |o| {
+            if let Some(k) = line_stroke(o) {
+                std::mem::swap(&mut k.start_arrow, &mut k.end_arrow);
             }
         }),
         Change::Place(place) => restyle(doc, ids, |o| {

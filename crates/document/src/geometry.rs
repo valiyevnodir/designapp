@@ -529,6 +529,140 @@ pub fn fitted_dashes(path: &kurbo::BezPath, pattern: &[f64], tiny: f64) -> kurbo
     out
 }
 
+/// A line with arrowheads (Step 17c): the line shortened under the heads,
+/// and each head as a filled shape, in the path's own units.
+#[derive(Debug, Clone)]
+pub struct Arrows {
+    /// The line itself, stopping under the heads (empty when the heads
+    /// cover all of it). Stroked as usual (dashes stop before the heads).
+    pub line: kurbo::BezPath,
+    /// Each head as a shape to fill in the line's color (filled one by one,
+    /// so two overlapping heads never cancel out).
+    pub heads: Vec<kurbo::BezPath>,
+}
+
+/// How long a head is at 100%, in line widths.
+pub const ARROW_LENGTH: f64 = 4.0;
+/// Half the width of an arrow, triangle, open arrow or bar, as a part of its length.
+const ARROW_HALF_WIDTH: f64 = 0.45;
+/// A circle's or square's size, as a part of the head's length.
+const ARROW_ROUND: f64 = 0.75;
+/// Where an arrow's notch lies, as a part of its length.
+const ARROW_NOTCH: f64 = 0.75;
+
+/// The arrowheads of an open line drawn along `path` (in the path's own
+/// units, `scale` per point): every head's tip lands exactly on the line's
+/// end point, pointing outward along the line there, and the line stops
+/// under the head so its end (and its round or square cap) stays hidden.
+/// None when there are no arrowheads or the path is closed.
+pub fn arrows(stroke: &crate::model::Stroke, path: &kurbo::BezPath, scale: f64) -> Option<Arrows> {
+    use kurbo::{ParamCurve, PathEl, PathSeg};
+    if !stroke.has_arrows() || path.elements().iter().any(|e| matches!(e, PathEl::ClosePath)) {
+        return None;
+    }
+    let segs: Vec<PathSeg> = path.segments().collect();
+    let (first, last) = (*segs.first()?, *segs.last()?);
+    let w = stroke.width.to_pt() * scale;
+    let cap = if stroke.drawn_cap() == crate::model::Cap::Flat { 0.0 } else { w / 2.0 };
+    let mut heads = Vec::new();
+    let mut trim = [0.0, 0.0];
+    let ends = [
+        (stroke.start_arrow, first.start(), -ends_of(&first).0),
+        (stroke.end_arrow, last.end(), ends_of(&last).1),
+    ];
+    for (i, (arrow, tip, dir)) in ends.into_iter().enumerate() {
+        let Some(arrow) = arrow else { continue };
+        if dir.hypot() < 1e-12 || w <= 0.0 {
+            continue;
+        }
+        let (shape, back) = arrow_head(arrow, tip, dir.normalize(), w, cap, stroke.join);
+        heads.push(shape);
+        trim[i] = back;
+    }
+    Some(Arrows { line: trimmed(&segs, trim[0], trim[1], (w * 1e-4).max(1e-9)), heads })
+}
+
+/// One head with its tip at `tip` pointing along `dir` (unit length), for
+/// a line `w` wide whose cap reaches `cap` beyond its end; also how far
+/// back from the tip the line must stop to stay hidden under it.
+fn arrow_head(arrow: crate::model::Arrowhead, tip: kurbo::Point, dir: kurbo::Vec2, w: f64, cap: f64, join: Join) -> (kurbo::BezPath, f64) {
+    use crate::model::Head;
+    use kurbo::{BezPath, Shape};
+    let n = kurbo::Vec2::new(-dir.y, dir.x);
+    let at = |x: f64, y: f64| tip + dir * x + n * y;
+    let polygon = |points: &[(f64, f64)]| {
+        let mut p = BezPath::new();
+        for (i, &(x, y)) in points.iter().enumerate() {
+            if i == 0 { p.move_to(at(x, y)) } else { p.line_to(at(x, y)) }
+        }
+        p.close_path();
+        p
+    };
+    let len = ARROW_LENGTH * w * f64::from(arrow.size) / 100.0;
+    let half = ARROW_HALF_WIDTH * len;
+    // Where the line (with its cap) is narrower than the head's sides.
+    let covered = len * w / (2.0 * half) + cap;
+    match arrow.head {
+        Head::Arrow => (
+            polygon(&[(0.0, 0.0), (-len, half), (-ARROW_NOTCH * len, 0.0), (-len, -half)]),
+            covered.min(ARROW_NOTCH * len),
+        ),
+        Head::Triangle => (polygon(&[(0.0, 0.0), (-len, half), (-len, -half)]), covered.min(len)),
+        Head::OpenArrow => {
+            // Two strokes of the line's width; the joined point is moved back
+            // so the outer corner lands on the end point.
+            let angle = (half / len).atan();
+            let (corner, style_join) = match join {
+                Join::Round => (w / 2.0, kurbo::Join::Round),
+                Join::Cut => (w / 2.0 * angle.sin(), kurbo::Join::Bevel),
+                Join::Sharp => (w / 2.0 / angle.sin(), kurbo::Join::Miter),
+            };
+            let mut arms = BezPath::new();
+            arms.move_to(at(-corner - len, half));
+            arms.line_to(at(-corner, 0.0));
+            arms.line_to(at(-corner - len, -half));
+            let style = kurbo::Stroke::new(w).with_join(style_join).with_miter_limit(1e3).with_caps(kurbo::Cap::Butt);
+            (kurbo::stroke(arms, &style, &kurbo::StrokeOpts::default(), w * 1e-4), corner + cap)
+        }
+        Head::Circle => {
+            let r = ARROW_ROUND * len / 2.0;
+            (kurbo::Circle::new(at(-r, 0.0), r).to_path(r * 1e-5), r)
+        }
+        Head::Square => {
+            let s = ARROW_ROUND * len;
+            (polygon(&[(0.0, s / 2.0), (-s, s / 2.0), (-s, -s / 2.0), (0.0, -s / 2.0)]), s / 2.0)
+        }
+        Head::Bar => (polygon(&[(0.0, half), (-w, half), (-w, -half), (0.0, -half)]), w / 2.0 + cap),
+    }
+}
+
+/// The path without `from_start` at its start and `from_end` at its end
+/// (measured along it).
+fn trimmed(segs: &[kurbo::PathSeg], from_start: f64, from_end: f64, accuracy: f64) -> kurbo::BezPath {
+    use kurbo::{ParamCurve, ParamCurveArclen};
+    let lengths: Vec<f64> = segs.iter().map(|s| s.arclen(accuracy)).collect();
+    let total: f64 = lengths.iter().sum();
+    let mut out = kurbo::BezPath::new();
+    let (a, b) = (from_start, total - from_end);
+    if b - a <= accuracy {
+        return out;
+    }
+    let mut s0 = 0.0;
+    for (seg, &l) in segs.iter().zip(&lengths) {
+        let (lo, hi) = (a.max(s0), b.min(s0 + l));
+        if hi > lo {
+            let t = |d: f64| if d <= 0.0 { 0.0 } else if d >= l { 1.0 } else { seg.inv_arclen(d, accuracy) };
+            let piece = seg.subsegment(t(lo - s0)..t(hi - s0));
+            if out.elements().is_empty() {
+                out.move_to(piece.start());
+            }
+            push_seg(&mut out, &piece);
+        }
+        s0 += l;
+    }
+    out
+}
+
 fn push_seg(out: &mut kurbo::BezPath, seg: &kurbo::PathSeg) {
     match *seg {
         kurbo::PathSeg::Line(l) => out.line_to(l.p1),
@@ -840,5 +974,62 @@ mod dash_tests {
         let corner_piece = p.iter().position(|piece| piece.first().unwrap().x < middle.x && piece.last().unwrap().y < middle.y);
         assert!(corner_piece.is_some(), "a dash spans the top-left round corner");
         assert!(path.bounding_box().width() > 99.0);
+    }
+}
+
+#[cfg(test)]
+mod arrow_tests {
+    use super::*;
+    use crate::model::{Arrowhead, Cap, Head, Stroke};
+    use kurbo::{BezPath, Shape};
+
+    fn line() -> BezPath {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((100.0, 0.0));
+        p
+    }
+
+    #[test]
+    fn every_tip_lands_on_the_end_point_and_the_line_stops_under_it() {
+        for head in Head::ALL {
+            for cap in [Cap::Flat, Cap::Round, Cap::Square] {
+                let stroke = Stroke { width: Length::from_pt(2.0), cap, start_arrow: Some(Arrowhead::new(head)), end_arrow: Some(Arrowhead::new(head)), ..Default::default() };
+                let a = arrows(&stroke, &line(), 1.0).unwrap();
+                assert_eq!(a.heads.len(), 2);
+                let (start, end) = (a.heads[0].bounding_box(), a.heads[1].bounding_box());
+                // The tips: exactly on the end points (the open arrow's outer
+                // corner, the circle's and square's far edges, the bar's).
+                assert!((start.x0 - 0.0).abs() < 1e-6, "{head:?} start {start:?}");
+                assert!((end.x1 - 100.0).abs() < 1e-6, "{head:?} end {end:?}");
+                // The line with its caps ends inside the head.
+                let b = a.line.bounding_box();
+                let reach = if cap == Cap::Flat { 0.0 } else { 1.0 };
+                assert!(b.x0 - reach > start.x0 && b.x1 + reach < end.x1, "{head:?} {cap:?} {b:?}");
+                for x in [b.x0 - reach + 1e-3, b.x1 + reach - 1e-3] {
+                    for y in [-0.99, 0.99] {
+                        let p = kurbo::Point::new(x, y);
+                        if head != Head::OpenArrow {
+                            assert!(a.heads.iter().any(|h| h.winding(p) != 0), "{head:?} {cap:?}: line corner {p:?} shows");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sizes_follow_the_width_and_closed_shapes_get_none() {
+        let mut stroke = Stroke { width: Length::from_pt(1.0), end_arrow: Some(Arrowhead::new(Head::Triangle)), ..Default::default() };
+        let a = arrows(&stroke, &line(), 1.0).unwrap();
+        assert!((a.heads[0].bounding_box().width() - 4.0).abs() < 1e-6, "100% = 4 widths long");
+        stroke.end_arrow = Some(Arrowhead { head: Head::Triangle, size: 250 });
+        let a = arrows(&stroke, &line(), 1.0).unwrap();
+        assert!((a.heads[0].bounding_box().width() - 10.0).abs() < 1e-6);
+        let mut closed = line();
+        closed.line_to((50.0, 50.0));
+        closed.close_path();
+        assert!(arrows(&stroke, &closed, 1.0).is_none());
+        assert!(arrows(&Stroke::default(), &line(), 1.0).is_none());
     }
 }

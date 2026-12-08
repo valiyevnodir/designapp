@@ -515,10 +515,10 @@ impl App {
             STYLE => {
                 let Some(family) = self.text_props().and_then(|p| p.family.same().cloned()) else { return };
                 let (styles, _) = self.fonts.styles_of(&family);
-                let items = styles.iter().enumerate().map(|(i, s)| MenuItem { id: MENU_STYLE + i as u32, label: s.label.clone(), shortcut: String::new(), enabled: true }).collect();
+                let items = styles.iter().enumerate().map(|(i, s)| MenuItem { id: MENU_STYLE + i as u32, label: s.label.clone(), shortcut: String::new(), enabled: true, picture: None }).collect();
                 let rect = self.right_controls().controls.iter().find(|c| matches!(c, Control::Button { id: b, .. } if *b == STYLE)).map(|c| c.rect());
-                let at = rect.map_or(self.mouse, |r| (r[0], r[3] + 2.0));
-                self.pages.menu = Some(Menu::new(at, items, self.window_size()));
+                let rect = rect.unwrap_or([self.mouse.0, self.mouse.1, self.mouse.0, self.mouse.1]);
+                self.pages.menu = Some(Menu::at_button(rect, items, self.window_size()));
                 self.redraw();
             }
             STORE_WHOLE => {

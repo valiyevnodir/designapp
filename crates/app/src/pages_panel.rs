@@ -412,9 +412,9 @@ impl App {
                 self.go_to_page_from_list(page, false);
                 let last = self.session.doc.pages.len() > 1;
                 let items = vec![
-                    MenuItem { id: ADD, label: tr!("menu-add-page-after"), shortcut: "Ctrl+Shift+N".into(), enabled: true },
-                    MenuItem { id: DUPLICATE, label: tr!("menu-duplicate-page"), shortcut: "Ctrl+Shift+D".into(), enabled: true },
-                    MenuItem { id: DELETE, label: tr!("menu-delete-page"), shortcut: tr!("key-delete"), enabled: last },
+                    MenuItem { id: ADD, label: tr!("menu-add-page-after"), shortcut: "Ctrl+Shift+N".into(), enabled: true, picture: None },
+                    MenuItem { id: DUPLICATE, label: tr!("menu-duplicate-page"), shortcut: "Ctrl+Shift+D".into(), enabled: true, picture: None },
+                    MenuItem { id: DELETE, label: tr!("menu-delete-page"), shortcut: tr!("key-delete"), enabled: last, picture: None },
                 ];
                 self.pages.menu = Some(Menu::new(p, items, self.window_size()));
             }
@@ -941,6 +941,7 @@ impl App {
             DELETE => self.delete_page(),
             _ if crate::page_panel::is_page_menu(id) => self.page_menu_choose(id),
             _ if crate::text_panel::is_text_menu(id) => self.text_menu_choose(id),
+            _ if crate::line_panel::is_arrow_menu(id) => self.arrow_menu_choose(id),
             _ => {}
         }
         self.update_overlay();

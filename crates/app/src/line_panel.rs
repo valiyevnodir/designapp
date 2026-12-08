@@ -21,6 +21,11 @@ const GAP_LEN: u32 = 953;
 const ENDS: u32 = 954;
 const PLACE: u32 = 955;
 const FIT: u32 = 956;
+const PATTERN: u32 = 957;
+/// The four sides' switches (960-963) and widths (964-967): top, right,
+/// bottom, left.
+const SIDE_ON: u32 = 960;
+const SIDE_W: u32 = 964;
 
 pub fn is_line_id(id: u32) -> bool {
     (950..990).contains(&id)
@@ -32,14 +37,15 @@ const LINE_W: f64 = 300.0;
 const CAPS: [Cap; 3] = [Cap::Flat, Cap::Round, Cap::Square];
 const PLACES: [StrokePlace; 3] = [StrokePlace::Inside, StrokePlace::Centre, StrokePlace::Outside];
 
-/// Which dash choice (0 Solid, 1 Dashed, 2 Dotted, 3 Dash-dot, 4 Own).
-fn dash_index(d: Dash) -> usize {
+/// The ready-made patterns (the Dashed page).
+const PATTERNS: [Dash; 3] = [Dash::Dashed, Dash::Dotted, Dash::DashDot];
+
+/// Which dash page (0 Solid, 1 Dashed = a ready-made pattern, 2 Custom).
+fn dash_page(d: Dash) -> usize {
     match d {
         Dash::Solid => 0,
-        Dash::Dashed => 1,
-        Dash::Dotted => 2,
-        Dash::DashDot => 3,
-        Dash::Own { .. } => 4,
+        Dash::Dashed | Dash::Dotted | Dash::DashDot => 1,
+        Dash::Own { .. } => 2,
     }
 }
 
@@ -106,45 +112,55 @@ impl App {
         let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
         c.push(Control::Heading { rect: [left, y, right, y + ROW], text: tr!("line-style") });
         y += ROW;
-        // Dashes.
+        // Dashes: Solid / Dashed (a ready-made pattern, always fitted to
+        // the corners) / Custom (own lengths, fitted or exact).
         c.push(Control::Note { rect: [left, y, right, y + ROW], text: tr!("line-dashes"), dim: true });
         y += ROW - 6.0;
-        let names = [tr!("line-solid"), tr!("line-dashed"), tr!("line-dotted"), tr!("line-dash-dot"), tr!("line-own")];
+        let names = [tr!("line-solid"), tr!("line-dashed"), tr!("line-own")];
         let selected = match p.dash {
-            Shared::Same(d) => Some(dash_index(d)),
+            Shared::Same(d) => Some(dash_page(d)),
             Shared::Mixed => None,
         };
-        let r = row(y);
-        c.push(Control::Choice { id: DASHES, rect: r, options: options(&names), selected });
+        c.push(Control::Choice { id: DASHES, rect: row(y), options: options(&names), selected });
         y += ROW;
-        if let Shared::Same(Dash::Own { dash, gap }) = p.dash {
-            let half = (right - left - 8.0) / 2.0;
-            let r = row(y);
-            for (k, (id, label, v)) in [(DASH_LEN, tr!("line-dash-length"), dash), (GAP_LEN, tr!("line-gap-length"), gap)].into_iter().enumerate() {
-                let x0 = r[0] + k as f64 * (half + 8.0);
-                c.push(Control::Field { id, rect: [x0 + 44.0, r[1], x0 + half, r[3]], text: Unit::Pt.format(v), label: Some((label, [x0, r[1], x0 + 42.0, r[3]])), scrub: true });
+        match p.dash {
+            Shared::Same(d @ (Dash::Dashed | Dash::Dotted | Dash::DashDot)) => {
+                let selected = PATTERNS.iter().position(|x| *x == d);
+                let names = [tr!("line-pattern-dash"), tr!("line-pattern-dot"), tr!("line-dash-dot")];
+                c.push(Control::Choice { id: PATTERN, rect: row(y), options: options(&names), selected });
+                y += ROW;
             }
-            y += ROW;
+            Shared::Same(Dash::Own { dash, gap }) => {
+                let half = (right - left - 8.0) / 2.0;
+                let r = row(y);
+                for (k, (id, label, v)) in [(DASH_LEN, tr!("line-dash-length"), dash), (GAP_LEN, tr!("line-gap-length"), gap)].into_iter().enumerate() {
+                    let x0 = r[0] + k as f64 * (half + 8.0);
+                    c.push(Control::Field { id, rect: [x0 + 44.0, r[1], x0 + half, r[3]], text: Unit::Pt.format(v), label: Some((label, [x0, r[1], x0 + 42.0, r[3]])), scrub: true });
+                }
+                y += ROW;
+                // Fitted to the corners, or exact lengths (own lengths only).
+                let selected = match p.dash_exact {
+                    Shared::Same(exact) => Some(usize::from(exact)),
+                    Shared::Mixed => None,
+                };
+                c.push(Control::Choice { id: FIT, rect: row(y), options: options(&[tr!("line-fit-corners"), tr!("line-exact")]), selected });
+                y += ROW;
+            }
+            _ => {}
         }
-        // Fitted to the corners, or exact lengths (dashed only).
-        if !matches!(p.dash, Shared::Same(Dash::Solid)) {
-            let r = row(y);
-            let selected = match p.dash_exact {
-                Shared::Same(exact) => Some(usize::from(exact)),
-                Shared::Mixed => None,
-            };
-            c.push(Control::Choice { id: FIT, rect: r, options: options(&[tr!("line-fit-corners"), tr!("line-exact")]), selected });
-            y += ROW;
-        }
-        // Ends.
+        // Ends: only where the line has ends (an open line, or dashes); a
+        // solid outline round a closed shape has none.
         let r = row(y);
+        let has_ends = p.open || !matches!(p.dash, Shared::Same(Dash::Solid));
         let selected = match p.cap {
             Shared::Same(k) => CAPS.iter().position(|x| *x == k),
             Shared::Mixed => None,
         };
-        c.push(Control::Note { rect: [left, y, left + 70.0, y + ROW], text: tr!("line-ends"), dim: true });
-        c.push(Control::Choice { id: ENDS, rect: [left + 80.0, r[1], right, r[3]], options: options(&[tr!("line-flat"), tr!("line-round"), tr!("line-square")]), selected });
-        y += ROW;
+        if has_ends {
+            c.push(Control::Note { rect: [left, y, left + 70.0, y + ROW], text: tr!("line-ends"), dim: true });
+            c.push(Control::Choice { id: ENDS, rect: [left + 80.0, r[1], right, r[3]], options: options(&[tr!("line-flat"), tr!("line-round"), tr!("line-square")]), selected });
+            y += ROW;
+        }
         // Position (closed shapes only).
         if p.closed {
             let r = row(y);
@@ -156,7 +172,35 @@ impl App {
             c.push(Control::Choice { id: PLACE, rect: [left + 80.0, r[1], right, r[3]], options: options(&[tr!("line-inside"), tr!("line-centre"), tr!("line-outside")]), selected });
             y += ROW;
         }
+        // Sides (rectangles and frames): each side on or off, its own width.
+        if let Some(sides) = p.sides {
+            c.push(Control::Note { rect: [left, y, right, y + ROW], text: tr!("line-sides"), dim: true });
+            y += ROW - 6.0;
+            let names = [tr!("line-side-top"), tr!("line-side-right"), tr!("line-side-bottom"), tr!("line-side-left")];
+            let unit = self.session.doc.display_unit;
+            for (i, (side, name)) in sides.into_iter().zip(names).enumerate() {
+                let r = row(y);
+                let on = !matches!(side, Shared::Same(None));
+                c.push(Control::Toggle { id: SIDE_ON + i as u32, rect: [r[0], r[1], r[0] + 110.0, r[3]], label: name, on });
+                if on {
+                    let text = match side {
+                        Shared::Same(Some(w)) => unit.format(w),
+                        _ => tr!("mixed"),
+                    };
+                    c.push(Control::Field { id: SIDE_W + i as u32, rect: [r[0] + 162.0, r[1], r[2], r[3]], text, label: Some((tr!("line-side-width"), [r[0] + 112.0, r[1], r[0] + 160.0, r[3]])), scrub: true });
+                }
+                y += ROW;
+            }
+        }
         y
+    }
+
+    /// One side's width now (None = off or mixed).
+    fn side_width(&self, i: usize) -> Option<Length> {
+        match self.selected_props()?.sides?[i] {
+            Shared::Same(w) => w,
+            Shared::Mixed => None,
+        }
     }
 
     /// The outline width now (for turning a pattern into own lengths).
@@ -185,20 +229,28 @@ impl App {
             self.right.line_style = !self.right.line_style;
             self.redraw();
         }
+        if (SIDE_ON..SIDE_ON + 4).contains(&id) {
+            let i = (id - SIDE_ON) as usize;
+            let on = self.side_width(i).is_some();
+            // A side turned on gets the outline's width (the widest side's).
+            self.apply_props_change(Change::Side(i, if on { None } else { Some(self.line_width()) }));
+        }
     }
 
     pub fn line_choose(&mut self, id: u32, i: usize) {
         let change = match id {
             DASHES => Change::Dash(match i {
                 0 => Dash::Solid,
-                1 => Dash::Dashed,
-                2 => Dash::Dotted,
-                3 => Dash::DashDot,
+                1 => match self.selected_props().map(|p| p.dash) {
+                    Some(Shared::Same(d @ (Dash::Dashed | Dash::Dotted | Dash::DashDot))) => d,
+                    _ => Dash::Dashed,
+                },
                 _ => {
                     let (dash, gap) = self.own_lengths();
                     Dash::Own { dash, gap }
                 }
             }),
+            PATTERN => Change::Dash(PATTERNS[i.min(2)]),
             ENDS => Change::Cap(CAPS[i.min(2)]),
             PLACE => Change::Place(PLACES[i.min(2)]),
             FIT => Change::DashExact(i == 1),
@@ -209,6 +261,14 @@ impl App {
 
     /// The own dash or gap typed (points by default, other units converted).
     pub fn line_commit(&mut self, id: u32, text: &str) {
+        if (SIDE_W..SIDE_W + 4).contains(&id) {
+            let unit = self.session.doc.display_unit;
+            if let Ok(v) = editor::input::parse_length(text, unit) {
+                let v = Length::from_units(v.units().max(0));
+                self.apply_props_change(Change::Side((id - SIDE_W) as usize, Some(v)));
+            }
+            return;
+        }
         let Ok(v) = editor::input::parse_length(text, Unit::Pt) else { return };
         if let Some(change) = self.own_change(id, v) {
             self.apply_props_change(change);
@@ -227,14 +287,28 @@ impl App {
 
     pub fn line_scrub_start(&mut self, id: u32) {
         self.right.live_step = false;
-        let (dash, gap) = self.own_lengths();
-        self.right.line_scrub = Some(if id == DASH_LEN { dash } else { gap }.to_pt());
+        let start = if (SIDE_W..SIDE_W + 4).contains(&id) {
+            self.side_width((id - SIDE_W) as usize).unwrap_or_else(|| self.line_width())
+        } else {
+            let (dash, gap) = self.own_lengths();
+            if id == DASH_LEN { dash } else { gap }
+        };
+        self.right.line_scrub = Some(start.to_pt());
         self.begin_endless_drag();
     }
 
-    /// Label drag: 1 pt per 4 pixels (Shift 10, Ctrl 0.1).
+    /// Label drag: dash and gap 1 pt per 4 pixels (Shift 10, Ctrl 0.1); a
+    /// side's width by the document unit's steps, like the outline width.
     pub fn line_scrub(&mut self, id: u32, dx: f64) {
         let Some(start) = self.right.line_scrub else { return };
+        if (SIDE_W..SIDE_W + 4).contains(&id) {
+            let (fine, normal, big) = self.session.doc.display_unit.nudges();
+            let step = if self.canvas.shift { big } else if self.canvas.ctrl { fine } else { normal };
+            let steps = (dx / 4.0).round() as i64;
+            let v = Length::from_units((Length::from_pt(start).units() + step.units() * steps).max(0));
+            self.apply_props_live(Change::Side((id - SIDE_W) as usize, Some(v)));
+            return;
+        }
         let step = if self.canvas.shift { 10.0 } else if self.canvas.ctrl { 0.1 } else { 1.0 };
         let v = (start + (dx / 4.0).round() * step).max(0.0);
         if let Some(change) = self.own_change(id, Length::from_pt(v)) {

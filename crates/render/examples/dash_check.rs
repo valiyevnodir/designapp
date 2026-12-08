@@ -26,7 +26,13 @@ fn main() {
         for exact in [false, true] {
             let x = if exact { 115.0 } else { 15.0 };
             let y = 10.0 + i as f64 * 57.0;
-            let stroke = Stroke { color: blue, width: mm(width), dash, cap, place, dash_exact: exact, join: corner };
+            let mut stroke = Stroke { color: blue, width: mm(width), dash, cap, place, dash_exact: exact, join: corner, sides: None };
+            if exact {
+                // Exact lengths are for own lengths: the pattern as its own.
+                if let [on, off] = stroke.dash_pattern()[..] {
+                    stroke.dash = Dash::Own { dash: Length::from_pt(on), gap: Length::from_pt(off) };
+                }
+            }
             let style = Style { fill: Some(Color { r: 235, g: 235, b: 235 }), stroke: Some(stroke), image: None };
             let shape = BoxShape { x: mm(x), y: mm(y), width: mm(50.0), height: mm(if i == 4 { 30.0 } else { 50.0 }), corner: Corner { kind: corner, size: mm(8.0) }, style, turn: Default::default() };
             let kind = match i {

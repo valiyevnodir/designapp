@@ -491,12 +491,79 @@ impl PageWriter<'_> {
     /// A shape: its color fill, then its picture (clipped to the shape),
     /// then its outline on top. `kind` gives the box the picture sits in.
     fn painted(&mut self, style: &Style, kind: &ObjectKind, segments: &[Segment], shape: impl Fn(&mut Self)) {
-        let Some(fill) = &style.image else {
-            return self.painted_plain(style, segments, &shape);
+        // Outlines on chosen sides (rectangles and frames) are drawn after
+        // the fill and picture, on their own.
+        let sides = style.stroke.filter(|k| k.sides.is_some()).zip(crate::model::box_corner(kind));
+        let stripped;
+        let style = if sides.is_some() {
+            stripped = Style { stroke: None, ..style.clone() };
+            &stripped
+        } else {
+            style
         };
-        self.painted_plain(&Style { fill: style.fill, stroke: None, image: None }, segments, &shape);
-        self.image(fill, kind, &shape);
-        self.painted_plain(&Style { fill: None, stroke: style.stroke, image: None }, segments, &shape);
+        match &style.image {
+            None => self.painted_plain(style, segments, &shape),
+            Some(fill) => {
+                self.painted_plain(&Style { fill: style.fill, stroke: None, image: None }, segments, &shape);
+                self.image(fill, kind, &shape);
+                self.painted_plain(&Style { fill: None, stroke: style.stroke, image: None }, segments, &shape);
+            }
+        }
+        if let Some((stroke, corner)) = sides {
+            self.sides(&stroke, corner, segments, &shape);
+        }
+    }
+
+    /// Outlines on chosen sides of a rectangle or frame (Step 17b), as on
+    /// screen: square corners = one filled band per side (dashed: dashes
+    /// along each band's middle); rounded or cut corners = the outline at
+    /// each side's width, cut to that side's wedge.
+    fn sides(&mut self, stroke: &crate::model::Stroke, corner: crate::model::Corner, segments: &[Segment], shape: &dyn Fn(&mut Self)) {
+        use crate::geometry::{dash_pieces, side_bands, side_lines, side_wedge};
+        use crate::model::{Stroke, StrokePlace};
+        let b = kurbo::Shape::bounding_box(&pt_path(segments));
+        let widths = stroke.side_widths().map(|w| w.map(|w| w.to_pt()));
+        let place = stroke.place_on(segments);
+        if corner.is_square() {
+            if stroke.dash_pattern().is_empty() {
+                let bands = side_bands(b, widths, place);
+                if bands.elements().is_empty() {
+                    return;
+                }
+                self.out.push_str("q\n");
+                self.color(stroke.color, "rg");
+                self.bez_path(&bands, Length::ZERO, Length::ZERO);
+                self.out.push_str("f\nQ\n");
+            } else {
+                for (line, w) in side_lines(b, widths, place) {
+                    let one = Stroke { width: Length::from_pt(w), place: StrokePlace::Centre, sides: None, ..*stroke };
+                    let pieces = dash_pieces(&one, &line, 1.0).unwrap_or(line);
+                    self.out.push_str("q\n");
+                    self.stroke_settings(&one, one.width);
+                    self.bez_path(&pieces, Length::ZERO, Length::ZERO);
+                    self.out.push_str("S\nQ\n");
+                }
+            }
+            return;
+        }
+        for (i, w) in stroke.side_widths().into_iter().enumerate() {
+            let Some(w) = w else { continue };
+            let one = Stroke { width: w, sides: None, ..*stroke };
+            if let Some(pieces) = crate::geometry::side_dash_pieces(&one, &pt_path(segments), place, 1.0, b, i) {
+                let centred = Stroke { place: StrokePlace::Centre, ..one };
+                self.out.push_str("q\n");
+                self.stroke_settings(&centred, w);
+                self.bez_path(&pieces, Length::ZERO, Length::ZERO);
+                self.out.push_str("S\nQ\n");
+                continue;
+            }
+            self.out.push_str("q\n");
+            self.bez_path(&side_wedge(b, i), Length::ZERO, Length::ZERO);
+            self.out.push_str("W n\n");
+            let one = Stroke { width: w, sides: None, ..*stroke };
+            self.painted_plain(&Style { fill: None, stroke: Some(one), image: None }, segments, shape);
+            self.out.push_str("Q\n");
+        }
     }
 
     /// A picture inside the shape's outline (the outline is the clip).
@@ -617,7 +684,7 @@ impl PageWriter<'_> {
             Cap::Square => self.out.push_str("2 J\n"),
         }
         let pattern = stroke.dash_pattern();
-        if !pattern.is_empty() && stroke.dash_exact {
+        if !pattern.is_empty() && !stroke.fits_dashes() {
             let n: Vec<String> = pattern.iter().map(|v| fmt_num(*v)).collect();
             self.out.push_str(&format!("[{}] 0 d\n", n.join(" ")));
         }
@@ -1483,7 +1550,12 @@ mod tests {
         let with = |place, dash, cap| {
             let mut kind = rect(0.0, RED);
             if let ObjectKind::Rect(b) = &mut kind {
-                b.style.stroke = Some(Stroke { color: BLUE, width: Length::from_pt(1.0), dash, cap, place, dash_exact: true, ..Default::default() });
+                let mut stroke = Stroke { color: BLUE, width: Length::from_pt(1.0), dash, cap, place, dash_exact: true, ..Default::default() };
+                // Exact lengths are for own lengths: the pattern as its own.
+                if let [on, off] = stroke.dash_pattern()[..] {
+                    stroke.dash = Dash::Own { dash: Length::from_pt(on), gap: Length::from_pt(off) };
+                }
+                b.style.stroke = Some(stroke);
             }
             kind
         };
@@ -1543,6 +1615,35 @@ mod tests {
         assert_eq!(size(StrokePlace::Centre), Length::from_pt(11.0));
         assert_eq!(size(StrokePlace::Inside), Length::from_pt(10.0));
         assert_eq!(size(StrokePlace::Outside), Length::from_pt(12.0));
+    }
+
+    #[test]
+    fn outlines_on_chosen_sides_are_bands_and_count_in_the_size() {
+        use crate::model::{Sides, Stroke};
+        // A 10 pt square: a 2 pt line along the bottom only (centred), and
+        // a 1 pt one on the left; the bottom runs to the left line's outer
+        // edge, not past the right edge (that side is off).
+        let mut kind = rect(0.0, RED);
+        if let ObjectKind::Rect(b) = &mut kind {
+            let mut stroke = Stroke { color: BLUE, width: Length::from_pt(1.0), ..Default::default() };
+            stroke.set_sides([None, None, Some(Length::from_pt(2.0)), Some(Length::from_pt(1.0))]);
+            assert_eq!(stroke.sides, Some(Sides { bottom: Some(Length::from_pt(2.0)), left: Some(Length::from_pt(1.0)), ..Default::default() }));
+            assert_eq!(stroke.width, Length::from_pt(2.0));
+            b.style.stroke = Some(stroke);
+        }
+        let b = crate::bounds::kind_bounds(&kind).unwrap();
+        assert_eq!((b.left, b.top, b.right, b.bottom), (Length::from_pt(-0.5), Length::ZERO, Length::from_pt(10.0), Length::from_pt(11.0)));
+        let mut doc = Document::new();
+        let page = page_with(&mut doc, vec![kind]);
+        let text = page_text(&page);
+        // The fill as it is, then one filled area for the two bands.
+        assert!(text.contains("0 190 10 10 re\nf\n"), "page content was: {text}");
+        assert!(text.contains("0.0000 0.0000 1.0000 rg\n-0.5 191 m\n"), "page content was: {text}");
+        assert!(!text.contains("\nS\n"), "page content was: {text}");
+        // Four equal sides are the plain outline again.
+        let mut stroke = Stroke { width: Length::from_pt(1.0), ..Default::default() };
+        stroke.set_sides([Some(Length::from_pt(3.0)); 4]);
+        assert_eq!((stroke.sides, stroke.width), (None, Length::from_pt(3.0)));
     }
 
     #[test]

@@ -141,8 +141,9 @@ pub fn svg(objects: &[Object]) -> String {
         bottom: Length::default(),
     });
     let mut body = String::new();
+    let mut ids = 0;
     for o in objects {
-        svg_object(o, &b, &mut body);
+        svg_object(o, &b, &mut body, &mut ids);
     }
     let (w, h) = (mm(b.width()), mm(b.height()));
     let (pw, ph) = (px(b.width()), px(b.height()));
@@ -165,51 +166,184 @@ fn px(l: Length) -> String {
     if text == "-0" { "0".to_string() } else { text.to_string() }
 }
 
-fn svg_style(style: &Style) -> String {
-    let fill = style
-        .fill
-        .map_or("none".to_string(), crate::input::hex_of);
-    let mut out = format!(" fill=\"{fill}\"");
-    if let Some(k) = style.stroke {
-        let join = match k.join {
-            Join::Sharp => "miter",
-            Join::Round => "round",
-            Join::Cut => "bevel",
-        };
-        out.push_str(&format!(
-            " stroke=\"{}\" stroke-width=\"{}\" stroke-linejoin=\"{join}\" stroke-miterlimit=\"10\"",
-            crate::input::hex_of(k.color),
-            px(k.width)
-        ));
-    }
-    out
+/// A number in CSS pixels, up to 6 decimals.
+fn fmt(v: f64) -> String {
+    let text = format!("{v:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0".to_string() } else { text.to_string() }
 }
 
-fn svg_path(segments: &[Segment], origin: &Bounds) -> String {
-    let x = |v: Length| px(v - origin.left);
-    let y = |v: Length| px(v - origin.top);
-    let mut d = String::new();
+/// CSS pixels per length unit, and per point.
+const PX_PER_UNIT: f64 = 96.0 / Length::UNITS_PER_INCH as f64;
+const PX_PER_PT: f64 = 96.0 / 72.0;
+
+/// The shape's points in CSS pixels from the objects' top-left corner.
+fn px_path(segments: &[Segment], origin: &Bounds) -> kurbo::BezPath {
+    let p = |q: document::model::Point| {
+        kurbo::Point::new((q.x - origin.left).units() as f64 * PX_PER_UNIT, (q.y - origin.top).units() as f64 * PX_PER_UNIT)
+    };
+    let mut path = kurbo::BezPath::new();
     for s in segments {
         match *s {
-            Segment::Move { to } => d.push_str(&format!("M{} {} ", x(to.x), y(to.y))),
-            Segment::Line { to } => d.push_str(&format!("L{} {} ", x(to.x), y(to.y))),
-            Segment::Curve { c1, c2, to } => d.push_str(&format!(
-                "C{} {} {} {} {} {} ",
-                x(c1.x), y(c1.y), x(c2.x), y(c2.y), x(to.x), y(to.y)
-            )),
-            Segment::Close => d.push_str("Z "),
+            Segment::Move { to } => path.move_to(p(to)),
+            Segment::Line { to } => path.line_to(p(to)),
+            Segment::Curve { c1, c2, to } => path.curve_to(p(c1), p(c2), p(to)),
+            Segment::Close => path.close_path(),
+        }
+    }
+    path
+}
+
+/// A path's "d" text.
+fn d_of(path: &kurbo::BezPath) -> String {
+    use kurbo::PathEl;
+    let pt = |p: kurbo::Point| format!("{} {}", fmt(p.x), fmt(p.y));
+    let mut d = String::new();
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(a) => d.push_str(&format!("M{} ", pt(a))),
+            PathEl::LineTo(a) => d.push_str(&format!("L{} ", pt(a))),
+            PathEl::QuadTo(a, b) => d.push_str(&format!("Q{} {} ", pt(a), pt(b))),
+            PathEl::CurveTo(a, b, c) => d.push_str(&format!("C{} {} {} ", pt(a), pt(b), pt(c))),
+            PathEl::ClosePath => d.push_str("Z "),
         }
     }
     d.trim_end().to_string()
 }
 
-fn svg_object(o: &Object, origin: &Bounds, out: &mut String) {
-    // A turned or mirrored shape: its outline as it lies on the page.
-    if !document::turn::turn_of(&o.kind).is_none() {
-        if let Some((segments, style)) = document::bounds::outline(o) {
-            out.push_str(&format!("<path d=\"{}\"{}/>\n", svg_path(&segments, origin), svg_style(style)));
+/// An outline's look as CSS (Inkscape and others read the `style`
+/// attribute like their own; widths in CSS pixels). `dashes`: PDF-style
+/// exact dashes (fitted dashes are written as separate pieces instead).
+fn stroke_css(stroke: &document::model::Stroke, width_px: f64, dashes: bool) -> String {
+    use document::model::Cap;
+    let join = match stroke.join {
+        Join::Sharp => "miter",
+        Join::Round => "round",
+        Join::Cut => "bevel",
+    };
+    let cap = match stroke.drawn_cap() {
+        Cap::Flat => "butt",
+        Cap::Round => "round",
+        Cap::Square => "square",
+    };
+    let mut css = format!(
+        "stroke:{};stroke-width:{};stroke-linejoin:{join};stroke-linecap:{cap};stroke-miterlimit:10",
+        crate::input::hex_of(stroke.color),
+        fmt(width_px)
+    );
+    let pattern = stroke.dash_pattern();
+    if dashes && !pattern.is_empty() {
+        let list: Vec<String> = pattern.iter().map(|v| fmt(v * PX_PER_PT)).collect();
+        css.push_str(&format!(";stroke-dasharray:{}", list.join(",")));
+    }
+    css
+}
+
+/// The elements of a shape: as one path with its fill and outline when the
+/// outline is a plain one SVG can say (centred, solid or exact dashes, all
+/// sides); otherwise the fill, then the outline drawn the way the screen
+/// and PDF draw it (moved inside / outside, fitted dashes as pieces,
+/// chosen sides as bands), so other programs show exactly the same.
+fn svg_shape(kind: &ObjectKind, segments: &[Segment], style: &Style, origin: &Bounds, ids: &mut usize) -> String {
+    use document::model::StrokePlace;
+    let path = px_path(segments, origin);
+    let fill = style.fill.map_or("none".to_string(), crate::input::hex_of);
+    let corner = document::model::box_corner(kind);
+    let Some(stroke) = style.stroke else {
+        return format!("<path d=\"{}\" style=\"fill:{fill};stroke:none\"/>\n", d_of(&path));
+    };
+    let place = stroke.place_on(segments);
+    let plain = place == StrokePlace::Centre && !stroke.fits_dashes() && (stroke.sides.is_none() || corner.is_none());
+    if plain {
+        let css = stroke_css(&stroke, stroke.width.to_pt() * PX_PER_PT, true);
+        return format!("<path d=\"{}\" style=\"fill:{fill};{css}\"/>\n", d_of(&path));
+    }
+    let mut out = String::new();
+    if style.fill.is_some() {
+        out.push_str(&format!("<path d=\"{}\" style=\"fill:{fill};stroke:none\"/>\n", d_of(&path)));
+    }
+    match (stroke.sides, corner) {
+        (Some(_), Some(corner)) => out.push_str(&svg_sides(&stroke, corner, segments, &path, ids)),
+        _ => out.push_str(&svg_outline(&stroke, segments, &path)),
+    }
+    out
+}
+
+/// A whole outline along the path (centred, or along the edge moved half
+/// its width inside / outside).
+fn svg_outline(stroke: &document::model::Stroke, segments: &[Segment], path: &kurbo::BezPath) -> String {
+    use document::model::StrokePlace;
+    let w = stroke.width.to_pt() * PX_PER_PT;
+    let along = match stroke.place_on(segments) {
+        StrokePlace::Centre => path.clone(),
+        StrokePlace::Inside => document::geometry::offset_closed(path, -w / 2.0, stroke.join),
+        StrokePlace::Outside => document::geometry::offset_closed(path, w / 2.0, stroke.join),
+    };
+    let (line, exact) = match document::geometry::dash_pieces(stroke, &along, PX_PER_PT) {
+        Some(pieces) => (pieces, false),
+        None => (along, true),
+    };
+    format!("<path d=\"{}\" style=\"fill:none;{}\"/>\n", d_of(&line), stroke_css(stroke, w, exact))
+}
+
+/// Outlines on chosen sides of a rectangle or frame, as on screen.
+fn svg_sides(stroke: &document::model::Stroke, corner: document::model::Corner, segments: &[Segment], path: &kurbo::BezPath, ids: &mut usize) -> String {
+    use document::geometry::{dash_pieces, side_bands, side_dash_pieces, side_lines, side_wedge};
+    use document::model::{Stroke, StrokePlace};
+    let b = kurbo::Shape::bounding_box(path);
+    let widths = stroke.side_widths().map(|w| w.map(|w| w.to_pt() * PX_PER_PT));
+    let place = stroke.place_on(segments);
+    let mut out = String::new();
+    if corner.is_square() {
+        if stroke.dash_pattern().is_empty() {
+            let bands = side_bands(b, widths, place);
+            if !bands.elements().is_empty() {
+                out.push_str(&format!("<path d=\"{}\" style=\"fill:{};stroke:none\"/>\n", d_of(&bands), crate::input::hex_of(stroke.color)));
+            }
+        } else {
+            for (line, w) in side_lines(b, widths, place) {
+                let one = Stroke { width: Length::from_pt(w / PX_PER_PT), place: StrokePlace::Centre, sides: None, ..*stroke };
+                let (line, exact) = match dash_pieces(&one, &line, PX_PER_PT) {
+                    Some(pieces) => (pieces, false),
+                    None => (line, true),
+                };
+                out.push_str(&format!("<path d=\"{}\" style=\"fill:none;{}\"/>\n", d_of(&line), stroke_css(&one, w, exact)));
+            }
         }
+        return out;
+    }
+    for (i, w) in stroke.side_widths().into_iter().enumerate() {
+        let Some(w) = w else { continue };
+        let one = Stroke { width: w, sides: None, ..*stroke };
+        if let Some(pieces) = side_dash_pieces(&one, path, place, PX_PER_PT, b, i) {
+            out.push_str(&format!("<path d=\"{}\" style=\"fill:none;{}\"/>\n", d_of(&pieces), stroke_css(&one, w.to_pt() * PX_PER_PT, false)));
+            continue;
+        }
+        // The outline at this side's width, cut to its part of the corners.
+        *ids += 1;
+        out.push_str(&format!("<clipPath id=\"designapp-side-{}\"><path d=\"{}\"/></clipPath>\n", ids, d_of(&side_wedge(b, i))));
+        out.push_str(&format!("<g clip-path=\"url(#designapp-side-{})\">\n{}</g>\n", ids, svg_outline(&one, segments, path)));
+    }
+    out
+}
+
+fn svg_object(o: &Object, origin: &Bounds, out: &mut String, ids: &mut usize) {
+    if o.hidden {
         return;
+    }
+    // A turned or mirrored object: drawn upright inside a matrix that turns
+    // it (in CSS pixels from the objects' top-left).
+    let transform = document::turn::matrix_units(&o.kind).map(|m| {
+        let k = PX_PER_UNIT;
+        let o_units = kurbo::Vec2::new(origin.left.units() as f64, origin.top.units() as f64);
+        let a = kurbo::Affine::translate(-o_units * k) * kurbo::Affine::scale(k) * m * kurbo::Affine::translate(o_units) * kurbo::Affine::scale(1.0 / k);
+        let c: Vec<String> = a.as_coeffs().iter().map(|v| fmt(*v)).collect();
+        format!(" transform=\"matrix({})\"", c.join(" "))
+    });
+    let opacity = if o.faded() { format!(" opacity=\"{}\"", fmt(o.alpha() as f64)) } else { String::new() };
+    let wrap = transform.is_some() || !opacity.is_empty();
+    if wrap {
+        out.push_str(&format!("<g{}{}>\n", transform.as_deref().unwrap_or(""), opacity));
     }
     match &o.kind {
         // Text joins the clipboard's SVG with the text steps.
@@ -217,41 +351,27 @@ fn svg_object(o: &Object, origin: &Bounds, out: &mut String) {
         ObjectKind::Group(g) => {
             out.push_str("<g>\n");
             for child in &g.children {
-                svg_object(child, origin, out);
+                svg_object(child, origin, out, ids);
             }
             out.push_str("</g>\n");
         }
         ObjectKind::Frame(f) => {
             let b = f.as_box();
             out.push_str("<g>\n");
-            out.push_str(&format!(
-                "<path d=\"{}\"{}/>\n",
-                svg_path(&document::geometry::rect_segments(&b), origin),
-                svg_style(&b.style)
-            ));
+            out.push_str(&svg_shape(&o.kind, &document::geometry::rect_segments(&b), &b.style, origin, ids));
             for child in &f.children {
-                svg_object(child, origin, out);
+                svg_object(child, origin, out, ids);
             }
             out.push_str("</g>\n");
         }
-        ObjectKind::Rect(r) => out.push_str(&format!(
-            "<path d=\"{}\"{}/>\n",
-            svg_path(&document::geometry::rect_segments(r), origin),
-            svg_style(&r.style)
-        )),
-        ObjectKind::Ellipse(e) => out.push_str(&format!(
-            "<ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"{}/>\n",
-            px(e.x - origin.left + Length::from_units(e.width.units() / 2)),
-            px(e.y - origin.top + Length::from_units(e.height.units() / 2)),
-            px(Length::from_units(e.width.units() / 2)),
-            px(Length::from_units(e.height.units() / 2)),
-            svg_style(&e.style)
-        )),
-        ObjectKind::Path(p) => out.push_str(&format!(
-            "<path d=\"{}\"{}/>\n",
-            svg_path(&p.segments, origin),
-            svg_style(&p.style)
-        )),
+        kind => {
+            if let Some((segments, style)) = document::bounds::own_outline(kind) {
+                out.push_str(&svg_shape(kind, &segments, style, origin, ids));
+            }
+        }
+    }
+    if wrap {
+        out.push_str("</g>\n");
     }
 }
 
@@ -347,7 +467,42 @@ mod tests {
         // 100 mm = 377.952756 CSS pixels (96 per inch).
         assert!(svg.contains("viewBox=\"0 0 377.952756 188.976378\""), "{svg}");
         assert!(svg.contains("M0 0 L377.952756 0 L377.952756 188.976378 L0 188.976378 Z"), "{svg}");
-        assert!(svg.contains("fill=\"#285AC8\""), "{svg}");
+        assert!(svg.contains("style=\"fill:#285AC8;stroke:none\""), "{svg}");
+    }
+
+    #[test]
+    fn svg_outlines_look_the_same_in_other_programs() {
+        use document::model::{Dash, ObjectKind, Stroke, StrokePlace};
+        let (mut doc, ids) = sample();
+        let set = |doc: &mut Document, stroke: Stroke| {
+            if let ObjectKind::Rect(r) = &mut doc.find_object_mut(ids[0]).unwrap().kind {
+                r.style.stroke = Some(stroke);
+            }
+        };
+        let base = Stroke { width: mm_(0.35), ..Default::default() };
+        // A plain outline: one path, its width in CSS pixels in the style
+        // (Inkscape scales a style's width when pasting, not an attribute).
+        set(&mut doc, base);
+        let (_, svg) = copy(&doc, &[ids[0]]).unwrap();
+        assert!(svg.contains("stroke-width:1.322835;"), "{svg}");
+        assert_eq!(svg.matches("<path").count(), 1, "{svg}");
+        // Outside: the fill, then the outline moved out by half its width.
+        set(&mut doc, Stroke { place: StrokePlace::Outside, ..base });
+        let (_, svg) = copy(&doc, &[ids[0]]).unwrap();
+        assert_eq!(svg.matches("<path").count(), 2, "{svg}");
+        // The box includes the outline, so the moved edge lies half a width in.
+        assert!(svg.contains("L0.661417 0.661417"), "{svg}");
+        // Fitted dashes: separate pieces, no dash pattern.
+        set(&mut doc, Stroke { dash: Dash::Dashed, ..base });
+        let (_, svg) = copy(&doc, &[ids[0]]).unwrap();
+        assert!(!svg.contains("dasharray"), "{svg}");
+        assert!(svg.matches(" M").count() > 10, "{svg}");
+        // Chosen sides: the bands as one filled area.
+        let mut sides = base;
+        sides.set_sides([None, None, Some(mm_(2.0)), None]);
+        set(&mut doc, sides);
+        let (_, svg) = copy(&doc, &[ids[0]]).unwrap();
+        assert!(svg.contains("style=\"fill:#000000;stroke:none\""), "{svg}");
     }
 
     #[test]

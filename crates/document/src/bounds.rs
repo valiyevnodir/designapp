@@ -110,6 +110,21 @@ pub fn kind_bounds(kind: &ObjectKind) -> Option<Bounds> {
         (Some((segments, style)), _) => {
             let shape = segment_bounds(&segments)?;
             Some(match style.stroke.filter(|s| s.width.units() > 0) {
+                // Outlines on chosen sides: only the sides that are on reach
+                // beyond the shape.
+                Some(stroke) if stroke.sides.is_some() && crate::model::box_corner(kind).is_some() => {
+                    let u = |l: Length| l.units() as f64;
+                    let b = kurbo::Rect::new(u(shape.left), u(shape.top), u(shape.right), u(shape.bottom));
+                    let widths = stroke.side_widths().map(|w| w.map(u));
+                    let bands = crate::geometry::side_bands(b, widths, stroke.place_on(&segments));
+                    if bands.elements().is_empty() {
+                        shape
+                    } else {
+                        let r = kurbo::Shape::bounding_box(&bands);
+                        let unit = |v: f64| Length::from_units(v.round() as i64);
+                        shape.union(Bounds { left: unit(r.x0), top: unit(r.y0), right: unit(r.x1), bottom: unit(r.y1) })
+                    }
+                }
                 // An inside outline stays within the shape (Step 17b).
                 Some(stroke) if stroke.place_on(&segments) == crate::model::StrokePlace::Inside => shape,
                 Some(stroke) => stroke_bounds(&segments, &stroke)

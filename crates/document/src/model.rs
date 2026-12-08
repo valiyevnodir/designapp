@@ -658,6 +658,52 @@ pub struct Stroke {
     /// centred).
     #[serde(default, skip_serializing_if = "StrokePlace::is_centre")]
     pub place: StrokePlace,
+    /// Outlines on chosen sides only, each with its own width (rectangles
+    /// and frames; None = all four sides at `width`). `width` is then the
+    /// widest side's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sides: Option<Sides>,
+}
+
+/// The sides of a rectangle or frame that have an outline, each with its
+/// own width (None = no outline on that side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Sides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<Length>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<Length>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<Length>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Length>,
+}
+
+impl Sides {
+    /// Top, right, bottom, left.
+    pub fn all(&self) -> [Option<Length>; 4] {
+        [self.top, self.right, self.bottom, self.left]
+    }
+
+    pub fn from_all(a: [Option<Length>; 4]) -> Self {
+        Sides { top: a[0], right: a[1], bottom: a[2], left: a[3] }
+    }
+}
+
+/// Where a rectangle's or frame's corners are (outlines on chosen sides).
+pub fn box_corner(kind: &ObjectKind) -> Option<Corner> {
+    match kind {
+        ObjectKind::Rect(b) => Some(b.corner),
+        ObjectKind::Frame(f) => Some(f.corner),
+        _ => None,
+    }
+}
+
+impl Corner {
+    /// A plain square corner (no rounding or cut to draw).
+    pub fn is_square(&self) -> bool {
+        self.kind == Join::Sharp || self.size.units() <= 0
+    }
 }
 
 /// Dashes of an outline. The ready-made patterns follow the line width (a
@@ -754,8 +800,26 @@ impl Stroke {
     }
 
     /// Dashes fitted to the corners (drawn as separate pieces)?
+    /// Each side's width (top, right, bottom, left; None = no outline).
+    pub fn side_widths(&self) -> [Option<Length>; 4] {
+        match self.sides {
+            Some(s) => s.all(),
+            None => [Some(self.width); 4],
+        }
+    }
+
+    /// Sets the sides, keeping the data simple: four equal sides are the
+    /// plain outline again; `width` follows the widest side.
+    pub fn set_sides(&mut self, sides: [Option<Length>; 4]) {
+        if let Some(widest) = sides.iter().flatten().max() {
+            self.width = *widest;
+        }
+        self.sides = if sides.iter().all(|s| *s == Some(self.width)) { None } else { Some(Sides::from_all(sides)) };
+    }
+
+    /// Ready-made patterns are always fitted; own lengths unless exact.
     pub fn fits_dashes(&self) -> bool {
-        !self.dash_exact && !self.dash_pattern().is_empty()
+        !self.dash_pattern().is_empty() && !(self.dash_exact && matches!(self.dash, Dash::Own { .. }))
     }
 
     /// The dash pattern in points (on, off, on, off ...); empty = solid.

@@ -1220,45 +1220,95 @@ fn draw_shape(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, segmen
         draw_image(ctx, doc, kind, fill, &path, view);
     }
     if let Some(stroke) = style.stroke {
-        ctx.set_stroke(document::geometry::kurbo_stroke(&stroke, segments, view.scale));
-        ctx.set_paint(color(stroke.color));
-        // Inside / outside (Step 17b): drawn twice as wide and cut by the
-        // shape's edge, so exactly the width lies on the chosen side.
-        let place = stroke.place_on(segments);
-        if place != StrokePlace::Centre && !stroke.dash_pattern().is_empty() {
-            // Dashes on an outline lying inside / outside: a line of the
-            // normal width along the edge moved by half the width (as the PDF).
-            let centred = document::model::Stroke { place: StrokePlace::Centre, ..stroke };
-            ctx.set_stroke(document::geometry::kurbo_stroke(&centred, segments, view.scale));
-            let half = stroke.width.to_pt() * view.scale / 2.0;
-            let outward = if place == StrokePlace::Outside { half } else { -half };
-            let moved = document::geometry::offset_closed(&path, outward, stroke.join);
-            ctx.stroke_path(&document::geometry::dash_pieces(&stroke, &moved, view.scale).unwrap_or(moved));
-            return;
+        match (stroke.sides, document::model::box_corner(kind)) {
+            (Some(_), Some(corner)) => draw_sides(ctx, &stroke, corner, segments, &path, view.scale),
+            _ => draw_outline(ctx, &stroke, segments, &path, view.scale),
         }
-        match place {
-            // Dashes fitted to the corners are drawn as separate pieces.
-            StrokePlace::Centre => match document::geometry::dash_pieces(&stroke, &path, view.scale) {
-                Some(pieces) => ctx.stroke_path(&pieces),
-                None => ctx.stroke_path(&path),
-            },
-            StrokePlace::Inside => {
-                ctx.set_fill_rule(Fill::NonZero);
-                ctx.push_clip_layer(&path);
-                ctx.stroke_path(&path);
-                ctx.pop_layer();
-            }
-            StrokePlace::Outside => {
-                // Everything but the shape: a huge box with the shape cut out.
-                let mut outside = kurbo::Shape::to_path(&kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7), 0.1);
-                outside.extend(path.iter());
-                ctx.set_fill_rule(Fill::EvenOdd);
-                ctx.push_clip_layer(&outside);
-                ctx.stroke_path(&path);
-                ctx.pop_layer();
-                ctx.set_fill_rule(Fill::NonZero);
+    }
+}
+
+/// An outline along the shape (`path` in window pixels, `scale` pixels per
+/// point).
+fn draw_outline(ctx: &mut RenderContext, stroke: &document::model::Stroke, segments: &[Segment], path: &kurbo::BezPath, scale: f64) {
+    let stroke = *stroke;
+    ctx.set_stroke(document::geometry::kurbo_stroke(&stroke, segments, scale));
+    ctx.set_paint(color(stroke.color));
+    // Inside / outside (Step 17b): drawn twice as wide and cut by the
+    // shape's edge, so exactly the width lies on the chosen side.
+    let place = stroke.place_on(segments);
+    if place != StrokePlace::Centre && !stroke.dash_pattern().is_empty() {
+        // Dashes on an outline lying inside / outside: a line of the
+        // normal width along the edge moved by half the width (as the PDF).
+        let centred = document::model::Stroke { place: StrokePlace::Centre, ..stroke };
+        ctx.set_stroke(document::geometry::kurbo_stroke(&centred, segments, scale));
+        let half = stroke.width.to_pt() * scale / 2.0;
+        let outward = if place == StrokePlace::Outside { half } else { -half };
+        let moved = document::geometry::offset_closed(path, outward, stroke.join);
+        ctx.stroke_path(&document::geometry::dash_pieces(&stroke, &moved, scale).unwrap_or(moved));
+        return;
+    }
+    match place {
+        // Dashes fitted to the corners are drawn as separate pieces.
+        StrokePlace::Centre => match document::geometry::dash_pieces(&stroke, path, scale) {
+            Some(pieces) => ctx.stroke_path(&pieces),
+            None => ctx.stroke_path(path),
+        },
+        StrokePlace::Inside => {
+            ctx.set_fill_rule(Fill::NonZero);
+            ctx.push_clip_layer(path);
+            ctx.stroke_path(path);
+            ctx.pop_layer();
+        }
+        StrokePlace::Outside => {
+            // Everything but the shape: a huge box with the shape cut out.
+            let mut outside = kurbo::Shape::to_path(&kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7), 0.1);
+            outside.extend(path.iter());
+            ctx.set_fill_rule(Fill::EvenOdd);
+            ctx.push_clip_layer(&outside);
+            ctx.stroke_path(path);
+            ctx.pop_layer();
+            ctx.set_fill_rule(Fill::NonZero);
+        }
+    }
+}
+
+/// Outlines on chosen sides of a rectangle or frame (Step 17b): square
+/// corners = one band per side (dashed: dashes along each band's middle);
+/// rounded or cut corners = the outline at each side's width, cut to that
+/// side's wedge.
+fn draw_sides(ctx: &mut RenderContext, stroke: &document::model::Stroke, corner: document::model::Corner, segments: &[Segment], path: &kurbo::BezPath, scale: f64) {
+    use document::geometry::{side_bands, side_lines, side_wedge};
+    use document::model::Stroke;
+    let b = kurbo::Shape::bounding_box(path);
+    let widths = stroke.side_widths().map(|w| w.map(|w| w.to_pt() * scale));
+    let place = stroke.place_on(segments);
+    ctx.set_paint(color(stroke.color));
+    if corner.is_square() {
+        if stroke.dash_pattern().is_empty() {
+            ctx.set_fill_rule(Fill::NonZero);
+            ctx.fill_path(&side_bands(b, widths, place));
+        } else {
+            for (line, w) in side_lines(b, widths, place) {
+                let one = Stroke { width: Length::from_pt(w / scale), place: StrokePlace::Centre, sides: None, ..*stroke };
+                ctx.set_stroke(document::geometry::kurbo_stroke(&one, &[], scale));
+                ctx.stroke_path(&document::geometry::dash_pieces(&one, &line, scale).unwrap_or(line));
             }
         }
+        return;
+    }
+    for (i, w) in stroke.side_widths().into_iter().enumerate() {
+        let Some(w) = w else { continue };
+        let one = Stroke { width: w, sides: None, ..*stroke };
+        if let Some(pieces) = document::geometry::side_dash_pieces(&one, path, place, scale, b, i) {
+            let centred = Stroke { place: StrokePlace::Centre, ..one };
+            ctx.set_stroke(document::geometry::kurbo_stroke(&centred, &[], scale));
+            ctx.stroke_path(&pieces);
+            continue;
+        }
+        ctx.set_fill_rule(Fill::NonZero);
+        ctx.push_clip_layer(&side_wedge(b, i));
+        draw_outline(ctx, &Stroke { width: w, sides: None, ..*stroke }, segments, path, scale);
+        ctx.pop_layer();
     }
 }
 

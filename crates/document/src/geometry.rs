@@ -128,6 +128,141 @@ fn ends_of(s: &kurbo::PathSeg) -> (kurbo::Vec2, kurbo::Vec2) {
     }
 }
 
+/// Outlines on chosen sides (Step 17b, owner's answers 8 Dec): how far a
+/// side's outline reaches outside and inside the shape's edge.
+fn side_reach(width: f64, place: crate::model::StrokePlace) -> (f64, f64) {
+    use crate::model::StrokePlace;
+    match place {
+        StrokePlace::Centre => (width / 2.0, width / 2.0),
+        StrokePlace::Inside => (0.0, width),
+        StrokePlace::Outside => (width, 0.0),
+    }
+}
+
+/// The solid outline of a box with square corners on chosen sides, as one
+/// area to fill (widths in the drawing's units, top, right, bottom, left;
+/// None = off). Each side is a band; it runs to the far edge of a corner
+/// whose other side is on too (a clean square corner), and ends flat at
+/// the shape's edge where the other side is off.
+pub fn side_bands(b: kurbo::Rect, widths: [Option<f64>; 4], place: crate::model::StrokePlace) -> kurbo::BezPath {
+    use kurbo::{Rect, Shape};
+    let reach = |i: usize| widths[i].map(|w| side_reach(w, place));
+    let out = |i: usize| reach(i).map_or(0.0, |r| r.0);
+    let mut path = kurbo::BezPath::new();
+    for i in 0..4 {
+        let Some((o, n)) = reach(i) else { continue };
+        let band = match i {
+            0 => Rect::new(b.x0 - out(3), b.y0 - o, b.x1 + out(1), b.y0 + n),
+            1 => Rect::new(b.x1 - n, b.y0 - out(0), b.x1 + o, b.y1 + out(2)),
+            2 => Rect::new(b.x0 - out(3), b.y1 - n, b.x1 + out(1), b.y1 + o),
+            _ => Rect::new(b.x0 - o, b.y0 - out(0), b.x0 + n, b.y1 + out(2)),
+        };
+        if band.width() > 0.0 && band.height() > 0.0 {
+            path.extend(band.to_path(0.1));
+        }
+    }
+    path
+}
+
+/// The middle lines of a box's sides that are on (for dashed outlines on
+/// chosen sides with square corners), each with its width: a side's line
+/// runs as far as its solid band would.
+pub fn side_lines(b: kurbo::Rect, widths: [Option<f64>; 4], place: crate::model::StrokePlace) -> Vec<(kurbo::BezPath, f64)> {
+    let reach = |i: usize| widths[i].map(|w| side_reach(w, place));
+    let out = |i: usize| reach(i).map_or(0.0, |r| r.0);
+    let mut lines = Vec::new();
+    for (i, width) in widths.iter().enumerate() {
+        let (Some(w), Some((o, n))) = (*width, reach(i)) else { continue };
+        // The band's middle, measured inward from the edge.
+        let m = (n - o) / 2.0;
+        let (a, z) = match i {
+            0 => ((b.x0 - out(3), b.y0 + m), (b.x1 + out(1), b.y0 + m)),
+            1 => ((b.x1 - m, b.y0 - out(0)), (b.x1 - m, b.y1 + out(2))),
+            2 => ((b.x1 + out(1), b.y1 - m), (b.x0 - out(3), b.y1 - m)),
+            _ => ((b.x0 + m, b.y1 + out(2)), (b.x0 + m, b.y0 - out(0))),
+        };
+        let mut line = kurbo::BezPath::new();
+        line.move_to(a);
+        line.line_to(z);
+        lines.push((line, w));
+    }
+    lines
+}
+
+/// The part of the page belonging to one side of a box (0 top, 1 right,
+/// 2 bottom, 3 left), split like a picture frame's mitred corners: from
+/// each corner a 45° line runs inward (until the box's middle line), so a
+/// rounded or cut corner is shared by its two sides at its middle.
+pub fn side_wedge(b: kurbo::Rect, side: usize) -> kurbo::BezPath {
+    use kurbo::Point;
+    let t = b.width().min(b.height()) / 2.0;
+    const FAR: f64 = 1e6;
+    // Corners (top-left, top-right, bottom-right, bottom-left), the point
+    // each one's 45° line reaches inside, and the way out of the box.
+    let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
+    let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+    let inner = |c: usize| corners[c] + kurbo::Vec2::new(inward[c].0, inward[c].1) * t;
+    let outer = |c: usize| corners[c] - kurbo::Vec2::new(inward[c].0, inward[c].1) * FAR;
+    let (a, z) = (side % 4, (side + 1) % 4);
+    let mut path = kurbo::BezPath::new();
+    path.move_to(outer(a));
+    path.line_to(outer(z));
+    path.line_to(corners[z]);
+    path.line_to(inner(z));
+    path.line_to(inner(a));
+    path.line_to(corners[a]);
+    path.close_path();
+    path
+}
+
+/// The fitted dashes of one side of a box with rounded or cut corners
+/// (outlines on chosen sides): the outline's dashes at that side's own
+/// stroke (`one`, its width; lying inside / outside = along the edge moved
+/// by half the width), keeping only the WHOLE dashes whose middle lies in
+/// the side's wedge, so no dash is cut at the corner line. None when the
+/// dashes keep their exact lengths (those are cut to the wedge instead).
+pub fn side_dash_pieces(one: &crate::model::Stroke, path: &kurbo::BezPath, place: crate::model::StrokePlace, scale: f64, b: kurbo::Rect, side: usize) -> Option<kurbo::BezPath> {
+    use crate::model::StrokePlace;
+    use kurbo::{PathEl, Shape};
+    if !one.fits_dashes() {
+        return None;
+    }
+    let half = one.width.to_pt() * scale / 2.0;
+    let along = match place {
+        StrokePlace::Centre => path.clone(),
+        StrokePlace::Inside => offset_closed(path, -half, one.join),
+        StrokePlace::Outside => offset_closed(path, half, one.join),
+    };
+    let pieces = dash_pieces(one, &along, scale)?;
+    let wedge = side_wedge(b, side);
+    let mut kept = kurbo::BezPath::new();
+    let mut piece: Vec<PathEl> = Vec::new();
+    let flush = |piece: &mut Vec<PathEl>, kept: &mut kurbo::BezPath| {
+        if piece.is_empty() {
+            return;
+        }
+        let path = kurbo::BezPath::from_vec(std::mem::take(piece));
+        // The dash's middle, nudged a hair toward the box's middle: a dot
+        // lying exactly on the box's edge would sit level with the wedge's
+        // corner points, where the inside test is unreliable.
+        let mid = path.bounding_box().center();
+        let toward = b.center() - mid;
+        let nudge = (b.width() + b.height()) * 1e-4;
+        let mid = if toward.hypot() > nudge { mid + toward.normalize() * nudge } else { mid };
+        if wedge.winding(mid) != 0 {
+            kept.extend(path);
+        }
+    };
+    for el in pieces.elements() {
+        if matches!(el, PathEl::MoveTo(_)) {
+            flush(&mut piece, &mut kept);
+        }
+        piece.push(*el);
+    }
+    flush(&mut piece, &mut kept);
+    Some(kept)
+}
+
 /// The dashes of an outline drawn along `path` (in the path's own units,
 /// `scale` per point) as separate pieces, when they are fitted to the
 /// corners; None when the outline is solid or keeps its exact dashes.

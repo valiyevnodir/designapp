@@ -73,6 +73,11 @@ pub struct Props {
     pub place: Shared<document::model::StrokePlace>,
     /// A closed shape with an outline is selected (Position applies).
     pub closed: bool,
+    /// An open line with an outline is selected (its Ends show).
+    pub open: bool,
+    /// Each side's outline width (top, right, bottom, left; None = off),
+    /// when every outlined shape selected is a rectangle or frame.
+    pub sides: Option<[Shared<Option<Length>>; 4]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +128,9 @@ pub enum Change {
     Cap(document::model::Cap),
     /// Dashes at their exact lengths (true) or fitted to the corners.
     DashExact(bool),
+    /// One side's outline (0 top, 1 right, 2 bottom, 3 left): off (None)
+    /// or its width (rectangles and frames).
+    Side(usize, Option<Length>),
     Place(document::model::StrokePlace),
 }
 
@@ -272,6 +280,16 @@ pub fn read(doc: &Document, ids: &[Id], reference: RefPoint) -> Option<Props> {
             style_of(o).is_some_and(|s| s.stroke.is_some())
                 && document::bounds::outline_of(&o.kind).is_some_and(|(seg, _)| document::model::is_closed(&seg))
         }),
+        open: shapes.iter().any(|o| {
+            style_of(o).is_some_and(|s| s.stroke.is_some())
+                && document::bounds::outline_of(&o.kind).is_some_and(|(seg, _)| !document::model::is_closed(&seg))
+        }),
+        sides: {
+            let outlined: Vec<&&Object> = shapes.iter().filter(|o| style_of(o).is_some_and(|s| s.stroke.is_some())).collect();
+            let boxes = !outlined.is_empty() && outlined.iter().all(|o| document::model::box_corner(&o.kind).is_some());
+            let widths = |i: usize| shared(outlined.iter().filter_map(|o| style_of(o).and_then(|s| s.stroke)).map(|k| k.side_widths()[i]), None);
+            boxes.then(|| [widths(0), widths(1), widths(2), widths(3)])
+        },
         flipped: crate::rotate::flips(objects.iter().copied()).map_or((false, false), |f| {
             (!f.is_empty() && f.iter().all(|f| f.0), !f.is_empty() && f.iter().all(|f| f.1))
         }),
@@ -363,6 +381,11 @@ pub fn apply(
         Change::Dash(dash) => restyle(doc, ids, |o| {
             if let Some(Some(k)) = style_of_mut(o).map(|s| s.stroke.as_mut()) {
                 k.dash = dash;
+                // Ready-made patterns are always fitted to the corners
+                // (exact lengths are for own lengths only).
+                if !matches!(dash, document::model::Dash::Own { .. }) {
+                    k.dash_exact = false;
+                }
             }
         }),
         Change::DashExact(exact) => restyle(doc, ids, |o| {
@@ -383,7 +406,22 @@ pub fn apply(
         Change::Width(width) => restyle(doc, ids, |o| {
             if let Some(s) = style_of_mut(o) {
                 let old = s.stroke.unwrap_or(Stroke { color: BLACK, ..Default::default() });
-                s.stroke = Some(Stroke { width, ..old });
+                let mut k = Stroke { width, ..old };
+                // Sides that are on all take the new width.
+                if let Some(sides) = old.sides {
+                    k.set_sides(sides.all().map(|w| w.map(|_| width)));
+                }
+                s.stroke = Some(k);
+            }
+        }),
+        Change::Side(i, width) => restyle(doc, ids, |o| {
+            if document::model::box_corner(&o.kind).is_none() {
+                return;
+            }
+            if let Some(Some(k)) = style_of_mut(o).map(|s| s.stroke.as_mut()) {
+                let mut sides = k.side_widths();
+                sides[i.min(3)] = width;
+                k.set_sides(sides);
             }
         }),
         Change::Corner(kind) => restyle(doc, ids, |o| {

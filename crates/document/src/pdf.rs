@@ -1460,7 +1460,53 @@ pub struct PrintOptions {
     pub info: Option<Vec<String>>,
     /// The file's title (its details), e.g. the document's name.
     pub title: String,
+    /// Only the page itself: no bleed (printing on an office printer,
+    /// Step 18c). With no marks or information, the sheet = the page.
+    pub page_only: bool,
+    /// Printing onto a chosen paper (the print window's paper size and
+    /// margins): each sheet is scaled to fit inside the margins, keeping its
+    /// proportions, and centred there. None = the sheet is the paper.
+    pub paper: Option<Paper>,
 }
+
+/// A paper to print on (points): size and margins (left, top, right, bottom).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Paper {
+    pub width: f64,
+    pub height: f64,
+    pub margins: [f64; 4],
+}
+
+impl Paper {
+    /// Where a sheet of this size lands: (scale, x, y of its bottom-left
+    /// corner in PDF coordinates). Fitted into the margins, centred.
+    pub fn place(&self, w: f64, h: f64) -> (f64, f64, f64) {
+        let [ml, mt, mr, mb] = self.margins;
+        let (aw, ah) = ((self.width - ml - mr).max(1.0), (self.height - mt - mb).max(1.0));
+        let scale = (aw / w).min(ah / h);
+        let (x, y) = (ml + (aw - w * scale) / 2.0, mb + (ah - h * scale) / 2.0);
+        (scale, x, y)
+    }
+
+    /// Is a sheet of this size turned onto this paper? When one is upright
+    /// and the other sideways (printers do the same): turned a quarter
+    /// counter-clockwise, its top to the left.
+    pub fn turns(&self, w: f64, h: f64) -> bool {
+        (w > h) != (self.width > self.height) && w != h && self.width != self.height
+    }
+
+    /// The transformation (a b c d e f) putting a w x h sheet on the paper.
+    pub fn matrix(&self, w: f64, h: f64) -> [f64; 6] {
+        if self.turns(w, h) {
+            let (k, x, y) = self.place(h, w);
+            [0.0, k, -k, 0.0, x + k * h, y]
+        } else {
+            let (k, x, y) = self.place(w, h);
+            [k, 0.0, 0.0, k, x, y]
+        }
+    }
+}
+
 
 /// Crop marks: 0.25 pt lines, 5 mm long, starting where the bleed ends (at
 /// least 3 mm from the page edge, so they never touch the page).
@@ -1492,7 +1538,7 @@ pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Res
     let mut sheets = Vec::new();
     for (n, &index) in pages.iter().enumerate() {
         let Some(page) = doc.pages.get(index) else { continue };
-        let bleed = crate::aids::print_bleed(doc, index);
+        let bleed = if options.page_only { crate::aids::Sides::default() } else { crate::aids::print_bleed(doc, index) };
         // How far the marks start from each page edge, and how much paper
         // lies outside the page on each side.
         let offset = |b: Length| if b > mm(CROP_MARK_MIN_OFFSET_MM) { b } else { mm(CROP_MARK_MIN_OFFSET_MM) };
@@ -1565,7 +1611,25 @@ pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Res
             content.push_str(&objects_content(doc, &line_page, &mut fonts));
             content.push_str("Q\n");
         }
-        sheets.push(Sheet { content, media, trim, bleed: bleed_box });
+        match options.paper {
+            Some(paper) => {
+                // The whole sheet, scaled into the paper's margins and cut there.
+                let m = paper.matrix(media[0], media[1]);
+                let at = |b: [f64; 4]| {
+                    let p = |x: f64, y: f64| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+                    let (a, c) = (p(b[0], b[1]), p(b[2], b[3]));
+                    [a.0.min(c.0), a.1.min(c.1), a.0.max(c.0), a.1.max(c.1)]
+                };
+                let content = format!(
+                    "q\n{} cm\n0 0 {} {} re W n\n{content}Q\n",
+                    m.map(fmt_num).join(" "),
+                    fmt_num(media[0]),
+                    fmt_num(media[1]),
+                );
+                sheets.push(Sheet { content, media: [paper.width, paper.height], trim: at(trim), bleed: at(bleed_box) });
+            }
+            None => sheets.push(Sheet { content, media, trim, bleed: bleed_box }),
+        }
     }
     let mut images = Default::default();
     let (resources_id, _) = shared_resources(doc, &mut pdf, fonts, &mut images)?;
@@ -2202,7 +2266,7 @@ mod print_tests {
         };
         let id = doc.new_id();
         doc.pages[0].objects.push(DocObject::new(id, ObjectKind::Rect(rect)));
-        let options = PrintOptions { crop_marks: true, info: Some(vec!["Poster   Page 1".into()]), title: "Poster".into() };
+        let options = PrintOptions { crop_marks: true, info: Some(vec!["Poster   Page 1".into()]), title: "Poster".into(), page_only: false, paper: None };
         let bytes = print_pdf(&doc, &[0], &options).unwrap();
         let pdf = PdfDoc::load_mem(&bytes).unwrap();
         let pages = pdf.get_pages();
@@ -2243,5 +2307,61 @@ mod print_tests {
         let media: Vec<f64> = page.get(b"MediaBox").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap() as f64).collect();
         let w = Length::from_mm(216.0).to_pt();
         assert!((media[2] - w).abs() < 0.001, "{media:?}");
+    }
+
+    #[test]
+    fn printing_on_a_chosen_paper_fits_the_page_into_its_margins() {
+        let mut doc = Document::new();
+        doc.add_page(Length::from_mm(100.0), Length::from_mm(50.0));
+        let a4 = Paper { width: Length::from_mm(210.0).to_pt(), height: Length::from_mm(297.0).to_pt(), margins: [Length::from_mm(10.0).to_pt(); 4] };
+        let options = PrintOptions { page_only: true, paper: Some(a4), ..Default::default() };
+        let bytes = print_pdf(&doc, &[0], &options).unwrap();
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let page = pdf.get_dictionary(pdf.get_pages()[&1]).unwrap();
+        let numbers = |key: &[u8]| -> Vec<f64> { page.get(key).unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap() as f64).collect() };
+        let mm = |v: f64| Length::from_mm(v).to_pt();
+        let media = numbers(b"MediaBox");
+        assert!((media[2] - mm(210.0)).abs() < 0.001 && (media[3] - mm(297.0)).abs() < 0.001, "{media:?}");
+        // 100 x 50 mm (sideways) onto upright paper: turned, 50 x 100 mm
+        // scaled to the 277 mm tall area: 138.5 x 277 mm, centred.
+        let trim = numbers(b"TrimBox");
+        let want = [mm(35.75), mm(10.0), mm(174.25), mm(287.0)];
+        for (a, b) in trim.iter().zip(want) {
+            assert!((a - b).abs() < 0.01, "{trim:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_is_turned_with_sideways_paper() {
+        let mm = |v: f64| Length::from_mm(v).to_pt();
+        let landscape = Paper { width: mm(297.0), height: mm(210.0), margins: [0.0; 4] };
+        // An upright A4 page onto sideways A4: turned, filling the paper.
+        let m = landscape.matrix(mm(210.0), mm(297.0));
+        let p = |x: f64, y: f64| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        // The page's top-left corner (0, h) lands at the paper's bottom-left;
+        // its bottom-left (0, 0) at the bottom-right: its top is at the left.
+        assert!(close(p(0.0, mm(297.0)), (0.0, 0.0)), "{:?}", p(0.0, mm(297.0)));
+        assert!(close(p(0.0, 0.0), (mm(297.0), 0.0)));
+        assert!(close(p(mm(210.0), mm(297.0)), (0.0, mm(210.0))));
+        // Same way round: not turned.
+        assert!(!landscape.turns(mm(297.0), mm(210.0)));
+    }
+
+    #[test]
+    fn printing_writes_exactly_the_page() {
+        let mut doc = Document::new();
+        doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
+        doc.add_page(Length::from_mm(100.0), Length::from_mm(50.0));
+        let options = PrintOptions { page_only: true, ..Default::default() };
+        let bytes = print_pdf(&doc, &[0, 1], &options).unwrap();
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        for (n, (w, h)) in [(1, (210.0, 297.0)), (2, (100.0, 50.0))] {
+            let page = pdf.get_dictionary(pdf.get_pages()[&n]).unwrap();
+            let media: Vec<f64> = page.get(b"MediaBox").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap() as f64).collect();
+            assert!(media[0].abs() < 0.001 && media[1].abs() < 0.001, "{media:?}");
+            assert!((media[2] - Length::from_mm(w).to_pt()).abs() < 0.001, "{media:?}");
+            assert!((media[3] - Length::from_mm(h).to_pt()).abs() < 0.001, "{media:?}");
+        }
     }
 }

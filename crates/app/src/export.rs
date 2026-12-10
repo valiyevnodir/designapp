@@ -500,7 +500,7 @@ impl App {
                 let pages: Vec<usize> = items.iter().filter_map(|i| if let Item::Page(p) = i { Some(*p) } else { None }).collect();
                 let file = paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let info = s.page_info.then(|| pages.iter().map(|p| page_info_line(&file, *p + 1, doc.pages.len(), &when)).collect());
-                let options = document::pdf::PrintOptions { crop_marks: s.crop_marks, info, title };
+                let options = document::pdf::PrintOptions { crop_marks: s.crop_marks, info, title, page_only: false, paper: None };
                 export_print_pdf(&doc, &pages, &options, &paths[0])
             } else if items.len() > 1 && paths.len() == 1 {
                 export_one_tiff(&doc, &items, &paths[0], s.ppi, see_through)
@@ -624,7 +624,7 @@ mod tests {
         // A PDF for print of two pages with the information line.
         let path = dir.join("print.pdf");
         let info = Some(vec![page_info_line("print.pdf", 1, 2, "2026-12-08 12:00"), page_info_line("print.pdf", 2, 2, "2026-12-08 12:00")]);
-        let options = document::pdf::PrintOptions { crop_marks: true, info, title: "Sample".into() };
+        let options = document::pdf::PrintOptions { crop_marks: true, info, title: "Sample".into(), page_only: false, paper: None };
         let done = export_print_pdf(&doc, &[0, 1], &options, &path).unwrap();
         assert!(done.contains("print.pdf"), "{done}");
         let pdf = std::fs::read(&path).unwrap();

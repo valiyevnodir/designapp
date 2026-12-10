@@ -46,6 +46,8 @@ pub struct Dialogs {
     page_pictures_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Pixels scrolled over the page chooser not yet a whole row.
     page_scroll: f64,
+    /// A print request waiting for the print window (Step 18c).
+    pub printing: Option<crate::print::PrintJob>,
 }
 
 /// What a file dialog asks for.

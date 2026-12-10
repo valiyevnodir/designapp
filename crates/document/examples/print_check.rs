@@ -10,6 +10,8 @@ fn main() {
         crop_marks: true,
         info: Some(vec!["sample.pdf   Page 1   2026-12-08 12:00".into()]),
         title: "Sample".into(),
+        page_only: false,
+        paper: None,
     };
     std::fs::write(&path, print_pdf(&doc, &[0], &options).expect("print PDF")).expect("write");
     println!("{path}");

@@ -23,6 +23,7 @@ mod line_panel;
 mod main_menu;
 mod page_panel;
 mod pages_panel;
+mod print;
 mod right_panel;
 mod spacing;
 mod text_panel;
@@ -477,6 +478,8 @@ impl ApplicationHandler for App {
         self.file_dialog_answered();
         // An export finished.
         self.export_finished();
+        // The print window answered.
+        self.print_answered();
         // Small pictures for the page chooser are ready.
         self.page_pictures_ready();
         // A screen reader asked or pressed something.

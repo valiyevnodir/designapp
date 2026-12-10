@@ -1073,10 +1073,13 @@ impl App {
                 Some('s') if !shift => self.save_or_explain(),
                 Some('s') if shift => self.save_copy(),
                 Some('e') if shift => self.open_export(),
+                Some('p') if !shift => self.print(),
                 Some('n') if !shift => self.new_document(),
                 Some('o') if !shift => self.open_document(),
                 Some('k') if shift => self.place_image(),
                 Some('b' | 'i') if !shift => self.text_style_key(letter == Some('b')),
+                Some('>' | '.') if shift => self.text_size_key(true),
+                Some('<' | ',') if shift => self.text_size_key(false),
                 Some(';') if !shift => self.toggle_guides(),
                 Some('a') if !shift => self.select_all(),
                 Some('n') if shift => self.add_page(false),
@@ -1272,6 +1275,17 @@ impl App {
             editor::text_style::toggle_italic(doc, history, &ids, None)
         };
         if done {
+            self.changed();
+        }
+    }
+
+    /// Ctrl+Shift+> / < on the selected text frames: all their text 1 pt
+    /// bigger or smaller.
+    fn text_size_key(&mut self, bigger: bool) {
+        let ids = self.canvas.tool.selection.ids.clone();
+        let change = editor::text_style::CharChange::SizeBy(document::units::Length::from_pt(if bigger { 1.0 } else { -1.0 }));
+        let session = &mut self.session;
+        if editor::text_style::change_chars(&mut session.doc, &mut session.history, &ids, None, &change) {
             self.changed();
         }
     }

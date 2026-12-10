@@ -47,6 +47,7 @@ menu-place-image = Place image…
 menu-save-now = Save now
 menu-save-a-copy = Save a copy…
 menu-export = Export…
+menu-print = Print…
 menu-choose-library-folder = Choose library folder…
 menu-quit = Quit
 menu-undo = Undo
@@ -499,6 +500,15 @@ ask-export-replace = { $count ->
    *[other] { $count } files with the same names are already there. Replace them?
 }
 export-failed = Not exported
+
+## Printing
+
+print-title = Print
+print-sent = Sent to the printer
+print-failed = Not printed
+print-not-available = This system has no print window that DesignApp can use. Export a PDF (File › Export…) and print it from another program.
+print-no-cache = There is no folder to write the pages to before printing.
+print-desktop-failed = The print window reported a problem.
 export-done-one = Saved as { $file }
 export-done-many = { $count } pictures saved in { $folder }
 export-could-not-pack = The picture could not be packed.

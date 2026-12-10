@@ -57,6 +57,14 @@ pub struct Settings {
     /// exported start from them (each keeps its own once exported).
     #[serde(default)]
     pub last_export: document::model::ExportSettings,
+    /// Printing (Step 18c): the folder the last "Print to file" went to;
+    /// the print window starts there, the file named after the document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_folder: Option<PathBuf>,
+    /// The last print went to a printer: the print window starts on the
+    /// printer (not on "Print to file").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub printed_on_printer: bool,
 }
 
 /// The left panel's width at first.
@@ -96,6 +104,8 @@ impl Default for Settings {
             folded_sections: Vec::new(),
             panels_hidden: false,
             last_export: Default::default(),
+            print_folder: None,
+            printed_on_printer: false,
         }
     }
 }
@@ -181,6 +191,8 @@ mod tests {
                 page_info: true,
                 ..Default::default()
             },
+            print_folder: Some(PathBuf::from("/home/someone/Prints")),
+            printed_on_printer: true,
         };
         settings.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), settings);

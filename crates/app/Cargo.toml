@@ -33,6 +33,9 @@ rfd = "0.18.0"
 accesskit = "0.25.2"
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
 accesskit_unix = "0.24.1"
+# Printing through the desktop portal (D-Bus; already used by dark-light and
+# accesskit_unix) (MIT).
+zbus = "5.19.0"
 
 [dev-dependencies]
 # Reading exported pictures back in tests (already used by document).

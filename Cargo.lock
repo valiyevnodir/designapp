@@ -744,6 +744,7 @@ dependencies = [
  "wgpu",
  "winit",
  "wl-clipboard-rs",
+ "zbus",
 ]
 
 [[package]]

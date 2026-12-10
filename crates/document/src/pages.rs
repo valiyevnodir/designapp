@@ -115,6 +115,7 @@ pub fn blank_like(doc: &mut Document, index: usize) -> Page {
         grid,
         guides: Vec::new(),
         guide_grid: None,
+        export: None,
         objects: Vec::new(),
     }
 }

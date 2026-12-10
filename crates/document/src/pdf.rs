@@ -1014,6 +1014,12 @@ fn overlaps(a: &Bounds, b: &Bounds) -> bool {
 /// the page edge cuts them off). The left page's objects lie below the right
 /// page's, as on screen.
 pub(crate) fn page_content(doc: &Document, index: usize, fonts: &mut FontSet) -> String {
+    page_content_with(doc, index, fonts, crate::aids::Sides::default())
+}
+
+/// `page_content`, taking the partner's objects that reach into the page
+/// grown by `grow` (Export for print: into its bleed).
+fn page_content_with(doc: &Document, index: usize, fonts: &mut FontSet, grow: crate::aids::Sides) -> String {
     let page = &doc.pages[index];
     let own = objects_content(doc, page, fonts);
     let Some((other, dx)) = pages::partner(doc, index) else {
@@ -1021,10 +1027,10 @@ pub(crate) fn page_content(doc: &Document, index: usize, fonts: &mut FontSet) ->
     };
     let other_page = &doc.pages[other];
     let this_box = Bounds {
-        left: -dx,
-        top: Length::from_units(0),
-        right: page.width - dx,
-        bottom: page.height,
+        left: -dx - grow.left,
+        top: -grow.top,
+        right: page.width - dx + grow.right,
+        bottom: page.height + grow.bottom,
     };
     let reaching: Vec<DocObject> = other_page
         .objects
@@ -1170,81 +1176,9 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     let mut fonts = FontSet::default();
     let contents: Vec<Vec<u8>> =
         (0..doc.pages.len()).map(|index| page_content(doc, index, &mut fonts).into_bytes()).collect();
-    let groups = std::mem::take(&mut fonts.groups);
-    let alphas = std::mem::take(&mut fonts.alphas);
-    let font_list = fonts.write(&mut pdf)?;
-    let mut resources = if font_list.is_empty() {
-        dictionary! {}
-    } else {
-        dictionary! { "Font" => font_list }
-    };
-    // Opacities (Step 17a): /GS1, /GS2 ... set the fill and outline alpha.
-    if !alphas.is_empty() {
-        let mut states = lopdf::Dictionary::new();
-        for (i, a) in alphas.iter().enumerate() {
-            let v = real(*a as f64 / crate::model::FULL_OPACITY as f64);
-            states.set(
-                format!("GS{}", i + 1),
-                dictionary! { "Type" => "ExtGState", "ca" => v.clone(), "CA" => v },
-            );
-        }
-        resources.set("ExtGState", states);
-    }
-    // The pictures: /Im1, /Im2 ... in the order `used_images` gives.
-    let mut pictures = lopdf::Dictionary::new();
-    let used = crate::image::used_images(doc);
-    let todo: Vec<(&String, &crate::image::ImageData)> =
-        used.iter().filter(|k| !images.contains_key(*k)).filter_map(|k| doc.image_data.get(k).map(|d| (k, d.as_ref()))).collect();
-    let mut made = picture_streams_at_once(&todo);
-    for (i, key) in used.iter().enumerate() {
-        if let Some(&(id, _)) = images.get(key) {
-            pictures.set(format!("Im{}", i + 1), id);
-            continue;
-        }
-        let Some(made) = made.remove(key) else { continue };
-        let PictureStreams { main, mask: smask, look } = made.ok_or("a picture could not be read from the working file (is its drive still there?)")?;
-        let mut main = main;
-        // Its colour space, with its own colour profile when it has one.
-        let icc_id = icc_stream(&look).map(|icc| {
-            blob_bytes += icc.content.len() as u64;
-            pdf.add_object(icc)
-        });
-        main.dict.set("ColorSpace", color_space(&look, icc_id));
-        if let Some(kind) = doc.picture_kinds.get(key) {
-            main.dict.set("DesignAppKind", Object::string_literal(kind.as_str()));
-        }
-        let mut mask_id = None;
-        if let Some(mask) = smask {
-            blob_bytes += mask.content.len() as u64;
-            let id = pdf.add_object(mask);
-            main.dict.set("SMask", id);
-            mask_id = Some(id);
-        }
-        blob_bytes += main.content.len() as u64;
-        let id = pdf.add_object(main);
-        images.insert(key.clone(), (id, mask_id));
-        pictures.set(format!("Im{}", i + 1), id);
-    }
-    // The groups' drawings (`/Gr1`, `/Gr2` ...): form XObjects sharing the
-    // pages' resources, each a plain transparency group.
-    let resources_id = pdf.new_object_id();
-    for (i, drawing) in groups.iter().enumerate() {
-        let form = Stream::new(
-            dictionary! {
-                "Type" => "XObject",
-                "Subtype" => "Form",
-                "BBox" => vec![real(-GROUP_REACH), real(-GROUP_REACH), real(GROUP_REACH), real(GROUP_REACH)],
-                "Group" => dictionary! { "Type" => "Group", "S" => "Transparency" },
-                "Resources" => resources_id,
-            },
-            drawing.clone().into_bytes(),
-        );
-        pictures.set(format!("Gr{}", i + 1), pdf.add_object(form));
-    }
-    if !pictures.is_empty() {
-        resources.set("XObject", pictures);
-    }
-    pdf.objects.insert(resources_id, Object::Dictionary(resources));
+    let groups = fonts.groups.clone();
+    let (resources_id, more) = shared_resources(doc, &mut pdf, fonts, &mut images)?;
+    blob_bytes += more;
 
     // One PDF page per document page, all sharing one resource list.
     let mut kids: Vec<Object> = Vec::new();
@@ -1383,6 +1317,95 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     Ok(Built { pdf, json, images, fonts: font_files, originals: original_files, blob_bytes })
 }
 
+/// The resources every page shares (fonts, opacities, pictures, the groups'
+/// drawings), written into `pdf`; `images` = pictures already in the file
+/// (reused), and gets the ones written now. Returns the resources' object
+/// and about how many bytes the new pictures take.
+fn shared_resources(
+    doc: &Document,
+    pdf: &mut PdfDoc,
+    mut fonts: FontSet,
+    images: &mut std::collections::BTreeMap<String, (lopdf::ObjectId, Option<lopdf::ObjectId>)>,
+) -> Result<(lopdf::ObjectId, u64)> {
+    let mut blob_bytes = 0u64;
+    let groups = std::mem::take(&mut fonts.groups);
+    let alphas = std::mem::take(&mut fonts.alphas);
+    let font_list = fonts.write(pdf)?;
+    let mut resources = if font_list.is_empty() {
+        dictionary! {}
+    } else {
+        dictionary! { "Font" => font_list }
+    };
+    // Opacities (Step 17a): /GS1, /GS2 ... set the fill and outline alpha.
+    if !alphas.is_empty() {
+        let mut states = lopdf::Dictionary::new();
+        for (i, a) in alphas.iter().enumerate() {
+            let v = real(*a as f64 / crate::model::FULL_OPACITY as f64);
+            states.set(
+                format!("GS{}", i + 1),
+                dictionary! { "Type" => "ExtGState", "ca" => v.clone(), "CA" => v },
+            );
+        }
+        resources.set("ExtGState", states);
+    }
+    // The pictures: /Im1, /Im2 ... in the order `used_images` gives.
+    let mut pictures = lopdf::Dictionary::new();
+    let used = crate::image::used_images(doc);
+    let todo: Vec<(&String, &crate::image::ImageData)> =
+        used.iter().filter(|k| !images.contains_key(*k)).filter_map(|k| doc.image_data.get(k).map(|d| (k, d.as_ref()))).collect();
+    let mut made = picture_streams_at_once(&todo);
+    for (i, key) in used.iter().enumerate() {
+        if let Some(&(id, _)) = images.get(key) {
+            pictures.set(format!("Im{}", i + 1), id);
+            continue;
+        }
+        let Some(made) = made.remove(key) else { continue };
+        let PictureStreams { main, mask: smask, look } = made.ok_or("a picture could not be read from the working file (is its drive still there?)")?;
+        let mut main = main;
+        // Its colour space, with its own colour profile when it has one.
+        let icc_id = icc_stream(&look).map(|icc| {
+            blob_bytes += icc.content.len() as u64;
+            pdf.add_object(icc)
+        });
+        main.dict.set("ColorSpace", color_space(&look, icc_id));
+        if let Some(kind) = doc.picture_kinds.get(key) {
+            main.dict.set("DesignAppKind", Object::string_literal(kind.as_str()));
+        }
+        let mut mask_id = None;
+        if let Some(mask) = smask {
+            blob_bytes += mask.content.len() as u64;
+            let id = pdf.add_object(mask);
+            main.dict.set("SMask", id);
+            mask_id = Some(id);
+        }
+        blob_bytes += main.content.len() as u64;
+        let id = pdf.add_object(main);
+        images.insert(key.clone(), (id, mask_id));
+        pictures.set(format!("Im{}", i + 1), id);
+    }
+    // The groups' drawings (`/Gr1`, `/Gr2` ...): form XObjects sharing the
+    // pages' resources, each a plain transparency group.
+    let resources_id = pdf.new_object_id();
+    for (i, drawing) in groups.iter().enumerate() {
+        let form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![real(-GROUP_REACH), real(-GROUP_REACH), real(GROUP_REACH), real(GROUP_REACH)],
+                "Group" => dictionary! { "Type" => "Group", "S" => "Transparency" },
+                "Resources" => resources_id,
+            },
+            drawing.clone().into_bytes(),
+        );
+        pictures.set(format!("Gr{}", i + 1), pdf.add_object(form));
+    }
+    if !pictures.is_empty() {
+        resources.set("XObject", pictures);
+    }
+    pdf.objects.insert(resources_id, Object::Dictionary(resources));
+    Ok((resources_id, blob_bytes))
+}
+
 /// A picture's original file as an embedded-file stream: packed when that
 /// makes it smaller; one already in the working file is copied as it lies
 /// there (never unpacked and packed again).
@@ -1425,6 +1448,158 @@ fn original_stream(key: &str, original: &crate::image::Original) -> Option<Strea
             Some(Stream::new(dict, raw).with_compression(false))
         }
     }
+}
+
+/// Export for print (Step 18b): how the pages are written.
+#[derive(Debug, Clone, Default)]
+pub struct PrintOptions {
+    /// Crop marks outside the bleed.
+    pub crop_marks: bool,
+    /// One line of page information per page written (same order as the
+    /// pages), printed below the bottom bleed. None = no line.
+    pub info: Option<Vec<String>>,
+    /// The file's title (its details), e.g. the document's name.
+    pub title: String,
+}
+
+/// Crop marks: 0.25 pt lines, 5 mm long, starting where the bleed ends (at
+/// least 3 mm from the page edge, so they never touch the page).
+pub const CROP_MARK_WIDTH_PT: f64 = 0.25;
+pub const CROP_MARK_LENGTH_MM: f64 = 5.0;
+pub const CROP_MARK_MIN_OFFSET_MM: f64 = 3.0;
+/// Room past the marks.
+const MARK_ROOM_MM: f64 = 1.0;
+/// The page information line's type size (points).
+const INFO_SIZE_PT: f64 = 8.0;
+
+/// A plain PDF for printing (Step 18b): each page written on its own (also
+/// with facing pages), drawn out into its bleed and cut there, the paper
+/// grown by room for crop marks and the information line; TrimBox = the
+/// page, BleedBox = page + bleed. Fonts embedded (only the letters used),
+/// pictures at their full resolution, no editable data and nothing attached.
+pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Result<Vec<u8>> {
+    let mut pdf = PdfDoc::with_version("1.7");
+    let pages_id = pdf.new_object_id();
+    let mut fonts = FontSet::default();
+    let mm = |v: f64| Length::from_mm(v);
+    let marks_wanted = options.crop_marks || options.info.is_some();
+    struct Sheet {
+        content: String,
+        media: [f64; 2],
+        trim: [f64; 4],
+        bleed: [f64; 4],
+    }
+    let mut sheets = Vec::new();
+    for (n, &index) in pages.iter().enumerate() {
+        let Some(page) = doc.pages.get(index) else { continue };
+        let bleed = crate::aids::print_bleed(doc, index);
+        // How far the marks start from each page edge, and how much paper
+        // lies outside the page on each side.
+        let offset = |b: Length| if b > mm(CROP_MARK_MIN_OFFSET_MM) { b } else { mm(CROP_MARK_MIN_OFFSET_MM) };
+        let off = [offset(bleed.left), offset(bleed.top), offset(bleed.right), offset(bleed.bottom)];
+        let outer = |b: Length, o: Length| {
+            if marks_wanted { o + mm(CROP_MARK_LENGTH_MM + MARK_ROOM_MM) } else { b }
+        };
+        let ext = [outer(bleed.left, off[0]), outer(bleed.top, off[1]), outer(bleed.right, off[2]), outer(bleed.bottom, off[3])];
+        let (w, h) = (page.width.to_pt(), page.height.to_pt());
+        let (l, t, r, b) = (ext[0].to_pt(), ext[1].to_pt(), ext[2].to_pt(), ext[3].to_pt());
+        let media = [l + w + r, b + h + t];
+        let trim = [l, b, l + w, b + h];
+        let bleed_box = [l - bleed.left.to_pt(), b - bleed.bottom.to_pt(), l + w + bleed.right.to_pt(), b + h + bleed.top.to_pt()];
+
+        let mut content = String::new();
+        // The page, moved onto the sheet and cut at its bleed.
+        content.push_str(&format!(
+            "q\n1 0 0 1 {} {} cm\n{} {} {} {} re W n\n",
+            fmt_pt(ext[0]),
+            fmt_pt(ext[3]),
+            fmt_pt(-bleed.left),
+            fmt_pt(-bleed.bottom),
+            fmt_pt(page.width + bleed.left + bleed.right),
+            fmt_pt(page.height + bleed.top + bleed.bottom),
+        ));
+        content.push_str(&page_content_with(doc, index, &mut fonts, bleed));
+        content.push_str("Q\n");
+        if options.crop_marks {
+            // Each corner: one line along each page edge, out from the corner.
+            let len = mm(CROP_MARK_LENGTH_MM).to_pt();
+            let [ol, ot, or, ob] = off.map(|o| o.to_pt());
+            let mut lines = String::new();
+            let mut line = |x1: f64, y1: f64, x2: f64, y2: f64| {
+                lines.push_str(&format!("{} {} m {} {} l\n", fmt_num(x1), fmt_num(y1), fmt_num(x2), fmt_num(y2)));
+            };
+            let (x0, y0, x1, y1) = (trim[0], trim[1], trim[2], trim[3]);
+            // Horizontal marks (at the top and bottom edges' heights).
+            line(x0 - ol - len, y1, x0 - ol, y1);
+            line(x0 - ol - len, y0, x0 - ol, y0);
+            line(x1 + or, y1, x1 + or + len, y1);
+            line(x1 + or, y0, x1 + or + len, y0);
+            // Vertical marks (at the left and right edges).
+            line(x0, y1 + ot, x0, y1 + ot + len);
+            line(x1, y1 + ot, x1, y1 + ot + len);
+            line(x0, y0 - ob - len, x0, y0 - ob);
+            line(x1, y0 - ob - len, x1, y0 - ob);
+            content.push_str(&format!("q\n0 0 0 RG\n{} w\n0 J\n{}S\nQ\n", fmt_num(CROP_MARK_WIDTH_PT), lines));
+        }
+        if let Some(text) = options.info.as_ref().and_then(|i| i.get(n)) {
+            // In page positions (y down from the page's top), below the
+            // bottom marks' start, just right of the left crop mark.
+            let mut style = crate::text::CharStyle::standard();
+            style.size = Length::from_pt(INFO_SIZE_PT);
+            let frame = crate::text::TextFrame {
+                x: mm(3.0),
+                y: page.height + off[3] + mm(1.0),
+                width: page.width,
+                height: Length::from_pt(INFO_SIZE_PT * 1.5),
+                sizing: crate::text::TextSizing::Fixed,
+                valign: Default::default(),
+                trim: Default::default(),
+                story: crate::text::Story::plain(text, style, crate::text::ParagraphStyle::standard()),
+                turn: Default::default(),
+            };
+            let line_page = Page {
+                objects: vec![DocObject::new(page.id, crate::model::ObjectKind::Text(frame))],
+                ..page.clone()
+            };
+            content.push_str(&format!("q\n1 0 0 1 {} {} cm\n", fmt_pt(ext[0]), fmt_pt(ext[3])));
+            content.push_str(&objects_content(doc, &line_page, &mut fonts));
+            content.push_str("Q\n");
+        }
+        sheets.push(Sheet { content, media, trim, bleed: bleed_box });
+    }
+    let mut images = Default::default();
+    let (resources_id, _) = shared_resources(doc, &mut pdf, fonts, &mut images)?;
+    let boxed = |v: &[f64]| -> Vec<Object> { v.iter().map(|&x| real(x)).collect() };
+    let mut kids: Vec<Object> = Vec::new();
+    for sheet in sheets {
+        let mut stream = Stream::new(dictionary! {}, sheet.content.into_bytes());
+        let _ = stream.compress();
+        let content_id = pdf.add_object(stream);
+        let page_id = pdf.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => boxed(&[0.0, 0.0, sheet.media[0], sheet.media[1]]),
+            "BleedBox" => boxed(&sheet.bleed),
+            "TrimBox" => boxed(&sheet.trim),
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        kids.push(Object::Reference(page_id));
+    }
+    let count = kids.len() as i64;
+    pdf.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => count }));
+    let catalog_id = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    pdf.trailer.set("Root", catalog_id);
+    let info_id = pdf.add_object(dictionary! {
+        "Title" => text_string(&options.title),
+        "Creator" => Object::string_literal("DesignApp"),
+        "Producer" => Object::string_literal("DesignApp"),
+    });
+    pdf.trailer.set("Info", info_id);
+    let mut out = Vec::new();
+    classic_table(&mut pdf);
+    pdf.save_to(&mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1485,6 +1660,7 @@ mod tests {
             grid: None,
             guides: Vec::new(),
             guide_grid: None,
+            export: None,
             objects: Vec::new(),
         };
         for kind in kinds {
@@ -2001,5 +2177,71 @@ mod tests {
         // Opening finds them by their bytes.
         let loaded = crate::load::from_pdf_bytes(&bytes).unwrap();
         assert_eq!(loaded.font_data.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+    use crate::model::{BoxShape, ObjectKind, Style};
+
+    #[test]
+    fn a_print_pdf_has_trim_and_bleed_boxes_marks_and_nothing_attached() {
+        // Step 18b: an A4 page with 3 mm bleed; a rectangle reaching past
+        // the top-left corner is cut at the bleed.
+        let mut doc = Document::new();
+        doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
+        let rect = BoxShape {
+            x: Length::from_mm(-10.0),
+            y: Length::from_mm(-10.0),
+            width: Length::from_mm(50.0),
+            height: Length::from_mm(50.0),
+            corner: Default::default(),
+            style: Style { fill: Some(crate::model::Color { r: 200, g: 0, b: 0 }), stroke: None, image: None },
+            turn: Default::default(),
+        };
+        let id = doc.new_id();
+        doc.pages[0].objects.push(DocObject::new(id, ObjectKind::Rect(rect)));
+        let options = PrintOptions { crop_marks: true, info: Some(vec!["Poster   Page 1".into()]), title: "Poster".into() };
+        let bytes = print_pdf(&doc, &[0], &options).unwrap();
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let pages = pdf.get_pages();
+        assert_eq!(pages.len(), 1);
+        let page = pdf.get_dictionary(pages[&1]).unwrap();
+        let numbers = |key: &[u8]| -> Vec<f64> {
+            page.get(key).unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap() as f64).collect()
+        };
+        let mm = |v: f64| Length::from_mm(v).to_pt();
+        // Room on each side: 3 mm to the marks + 5 mm marks + 1 mm.
+        let room = mm(9.0);
+        let close = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.001);
+        assert!(close(&numbers(b"MediaBox"), &[0.0, 0.0, mm(210.0) + 2.0 * room, mm(297.0) + 2.0 * room]));
+        assert!(close(&numbers(b"TrimBox"), &[room, room, room + mm(210.0), room + mm(297.0)]));
+        assert!(close(&numbers(b"BleedBox"), &[room - mm(3.0), room - mm(3.0), room + mm(213.0), room + mm(300.0)]));
+        let content = String::from_utf8(pdf.get_page_content(pages[&1])).unwrap();
+        assert!(content.contains("re W n"), "{content}");
+        assert!(content.contains("0.25 w"), "{content}");
+        assert!(content.matches(" l\n").count() >= 8, "{content}");
+        // No editable data, no attachments; title and program in the details.
+        let catalog = pdf.catalog().unwrap();
+        assert!(catalog.get(b"Names").is_err() && catalog.get(b"AF").is_err());
+        assert!(!bytes.windows(b"designapp-document".len()).any(|w| w == b"designapp-document"));
+        let info = pdf.trailer.get(b"Info").unwrap().as_reference().unwrap();
+        let info = pdf.get_dictionary(info).unwrap();
+        assert_eq!(info.get(b"Title").unwrap().as_str().unwrap(), b"Poster");
+        // The information line's font is embedded.
+        assert!(bytes.windows(b"FontFile".len()).any(|w| w == b"FontFile"));
+    }
+
+    #[test]
+    fn without_marks_the_paper_is_the_bleed_box() {
+        let mut doc = Document::new();
+        doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
+        let bytes = print_pdf(&doc, &[0], &PrintOptions::default()).unwrap();
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let page = pdf.get_dictionary(pdf.get_pages()[&1]).unwrap();
+        let media: Vec<f64> = page.get(b"MediaBox").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap() as f64).collect();
+        let w = Length::from_mm(216.0).to_pt();
+        assert!((media[2] - w).abs() < 0.001, "{media:?}");
     }
 }

@@ -8,7 +8,7 @@ use crate::pages::{self, Side};
 use crate::units::Length;
 
 /// Distances from the four page edges, as left/top/right/bottom.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Sides {
     pub left: Length,
     pub top: Length,
@@ -101,6 +101,12 @@ pub fn bleed_sides(doc: &Document, index: usize) -> Sides {
         }
     }
     s
+}
+
+/// The bleed on all four sides of a page printed on its own (Export for
+/// print, Step 18b): inside/outside by the page's place, also at the spine.
+pub fn print_bleed(doc: &Document, index: usize) -> Sides {
+    sides(doc, index, doc.bleed)
 }
 
 /// The bleed box: the page grown by its bleed (page positions).

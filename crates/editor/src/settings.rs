@@ -53,27 +53,10 @@ pub struct Settings {
     /// The side panels are hidden (Ctrl+\ in the new window).
     #[serde(default)]
     pub panels_hidden: bool,
-    /// File > Export… (Step 18a): format, resolution (pixels per inch),
-    /// JPEG quality (1-100), see-through background.
+    /// The export settings used last (Step 18b): pages and objects never
+    /// exported start from them (each keeps its own once exported).
     #[serde(default)]
-    pub export_format: document::picture_file::ExportFormat,
-    #[serde(default = "export_ppi")]
-    pub export_ppi: f64,
-    #[serde(default = "export_quality")]
-    pub export_quality: u8,
-    #[serde(default)]
-    pub export_see_through: bool,
-    /// All pages as TIFF: one file with a page each (else one file per page).
-    #[serde(default)]
-    pub export_tiff_one_file: bool,
-}
-
-fn export_ppi() -> f64 {
-    300.0
-}
-
-fn export_quality() -> u8 {
-    90
+    pub last_export: document::model::ExportSettings,
 }
 
 /// The left panel's width at first.
@@ -112,11 +95,7 @@ impl Default for Settings {
             right_panel_width: RIGHT_PANEL_WIDTH,
             folded_sections: Vec::new(),
             panels_hidden: false,
-            export_format: Default::default(),
-            export_ppi: export_ppi(),
-            export_quality: export_quality(),
-            export_see_through: false,
-            export_tiff_one_file: false,
+            last_export: Default::default(),
         }
     }
 }
@@ -194,11 +173,14 @@ mod tests {
             right_panel_width: 300.0,
             folded_sections: vec!["bleed".into()],
             panels_hidden: true,
-            export_format: document::picture_file::ExportFormat::Webp,
-            export_ppi: 150.5,
-            export_quality: 80,
-            export_see_through: true,
-            export_tiff_one_file: true,
+            last_export: document::model::ExportSettings {
+                format: document::picture_file::ExportFormat::Pdf,
+                ppi: 150.5,
+                pages: document::model::ExportPages::Range,
+                range: "1-3, 5".into(),
+                page_info: true,
+                ..Default::default()
+            },
         };
         settings.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), settings);

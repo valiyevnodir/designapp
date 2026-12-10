@@ -674,10 +674,17 @@ pub enum ExportFormat {
     Jpeg,
     Webp,
     Tiff,
+    /// PDF for print (Step 18b): pages with bleed and crop marks.
+    Pdf,
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 4] = [ExportFormat::Png, ExportFormat::Jpeg, ExportFormat::Webp, ExportFormat::Tiff];
+    pub const ALL: [ExportFormat; 5] = [ExportFormat::Png, ExportFormat::Jpeg, ExportFormat::Webp, ExportFormat::Tiff, ExportFormat::Pdf];
+
+    /// A picture format (not the PDF)?
+    pub fn is_picture(self) -> bool {
+        self != ExportFormat::Pdf
+    }
 
     /// The file ending.
     pub fn extension(self) -> &'static str {
@@ -686,12 +693,13 @@ impl ExportFormat {
             ExportFormat::Jpeg => "jpg",
             ExportFormat::Webp => "webp",
             ExportFormat::Tiff => "tif",
+            ExportFormat::Pdf => "pdf",
         }
     }
 
     /// Can the format hold see-through parts (JPEG cannot)?
     pub fn has_see_through(self) -> bool {
-        self != ExportFormat::Jpeg
+        matches!(self, ExportFormat::Png | ExportFormat::Webp | ExportFormat::Tiff)
     }
 }
 
@@ -727,6 +735,7 @@ pub fn export_file(width: u32, height: u32, rgba: &[u8], ppi: f64, format: Expor
             encoder.encode(&rgb, width, height, image::ExtendedColorType::Rgb8).ok()?;
             Some(out)
         }
+        ExportFormat::Pdf => None,
     }
 }
 
@@ -739,7 +748,7 @@ mod export_tests {
         // 3 x 2: a see-through pixel, the rest solid colours.
         let mut rgba = [200u8, 40, 30, 255].repeat(6);
         rgba[3] = 0;
-        for format in ExportFormat::ALL {
+        for format in ExportFormat::ALL.into_iter().filter(|f| f.is_picture()) {
             let file = export_file(3, 2, &rgba, 300.0, format, 95).unwrap();
             let back = image::load_from_memory(&file).unwrap().to_rgba8();
             assert_eq!(back.dimensions(), (3, 2), "{format:?}");

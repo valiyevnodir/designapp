@@ -721,9 +721,6 @@ impl ApplicationHandler for App {
                 if state == ElementState::Pressed && self.line_style_press(self.mouse) {
                     return;
                 }
-                if state == ElementState::Pressed && self.export_press(self.mouse) {
-                    return;
-                }
                 if self.right_typing() && state == ElementState::Pressed && !self.on_right_panel(self.mouse) {
                     self.right_commit();
                 }
@@ -899,10 +896,6 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if key == Key::Named(winit::keyboard::NamedKey::Escape) && self.close_line_style() {
-                    self.redraw();
-                    return;
-                }
-                if key == Key::Named(winit::keyboard::NamedKey::Escape) && self.close_export() {
                     self.redraw();
                     return;
                 }

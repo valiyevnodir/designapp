@@ -328,6 +328,9 @@ pub struct Page {
     /// out from these settings, so they adapt to the page size and margins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide_grid: Option<GuideGrid>,
+    /// How the pages were last exported from this page (Step 18b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<ExportSettings>,
     /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
 }
@@ -365,8 +368,120 @@ pub struct Object {
     /// page; still selectable in the layers list and changeable in the panel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// How this object was last exported (Step 18b; Figma keeps export
+    /// settings on the layer): None = never, the last-used settings apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<ExportSettings>,
     #[serde(flatten)]
     pub kind: ObjectKind,
+}
+
+/// Export settings (Step 18b), kept with the page or object exported.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportSettings {
+    pub format: crate::picture_file::ExportFormat,
+    /// Pictures: pixels per inch.
+    #[serde(default = "ExportSettings::standard_ppi")]
+    pub ppi: f64,
+    /// JPEG quality, 1-100.
+    #[serde(default = "ExportSettings::standard_quality")]
+    pub quality: u8,
+    /// PNG, WebP, TIFF: no paper behind the page (see-through).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub see_through: bool,
+    /// All pages as TIFF: one file with a page each.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_file: bool,
+    /// Which pages (pages only, not a selection).
+    #[serde(default)]
+    pub pages: ExportPages,
+    /// The typed page list for `ExportPages::Range`, e.g. "1-3, 5".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub range: String,
+    /// PDF for print: crop marks outside the bleed (off by default: a
+    /// clean sheet; print shops add their own).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crop_marks: bool,
+    /// PDF for print: a line with the file name, page number and date.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub page_info: bool,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        ExportSettings {
+            format: Default::default(),
+            ppi: Self::standard_ppi(),
+            quality: Self::standard_quality(),
+            see_through: false,
+            one_file: false,
+            pages: ExportPages::default(),
+            range: String::new(),
+            crop_marks: false,
+            page_info: false,
+        }
+    }
+}
+
+impl ExportSettings {
+    pub fn standard_ppi() -> f64 {
+        300.0
+    }
+    pub fn standard_quality() -> u8 {
+        90
+    }
+}
+
+/// Which pages an export takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExportPages {
+    /// The current page.
+    #[default]
+    This,
+    All,
+    /// The pages typed in `ExportSettings::range`.
+    Range,
+}
+
+/// The page numbers (from 1) in a typed list like "1-3, 5" or "7-" (to the
+/// end), as page indexes in the order typed, each once; nothing typed or
+/// "all" = every page. None when something is not understood or a page does
+/// not exist.
+pub fn parse_page_range(text: &str, count: usize) -> Option<Vec<usize>> {
+    if text.trim().is_empty() || text.trim().eq_ignore_ascii_case("all") {
+        return (count > 0).then(|| (0..count).collect());
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut any = false;
+    for part in text.split([',', ';']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        any = true;
+        let number = |t: &str| -> Option<usize> {
+            let n: usize = t.trim().parse().ok()?;
+            (1..=count).contains(&n).then_some(n)
+        };
+        let (from, to) = match part.split_once(['-', '–']) {
+            Some((a, b)) => {
+                let from = if a.trim().is_empty() { 1 } else { number(a)? };
+                let to = if b.trim().is_empty() { count } else { number(b)? };
+                (from, to)
+            }
+            None => {
+                let n = number(part)?;
+                (n, n)
+            }
+        };
+        let pages: Vec<usize> = if from <= to { (from..=to).collect() } else { (to..=from).rev().collect() };
+        for n in pages {
+            if !out.contains(&(n - 1)) {
+                out.push(n - 1);
+            }
+        }
+    }
+    (any && !out.is_empty()).then_some(out)
 }
 
 /// Opacity of a solid object, in 1/1000.
@@ -934,6 +1049,7 @@ impl Object {
             blend: None,
             opacity: FULL_OPACITY,
             locked: false,
+            export: None,
             kind,
         }
     }
@@ -1067,6 +1183,7 @@ impl Document {
             grid: None,
             guides: Vec::new(),
             guide_grid: None,
+            export: None,
             objects: Vec::new(),
         });
         self.pages.last_mut().expect("a page was just added")
@@ -1386,5 +1503,26 @@ mod tests {
         let first = doc.pages[0].id;
         doc.pages.swap(0, 2);
         assert_eq!(doc.page_index(first), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod page_range_tests {
+    use super::parse_page_range;
+
+    #[test]
+    fn typed_page_lists_are_understood() {
+        assert_eq!(parse_page_range("1-3, 5", 6), Some(vec![0, 1, 2, 4]));
+        assert_eq!(parse_page_range(" 4 ", 6), Some(vec![3]));
+        assert_eq!(parse_page_range("5-", 6), Some(vec![4, 5]));
+        assert_eq!(parse_page_range("-2", 6), Some(vec![0, 1]));
+        assert_eq!(parse_page_range("3-1", 6), Some(vec![2, 1, 0]));
+        assert_eq!(parse_page_range("2, 2, 1-2", 6), Some(vec![1, 0]));
+        assert_eq!(parse_page_range("7", 6), None);
+        assert_eq!(parse_page_range("0", 6), None);
+        assert_eq!(parse_page_range("a", 6), None);
+        assert_eq!(parse_page_range("", 3), Some(vec![0, 1, 2]));
+        assert_eq!(parse_page_range(" All ", 3), Some(vec![0, 1, 2]));
+        assert_eq!(parse_page_range(",", 6), None);
     }
 }

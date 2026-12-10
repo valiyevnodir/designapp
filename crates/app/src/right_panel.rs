@@ -151,11 +151,11 @@ impl App {
 
     pub fn on_right_panel(&self, p: (f64, f64)) -> bool {
         let w = self.right_width();
-        (w > 0.0 && p.1 >= TOOLBAR_H && p.0 >= self.right_left() - EDGE_GRAB_PX) || self.on_typography(p) || self.on_line_style(p) || self.on_export(p)
+        (w > 0.0 && p.1 >= TOOLBAR_H && p.0 >= self.right_left() - EDGE_GRAB_PX) || self.on_typography(p) || self.on_line_style(p)
     }
 
     fn on_right_edge(&self, p: (f64, f64)) -> bool {
-        !self.on_typography(p) && !self.on_line_style(p) && !self.on_export(p)
+        !self.on_typography(p) && !self.on_line_style(p)
             && self.right_width() > 0.0 && p.1 >= TOOLBAR_H && (p.0 - self.right_left()).abs() <= EDGE_GRAB_PX
     }
 
@@ -205,8 +205,6 @@ impl App {
         let mut c = Vec::new();
         let width = self.right_width();
         if width <= 0.0 {
-            // The panels are hidden: only the Export window.
-            self.export_controls(&mut c);
             return Panel { controls: c };
         }
         let left = self.right_left() + PAD;
@@ -245,8 +243,8 @@ impl App {
         let Some(p) = self.selected_props() else {
             // Nothing selected: the page settings.
             self.page_controls(&mut c, y, left, right);
+            self.export_section(&mut c, left, right);
             ui::fit_labels(&mut c);
-            self.export_controls(&mut c);
             return Panel { controls: c };
         };
 
@@ -350,7 +348,6 @@ impl App {
         y = self.text_controls(&mut c, y + 4.0, left, right);
         self.typography_controls(&mut c);
         self.line_controls(&mut c);
-        self.export_controls(&mut c);
         if !self.is_editing_text() {
             y = self.layout_controls(&mut c, y + 4.0, left, right);
         }
@@ -425,9 +422,18 @@ impl App {
                 });
             }
         }
+        self.export_section(&mut c, left, right);
         // Labels wider than their slots (fonts differ between systems) get room.
         ui::fit_labels(&mut c);
         Panel { controls: c }
+    }
+
+    /// The Export section below everything else in the panel (not the
+    /// windows beside it: the Typography and Line style windows).
+    fn export_section(&self, c: &mut Vec<Control>, left: f64, right: f64) {
+        let in_panel = |r: [f64; 4]| r[0] >= left - 8.0;
+        let bottom = c.iter().map(|k| k.rect()).filter(|r| in_panel(*r)).map(|r| r[3]).fold(TOOLBAR_H + 8.0 - self.right.scroll, f64::max);
+        self.export_controls(c, bottom + 12.0, left, right);
     }
 
     // --- The mouse -------------------------------------------------------------------
@@ -1052,11 +1058,6 @@ impl App {
     pub fn right_widgets(&self, out: &mut Widgets) {
         let width = self.right_width();
         if width <= 0.0 {
-            // The panels are hidden: only the Export window.
-            if let Some(r) = self.export_rect() {
-                out.popups.push(r);
-                out.panel.extend(self.right_controls().draw(&self.right.state, &self.theme));
-            }
             return;
         }
         let (w, h) = self.window_size();
@@ -1070,9 +1071,6 @@ impl App {
             out.popups.push(r);
         }
         if let Some(r) = self.line_rect() {
-            out.popups.push(r);
-        }
-        if let Some(r) = self.export_rect() {
             out.popups.push(r);
         }
         let visible = Panel {

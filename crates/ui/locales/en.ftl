@@ -471,7 +471,19 @@ window-app-name = DesignApp
 export-title = Export
 export-this-page = This page
 export-all-pages = All pages
-export-selection = Selection
+export-title-selection = Export selection
+export-pages-label = Pages
+export-some-pages = Pages…
+export-range-hint = e.g. 1-3, 5 or all
+export-format = File type
+export-pdf-print = PDF for print
+export-crop-marks = Crop marks
+export-page-info = Page information
+export-bleed = Bleed: { $bleed } (in the page settings)
+export-bleed-none = none
+export-no-pages = Type the pages, e.g. 1-3, 5
+export-bad-range = Type page numbers from 1 to { $count }, e.g. 1-3, 5, or "all".
+export-info-page = Page { $page } of { $count }
 export-resolution = Resolution
 export-quality = Quality
 export-see-through = See-through background
@@ -486,7 +498,6 @@ ask-export-replace = { $count ->
     [one] A file with the same name is already there. Replace it?
    *[other] { $count } files with the same names are already there. Replace them?
 }
-export-done = Exported
 export-failed = Not exported
 export-done-one = Saved as { $file }
 export-done-many = { $count } pictures saved in { $folder }

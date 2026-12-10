@@ -1,51 +1,60 @@
-//! File > Export… (Step 18a): pages or the selection as pictures (PNG, JPEG,
-//! WebP, TIFF) at a chosen resolution. A window like the Line style window,
-//! beside the right panel (at the window's right edge when the panels are
-//! hidden). The pixel size = the size on paper x ppi. The pictures are drawn
-//! and written in a background thread; a message says when they are done.
+//! Export (Steps 18a, 18b): a section at the bottom of the right panel
+//! (Figma, Inkscape). With nothing selected it exports pages (this page,
+//! all pages or typed pages), with a selection the selection. File types:
+//! PNG, JPEG, WebP, TIFF at a chosen resolution (pixels = size on paper x
+//! ppi), and PDF for print (bleed, crop marks, page information). The
+//! settings are kept in the document with the page or objects exported
+//! (owner, 8 Dec); never exported ones start from the last used settings.
+//! Files are made in a background thread; a toast says when they are done.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
+use document::edit::Command;
+use document::model::{ExportPages, ExportSettings};
 use document::picture_file::ExportFormat;
-use ui::{tr, ChoiceOption, Control};
+use ui::{tr, ChoiceOption, Control, Menu, MenuItem};
 
 use crate::App;
 
-const WHAT: u32 = 1500;
-const FORMAT: u32 = 1501;
-const PPI: u32 = 1502;
-const PPI_PRESET: u32 = 1503;
-const QUALITY: u32 = 1504;
-const SEE_THROUGH: u32 = 1505;
-const EXPORT: u32 = 1506;
-const ONE_FILE: u32 = 1507;
+const SECTION: u32 = 1500;
+const PAGES: u32 = 1501;
+const RANGE: u32 = 1502;
+const FORMAT: u32 = 1503;
+const PPI: u32 = 1504;
+const PPI_PRESET: u32 = 1505;
+const QUALITY: u32 = 1506;
+const SEE_THROUGH: u32 = 1507;
+const ONE_FILE: u32 = 1508;
+const CROP_MARKS: u32 = 1509;
+const PAGE_INFO: u32 = 1510;
+const EXPORT: u32 = 1511;
 
 pub fn is_export_id(id: u32) -> bool {
     (1500..1550).contains(&id)
 }
 
-const ROW: f64 = 32.0;
-const FIELD_H: f64 = 26.0;
-const EXPORT_W: f64 = 320.0;
-const PRESETS: [f64; 3] = [72.0, 150.0, 300.0];
+/// The file type list (our own menu): entries 2700 + the type's place.
+const MENU_FORMAT: u32 = 2700;
 
-/// What is exported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum What {
-    #[default]
-    Page,
-    AllPages,
-    Selection,
+pub fn is_export_menu(id: u32) -> bool {
+    (MENU_FORMAT..MENU_FORMAT + 10).contains(&id)
 }
 
-/// The window's state (in the right panel's state).
+/// Its name in `folded_sections`.
+const FOLD_KEY: &str = "export";
+
+const ROW: f64 = 32.0;
+const FIELD_H: f64 = 26.0;
+const PRESETS: [f64; 3] = [72.0, 150.0, 300.0];
+
+/// The section's state (in the right panel's state).
 #[derive(Default)]
 pub struct ExportState {
-    pub open: bool,
-    pub what: What,
     /// A label drag's starting value (ppi or quality).
     pub scrub: Option<f64>,
+    /// The settings while a label is dragged (stored when it ends: one step).
+    pub live: Option<ExportSettings>,
     /// The export running in the background: its answer (a message).
     pub job: Option<Receiver<Result<String, String>>>,
 }
@@ -60,6 +69,17 @@ fn format_ppi(v: f64) -> String {
     format!("{t} ppi")
 }
 
+/// A file type's name in the list and on its button.
+fn format_name(f: ExportFormat) -> String {
+    match f {
+        ExportFormat::Png => "PNG".into(),
+        ExportFormat::Jpeg => "JPEG".into(),
+        ExportFormat::Webp => "WebP".into(),
+        ExportFormat::Tiff => "TIFF".into(),
+        ExportFormat::Pdf => tr!("export-pdf-print"),
+    }
+}
+
 /// One picture to make: which page (or the selection's objects and box).
 #[derive(Clone)]
 enum Item {
@@ -68,182 +88,247 @@ enum Item {
 }
 
 impl App {
-    /// File > Export… (Ctrl+Shift+E): opens or closes the window.
+    /// File > Export… (Ctrl+Shift+E): shows the panels, opens the Export
+    /// section and scrolls the panel to it.
     pub fn open_export(&mut self) {
-        let e = &mut self.right.export;
-        e.open = !e.open;
-        if e.open {
-            self.right.line_style = false;
-            self.right.typography = false;
-            e.what = if self.canvas.tool.selection.ids.is_empty() { What::Page } else { What::Selection };
+        if self.settings.panels_hidden {
+            self.toggle_panels();
+        }
+        self.right.line_style = false;
+        self.right.typography = false;
+        self.settings.folded_sections.retain(|s| s != FOLD_KEY);
+        self.save_settings_quietly();
+        let top = crate::bars::TOOLBAR_H + 8.0;
+        if let Some(r) = self.right_controls().controls.iter().find(|c| matches!(c, Control::Section { id: SECTION, .. })).map(|c| c.rect()) {
+            self.right.scroll += r[1] - top;
+            self.right_scroll(None, Some(0.0));
         }
         self.redraw();
     }
 
-    pub fn export_rect(&self) -> Option<[f64; 4]> {
-        if !self.right.export.open {
-            return None;
-        }
-        let mut scratch = Vec::new();
-        let height = self.export_rows(&mut scratch, 0.0, 0.0, EXPORT_W - 24.0) + 10.0;
-        let (w, _) = self.window_size();
-        let x1 = w - self.right_width() - 8.0;
-        let top = crate::bars::TOOLBAR_H + 8.0;
-        Some([x1 - EXPORT_W, top, x1, top + height])
-    }
-
-    pub fn on_export(&self, p: (f64, f64)) -> bool {
-        self.export_rect().is_some_and(|r| p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3])
-    }
-
-    /// Esc: closes the window; true if it was open.
-    pub fn close_export(&mut self) -> bool {
-        std::mem::take(&mut self.right.export.open)
-    }
-
-    /// A press while the window is open: on it, it works; elsewhere it
-    /// closes it and the press does its normal work too (one click selects
-    /// an object and closes the window). Never used up: false.
-    pub fn export_press(&mut self, p: (f64, f64)) -> bool {
-        if self.export_rect().is_some() && !self.on_export(p) {
-            self.right.export.open = false;
-            self.redraw();
-        }
-        false
-    }
-
-    pub fn export_controls(&self, c: &mut Vec<Control>) {
-        let Some(r) = self.export_rect() else { return };
-        self.export_rows(c, r[0] + 12.0, r[1] + 6.0, r[2] - 12.0);
-    }
-
-    /// What will be exported now (the selection only while something is selected).
-    fn export_what(&self) -> What {
-        let what = self.right.export.what;
-        if what == What::Selection && self.canvas.tool.selection.ids.is_empty() {
-            What::Page
-        } else {
-            what
-        }
-    }
-
-    fn export_rows(&self, c: &mut Vec<Control>, left: f64, mut y: f64, right: f64) -> f64 {
-        let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
-        let s = &self.settings;
-        c.push(Control::Heading { rect: [left, y, right, y + ROW], text: tr!("export-title") });
-        y += ROW;
-        // What: this page, all pages, the selection.
-        let mut names = vec![tr!("export-this-page"), tr!("export-all-pages")];
-        let selected = !self.canvas.tool.selection.ids.is_empty();
-        if selected {
-            names.push(tr!("export-selection"));
-        }
-        let what = self.export_what();
-        let index = match what {
-            What::Page => 0,
-            What::AllPages => 1,
-            What::Selection => 2,
-        };
-        c.push(Control::Choice { id: WHAT, rect: row(y), options: options(&names), selected: Some(index) });
-        y += ROW;
-        // Format.
-        let names: Vec<String> = ["PNG", "JPEG", "WebP", "TIFF"].iter().map(|t| t.to_string()).collect();
-        let format = ExportFormat::ALL.iter().position(|f| *f == s.export_format);
-        c.push(Control::Choice { id: FORMAT, rect: row(y), options: options(&names), selected: format });
-        y += ROW;
-        // Resolution: a field and the usual values.
-        let r = row(y);
-        c.push(Control::Field { id: PPI, rect: [left + 92.0, r[1], left + 170.0, r[3]], text: format_ppi(s.export_ppi), label: Some((tr!("export-resolution"), [left, r[1], left + 90.0, r[3]])), scrub: true });
-        let preset = PRESETS.iter().position(|v| (*v - s.export_ppi).abs() < 1e-9);
-        let names: Vec<String> = PRESETS.iter().map(|v| v.to_string()).collect();
-        c.push(Control::Choice { id: PPI_PRESET, rect: [left + 176.0, r[1], right, r[3]], options: options(&names), selected: preset });
-        y += ROW;
-        // The size in pixels.
-        c.push(Control::Note { rect: [left, y, right, y + ROW], text: self.export_size_note(), dim: true });
-        y += ROW;
-        if s.export_format == ExportFormat::Jpeg {
-            let r = row(y);
-            c.push(Control::Field { id: QUALITY, rect: [left + 92.0, r[1], left + 170.0, r[3]], text: format!("{}%", s.export_quality), label: Some((tr!("export-quality"), [left, r[1], left + 90.0, r[3]])), scrub: true });
-            y += ROW;
-        } else {
-            let r = row(y);
-            c.push(Control::Toggle { id: SEE_THROUGH, rect: r, label: tr!("export-see-through"), on: s.export_see_through });
-            y += ROW;
-        }
-        // All pages as TIFF: one file with every page, or a file each.
-        if self.tiff_pages_possible() {
-            c.push(Control::Toggle { id: ONE_FILE, rect: row(y), label: tr!("export-one-tiff"), on: s.export_tiff_one_file });
-            y += ROW;
-        }
-        let r = row(y);
-        c.push(Control::Button { id: EXPORT, rect: [right - 120.0, r[1], right, r[3]], text: tr!("export-button") });
-        y += ROW;
-        y
-    }
-
-    /// "2480 × 3508 px" (the current page or the selection; all pages:
-    /// the count too), or why it cannot be made.
-    fn export_size_note(&self) -> String {
-        let scale = self.settings.export_ppi / 72.0;
-        let size = match self.export_items().first() {
-            Some(Item::Page(i)) => {
-                let i = if self.export_what() == What::AllPages { self.current_page_index_export() } else { *i };
-                let p = &self.session.doc.pages[i];
-                (p.width.to_pt(), p.height.to_pt())
-            }
-            Some(Item::Objects(_, b)) => (b[2] - b[0], b[3] - b[1]),
-            None => return String::new(),
-        };
-        let note = match render::export_size(size.0, size.1, scale) {
-            Some((w, h)) => tr!("export-pixels", width = w.to_string(), height = h.to_string()),
-            None => tr!("export-too-big", most = render::MAX_EXPORT_SIDE.to_string()),
-        };
-        let n = self.session.doc.pages.len();
-        if self.export_what() == What::AllPages && n > 1 {
-            format!("{note} · {}", tr!("export-pages", count = n))
-        } else {
-            note
-        }
+    fn selecting(&self) -> bool {
+        !self.canvas.tool.selection.ids.is_empty()
     }
 
     fn current_page_index_export(&self) -> usize {
         self.viewport.page.min(self.session.doc.pages.len().saturating_sub(1))
     }
 
-    /// The pictures to make.
-    fn export_items(&self) -> Vec<Item> {
+    /// The settings shown and used now: while a label is dragged its live
+    /// copy; with a selection the first selected object's own settings;
+    /// else the current page's; else the last used. A selection cannot be
+    /// a PDF for print (PNG instead).
+    fn export_settings(&self) -> ExportSettings {
+        if let Some(live) = &self.right.export.live {
+            return live.clone();
+        }
         let doc = &self.session.doc;
-        match self.export_what() {
-            What::Page => vec![Item::Page(self.current_page_index_export())],
-            What::AllPages => (0..doc.pages.len()).map(Item::Page).collect(),
-            What::Selection => {
-                let objects: Vec<document::model::Object> = self.canvas.tool.selection.ids.iter().filter_map(|id| doc.find_object(*id)).filter(|o| !o.hidden).cloned().collect();
-                match editor::hit::bounds_of_all(objects.iter()) {
-                    Some(b) => vec![Item::Objects(objects, [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()])],
-                    None => Vec::new(),
-                }
+        let own = if self.selecting() {
+            self.canvas.tool.selection.ids.iter().filter_map(|id| doc.find_object(*id)).find_map(|o| o.export.clone())
+        } else {
+            doc.pages.get(self.current_page_index_export()).and_then(|p| p.export.clone())
+        };
+        let mut s = own.unwrap_or_else(|| self.settings.last_export.clone());
+        if self.selecting() && !s.format.is_picture() {
+            s.format = ExportFormat::Png;
+        }
+        s
+    }
+
+    /// Stores changed settings with what is exported (one undo step) and
+    /// as the last used ones.
+    fn set_export(&mut self, new: ExportSettings) {
+        self.right.export.live = None;
+        self.settings.last_export = new.clone();
+        self.save_settings_quietly();
+        let doc = &self.session.doc;
+        let commands: Vec<Command> = if self.selecting() {
+            self.canvas.tool.selection.ids.iter().filter_map(|id| doc.find_object(*id)).filter(|o| o.export.as_ref() != Some(&new)).map(|o| {
+                let mut object = o.clone();
+                object.export = Some(new.clone());
+                Command::Replace { object }
+            }).collect()
+        } else {
+            doc.pages.get(self.current_page_index_export()).filter(|p| p.export.as_ref() != Some(&new)).map(|p| Command::SetPageExport { page: p.id, export: Some(new.clone()) }).into_iter().collect()
+        };
+        if commands.is_empty() {
+            self.redraw();
+            return;
+        }
+        let command = if commands.len() == 1 { commands.into_iter().next().unwrap() } else { Command::Batch(commands) };
+        if self.session.history.execute(&mut self.session.doc, command).is_ok() {
+            self.changed();
+        }
+        self.redraw();
+    }
+
+    /// The Export section (at the bottom of the panel, below `y`).
+    pub fn export_controls(&self, c: &mut Vec<Control>, mut y: f64, left: f64, right: f64) -> f64 {
+        let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
+        let open = !self.settings.folded_sections.iter().any(|s| s == FOLD_KEY);
+        let title = if self.selecting() { tr!("export-title-selection") } else { tr!("export-title") };
+        c.push(Control::Section { id: SECTION, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: title, open });
+        y += ROW;
+        if !open {
+            return y;
+        }
+        let s = self.export_settings();
+        let label = |text: String, y: f64, c: &mut Vec<Control>| c.push(Control::Note { rect: [left, y, left + 84.0, y + ROW], text, dim: true });
+        // Which pages (not for a selection).
+        if !self.selecting() {
+            let names = [tr!("export-this-page"), tr!("export-all-pages"), tr!("export-some-pages")];
+            let index = match s.pages {
+                ExportPages::This => 0,
+                ExportPages::All => 1,
+                ExportPages::Range => 2,
+            };
+            c.push(Control::Choice { id: PAGES, rect: row(y), options: options(&names), selected: Some(index) });
+            y += ROW;
+            if s.pages == ExportPages::Range {
+                let r = row(y);
+                c.push(Control::Field { id: RANGE, rect: [left + 88.0, r[1], right, r[3]], text: if s.range.trim().is_empty() { "all".into() } else { s.range.clone() }, label: Some((tr!("export-pages-label"), [left, r[1], left + 86.0, r[3]])), scrub: false });
+                y += ROW;
+                c.push(Control::Note { rect: [left + 88.0, y - 6.0, right, y + ROW - 10.0], text: tr!("export-range-hint"), dim: true });
+                y += ROW - 8.0;
             }
+        }
+        // The file type: a list (more types will come).
+        label(tr!("export-format"), y, c);
+        let r = row(y);
+        c.push(Control::Button { id: FORMAT, rect: [left + 88.0, r[1], right, r[3]], text: format!("{} ▾", format_name(s.format)) });
+        y += ROW;
+        if s.format.is_picture() {
+            // Resolution: a field and the usual values.
+            let r = row(y);
+            c.push(Control::Field { id: PPI, rect: [left + 88.0, r[1], right, r[3]], text: format_ppi(s.ppi), label: Some((tr!("export-resolution"), [left, r[1], left + 86.0, r[3]])), scrub: true });
+            y += ROW;
+            let r = row(y);
+            let preset = PRESETS.iter().position(|v| (*v - s.ppi).abs() < 1e-9);
+            let names: Vec<String> = PRESETS.iter().map(|v| format_ppi(*v)).collect();
+            c.push(Control::Choice { id: PPI_PRESET, rect: [left + 88.0, r[1], right, r[3]], options: options(&names), selected: preset });
+            y += ROW;
+            c.push(Control::Note { rect: [left + 88.0, y, right, y + ROW], text: self.export_size_note(&s), dim: true });
+            y += ROW;
+            if s.format == ExportFormat::Jpeg {
+                let r = row(y);
+                c.push(Control::Field { id: QUALITY, rect: [left + 88.0, r[1], right, r[3]], text: format!("{}%", s.quality), label: Some((tr!("export-quality"), [left, r[1], left + 86.0, r[3]])), scrub: true });
+            } else {
+                c.push(Control::Toggle { id: SEE_THROUGH, rect: row(y), label: tr!("export-see-through"), on: s.see_through });
+            }
+            y += ROW;
+            // Several pages as TIFF: one file with every page, or a file each.
+            if self.tiff_pages_possible(&s) {
+                c.push(Control::Toggle { id: ONE_FILE, rect: row(y), label: tr!("export-one-tiff"), on: s.one_file });
+                y += ROW;
+            }
+        } else {
+            c.push(Control::Toggle { id: CROP_MARKS, rect: row(y), label: tr!("export-crop-marks"), on: s.crop_marks });
+            y += ROW;
+            c.push(Control::Toggle { id: PAGE_INFO, rect: row(y), label: tr!("export-page-info"), on: s.page_info });
+            y += ROW;
+            c.push(Control::Note { rect: [left, y, right, y + ROW], text: self.bleed_note(), dim: true });
+            y += ROW;
+        }
+        let r = row(y);
+        c.push(Control::Button { id: EXPORT, rect: [left, r[1], right, r[3]], text: tr!("export-button") });
+        y + ROW
+    }
+
+    /// "Bleed: 3 mm" (as set in the page settings; "none" when zero).
+    fn bleed_note(&self) -> String {
+        let doc = &self.session.doc;
+        let b = doc.bleed;
+        let unit = doc.display_unit;
+        let values = [b.top, b.bottom, b.inside, b.outside];
+        let text = if values.iter().all(|v| *v == values[0]) {
+            if values[0].units() == 0 { tr!("export-bleed-none") } else { format!("{} {}", unit.format(values[0]), unit.name()) }
+        } else {
+            format!("{} {}", values.iter().map(|v| unit.format(*v)).collect::<Vec<_>>().join(" / "), unit.name())
+        };
+        tr!("export-bleed", bleed = text)
+    }
+
+    /// "2480 × 3508 px" (the first page or the selection; several pages:
+    /// the count too), or why it cannot be made.
+    fn export_size_note(&self, s: &ExportSettings) -> String {
+        let scale = s.ppi / 72.0;
+        let items = self.export_items(s);
+        let size = match items.first() {
+            Some(Item::Page(i)) => {
+                let p = &self.session.doc.pages[*i];
+                (p.width.to_pt(), p.height.to_pt())
+            }
+            Some(Item::Objects(_, b)) => (b[2] - b[0], b[3] - b[1]),
+            None => return tr!("export-no-pages"),
+        };
+        let note = match render::export_size(size.0, size.1, scale) {
+            Some((w, h)) => tr!("export-pixels", width = w.to_string(), height = h.to_string()),
+            None => tr!("export-too-big", most = render::MAX_EXPORT_SIDE.to_string()),
+        };
+        if items.len() > 1 {
+            format!("{note} · {}", tr!("export-pages", count = items.len()))
+        } else {
+            note
         }
     }
 
-    /// All pages (more than one) as TIFF: they can go into one file.
-    fn tiff_pages_possible(&self) -> bool {
-        self.export_what() == What::AllPages && self.settings.export_format == ExportFormat::Tiff && self.session.doc.pages.len() > 1
+    /// The page indexes to export (pages, not a selection).
+    fn export_pages(&self, s: &ExportSettings) -> Vec<usize> {
+        let n = self.session.doc.pages.len();
+        match s.pages {
+            ExportPages::This => vec![self.current_page_index_export()],
+            ExportPages::All => (0..n).collect(),
+            ExportPages::Range => document::model::parse_page_range(&s.range, n).unwrap_or_default(),
+        }
     }
 
-    fn one_tiff(&self) -> bool {
-        self.tiff_pages_possible() && self.settings.export_tiff_one_file
+    /// The pictures to make.
+    fn export_items(&self, s: &ExportSettings) -> Vec<Item> {
+        let doc = &self.session.doc;
+        if self.selecting() {
+            let objects: Vec<document::model::Object> = self.canvas.tool.selection.ids.iter().filter_map(|id| doc.find_object(*id)).filter(|o| !o.hidden).cloned().collect();
+            return match editor::hit::bounds_of_all(objects.iter()) {
+                Some(b) => vec![Item::Objects(objects, [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()])],
+                None => Vec::new(),
+            };
+        }
+        self.export_pages(s).into_iter().map(Item::Page).collect()
+    }
+
+    /// Several pages as TIFF: they can go into one file.
+    fn tiff_pages_possible(&self, s: &ExportSettings) -> bool {
+        s.format == ExportFormat::Tiff && !self.selecting() && self.export_pages(s).len() > 1
     }
 
     pub fn export_click(&mut self, id: u32) {
+        let mut s = self.export_settings();
         match id {
-            ONE_FILE => {
-                self.settings.export_tiff_one_file = !self.settings.export_tiff_one_file;
+            SECTION => {
+                let folded = &mut self.settings.folded_sections;
+                match folded.iter().position(|k| k == FOLD_KEY) {
+                    Some(i) => {
+                        folded.remove(i);
+                    }
+                    None => folded.push(FOLD_KEY.into()),
+                }
                 self.save_settings_quietly();
             }
+            FORMAT => self.open_format_list(),
+            ONE_FILE => {
+                s.one_file = !s.one_file;
+                self.set_export(s);
+            }
             SEE_THROUGH => {
-                self.settings.export_see_through = !self.settings.export_see_through;
-                self.save_settings_quietly();
+                s.see_through = !s.see_through;
+                self.set_export(s);
+            }
+            CROP_MARKS => {
+                s.crop_marks = !s.crop_marks;
+                self.set_export(s);
+            }
+            PAGE_INFO => {
+                s.page_info = !s.page_info;
+                self.set_export(s);
             }
             EXPORT => self.start_export(),
             _ => {}
@@ -251,51 +336,88 @@ impl App {
         self.redraw();
     }
 
+    /// The file type list under its button.
+    fn open_format_list(&mut self) {
+        let current = self.export_settings().format;
+        let selecting = self.selecting();
+        let items: Vec<MenuItem> = ExportFormat::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, f)| MenuItem {
+                id: MENU_FORMAT + i as u32,
+                label: if *f == current { format!("{} ✓", format_name(*f)) } else { format_name(*f) },
+                shortcut: String::new(),
+                // A selection is exported as a picture.
+                enabled: f.is_picture() || !selecting,
+                picture: None,
+            })
+            .collect();
+        let rect = self.right_controls().controls.iter().find(|c| matches!(c, Control::Button { id: FORMAT, .. })).map(|c| c.rect());
+        let rect = rect.unwrap_or([self.mouse.0, self.mouse.1, self.mouse.0, self.mouse.1]);
+        self.pages.menu = Some(Menu::at_button(rect, items, self.window_size()));
+    }
+
+    pub fn export_menu_choose(&mut self, id: u32) {
+        let Some(&format) = ExportFormat::ALL.get((id - MENU_FORMAT) as usize) else { return };
+        let mut s = self.export_settings();
+        s.format = format;
+        self.set_export(s);
+    }
+
     pub fn export_choose(&mut self, id: u32, i: usize) {
+        let mut s = self.export_settings();
         match id {
-            WHAT => self.right.export.what = [What::Page, What::AllPages, What::Selection][i.min(2)],
-            FORMAT => self.settings.export_format = ExportFormat::ALL[i.min(3)],
-            PPI_PRESET => self.settings.export_ppi = PRESETS[i.min(2)],
-            _ => {}
+            PAGES => s.pages = [ExportPages::This, ExportPages::All, ExportPages::Range][i.min(2)],
+            PPI_PRESET => s.ppi = PRESETS[i.min(2)],
+            _ => return,
         }
-        self.save_settings_quietly();
-        self.redraw();
+        self.set_export(s);
     }
 
     pub fn export_commit(&mut self, id: u32, text: &str) {
+        let mut s = self.export_settings();
+        if id == RANGE {
+            s.range = text.trim().to_string();
+            self.set_export(s);
+            return;
+        }
         let t = text.trim().trim_end_matches('%').trim_end_matches("ppi").trim();
         let Some(v) = editor::input::parse_number(t) else { return };
         match id {
-            PPI if v > 0.0 => self.settings.export_ppi = v.clamp(1.0, 10000.0),
-            QUALITY => self.settings.export_quality = v.round().clamp(1.0, 100.0) as u8,
+            PPI if v > 0.0 => s.ppi = v.clamp(1.0, 10000.0),
+            QUALITY => s.quality = v.round().clamp(1.0, 100.0) as u8,
             _ => return,
         }
-        self.save_settings_quietly();
-        self.redraw();
+        self.set_export(s);
     }
 
     pub fn export_scrub_start(&mut self, id: u32) {
-        self.right.export.scrub = Some(if id == QUALITY { self.settings.export_quality as f64 } else { self.settings.export_ppi });
+        let s = self.export_settings();
+        self.right.export.scrub = Some(if id == QUALITY { s.quality as f64 } else { s.ppi });
+        self.right.export.live = Some(s);
         self.begin_endless_drag();
     }
 
     /// Label drag: ppi 1 per 4 pixels (Shift 10, Ctrl 0.1), quality 1% (Shift 10).
     pub fn export_scrub(&mut self, id: u32, dx: f64) {
         let Some(start) = self.right.export.scrub else { return };
+        let Some(live) = self.right.export.live.as_mut() else { return };
         let steps = (dx / 4.0).round();
         if id == QUALITY {
             let step = if self.canvas.shift { 10.0 } else { 1.0 };
-            self.settings.export_quality = (start + steps * step).round().clamp(1.0, 100.0) as u8;
+            live.quality = (start + steps * step).round().clamp(1.0, 100.0) as u8;
         } else {
             let step = if self.canvas.shift { 10.0 } else if self.canvas.ctrl { 0.1 } else { 1.0 };
-            self.settings.export_ppi = ((start + steps * step) * 10.0).round().clamp(10.0, 100000.0) / 10.0;
+            live.ppi = ((start + steps * step) * 10.0).round().clamp(10.0, 100000.0) / 10.0;
         }
         self.redraw();
     }
 
     pub fn export_scrub_end(&mut self) {
         self.right.export.scrub = None;
-        self.save_settings_quietly();
+        if let Some(live) = self.right.export.live.take() {
+            self.set_export(live);
+        }
         self.end_endless_drag();
     }
 
@@ -305,40 +427,52 @@ impl App {
         }
     }
 
-    /// The Export button: asks where (a file, or a folder for all pages),
-    /// then makes the pictures in the background.
+    /// The Export button: asks where (a file, or a folder for several
+    /// pictures), then makes the files in the background.
     fn start_export(&mut self) {
-        let items = self.export_items();
-        if items.is_empty() || self.right.export.job.is_some() {
+        let s = self.export_settings();
+        let items = self.export_items(&s);
+        if self.right.export.job.is_some() {
             return;
         }
-        let ext = self.settings.export_format.extension();
+        if items.is_empty() {
+            if s.pages == ExportPages::Range && !self.selecting() {
+                self.tell(&tr!("export-title"), &tr!("export-bad-range", count = self.session.doc.pages.len()));
+            }
+            return;
+        }
+        // Stored with what is exported (also when nothing was changed).
+        self.set_export(s.clone());
+        let ext = s.format.extension();
         let name = self.session.name().to_string();
-        let start = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures"));
-        if items.len() > 1 && !self.one_tiff() {
-            let count = items.len();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let one_file = s.format == ExportFormat::Pdf || (self.tiff_pages_possible(&s) && s.one_file);
+        let start = home.map(|h| h.join(if s.format == ExportFormat::Pdf { "Documents" } else { "Pictures" }));
+        if items.len() > 1 && !one_file {
             self.pick(crate::dialogs::Pick::Folder, &tr!("export-choose-folder"), start, move |app, dir| {
                 let Some(dir) = dir else { return };
-                let paths: Vec<PathBuf> = (1..=count).map(|n| dir.join(format!("{name} - {} {n}.{ext}", tr!("export-page-word")))).collect();
+                let paths: Vec<PathBuf> = items.iter().map(|item| {
+                    let n = if let Item::Page(i) = item { i + 1 } else { 1 };
+                    dir.join(format!("{name} - {} {n}.{ext}", tr!("export-page-word")))
+                }).collect();
                 let existing = paths.iter().filter(|p| p.exists()).count();
                 if existing > 0 {
                     let buttons = [tr!("export-replace"), tr!("button-cancel")];
                     app.ask(&tr!("export-title"), &tr!("ask-export-replace", count = existing), &buttons, move |app, answer| {
                         if answer == Some(0) {
-                            app.run_export(items, paths);
+                            app.run_export(s, items, paths);
                         }
                     });
                 } else {
-                    app.run_export(items, paths);
+                    app.run_export(s, items, paths);
                 }
             });
             return;
         }
-        let file = match (&items[0], self.session.doc.pages.len()) {
-            _ if self.one_tiff() => format!("{name}.{ext}"),
-            (Item::Page(i), n) if n > 1 => format!("{name} - {} {}.{ext}", tr!("export-page-word"), i + 1),
-            (Item::Page(_), _) => format!("{name}.{ext}"),
-            (Item::Objects(objects, _), _) => match objects.as_slice() {
+        let file = match (&items[0], items.len(), self.session.doc.pages.len()) {
+            (Item::Page(i), 1, n) if n > 1 && s.format.is_picture() => format!("{name} - {} {}.{ext}", tr!("export-page-word"), i + 1),
+            (Item::Page(_), _, _) => format!("{name}.{ext}"),
+            (Item::Objects(objects, _), _, _) => match objects.as_slice() {
                 [o] => format!("{}.{ext}", o.name.clone().unwrap_or_else(|| name.clone())),
                 _ => format!("{name}.{ext}"),
             },
@@ -348,22 +482,30 @@ impl App {
             if path.extension().is_none() {
                 path.set_extension(ext);
             }
-            app.run_export(items, vec![path]);
+            app.run_export(s, items, vec![path]);
         });
     }
 
-    fn run_export(&mut self, items: Vec<Item>, paths: Vec<PathBuf>) {
+    fn run_export(&mut self, s: ExportSettings, items: Vec<Item>, paths: Vec<PathBuf>) {
         let doc = self.session.doc.clone();
-        let (format, ppi, quality, see_through) = (self.settings.export_format, self.settings.export_ppi, self.settings.export_quality, self.settings.export_see_through && self.settings.export_format.has_see_through());
+        let see_through = s.see_through && s.format.has_see_through();
+        let title = self.session.name().to_string();
         let proxy = self.dialogs.proxy.clone();
         let (tx, rx) = channel();
         self.right.export.job = Some(rx);
-        self.right.export.open = false;
+        // The page information line: file name, page n of m, date and time.
+        let when = editor::clock::local_now();
         std::thread::spawn(move || {
-            let result = if items.len() > 1 && paths.len() == 1 {
-                export_one_tiff(&doc, &items, &paths[0], ppi, see_through)
+            let result = if s.format == ExportFormat::Pdf {
+                let pages: Vec<usize> = items.iter().filter_map(|i| if let Item::Page(p) = i { Some(*p) } else { None }).collect();
+                let file = paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let info = s.page_info.then(|| pages.iter().map(|p| page_info_line(&file, *p + 1, doc.pages.len(), &when)).collect());
+                let options = document::pdf::PrintOptions { crop_marks: s.crop_marks, info, title };
+                export_print_pdf(&doc, &pages, &options, &paths[0])
+            } else if items.len() > 1 && paths.len() == 1 {
+                export_one_tiff(&doc, &items, &paths[0], s.ppi, see_through)
             } else {
-                export_all(&doc, &items, &paths, format, ppi, quality, see_through)
+                export_all(&doc, &items, &paths, s.format, s.ppi, s.quality, see_through)
             };
             let _ = tx.send(result);
             if let Some(p) = proxy {
@@ -383,6 +525,18 @@ impl App {
             Err(text) => self.tell(&tr!("export-failed"), &text),
         }
     }
+}
+
+/// "Poster.pdf   Page 2 of 4   2026-12-08 14:30".
+fn page_info_line(file: &str, page: usize, count: usize, when: &str) -> String {
+    format!("{file}     {}     {when}", tr!("export-info-page", page = page, count = count))
+}
+
+/// The pages as a PDF for print, written safely; the message for the user.
+fn export_print_pdf(doc: &document::model::Document, pages: &[usize], options: &document::pdf::PrintOptions, path: &Path) -> Result<String, String> {
+    let bytes = document::pdf::print_pdf(doc, pages, options).map_err(|e| e.to_string())?;
+    write_safely(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(tr!("export-done-one", file = path.display().to_string()))
 }
 
 /// Makes and writes every picture; the message for the user.
@@ -444,7 +598,7 @@ mod tests {
         let doc = document::model::Document::sample();
         let dir = std::env::temp_dir().join(format!("designapp-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for format in ExportFormat::ALL {
+        for format in ExportFormat::ALL.into_iter().filter(|f| f.is_picture()) {
             let path = dir.join(format!("page.{}", format.extension()));
             let done = export_all(&doc, &[Item::Page(0)], std::slice::from_ref(&path), format, 72.0, 90, false).unwrap();
             assert!(done.contains("page."), "{done}");
@@ -467,6 +621,14 @@ mod tests {
         let done = export_one_tiff(&doc, &[Item::Page(0), Item::Page(1)], &path, 72.0, false).unwrap();
         assert!(done.contains("all.tif"), "{done}");
         assert_eq!(document::image::page_count(&std::fs::read(&path).unwrap()), 2);
+        // A PDF for print of two pages with the information line.
+        let path = dir.join("print.pdf");
+        let info = Some(vec![page_info_line("print.pdf", 1, 2, "2026-12-08 12:00"), page_info_line("print.pdf", 2, 2, "2026-12-08 12:00")]);
+        let options = document::pdf::PrintOptions { crop_marks: true, info, title: "Sample".into() };
+        let done = export_print_pdf(&doc, &[0, 1], &options, &path).unwrap();
+        assert!(done.contains("print.pdf"), "{done}");
+        let pdf = std::fs::read(&path).unwrap();
+        assert!(pdf.starts_with(b"%PDF-") && pdf.windows(7).any(|w| w == b"TrimBox"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

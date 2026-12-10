@@ -60,6 +60,8 @@ pub enum Command {
     SetGuides { page: Id, guides: Vec<Guide> },
     /// A page's guide grid (None: no grid).
     SetGuideGrid { page: Id, grid: Option<GuideGrid> },
+    /// A page's export settings (Step 18b).
+    SetPageExport { page: Id, export: Option<crate::model::ExportSettings> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +309,11 @@ impl Command {
                 let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
                 let old = std::mem::replace(&mut doc.pages[index].guide_grid, grid);
                 Ok(Command::SetGuideGrid { page, grid: old })
+            }
+            Command::SetPageExport { page, export } => {
+                let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
+                let old = std::mem::replace(&mut doc.pages[index].export, export);
+                Ok(Command::SetPageExport { page, export: old })
             }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.

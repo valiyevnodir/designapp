@@ -11,6 +11,9 @@ serde_json = "1.0.154"
 # 2D geometry (point-in-shape, distance to a curve). Already used by the renderer.
 kurbo = "0.13.1"
 skrifa = "0.49.0"
+# Patterns (regular expressions) in find and replace (Step 19b; the Rust
+# team's own crate, MIT OR Apache-2.0).
+regex = "1.13.2"
 
 # How much memory the computer has (memory modes, Step 15d-2). Both are
 # already in the project through other libraries (MIT OR Apache-2.0).

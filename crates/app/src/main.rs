@@ -25,6 +25,7 @@ mod page_panel;
 mod pages_panel;
 mod print;
 mod tab_ruler;
+mod find_bar;
 mod right_panel;
 mod spacing;
 mod text_panel;
@@ -112,6 +113,8 @@ struct App {
     edge_cursor: bool,
     /// The document's name being typed in the title row, and where the name sits.
     doc_rename: Option<ui::TextField>,
+    /// Find and replace (Step 19b).
+    find: find_bar::FindBar,
     title_name_rect: std::cell::Cell<[f64; 4]>,
     /// The mouse is over the document's name (it shows a soft box).
     title_name_hovered: bool,
@@ -713,6 +716,10 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                // The find bar's fields (its buttons work like the toolbar's).
+                if state == ElementState::Pressed && which == Some(MouseButton::Left) && self.canvas.held.is_none() && self.find_press(self.mouse) {
+                    return;
+                }
                 // The tab ruler over the frame being typed in.
                 if self.tab_ruler_dragging() && state == ElementState::Released {
                     self.tab_ruler_release();
@@ -877,6 +884,16 @@ impl ApplicationHandler for App {
                     self.main_menu_key(&key, event.text.as_deref());
                     return;
                 }
+                // Ctrl+F: find (Ctrl+H: with the keys in Replace); the bar's
+                // fields take the keys while they have them.
+                if self.canvas.ctrl && !self.canvas.alt && !self.canvas.shift && matches!(letter, Some('f' | 'h')) {
+                    self.open_find(letter == Some('h'));
+                    return;
+                }
+                if self.find_focused() {
+                    self.find_key(&key, letter, event.text.as_deref());
+                    return;
+                }
                 // F10 opens the File menu; Ctrl+/ the command search.
                 if key == Key::Named(winit::keyboard::NamedKey::F10) {
                     self.open_bar_menu(0);
@@ -931,6 +948,8 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::Ime(Ime::Commit(text)) if self.find_focused() => self.find_type(&text),
+            WindowEvent::Ime(Ime::Preedit(..)) if self.find_focused() => {}
             WindowEvent::Ime(Ime::Commit(text)) => {
                 self.set_preedit(String::new(), None);
                 self.type_text(&text);
@@ -1036,6 +1055,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         title_press: None,
         edge_cursor: false,
         doc_rename: None,
+        find: Default::default(),
         title_name_rect: Default::default(),
         title_name_hovered: false,
         quit_requested: false,

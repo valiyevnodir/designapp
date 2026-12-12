@@ -30,6 +30,7 @@ const PASTE: u32 = 3014;
 const DUPLICATE: u32 = 3015;
 const DELETE: u32 = 3016;
 const SELECT_ALL: u32 = 3017;
+const FIND: u32 = 3018;
 const FIT: u32 = 3020;
 const ZOOM_IN: u32 = 3021;
 const ZOOM_OUT: u32 = 3022;
@@ -130,6 +131,7 @@ impl App {
                     E::action(DUPLICATE, &tr!("menu-duplicate"), "Ctrl+D", selected && !typing),
                     E::action(DELETE, &tr!("menu-delete"), &tr!("key-delete"), selected && !typing),
                     E::action(SELECT_ALL, &tr!("menu-select-all"), "Ctrl+A", true).line(),
+                    E::action(FIND, &tr!("menu-find"), "Ctrl+F", true),
                 ],
             ),
             E::group(
@@ -395,6 +397,7 @@ impl App {
             DUPLICATE => self.press_shortcut(true, false, false, 'd'),
             DELETE => self.delete_selection(),
             SELECT_ALL => self.press_shortcut(true, false, false, 'a'),
+            FIND => self.open_find(false),
             FIT => {
                 self.viewport.fit();
                 self.update_overlay();

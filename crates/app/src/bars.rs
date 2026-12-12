@@ -171,6 +171,7 @@ impl App {
         self.focus_widgets(&mut out);
         self.guide_widgets(&mut out);
         self.tab_ruler_widgets(&mut out);
+        self.find_widgets(&mut out);
         // Turning with the mouse: the angle next to the pointer.
         if let Some(angle) = self.canvas.tool.rotating() {
             let text = crate::right_panel::format_angle((angle * document::turn::DEGREE as f64).round() as i64);
@@ -324,6 +325,7 @@ impl App {
             UNDO => self.undo(false),
             REDO => self.undo(true),
             ZOOM => self.viewport.fit(),
+            _ if crate::find_bar::is_find_button(id) => self.find_button(id),
             _ if (REFERENCE..REFERENCE + 9).contains(&id) => {
                 let point = REF_POINTS[(id - REFERENCE) as usize];
                 self.canvas.tool.reference = point;

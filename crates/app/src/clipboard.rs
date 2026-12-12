@@ -420,6 +420,9 @@ impl App {
         if self.doc_rename.is_some() {
             return self.doc_rename.as_mut();
         }
+        if self.find_focused() {
+            return self.find_field();
+        }
         if self.guide_box_open() {
             return self.guide_box_field();
         }

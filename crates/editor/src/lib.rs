@@ -7,6 +7,7 @@ pub mod autolayout;
 pub mod clipboard;
 pub mod clock;
 pub mod draw;
+pub mod find;
 pub mod font_library;
 pub mod group;
 pub mod guides;

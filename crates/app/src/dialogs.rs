@@ -493,6 +493,7 @@ impl App {
         self.session = session;
         self.dialogs.asked_about_problem = false;
         self.typing.edit = None;
+        self.find.current = None;
         self.canvas.document_replaced();
         self.pages = Default::default();
         self.right.typography = false;

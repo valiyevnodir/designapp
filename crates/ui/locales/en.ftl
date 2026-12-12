@@ -58,6 +58,7 @@ menu-paste = Paste
 menu-duplicate = Duplicate
 menu-delete = Delete
 menu-select-all = Select all
+menu-find = Find and replace…
 menu-fit-the-page = Fit the page
 menu-zoom-in = Zoom in
 menu-zoom-out = Zoom out
@@ -530,3 +531,28 @@ export-done-many = { $count } pictures saved in { $folder }
 export-could-not-pack = The picture could not be packed.
 export-one-tiff = One file with all pages
 export-done-tiff = { $count } pages saved in { $file }
+
+## Find and replace (Step 19b)
+find-placeholder = Find
+find-replace-placeholder = Replace with
+find-match-case = Match case (Aa is not aa)
+find-whole-words = Whole words only
+find-patterns = Patterns: regular expressions; $1, $2 in Replace put back parts of the match
+find-previous = Previous match (Shift+Enter)
+find-next = Next match (Enter)
+find-close = Close (Esc)
+find-replace = Replace
+find-replace-all = Replace all
+find-replace-tip = Replace this match and go to the next (Enter in the Replace field)
+find-replace-all-tip = Replace every match in the document (one undo step)
+find-none = No results
+find-count = { $n } of { $total }
+find-total = { $total ->
+    [one] 1 match
+   *[other] { $total } matches
+}
+find-replaced = { $count ->
+    [one] Replaced 1 match
+   *[other] Replaced { $count } matches
+}
+find-bad-pattern = Pattern not understood

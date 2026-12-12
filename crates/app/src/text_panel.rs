@@ -8,7 +8,7 @@
 //! notes about the font. Every change is one undo step (a drag too).
 
 use crate::App;
-use document::text::{Bullet, LineSpacing, ListStyle, Numbering, VerticalTrim, TextAlign, TextCase, TextPosition, TextSizing, VerticalAlign, BUILTIN_FILE_FAMILY};
+use document::text::{Bullet, TabKind, TabStop, DEFAULT_TAB, LineSpacing, ListStyle, Numbering, VerticalTrim, TextAlign, TextCase, TextPosition, TextSizing, VerticalAlign, BUILTIN_FILE_FAMILY};
 use document::units::{Length, Unit};
 use editor::font_library::{FaceSource, FontLibrary};
 use editor::input::{hex_of, parse_hex_color, parse_length};
@@ -74,6 +74,18 @@ const ON_BY_DEFAULT: [&str; 4] = ["liga", "calt", "clig", "kern"];
 const TRIMS: [VerticalTrim; 2] = [VerticalTrim::Standard, VerticalTrim::CapToBaseline];
 const BULLETS: [Bullet; 4] = [Bullet::Disc, Bullet::Circle, Bullet::Square, Bullet::Dash];
 const NUMBERINGS: [Numbering; 6] = [Numbering::Decimal, Numbering::DecimalParen, Numbering::LowerAlpha, Numbering::UpperAlpha, Numbering::LowerRoman, Numbering::UpperRoman];
+/// Tab stops (Step 19a): the part's title, Add, and per stop (at most
+/// `MAX_TABS`) its place 810 + i, kind 830 + i, leader 850 + i, remove 870 + i.
+const TABS: u32 = 800;
+const TAB_ADD: u32 = 801;
+const TAB_RULER_SWITCH: u32 = 802;
+const TAB_POS: u32 = 810;
+const TAB_KIND: u32 = 830;
+const TAB_LEADER: u32 = 850;
+const TAB_REMOVE: u32 = 870;
+const MAX_TABS: usize = 20;
+/// The leaders offered: none, dots, a line, dashes, middle dots.
+const LEADERS: [&str; 5] = ["", ". ", "_", "- ", "\u{B7} "];
 /// Space before, after, indent left, right, first line: 610 + `PARA_*`.
 const PARA_FIELD: u32 = 610;
 /// A variable font's other axes: sliders 520 + i, fields 540 + i.
@@ -83,7 +95,7 @@ const AXIS_FIELD: u32 = 540;
 const MENU_STYLE: u32 = 2000;
 
 pub fn is_text_id(id: u32) -> bool {
-    (500..800).contains(&id)
+    (500..900).contains(&id)
 }
 
 pub fn is_text_menu(id: u32) -> bool {
@@ -287,7 +299,7 @@ impl App {
 
     /// One text change as one undo step (`live`: joined onto the previous
     /// change of the same drag).
-    fn style_text(&mut self, what: TextWhat, live: bool) {
+    pub(crate) fn style_text(&mut self, what: TextWhat, live: bool) {
         let ids = self.canvas.tool.selection.ids.clone();
         let session = &mut self.session;
         let (doc, history) = (&mut session.doc, &mut session.history);
@@ -301,7 +313,7 @@ impl App {
                     let _ = history.undo(doc);
                     self.right.text_step = None;
                 }
-                text_style::change_paragraphs(doc, history, &ids, self.typing.edit.as_ref(), *change)
+                text_style::change_paragraphs(doc, history, &ids, self.typing.edit.as_ref(), change.clone())
             }
             TextWhat::Frames(change) => text_style::change_frames(doc, history, &ids, self.typing.edit.as_ref(), *change),
         };
@@ -372,6 +384,15 @@ impl App {
                 }
             }
             HEX => parse_hex_color(text).map(|c| TextWhat::Chars(CharChange::Color(c))),
+            _ if (TAB_POS..TAB_POS + MAX_TABS as u32).contains(&id) => {
+                let unit = self.session.doc.display_unit;
+                let at = parse_length(text, unit).ok().filter(|l| *l >= Length::ZERO);
+                let stops = self.text_props().and_then(|p| p.tabs.same().cloned());
+                match (at, stops) {
+                    (Some(at), Some(stops)) => Some(TextWhat::Paragraphs(ParagraphChange::Tabs(moved_stop(stops, (id - TAB_POS) as usize, at)))),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         if let Some(what) = what {
@@ -400,6 +421,9 @@ impl App {
                 let own = p.lines.same().and_then(|l| l[i]);
                 own.unwrap_or_else(|| document::text::auto_lines(&self.session.doc, &p.first)[i]) as f64
             }
+            _ if (TAB_POS..TAB_POS + MAX_TABS as u32).contains(&id) => {
+                p.tabs.same().and_then(|t| t.get((id - TAB_POS) as usize)).map_or(0.0, |s| s.at.units() as f64)
+            }
             WEIGHT => p.weight.same().map_or(400.0, |w| *w as f64),
             SIZE => p.size.same().map_or(12.0, |l| l.to_pt()),
             LINE => match p.spacing.same() {
@@ -426,6 +450,18 @@ impl App {
                 let i = (id - LINE_FIELD) as usize;
                 let v = (start + steps * big) as i32;
                 TextWhat::Chars(CharChange::Line(i, Some(if i % 2 == 1 { v.max(1) } else { v })))
+            }
+            _ if (TAB_POS..TAB_POS + MAX_TABS as u32).contains(&id) => {
+                let Some(stops) = p.tabs.same().cloned() else { return };
+                let (fine, normal, large) = self.session.doc.display_unit.nudges();
+                let step = if self.canvas.shift { large } else if self.canvas.ctrl { fine } else { normal };
+                let at = Length::from_units((start as i64 + step.units() * (dx / 4.0).round() as i64).max(0));
+                // The stop keeps its row while dragged (sorted when the list is read next).
+                let mut stops = stops;
+                if let Some(s) = stops.get_mut((id - TAB_POS) as usize) {
+                    s.at = at;
+                }
+                TextWhat::Paragraphs(ParagraphChange::Tabs(stops))
             }
             WEIGHT => TextWhat::Chars(CharChange::Weight((start + steps * big).clamp(1.0, 1000.0) as u16)),
             SIZE => TextWhat::Chars(CharChange::Size(Length::from_pt((start + steps * big).max(1.0)))),
@@ -498,6 +534,33 @@ impl App {
                 self.right.indents_open = !self.right.indents_open;
                 self.redraw();
             }
+            TABS => {
+                self.right.tabs_open = !self.right.tabs_open;
+                self.redraw();
+            }
+            TAB_RULER_SWITCH => {
+                self.right.tabs_open = true;
+                self.toggle_tab_ruler();
+            }
+            TAB_ADD => {
+                let mut stops = self.text_props().and_then(|p| p.tabs.same().cloned()).unwrap_or_default();
+                let last = stops.iter().map(|s| s.at).max().unwrap_or(Length::ZERO);
+                let kind = self.typing.tab_ruler.kind;
+                stops.push(TabStop { at: Length::from_units(last.units() + DEFAULT_TAB.units()), kind, leader: String::new() });
+                self.right.tabs_open = true;
+                self.style_text(TextWhat::Paragraphs(ParagraphChange::Tabs(stops)), false);
+            }
+            _ if (TAB_REMOVE..TAB_REMOVE + MAX_TABS as u32).contains(&id) => {
+                let i = (id - TAB_REMOVE) as usize;
+                if let Some(mut stops) = self.text_props().and_then(|p| p.tabs.same().cloned()) {
+                    if i < stops.len() {
+                        stops.remove(i);
+                        self.right.tabs_open = true;
+                        self.typing.tab_ruler.selected = None;
+                        self.style_text(TextWhat::Paragraphs(ParagraphChange::Tabs(stops)), false);
+                    }
+                }
+            }
             UNDERLINE | STRIKE => {
                 let Some(p) = self.text_props() else { return };
                 let change = if id == UNDERLINE {
@@ -542,6 +605,20 @@ impl App {
             self.right.typo_page = typo_order(variable).get(i).copied().unwrap_or(0);
             self.right.typo_scroll = 0.0;
             self.redraw();
+            return;
+        }
+        if (TAB_KIND..TAB_KIND + MAX_TABS as u32).contains(&id) || (TAB_LEADER..TAB_LEADER + MAX_TABS as u32).contains(&id) {
+            let Some(mut stops) = self.text_props().and_then(|p| p.tabs.same().cloned()) else { return };
+            let leader = id >= TAB_LEADER;
+            let n = (id - if leader { TAB_LEADER } else { TAB_KIND }) as usize;
+            let Some(stop) = stops.get_mut(n) else { return };
+            if leader {
+                stop.leader = LEADERS.get(i).copied().unwrap_or("").to_string();
+            } else {
+                stop.kind = crate::tab_ruler::KINDS.get(i).copied().unwrap_or(TabKind::Left);
+                self.typing.tab_ruler.kind = stop.kind;
+            }
+            self.style_text(TextWhat::Paragraphs(ParagraphChange::Tabs(stops)), false);
             return;
         }
         let what = match id {
@@ -811,6 +888,63 @@ impl App {
                     scrub: true,
                 });
                 y += ROW;
+            }
+            // Tab stops: place, kind, leader; also set on the ruler over
+            // the frame while typing.
+            let stops = p.tabs.same().cloned();
+            let open = self.right.tabs_open || stops.as_ref().is_none_or(|t| !t.is_empty());
+            c.push(Control::Section { id: TABS, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: tr!("para-tabs"), open });
+            y += ROW;
+            if open {
+                c.push(Control::Toggle { id: TAB_RULER_SWITCH, rect: row(y), label: tr!("tab-show-ruler"), on: self.settings.show_tab_ruler });
+                y += ROW;
+                match &stops {
+                    None => {
+                        c.push(Control::Note { rect: [left, y, right, y + ROW], text: tr!("para-tabs-mixed"), dim: true });
+                        y += ROW;
+                    }
+                    Some(stops) => {
+                        let unit = self.session.doc.display_unit;
+                        let kinds = vec![
+                            ChoiceOption { icon: Some(icon(Icon::AlignLeft)), text: None, tip: tr!("tab-left") },
+                            ChoiceOption { icon: Some(icon(Icon::AlignCenter)), text: None, tip: tr!("tab-center") },
+                            ChoiceOption { icon: Some(icon(Icon::AlignRight)), text: None, tip: tr!("tab-right") },
+                            ChoiceOption { icon: None, text: Some("1.0".into()), tip: tr!("tab-decimal") },
+                        ];
+                        let leaders = vec![
+                            ChoiceOption { icon: None, text: Some(tr!("tab-no-leader")), tip: String::new() },
+                            ChoiceOption { icon: None, text: Some(". . .".into()), tip: tr!("tab-dots") },
+                            ChoiceOption { icon: None, text: Some("___".into()), tip: tr!("tab-line") },
+                            ChoiceOption { icon: None, text: Some("- - -".into()), tip: tr!("tab-dashes") },
+                            ChoiceOption { icon: None, text: Some("\u{B7} \u{B7} \u{B7}".into()), tip: tr!("tab-middle-dots") },
+                        ];
+                        for (i, stop) in stops.iter().enumerate().take(MAX_TABS) {
+                            let i32 = i as u32;
+                            let r = row(y);
+                            c.push(Control::Field {
+                                id: TAB_POS + i32,
+                                rect: [left + 22.0, r[1], left + 100.0, r[3]],
+                                text: format!("{} {}", unit.format(stop.at), unit.name()),
+                                label: Some((format!("{}", i + 1), [left, r[1], left + 20.0, r[3]])),
+                                scrub: true,
+                            });
+                            let kind = crate::tab_ruler::KINDS.iter().position(|k| std::mem::discriminant(k) == std::mem::discriminant(&stop.kind));
+                            c.push(Control::Choice { id: TAB_KIND + i32, rect: [left + 106.0, r[1], right - FIELD_H - 6.0, r[3]], options: kinds.clone(), selected: kind });
+                            c.push(Control::IconButton { id: TAB_REMOVE + i32, rect: [right - FIELD_H, r[1], right, r[3]], icon: icon(Icon::X), active: false, tip: tr!("tab-remove") });
+                            y += ROW;
+                            let r = row(y);
+                            c.push(Control::Note { rect: [left + 22.0, y, left + 80.0, y + ROW], text: tr!("tab-leader"), dim: true });
+                            let leader = LEADERS.iter().position(|l| *l == stop.leader);
+                            c.push(Control::Choice { id: TAB_LEADER + i32, rect: [left + 80.0, r[1], right, r[3]], options: leaders.clone(), selected: leader });
+                            y += ROW + 2.0;
+                        }
+                    }
+                }
+                if stops.as_ref().is_none_or(|s| s.len() < MAX_TABS) {
+                    let r = row(y);
+                    c.push(Control::Button { id: TAB_ADD, rect: [left, r[1], left + half, r[3]], text: tr!("tab-add") });
+                    y += ROW;
+                }
             }
             // Vertical trim (the box from the capitals to the last baseline).
             y += 4.0;
@@ -1160,7 +1294,7 @@ impl App {
 }
 
 /// What a text change works on.
-enum TextWhat {
+pub(crate) enum TextWhat {
     Chars(CharChange),
     Paragraphs(ParagraphChange),
     Frames(FrameChange),
@@ -1232,4 +1366,18 @@ fn typo_order(variable: bool) -> &'static [usize] {
     } else {
         &[0, 1, 2]
     }
+}
+
+/// The stops with stop `i` moved to `at` (kept in order; a stop already
+/// there is replaced).
+fn moved_stop(mut stops: Vec<TabStop>, i: usize, at: Length) -> Vec<TabStop> {
+    if i >= stops.len() {
+        return stops;
+    }
+    let mut stop = stops.remove(i);
+    stop.at = at;
+    stops.retain(|s| s.at != at);
+    stops.push(stop);
+    stops.sort_by_key(|s| s.at.units());
+    stops
 }

@@ -13,7 +13,7 @@ use crate::text_edit::TextEdit;
 use document::edit::Command;
 use document::history::History;
 use document::model::{for_each_object, Color, Document, Id, Object, ObjectKind};
-use document::text::{CharStyle, ListStyle, VerticalTrim, LineSpacing, ParagraphStyle, TextAlign, TextCase, TextFrame, TextPosition, TextSizing, VerticalAlign};
+use document::text::{CharStyle, ListStyle, VerticalTrim, LineSpacing, ParagraphStyle, TabStop, TextAlign, TextCase, TextFrame, TextPosition, TextSizing, VerticalAlign};
 use document::units::Length;
 
 /// One value of the selection: the same everywhere, or different ("Mixed").
@@ -61,6 +61,7 @@ pub struct TextProps {
     pub para: Value<[Length; 5]>,
     pub list: Value<ListStyle>,
     pub list_start: Value<Option<u32>>,
+    pub tabs: Value<Vec<TabStop>>,
     pub features: Value<Vec<(String, u16)>>,
     pub trim: Value<VerticalTrim>,
     pub align: Value<TextAlign>,
@@ -141,7 +142,7 @@ impl CharChange {
 }
 
 /// A change to paragraphs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ParagraphChange {
     Align(TextAlign),
     Spacing(LineSpacing),
@@ -149,6 +150,8 @@ pub enum ParagraphChange {
     Length(usize, Length),
     List(ListStyle),
     ListStart(Option<u32>),
+    /// The paragraph's own tab stops (Step 19a).
+    Tabs(Vec<TabStop>),
 }
 
 /// Which paragraph length `ParagraphChange::Length` sets.
@@ -170,6 +173,7 @@ impl ParagraphChange {
             ParagraphChange::Spacing(s) => p.spacing = *s,
             ParagraphChange::List(l) => p.list = *l,
             ParagraphChange::ListStart(n) => p.list_start = *n,
+            ParagraphChange::Tabs(t) => p.tabs = t.clone(),
             ParagraphChange::Length(i, l) => match *i {
                 PARA_BEFORE => p.space_before = *l,
                 PARA_AFTER => p.space_after = *l,
@@ -223,13 +227,13 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
             } else {
                 f.story.styles_in(range.clone()).into_iter().cloned().collect()
             };
-            let paragraphs = f.story.paragraphs_in(range).filter_map(|i| f.story.paragraphs.get(i).copied()).collect();
+            let paragraphs = f.story.paragraphs_in(range).filter_map(|i| f.story.paragraphs.get(i).cloned()).collect();
             (chars, paragraphs, vec![f])
         }
         None => {
             let frames: Vec<&TextFrame> = text_frames(doc, ids).into_iter().filter_map(|id| frame(doc, id)).collect();
             let chars = frames.iter().flat_map(|f| f.story.runs.iter().map(|r| r.style.clone())).collect();
-            let paragraphs = frames.iter().flat_map(|f| f.story.paragraphs.iter().copied()).collect();
+            let paragraphs = frames.iter().flat_map(|f| f.story.paragraphs.iter().cloned()).collect();
             (chars, paragraphs, frames)
         }
     };
@@ -252,6 +256,7 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
         para: Value::of(paragraphs.iter().map(paragraph_lengths))?,
         list: Value::of(paragraphs.iter().map(|p| p.list))?,
         list_start: Value::of(paragraphs.iter().map(|p| p.list_start))?,
+        tabs: Value::of(paragraphs.iter().map(|p| p.tabs.clone()))?,
         features: Value::of(chars.iter().map(|c| c.features.clone()))?,
         trim: Value::of(frames.iter().map(|f| f.trim))?,
         valign: Value::of(frames.iter().map(|f| f.valign))?,
@@ -348,7 +353,8 @@ pub fn change_paragraphs(doc: &mut Document, history: &mut History, ids: &[Id], 
         };
         // "Start at" restarts the numbering once: at the first numbered
         // paragraph (the others go on from it); the rest lose their restarts.
-        if let ParagraphChange::ListStart(n) = change {
+        if let ParagraphChange::ListStart(n) = &change {
+            let n = *n;
             let mut first = true;
             for i in which {
                 if let Some(p) = t.story.paragraphs.get_mut(i) {

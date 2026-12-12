@@ -38,6 +38,10 @@ pub struct Settings {
     /// Rulers along the top and left (View > Show rulers).
     #[serde(default = "yes")]
     pub show_rulers: bool,
+    /// The tab ruler over a text frame while typing (View > Tab ruler;
+    /// off by default: Tab works without it).
+    #[serde(default)]
+    pub show_tab_ruler: bool,
     /// Font families chosen lately (newest first), at the top of the font list.
     #[serde(default)]
     pub recent_fonts: Vec<String>,
@@ -98,6 +102,7 @@ impl Default for Settings {
             show_guides: true,
             lock_guides: false,
             show_rulers: true,
+            show_tab_ruler: false,
             recent_fonts: Vec::new(),
             left_panel_width: LEFT_PANEL_WIDTH,
             right_panel_width: RIGHT_PANEL_WIDTH,
@@ -178,6 +183,7 @@ mod tests {
             show_guides: false,
             lock_guides: true,
             show_rulers: false,
+            show_tab_ruler: true,
             recent_fonts: vec!["Noto Sans".into()],
             left_panel_width: 260.0,
             right_panel_width: 300.0,

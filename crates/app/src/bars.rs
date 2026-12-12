@@ -170,6 +170,7 @@ impl App {
         self.font_list_widgets(&mut out);
         self.focus_widgets(&mut out);
         self.guide_widgets(&mut out);
+        self.tab_ruler_widgets(&mut out);
         // Turning with the mouse: the angle next to the pointer.
         if let Some(angle) = self.canvas.tool.rotating() {
             let text = crate::right_panel::format_angle((angle * document::turn::DEGREE as f64).round() as i64);

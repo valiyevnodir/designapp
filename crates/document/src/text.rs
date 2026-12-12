@@ -230,7 +230,7 @@ fn is_zero(v: &i32) -> bool {
 }
 
 /// How a paragraph is set.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParagraphStyle {
     pub align: TextAlign,
     pub spacing: LineSpacing,
@@ -255,6 +255,46 @@ pub struct ParagraphStyle {
     /// above, or 1 after other paragraphs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_start: Option<u32>,
+    /// Tab stops, left to right (Step 19a): where the Tab key jumps to.
+    /// After the last one, default stops every 12.7 mm (`DEFAULT_TAB`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<TabStop>,
+}
+
+/// Where the Tab key jumps between default stops: every half inch
+/// (12.7 mm, like Word and InDesign), measured from the text's left edge.
+pub const DEFAULT_TAB: Length = Length::from_units(4_572_000);
+
+/// One tab stop: its place (from the text's left edge, inside the frame),
+/// how the text after the tab sits against it, and what fills the gap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabStop {
+    pub at: Length,
+    #[serde(default, skip_serializing_if = "TabKind::is_left")]
+    pub kind: TabKind,
+    /// Characters repeated across the gap (". " = dots); empty = none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub leader: String,
+}
+
+/// How the text after a tab sits against its stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TabKind {
+    /// The text starts at the stop.
+    #[default]
+    Left,
+    /// The text is centred on the stop.
+    Center,
+    /// The text ends at the stop.
+    Right,
+    /// Numbers line up on their decimal mark (this character; "." usually).
+    Decimal(char),
+}
+
+impl TabKind {
+    fn is_left(&self) -> bool {
+        *self == TabKind::Left
+    }
 }
 
 /// A paragraph's list marker.
@@ -415,6 +455,7 @@ impl ParagraphStyle {
             indent_first: Length::ZERO,
             list: ListStyle::None,
             list_start: None,
+            tabs: Vec::new(),
         }
     }
 }
@@ -1166,13 +1207,13 @@ impl Story {
     /// (line feeds in the text) take the style of the paragraph they start in.
     pub fn replace(&self, range: std::ops::Range<usize>, text: &str, style: &CharStyle) -> Story {
         let pa = self.paragraph_index(range.start);
-        let paragraph = self.paragraphs.get(pa).copied().unwrap_or_else(ParagraphStyle::standard);
+        let paragraph = self.paragraphs.get(pa).cloned().unwrap_or_else(ParagraphStyle::standard);
         let piece = Story {
             text: text.to_string(),
             runs: if text.is_empty() { Vec::new() } else { vec![Run { len: text.len(), style: style.clone() }] },
             paragraphs: {
                 // New paragraphs keep the list but never its restart.
-                let next = ParagraphStyle { list_start: None, ..paragraph };
+                let next = ParagraphStyle { list_start: None, ..paragraph.clone() };
                 let mut v = vec![next; text.split('\n').count()];
                 v[0] = paragraph;
                 v
@@ -1227,9 +1268,9 @@ impl Story {
             runs = style.map(|style| Run { len: 0, style }).into_iter().collect();
         }
         let mut paragraphs = self.paragraphs[..pa.min(self.paragraphs.len())].to_vec();
-        paragraphs.push(self.paragraphs.get(pa).copied().unwrap_or_else(ParagraphStyle::standard));
-        paragraphs.extend(piece.paragraphs.iter().skip(1).copied());
-        paragraphs.extend(self.paragraphs.iter().skip(pb + 1).copied());
+        paragraphs.push(self.paragraphs.get(pa).cloned().unwrap_or_else(ParagraphStyle::standard));
+        paragraphs.extend(piece.paragraphs.iter().skip(1).cloned());
+        paragraphs.extend(self.paragraphs.iter().skip(pb + 1).cloned());
         Story { text, runs, paragraphs }
     }
 }
@@ -1401,14 +1442,14 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
     let mut paragraphs = Vec::new();
     let mut start = 0;
     for (i, para_text) in story.text.split('\n').enumerate() {
-        let style = story.paragraphs.get(i).copied().unwrap_or_else(ParagraphStyle::standard);
+        let style = story.paragraphs.get(i).cloned().unwrap_or_else(ParagraphStyle::standard);
         paragraphs.push((start, para_text, style));
         start += para_text.len() + 1;
     }
     // Auto width: the paragraphs are aligned within the widest one.
     let mut laid = Vec::new();
     for (start, para_text, style) in &paragraphs {
-        let mut layout = lay_out_paragraph(engine, story, *start, para_text, *style, width);
+        let mut layout = lay_out_paragraph(engine, story, *start, para_text, style.clone(), &[]);
         if width.is_none() {
             // Measure the unbroken line first.
             layout.break_all_lines(None);
@@ -1417,7 +1458,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
     }
     // List markers: laid out on their own in the style at the paragraph's
     // start; the text hangs beside them (1.5 em, or the marker and half an em).
-    let numbers = list_numbers(&paragraphs.iter().map(|p| p.2).collect::<Vec<_>>());
+    let numbers = list_numbers(&paragraphs.iter().map(|p| p.2.clone()).collect::<Vec<_>>());
     let mut markers: Vec<Option<(parley::Layout<Ink>, f32)>> = Vec::new();
     for (i, (start, _, style)) in paragraphs.iter().enumerate() {
         if style.list.is_none() {
@@ -1458,6 +1499,15 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
         }
     };
     let hang_of = |i: usize| markers[i].as_ref().map(|m| m.1);
+    // Auto width with tabs: measured with the tabs reaching their stops.
+    if width.is_none() {
+        for (i, (start, para_text, style)) in paragraphs.iter().enumerate() {
+            if para_text.contains('\t') {
+                let left = indents(style, hang_of(i)).0;
+                laid[i] = tabbed(engine, story, *start, para_text, style, left, &|l| l.break_all_lines(None)).0;
+            }
+        }
+    }
     // Auto width: a hair wider than the widest line (with its indents), so
     // the line never breaks again.
     let auto_width = laid
@@ -1477,9 +1527,6 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
             y += style.space_before.to_pt() as f32;
         }
         let (left, first, right) = indents(&style, hang_of(i));
-        if first > 0.0 {
-            layout.set_text_indent(first, parley::IndentOptions { each_line: false, hanging: style.indent_first.units() < 0 });
-        }
         let alignment = match style.align {
             TextAlign::Left => Alignment::Left,
             TextAlign::Center => Alignment::Center,
@@ -1490,8 +1537,21 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
             last_line_alignment: (style.align == TextAlign::JustifyAll).then_some(Alignment::Justify),
             ..AlignmentOptions::default()
         };
-        layout.set_alignment(alignment, options);
-        layout.break_all_lines(Some((container - left - right).max(1.0)));
+        let hanging = style.indent_first.units() < 0;
+        let setup = |layout: &mut parley::Layout<Ink>| {
+            if first > 0.0 {
+                layout.set_text_indent(first, parley::IndentOptions { each_line: false, hanging });
+            }
+            layout.set_alignment(alignment, options);
+            layout.break_all_lines(Some((container - left - right).max(1.0)));
+        };
+        let mut fits = Vec::new();
+        if para_text.contains('\t') {
+            (layout, fits) = tabbed(engine, story, para_start, para_text, &style, left, &setup);
+        } else {
+            setup(&mut layout);
+        }
+        let mut tabs_seen: Vec<(usize, f32, f32, f32)> = Vec::new();
         // Vertical trim's edges: the capitals of the first line (the
         // tallest capitals on it), the baseline of the last.
         if i == 0 {
@@ -1520,9 +1580,24 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
                 let run = glyph_run.run();
                 // The first glyph of each cluster stands for the cluster's text.
+                // Tabs draw nothing (their glyph is left out); their gaps
+                // are remembered for leaders.
                 let mut texts = Vec::new();
+                let mut skip: Vec<usize> = Vec::new();
+                let mut gi = 0;
+                let mut cx = glyph_run.offset();
                 for cluster in run.visual_clusters() {
                     let range = cluster.text_range();
+                    let n = cluster.glyphs().count();
+                    if para_text.get(range.clone()) == Some("\t") {
+                        skip.extend(gi..gi + n);
+                        tabs_seen.push((range.start, cx + left, cx + cluster.advance() + left, glyph_run.baseline() + y));
+                    }
+                    gi += n;
+                    cx += cluster.advance();
+                    if para_text.get(range.clone()) == Some("\t") {
+                        continue;
+                    }
                     let chars = para_text.get(range).unwrap_or("").to_string();
                     // The rest of a ligature ("t" of "ft") has no glyph of its
                     // own: it belongs to the ligature glyph before it.
@@ -1573,6 +1648,15 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                         None => variations.push((tag, value)),
                     }
                 }
+                let glyphs: Vec<(u32, f32, f32)> = glyph_run
+                    .positioned_glyphs()
+                    .enumerate()
+                    .filter(|(k, _)| !skip.contains(k))
+                    .map(|(_, g)| (g.id, g.x + left, g.y + y + shift))
+                    .collect();
+                if glyphs.is_empty() {
+                    continue;
+                }
                 out.runs.push(GlyphRun {
                     font_key,
                     font_index: font.index,
@@ -1580,10 +1664,19 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                     variations,
                     size: run.font_size(),
                     color: Color { r, g, b },
-                    glyphs: glyph_run.positioned_glyphs().map(|g| (g.id, g.x + left, g.y + y + shift)).collect(),
+                    glyphs,
                     texts,
                 });
             }
+        }
+        // Leaders across the tabs' gaps.
+        for (at, x0, x1, base) in tabs_seen {
+            let Some(fit) = fits.iter().find(|f: &&TabFit| f.at == at) else { continue };
+            if fit.leader.is_empty() {
+                continue;
+            }
+            let st = story.style_at(para_start + at).cloned().unwrap_or_else(CharStyle::standard);
+            out.runs.extend(leader_runs(engine, &st, &fit.leader, x0, x1, base));
         }
         // The marker on the first line's baseline, at the left indent.
         if let Some((marker, _)) = &markers[i] {
@@ -1646,6 +1739,160 @@ fn marker_runs(engine: &Engine, marker: &parley::Layout<Ink>, dx: f32, dy: f32) 
     out
 }
 
+/// A tab as laid out: its byte in the paragraph, the extra width given to
+/// its character, and the leader drawn across its gap.
+#[derive(Debug, Clone, PartialEq)]
+struct TabFit {
+    at: usize,
+    extra: f32,
+    leader: String,
+}
+
+/// A paragraph with tabs: laid out, then the tabs widened to their stops
+/// and laid out again (a few rounds, since wider tabs can move line breaks).
+/// `left`: where its lines start in the frame (stops count from the frame's
+/// left edge); `setup` sets indents and alignment and breaks the lines.
+fn tabbed(
+    engine: &mut Engine,
+    story: &Story,
+    start: usize,
+    text: &str,
+    style: &ParagraphStyle,
+    left: f32,
+    setup: &dyn Fn(&mut parley::Layout<Ink>),
+) -> (parley::Layout<Ink>, Vec<TabFit>) {
+    let mut fits: Vec<TabFit> = Vec::new();
+    let mut layout = lay_out_paragraph(engine, story, start, text, style.clone(), &fits);
+    setup(&mut layout);
+    for _ in 0..5 {
+        let new = fit_tabs(&layout, text, style, left, &fits);
+        let same = new.len() == fits.len() && new.iter().zip(&fits).all(|(a, b)| a.at == b.at && (a.extra - b.extra).abs() < 0.001);
+        if same {
+            break;
+        }
+        fits = new;
+        layout = lay_out_paragraph(engine, story, start, text, style.clone(), &fits);
+        setup(&mut layout);
+    }
+    (layout, fits)
+}
+
+/// The stop a tab starting at `x` (points from the frame's left) jumps to:
+/// the first own stop past it, else the next default stop (every 12.7 mm,
+/// after the last own stop).
+fn next_stop(style: &ParagraphStyle, x: f32) -> TabStop {
+    let mut own: Vec<&TabStop> = style.tabs.iter().collect();
+    own.sort_by_key(|t| t.at.units());
+    if let Some(t) = own.iter().find(|t| t.at.to_pt() as f32 > x + 0.01) {
+        return (*t).clone();
+    }
+    let step = DEFAULT_TAB.to_pt() as f32;
+    let last = own.last().map_or(0.0, |t| t.at.to_pt() as f32);
+    let mut k = ((x.max(last) + 0.01) / step).floor() + 1.0;
+    while k * step <= last {
+        k += 1.0;
+    }
+    TabStop { at: Length::from_pt(f64::from(k * step)), kind: TabKind::Left, leader: String::new() }
+}
+
+/// How wide each tab of a laid-out paragraph must be to reach its stop.
+fn fit_tabs(layout: &parley::Layout<Ink>, text: &str, style: &ParagraphStyle, left: f32, old: &[TabFit]) -> Vec<TabFit> {
+    let mut out = Vec::new();
+    for line in layout.lines() {
+        // The line's characters in order: (range, x, advance).
+        let mut items: Vec<(std::ops::Range<usize>, f32, f32)> = Vec::new();
+        // Tabs are placed as in left-aligned text; a centred or
+        // right-aligned line then moves as a whole (so its tabs keep their
+        // gaps and the rounds never chase the alignment).
+        let m = line.metrics();
+        let aligned = m.offset - m.indent;
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(g) = item else { continue };
+            let mut x = g.offset() - aligned;
+            for c in g.run().visual_clusters() {
+                items.push((c.text_range(), x, c.advance()));
+                x += c.advance();
+            }
+        }
+        let is_tab = |r: &std::ops::Range<usize>| text.get(r.clone()) == Some("\t");
+        let mut shift = 0.0;
+        for (k, (r, x, adv)) in items.iter().enumerate() {
+            if !is_tab(r) {
+                continue;
+            }
+            let extra_before = old.iter().find(|f| f.at == r.start).map_or(0.0, |f| f.extra);
+            let natural = adv - extra_before;
+            let x0 = x + shift;
+            let segment: Vec<_> = items[k + 1..].iter().take_while(|(r, _, _)| !is_tab(r)).collect();
+            let seg_w: f32 = segment.iter().map(|s| s.2).sum();
+            let stop = next_stop(style, x0 + left);
+            let at = stop.at.to_pt() as f32 - left;
+            let end = match stop.kind {
+                TabKind::Left => at,
+                TabKind::Right => at - seg_w,
+                TabKind::Center => at - seg_w / 2.0,
+                TabKind::Decimal(mark) => {
+                    // Up to the decimal mark (the whole text when it has none).
+                    let mut w = 0.0;
+                    let mut found = false;
+                    for s in &segment {
+                        if text.get(s.0.clone()).is_some_and(|t| t.contains(mark)) {
+                            found = true;
+                            break;
+                        }
+                        w += s.2;
+                    }
+                    at - if found { w } else { seg_w }
+                }
+            };
+            let width = (end - x0).max(0.0);
+            shift += width - adv;
+            out.push(TabFit { at: r.start, extra: width - natural, leader: stop.leader });
+        }
+    }
+    out
+}
+
+/// A leader: its characters repeated across a tab's gap (x0..x1, points
+/// from the frame's left), on a grid from the frame's left so leaders on
+/// different lines line up.
+fn leader_runs(engine: &mut Engine, style: &CharStyle, leader: &str, x0: f32, x1: f32, baseline: f32) -> Vec<GlyphRun> {
+    let mut st = style.clone();
+    st.underline = false;
+    st.strike = false;
+    st.position = TextPosition::Normal;
+    if engine.fonts.collection.family_id(&st.family).is_none() {
+        st.family = BUILTIN_FILE_FAMILY.to_string();
+    }
+    let mut builder = engine.layout.ranged_builder(&mut engine.fonts, leader, 1.0, false);
+    push_style(&mut builder, &st, None);
+    let mut layout = builder.build(leader);
+    layout.break_all_lines(None);
+    let unit = layout.width();
+    if unit < 0.1 {
+        return Vec::new();
+    }
+    let pad = st.size.to_pt() as f32 * 0.15;
+    let base = layout.lines().next().map_or(0.0, |l| l.metrics().baseline);
+    let first = ((x0 + pad) / unit).ceil() as i64;
+    let last = ((x1 - pad) / unit).floor() as i64 - 1;
+    if last < first || last - first > 20_000 {
+        return Vec::new();
+    }
+    let mut out = marker_runs(engine, &layout, 0.0, baseline - base);
+    for run in &mut out {
+        let (glyphs, texts) = (run.glyphs.clone(), run.texts.clone());
+        run.glyphs.clear();
+        run.texts.clear();
+        for k in first..=last {
+            let dx = k as f32 * unit;
+            run.glyphs.extend(glyphs.iter().map(|g| (g.0, g.1 + dx, g.2)));
+            run.texts.extend(texts.iter().cloned());
+        }
+    }
+    out
+}
+
 /// One paragraph as a parley layout (lines not broken yet).
 fn lay_out_paragraph(
     engine: &mut Engine,
@@ -1653,7 +1900,7 @@ fn lay_out_paragraph(
     start: usize,
     text: &str,
     style: ParagraphStyle,
-    width: Option<f32>,
+    tabs: &[TabFit],
 ) -> parley::Layout<Ink> {
     // An empty paragraph still needs a line: lay out a space. The text is
     // laid out in the case its style asks for (same length as typed).
@@ -1799,7 +2046,10 @@ fn lay_out_paragraph(
             builder.push(StyleProperty::FontFeatures(parley::style::FontFeatures::Source(std::borrow::Cow::Owned(css))), r);
         }
     }
-    let _ = width;
+    // Tabs: each tab character is widened to reach its stop.
+    for t in tabs {
+        builder.push(StyleProperty::LetterSpacing(t.extra), t.at..t.at + 1);
+    }
     builder.build(shown)
 }
 
@@ -1973,8 +2223,8 @@ mod tests {
         assert_eq!(list_marker(ListStyle::Number(Numbering::DecimalParen), 3), "3)");
         let num = ParagraphStyle { list: ListStyle::Number(Numbering::Decimal), ..ParagraphStyle::standard() };
         let plain = ParagraphStyle::standard();
-        let restart = ParagraphStyle { list_start: Some(7), ..num };
-        assert_eq!(list_numbers(&[num, num, plain, num, restart, num]), vec![1, 2, 0, 1, 7, 8]);
+        let restart = ParagraphStyle { list_start: Some(7), ..num.clone() };
+        assert_eq!(list_numbers(&[num.clone(), num.clone(), plain, num.clone(), restart.clone(), num.clone()]), vec![1, 2, 0, 1, 7, 8]);
         // Enter in a list item: the new item is in the list, without the restart.
         let story = Story::plain("One", CharStyle::standard(), restart);
         let next = story.replace(3..3, "\n", &CharStyle::standard());
@@ -2097,6 +2347,47 @@ mod tests {
         assert!(g.0 != plain.0 || (g.2 < plain.2 && l.runs[0].size < 12.0), "superscript");
     }
 
+    #[test]
+    fn tabs_jump_to_their_stops() {
+        let doc = Document::new();
+        let xs = |l: &TextLayout| l.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.1)).collect::<Vec<_>>();
+        // Default stops every 12.7 mm = 36 pt; the tab itself draws nothing.
+        let f = frame("a\tb\tc", TextSizing::Fixed, 150.0);
+        let l = layout(&doc, &f);
+        let x = xs(&l);
+        assert_eq!(x.len(), 3, "no glyph for the tabs");
+        assert!((x[1] - 36.0).abs() < 0.01 && (x[2] - 72.0).abs() < 0.01, "{x:?}");
+        // Own stops: right, centre and decimal.
+        let mut f = frame("x\t12\t1.5\tab", TextSizing::Fixed, 150.0);
+        f.story.paragraphs[0].tabs = vec![
+            TabStop { at: Length::from_pt(100.0), kind: TabKind::Right, leader: ". ".into() },
+            TabStop { at: Length::from_pt(200.0), kind: TabKind::Decimal('.'), leader: String::new() },
+            TabStop { at: Length::from_pt(300.0), kind: TabKind::Center, leader: String::new() },
+        ];
+        let l = layout(&doc, &f);
+        let main: Vec<_> = l.runs.iter().filter(|r| r.texts.iter().any(|t| !t.1.is_empty())).flat_map(|r| r.glyphs.iter().map(|g| g.1)).collect();
+        // x, 1 2 (ends at 100 pt), 1 . 5 (the dot at 200 pt), a b (centred on 300 pt).
+        assert_eq!(main.len(), 8, "{main:?}");
+        assert!(main[1] < 100.0 && main[2] > 90.0 && main[2] < 100.0, "{main:?}");
+        assert!((main[4] - 200.0).abs() < 0.01, "{main:?}");
+        assert!(main[6] < 300.0 && main[7] > 297.0 && main[7] < 300.0, "{main:?}");
+        // The leader: dots between "x" and "12".
+        let dots: Vec<_> = l.runs.iter().filter(|r| r.texts.iter().all(|t| t.1.is_empty())).flat_map(|r| r.glyphs.iter().map(|g| g.1)).collect();
+        assert!(dots.len() > 10 && dots.iter().all(|x| *x > 6.0 && *x < 88.0), "{dots:?}");
+        // Centred and right-aligned lines keep the tab's gap and move as a whole.
+        for align in [TextAlign::Center, TextAlign::Right] {
+            let mut f = frame("a\tb", TextSizing::Fixed, 150.0);
+            f.story.paragraphs[0].align = align;
+            let x = xs(&layout(&doc, &f));
+            assert!((x[1] - x[0] - 36.0).abs() < 0.01, "{align:?}: {x:?}");
+        }
+        // A left indent: the tab still goes to the stop counted from the frame's edge.
+        let mut f = frame("ab\tc", TextSizing::Fixed, 150.0);
+        f.story.paragraphs[0].indent_left = Length::from_pt(20.0);
+        let x = xs(&layout(&doc, &f));
+        assert!((x[0] - 20.0).abs() < 0.01 && (x[2] - 36.0).abs() < 0.01, "{x:?}");
+    }
+
     fn frame(text: &str, sizing: TextSizing, width_mm: f64) -> TextFrame {
         TextFrame { turn: Default::default(),
             x: Length::from_mm(10.0),
@@ -2203,7 +2494,7 @@ mod tests {
         assert_eq!(split.paragraphs[1].align, TextAlign::Center);
         assert!(split.is_valid());
         // Deleting the break joins them again, keeping the first one's style.
-        let left = Story { paragraphs: vec![ParagraphStyle::standard(), split.paragraphs[1]], ..split.clone() };
+        let left = Story { paragraphs: vec![ParagraphStyle::standard(), split.paragraphs[1].clone()], ..split.clone() };
         let joined = left.replace(5..6, "", &a);
         assert_eq!(joined.text, "Helloworld");
         assert_eq!(joined.paragraphs, vec![ParagraphStyle::standard()]);
@@ -2350,3 +2641,5 @@ mod tests {
         assert!((text_area(&f).3 - (f.y.to_pt() + l.height as f64)).abs() < 0.01);
     }
 }
+
+

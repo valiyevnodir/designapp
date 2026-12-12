@@ -569,7 +569,7 @@ pub fn story_html(story: &document::text::Story) -> String {
     for (i, text) in story.text.split('\n').enumerate() {
         let start = at;
         at += text.len() + 1;
-        let p = story.paragraphs.get(i).copied().unwrap_or_else(document::text::ParagraphStyle::standard);
+        let p = story.paragraphs.get(i).cloned().unwrap_or_else(document::text::ParagraphStyle::standard);
         // Lists: one <ul>/<ol> around neighbouring items of the same kind.
         if open_list.is_some() && open_list != Some(p.list) {
             out.push_str(if matches!(open_list, Some(ListStyle::Number(_))) { "</ol>" } else { "</ul>" });

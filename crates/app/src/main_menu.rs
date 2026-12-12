@@ -41,6 +41,7 @@ const LOCK_GUIDES: u32 = 3027;
 const SNAPPING: u32 = 3028;
 const CLIP: u32 = 3029;
 const PANELS: u32 = 3030;
+const TAB_RULER: u32 = 3036;
 /// Memory use: Automatic, Light, Balanced, Fast.
 const MEMORY: u32 = 3031; // + 0..4
 const GROUP: u32 = 3040;
@@ -138,6 +139,7 @@ impl App {
                     E::action(ZOOM_IN, &tr!("menu-zoom-in"), "Ctrl+=", true),
                     E::action(ZOOM_OUT, &tr!("menu-zoom-out"), "Ctrl+-", true),
                     E::switch(RULERS, &tr!("menu-rulers"), "Shift+R", st.show_rulers).line(),
+                    E::switch(TAB_RULER, &tr!("menu-tab-ruler"), "", st.show_tab_ruler),
                     E::switch(GUIDES, &tr!("menu-guides"), "Ctrl+;", st.show_guides),
                     E::switch(MARGINS, &tr!("menu-margins"), "", st.show_margins),
                     E::switch(BLEED, &tr!("menu-bleed"), "", st.show_bleed),
@@ -406,6 +408,7 @@ impl App {
             LOCK_GUIDES => self.view_switch(|s| s.lock_guides = !s.lock_guides),
             SNAPPING => self.view_switch(|s| s.snapping = !s.snapping),
             CLIP => self.view_switch(|s| s.clip_content = !s.clip_content),
+            TAB_RULER => self.toggle_tab_ruler(),
             PANELS => self.toggle_panels(),
             _ if (MEMORY..MEMORY + 4).contains(&id) => {
                 use editor::memory::MemoryMode as M;

@@ -24,6 +24,7 @@ mod main_menu;
 mod page_panel;
 mod pages_panel;
 mod print;
+mod tab_ruler;
 mod right_panel;
 mod spacing;
 mod text_panel;
@@ -549,6 +550,10 @@ impl ApplicationHandler for App {
                     self.message_hover(self.mouse);
                     return;
                 }
+                if self.tab_ruler_dragging() {
+                    self.tab_ruler_move();
+                    return;
+                }
                 let holding = self.canvas.held.is_some() || self.typing.dragging;
                 // Near the window's edges: the pointer shows it can resize.
                 if !holding && !self.right_holding() && !self.panel_holding() {
@@ -706,6 +711,14 @@ impl ApplicationHandler for App {
                         ElementState::Pressed => self.menu_press(self.mouse),
                         ElementState::Released => self.menu_release(self.mouse),
                     }
+                    return;
+                }
+                // The tab ruler over the frame being typed in.
+                if self.tab_ruler_dragging() && state == ElementState::Released {
+                    self.tab_ruler_release();
+                    return;
+                }
+                if state == ElementState::Pressed && which == Some(MouseButton::Left) && self.canvas.held.is_none() && self.tab_ruler_press(self.mouse) {
                     return;
                 }
                 // The right panel: the color picker takes the next press

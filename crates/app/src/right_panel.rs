@@ -107,6 +107,8 @@ pub struct RightPanel {
     pub typo_page: usize,
     pub space_custom: bool,
     pub indents_open: bool,
+    /// The tab stops part of the Paragraph page is open (Step 19a).
+    pub tabs_open: bool,
     /// The Details page's full list of the font's options is open.
     pub features_open: bool,
     /// How far the Typography window's contents are scrolled (when taller than the window).

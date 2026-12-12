@@ -25,6 +25,8 @@ pub struct Typing {
     /// The blinking cursor: shown now, and when it changes next.
     pub caret_on: bool,
     pub blink_at: Option<Instant>,
+    /// The tab ruler over the frame (Step 19a).
+    pub tab_ruler: crate::tab_ruler::TabRuler,
 }
 
 impl App {
@@ -237,6 +239,9 @@ impl App {
             Key::Named(NamedKey::Escape) => self.finish_text_edit(),
             Key::Named(NamedKey::Enter) if shift => self.text_change(|e, d, h| e.line_break(d, h)),
             Key::Named(NamedKey::Enter) => self.text_change(|e, d, h| e.new_paragraph(d, h)),
+            // Tab: a tab character (jumps to the next tab stop).
+            Key::Named(NamedKey::Tab) if !shift => self.text_change(|e, d, h| e.insert(d, h, "\t")),
+            Key::Named(NamedKey::Tab) => {}
             Key::Named(NamedKey::Backspace) => self.text_change(|e, d, h| e.backspace(d, h, false)),
             Key::Named(NamedKey::Delete) => self.text_change(|e, d, h| e.delete(d, h, false)),
             Key::Named(NamedKey::ArrowLeft) => self.text_move(CaretMove::Left, shift),

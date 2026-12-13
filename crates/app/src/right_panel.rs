@@ -125,6 +125,8 @@ pub struct RightPanel {
     /// The last label or picker drag change is in the history; the next
     /// one replaces it (so a whole drag is one undo step).
     pub live_step: bool,
+    /// The named text style being renamed (its id), Step 19c.
+    pub style_rename: Option<String>,
 }
 
 /// The gap fields: which gaps they change.

@@ -197,11 +197,16 @@ impl DrawTool {
     /// Returns its ID, or None if nothing was made (zero size).
     pub fn release(&mut self, doc: &mut Document, history: &mut History) -> Option<Id> {
         let d = self.drawing.take()?;
-        let kind = if d.dragged {
+        let mut kind = if d.dragged {
             self.kind_for(d.start, d.end, d.keys)?
         } else {
             self.click_shape(d.start)
         };
+        // New text has the document's Normal style (Step 19c).
+        if let ObjectKind::Text(t) = &mut kind {
+            let look = document::styles::look(doc, document::styles::NORMAL);
+            t.story = document::text::Story::plain("", look.chars, look.para);
+        }
         let page = doc.pages.get(d.page)?;
         // Drawn inside a frame: it goes into that frame (on top of its contents;
         // an auto layout frame then places it). Otherwise onto the page.

@@ -17,6 +17,7 @@ pub mod pages;
 pub mod pdf;
 pub mod picture_file;
 mod pdf_text;
+pub mod styles;
 pub mod text;
 pub mod turn;
 pub mod units;

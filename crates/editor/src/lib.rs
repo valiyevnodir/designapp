@@ -30,6 +30,7 @@ pub mod spacing;
 pub mod text_edit;
 pub mod text_fonts;
 pub mod text_style;
+pub mod text_styles;
 
 #[cfg(test)]
 pub(crate) mod test_dir {

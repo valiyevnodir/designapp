@@ -556,3 +556,17 @@ find-replaced = { $count ->
    *[other] Replaced { $count } matches
 }
 find-bad-pattern = Pattern not understood
+
+## Named text styles (Step 19c)
+style-normal = Normal
+style-mixed = Mixed styles
+style-more-tip = Style options
+style-create = Create a style from this text
+style-new-name = New style
+style-update = Update “{ $name }” from this text
+style-clear = Clear my changes
+style-rename = Rename…
+style-based-on = Based on: { $name }…
+style-based-on-none = Based on…
+style-delete = Delete “{ $name }”
+style-name-taken = A style called “{ $name }” already exists

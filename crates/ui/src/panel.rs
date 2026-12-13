@@ -45,7 +45,7 @@ pub enum Control {
 }
 
 impl Control {
-    fn id(&self) -> Option<u32> {
+    pub fn id(&self) -> Option<u32> {
         match self {
             Control::Field { id, .. }
             | Control::Toggle { id, .. }

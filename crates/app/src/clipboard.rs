@@ -16,7 +16,7 @@
 use crate::App;
 use document::edit::{Command, Parent};
 use document::model::{Id, Object, ObjectKind};
-use document::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing};
+use document::text::{Story, TextFrame, TextSizing};
 use document::units::Length;
 use editor::clipboard as clip;
 use editor::text_edit::TEXT_MIME;
@@ -325,13 +325,20 @@ impl App {
         }
         // Text from inside the app (with its styles) or from others (plain):
         // a new text frame in the middle of the view.
-        let story = if types.contains(TEXT_MIME) {
-            read(Some(TEXT_MIME)).and_then(|b| serde_json::from_slice::<Story>(&b).ok()).filter(Story::is_valid)
-        } else {
+        if types.contains(TEXT_MIME) {
+            let clip = read(Some(TEXT_MIME)).and_then(|b| serde_json::from_slice::<document::styles::StoryClip>(&b).ok()).filter(|c| c.story.is_valid() && !c.story.text.is_empty());
+            if let Some(clip) = clip {
+                let (story, styles) = clip.into_doc(&self.session.doc);
+                self.paste_text_frame_with(story, styles);
+            }
+            return;
+        }
+        let story = {
             read(None).and_then(|b| String::from_utf8(b).ok()).map(|t| {
                 let clean = t.replace("\r\n", "\n").replace('\r', "\n");
                 let clean: String = clean.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
-                Story::plain(clean.trim_end_matches('\n'), CharStyle::standard(), ParagraphStyle::standard())
+                let normal = document::styles::look(&self.session.doc, document::styles::NORMAL);
+                Story::plain(clean.trim_end_matches('\n'), normal.chars, normal.para)
             })
         };
         if let Some(story) = story.filter(|s| !s.text.is_empty()) {
@@ -374,6 +381,12 @@ impl App {
 
     /// Pasted text as a new auto-width text frame in the middle of the view.
     fn paste_text_frame(&mut self, story: Story) {
+        self.paste_text_frame_with(story, None)
+    }
+
+    /// A new text frame with the story; `styles`: the document's new text
+    /// styles list (pasted text brought its styles), in the same undo step.
+    fn paste_text_frame_with(&mut self, story: Story, styles: Option<Vec<document::styles::TextStyle>>) {
         self.page_in_view();
         let page = self.viewport.page;
         let Some(page_id) = self.session.doc.pages.get(page).map(|p| p.id) else { return };
@@ -400,7 +413,10 @@ impl App {
         let id = self.session.doc.new_id();
         let index = self.session.doc.pages[page].objects.len();
         let object = Object::new(id, ObjectKind::Text(frame));
-        let command = Command::Insert { parent: Parent::Page(page_id), index, object };
+        let mut command = Command::Insert { parent: Parent::Page(page_id), index, object };
+        if let Some(styles) = styles {
+            command = Command::Batch(vec![Command::SetTextStyles { styles }, command]);
+        }
         let session = &mut self.session;
         if session.history.execute(&mut session.doc, command).is_ok() {
             self.canvas.tool.clear();

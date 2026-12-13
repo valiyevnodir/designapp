@@ -74,6 +74,10 @@ pub struct Document {
     /// Saved on the picture in the PDF (`/DesignAppKind`), not in this JSON.
     #[serde(skip)]
     pub picture_kinds: std::collections::BTreeMap<String, String>,
+    /// The named text styles (Step 19c), Normal first. Older documents
+    /// without them get the ready-made set.
+    #[serde(default = "crate::styles::ready_set")]
+    pub text_styles: Vec<crate::styles::TextStyle>,
 }
 
 /// A font used in a document. Its details are always kept (so the document
@@ -1137,6 +1141,7 @@ impl Document {
             image_data: Default::default(),
             originals: Default::default(),
             picture_kinds: Default::default(),
+            text_styles: crate::styles::ready_set(),
         }
     }
 

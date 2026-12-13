@@ -24,6 +24,21 @@ struct Clip {
     designapp_clipboard: u32,
     length_unit: String,
     objects: Vec<Object>,
+    /// The named text styles the objects' text uses (Step 19c).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    text_styles: Vec<document::styles::TextStyle>,
+}
+
+/// Every text story in the objects (also inside groups and frames).
+fn stories_mut(objects: &mut [Object], f: &mut impl FnMut(&mut document::text::Story)) {
+    for o in objects {
+        if let ObjectKind::Text(t) = &mut o.kind {
+            f(&mut t.story);
+        }
+        if let Some(children) = o.children_mut() {
+            stories_mut(children, f);
+        }
+    }
 }
 
 /// The selected objects as clipboard JSON and as SVG, or None if nothing is selected.
@@ -36,10 +51,18 @@ pub fn copy(doc: &Document, ids: &[Id]) -> Option<(String, String)> {
         return None;
     }
     let svg = svg(&objects);
+    let mut stories = Vec::new();
+    document::model::for_each_object(&objects, &mut |o| {
+        if let ObjectKind::Text(t) = &o.kind {
+            stories.push(t.story.clone());
+        }
+    });
+    let text_styles = document::styles::used_by(&doc.text_styles, &stories);
     let clip = Clip {
         designapp_clipboard: 1,
         length_unit: LENGTH_UNIT.to_string(),
         objects,
+        text_styles,
     };
     Some((serde_json::to_string(&clip).ok()?, svg))
 }
@@ -67,6 +90,10 @@ pub fn paste(
     for o in &mut objects {
         doc.renumber(o);
     }
+    // Their text styles come along (same name = this document's own).
+    let (styles, map) = document::styles::merge(&doc.text_styles, &clip.text_styles);
+    stories_mut(&mut objects, &mut |s| document::styles::rename_in(s, &map));
+    let styles = (styles != doc.text_styles).then_some(styles);
     let ids: Vec<Id> = objects.iter().map(|o| o.id).collect();
     let mut commands: Vec<Command> = objects
         .into_iter()
@@ -77,6 +104,9 @@ pub fn paste(
             object,
         })
         .collect();
+    if let Some(styles) = styles {
+        commands.insert(0, Command::SetTextStyles { styles });
+    }
     let zero = (Length::default(), Length::default());
     if offset != zero {
         commands.push(Command::Move { ids: ids.clone(), dx: offset.0, dy: offset.1 });

@@ -100,6 +100,11 @@ pub struct Run {
 /// How characters look.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CharStyle {
+    /// A named style these words have on their own (Step 19c, owner's
+    /// answer B: a style chosen with some words selected gives them its
+    /// letter settings); None = the paragraph's style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     /// The font family, as named inside the font file.
     pub family: String,
     /// 100 thin ... 400 regular ... 700 bold ... 900 black.
@@ -232,6 +237,11 @@ fn is_zero(v: &i32) -> bool {
 /// How a paragraph is set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParagraphStyle {
+    /// The named paragraph style this paragraph has (Step 19c; None =
+    /// Normal). The look itself is always stored in full here and in the
+    /// runs; see `styles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     pub align: TextAlign,
     pub spacing: LineSpacing,
     /// Space above and below the paragraph (none above the first paragraph
@@ -422,6 +432,7 @@ impl CharStyle {
     /// New text: Source Sans 3 Regular, 12 pt, black.
     pub fn standard() -> CharStyle {
         CharStyle {
+            style: None,
             family: BUILTIN_FILE_FAMILY.to_string(),
             weight: 400,
             italic: false,
@@ -446,6 +457,7 @@ impl ParagraphStyle {
     /// New paragraphs: left aligned, 120% line spacing.
     pub fn standard() -> ParagraphStyle {
         ParagraphStyle {
+            style: None,
             align: TextAlign::Left,
             spacing: LineSpacing::Percent(1200),
             space_before: Length::ZERO,

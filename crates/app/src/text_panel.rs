@@ -13,6 +13,8 @@ use document::units::{Length, Unit};
 use editor::font_library::{FaceSource, FontLibrary};
 use editor::input::{hex_of, parse_hex_color, parse_length};
 use editor::text_fonts::{self, FamilyChoice, FontNote, StyleChoice};
+use document::styles;
+use editor::text_styles;
 use editor::text_style::{self, CharChange, FrameChange, ParagraphChange, TextProps, Value, PARA_AFTER, PARA_BEFORE, PARA_FIRST, PARA_LEFT, PARA_RIGHT};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -93,6 +95,20 @@ const AXIS_SLIDER: u32 = 520;
 const AXIS_FIELD: u32 = 540;
 /// Style list entries: 2000 + i.
 const MENU_STYLE: u32 = 2000;
+/// Named paragraph styles (Step 19c): the style button, its "⋯" menu, the
+/// name field while renaming; the style list 2300 + i, "Based on" list
+/// 2400 + i, and the actions.
+const PSTYLE: u32 = 890;
+const PSTYLE_MORE: u32 = 891;
+pub const PSTYLE_NAME: u32 = 892;
+const MENU_PSTYLE: u32 = 2300;
+const MENU_PARENT: u32 = 2400;
+const MENU_CREATE: u32 = 2490;
+const MENU_UPDATE: u32 = 2491;
+const MENU_CLEAR: u32 = 2492;
+const MENU_RENAME: u32 = 2493;
+const MENU_BASED_ON: u32 = 2494;
+const MENU_DELETE: u32 = 2495;
 
 pub fn is_text_id(id: u32) -> bool {
     (500..900).contains(&id)
@@ -215,6 +231,25 @@ impl App {
         }
         let pt = Unit::Pt;
         let fonts = &self.fonts;
+        // The named paragraph style (Step 19c): its name ("+" = own changes)
+        // or a field while renaming it, and the "⋯" menu.
+        if let Some(st) = text_styles::read(&self.session.doc, &self.canvas.tool.selection.ids, self.typing.edit.as_ref()) {
+            let r = row(y);
+            let renaming = self.right.style_rename.is_some() && matches!(&self.right.state.editing, Some((PSTYLE_NAME, _)));
+            if renaming {
+                let name = self.right.style_rename.as_ref().and_then(|id| styles::find(&self.session.doc.text_styles, id)).map_or(String::new(), |s| s.name.clone());
+                c.push(Control::Field { id: PSTYLE_NAME, rect: [r[0], r[1], r[2] - FIELD_H - 6.0, r[3]], text: name, label: None, scrub: false });
+            } else {
+                let name = match &st.style {
+                    Value::Same(id) => styles::find(&self.session.doc.text_styles, id).map_or_else(|| tr!("style-normal"), |s| s.name.clone()),
+                    Value::Mixed => tr!("style-mixed"),
+                };
+                let plus = if st.changed { " +" } else { "" };
+                c.push(Control::Button { id: PSTYLE, rect: [r[0], r[1], r[2] - FIELD_H - 6.0, r[3]], text: format!("{name}{plus} \u{25BE}") });
+            }
+            c.push(Control::IconButton { id: PSTYLE_MORE, rect: [r[2] - FIELD_H, r[1], r[2], r[3]], icon: icon(Icon::Ellipsis), active: false, tip: tr!("style-more-tip") });
+            y += ROW;
+        }
         // The font and its style.
         let family = match &p.family {
             Value::Same(f) => format!("{} \u{25BE}", fonts.label_of(f)),
@@ -345,6 +380,10 @@ impl App {
 
     /// A text field's typed text.
     pub fn text_commit(&mut self, id: u32, text: &str) {
+        if id == PSTYLE_NAME {
+            self.rename_style(text);
+            return;
+        }
         if let Some((tag, min, max)) = self.axis_at(id) {
             if let Ok(v) = text.trim().parse::<f32>() {
                 self.style_text(TextWhat::Chars(CharChange::Axis(tag, v.clamp(min, max))), false);
@@ -575,6 +614,8 @@ impl App {
                 self.right.font_list = Some(FontList { search: TextField::new(""), scroll: 0.0, hot: None });
                 self.redraw();
             }
+            PSTYLE => self.open_style_list(),
+            PSTYLE_MORE => self.open_style_actions(),
             STYLE => {
                 let Some(family) = self.text_props().and_then(|p| p.family.same().cloned()) else { return };
                 let (styles, _) = self.fonts.styles_of(&family);
@@ -655,6 +696,10 @@ impl App {
 
     /// A style was chosen in the Style list.
     pub fn text_menu_choose(&mut self, id: u32) {
+        if id >= MENU_PSTYLE {
+            self.style_menu_choose(id);
+            return;
+        }
         let Some(p) = self.text_props() else { return };
         let Some(family) = p.family.same().cloned() else { return };
         let (styles, _) = self.fonts.styles_of(&family);
@@ -687,6 +732,187 @@ impl App {
         }
         self.right.font_list = None;
         self.style_text(TextWhat::Chars(CharChange::Family(family)), false);
+    }
+
+    // --- Named paragraph styles (Step 19c) ------------------------------------------------
+
+    fn style_state(&self) -> Option<text_styles::StyleState> {
+        text_styles::read(&self.session.doc, &self.canvas.tool.selection.ids, self.typing.edit.as_ref())
+    }
+
+    /// Where a control of the panel is (for opening a list under it).
+    fn control_rect(&self, id: u32) -> [f64; 4] {
+        let rect = self.right_controls().controls.iter().find(|c| c.id() == Some(id)).map(|c| c.rect());
+        rect.unwrap_or([self.mouse.0, self.mouse.1, self.mouse.0, self.mouse.1])
+    }
+
+    /// A short description of a style: "24 pt · Bold".
+    fn style_summary(&self, id: &str) -> String {
+        let look = styles::look(&self.session.doc, id);
+        let (faces, _) = self.fonts.styles_of(&look.chars.family);
+        let face = faces.iter().find(|f| f.weight == look.chars.weight && f.italic == look.chars.italic).map_or_else(|| tr!("text-weight", weight = look.chars.weight), |f| f.label.clone());
+        format!("{} pt \u{B7} {face}", Unit::Pt.format(look.chars.size))
+    }
+
+    /// The style button: every style (with its size and face), then
+    /// "Create a style from this text".
+    fn open_style_list(&mut self) {
+        let Some(st) = self.style_state() else { return };
+        let current = st.style.same().cloned();
+        let mut items: Vec<MenuItem> = self
+            .session
+            .doc
+            .text_styles
+            .iter()
+            .enumerate()
+            .take(90)
+            .map(|(i, s)| MenuItem {
+                id: MENU_PSTYLE + i as u32,
+                label: if current.as_deref() == Some(s.id.as_str()) { format!("\u{2713} {}", s.name) } else { s.name.clone() },
+                shortcut: self.style_summary(&s.id),
+                enabled: true,
+                picture: None,
+            })
+            .collect();
+        items.push(MenuItem { id: MENU_CREATE, label: tr!("style-create"), shortcut: String::new(), enabled: true, picture: None });
+        let rect = self.control_rect(PSTYLE);
+        self.pages.menu = Some(Menu::at_button(rect, items, self.window_size()));
+        self.redraw();
+    }
+
+    /// The "⋯" menu: update the style, clear own changes, rename, based on, delete.
+    fn open_style_actions(&mut self) {
+        let Some(st) = self.style_state() else { return };
+        let one = st.style.same().cloned();
+        let normal = one.as_deref() == Some(styles::NORMAL);
+        let name = one.as_ref().and_then(|id| styles::find(&self.session.doc.text_styles, id)).map(|s| s.name.clone()).unwrap_or_default();
+        let parent = one
+            .as_ref()
+            .and_then(|id| styles::find(&self.session.doc.text_styles, id))
+            .and_then(|s| s.based_on.as_ref())
+            .and_then(|p| styles::find(&self.session.doc.text_styles, p))
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let item = |id, label: String, enabled| MenuItem { id, label, shortcut: String::new(), enabled, picture: None };
+        let items = vec![
+            item(MENU_UPDATE, tr!("style-update", name = name.clone()), one.is_some() && st.changed),
+            item(MENU_CLEAR, tr!("style-clear"), st.any),
+            item(MENU_CREATE, tr!("style-create"), true),
+            item(MENU_RENAME, tr!("style-rename"), one.is_some()),
+            item(MENU_BASED_ON, if normal || one.is_none() { tr!("style-based-on-none") } else { tr!("style-based-on", name = parent) }, one.is_some() && !normal),
+            item(MENU_DELETE, tr!("style-delete", name = name), one.is_some() && !normal),
+        ];
+        let rect = self.control_rect(PSTYLE_MORE);
+        self.pages.menu = Some(Menu::at_button(rect, items, self.window_size()));
+        self.redraw();
+    }
+
+    /// The style's font is in the document (a style may name a family the
+    /// text has not used yet).
+    fn style_fonts(&mut self, id: &str) {
+        let look = styles::look(&self.session.doc, id);
+        if let Some(lib) = self.fonts.library.clone() {
+            if !self.session.doc.fonts.iter().any(|f| f.family == look.chars.family) {
+                text_fonts::add_to_document(&mut self.session.doc, &lib, &look.chars.family, look.chars.weight, look.chars.italic);
+            }
+        }
+    }
+
+    fn style_done(&mut self, done: bool) {
+        if done {
+            self.changed();
+        }
+        self.update_overlay();
+        self.redraw();
+    }
+
+    fn style_menu_choose(&mut self, id: u32) {
+        let ids = self.canvas.tool.selection.ids.clone();
+        let current = self.style_state().and_then(|s| s.style.same().cloned());
+        match id {
+            _ if (MENU_PSTYLE..MENU_PARENT).contains(&id) => {
+                let Some(style) = self.session.doc.text_styles.get((id - MENU_PSTYLE) as usize).map(|s| s.id.clone()) else { return };
+                self.style_fonts(&style);
+                let session = &mut self.session;
+                let done = text_styles::apply(&mut session.doc, &mut session.history, &ids, self.typing.edit.as_mut(), &style, false);
+                self.style_done(done);
+            }
+            _ if (MENU_PARENT..MENU_CREATE).contains(&id) => {
+                let Some(style) = current else { return };
+                let parents = text_styles::possible_parents(&self.session.doc, &style);
+                let Some(parent) = parents.get((id - MENU_PARENT) as usize).cloned() else { return };
+                let session = &mut self.session;
+                let done = text_styles::set_based_on(&mut session.doc, &mut session.history, &style, &parent);
+                self.style_done(done);
+            }
+            MENU_CREATE => {
+                let session = &mut self.session;
+                let made = text_styles::create_from_text(&mut session.doc, &mut session.history, &ids, self.typing.edit.as_mut(), &tr!("style-new-name"));
+                if let Some(style) = made {
+                    self.style_done(true);
+                    self.start_style_rename(style);
+                }
+            }
+            MENU_UPDATE => {
+                let session = &mut self.session;
+                let done = text_styles::update_from_text(&mut session.doc, &mut session.history, &ids, self.typing.edit.as_mut());
+                self.style_done(done);
+            }
+            MENU_CLEAR => {
+                let session = &mut self.session;
+                let done = text_styles::clear_changes(&mut session.doc, &mut session.history, &ids, self.typing.edit.as_mut());
+                self.style_done(done);
+            }
+            MENU_RENAME => {
+                if let Some(style) = current {
+                    self.start_style_rename(style);
+                }
+            }
+            MENU_BASED_ON => {
+                let Some(style) = current else { return };
+                let doc = &self.session.doc;
+                let now = styles::find(&doc.text_styles, &style).and_then(|s| s.based_on.clone());
+                let items = text_styles::possible_parents(doc, &style)
+                    .iter()
+                    .enumerate()
+                    .take(80)
+                    .filter_map(|(i, p)| {
+                        let s = styles::find(&doc.text_styles, p)?;
+                        let label = if now.as_deref() == Some(p.as_str()) { format!("\u{2713} {}", s.name) } else { s.name.clone() };
+                        Some(MenuItem { id: MENU_PARENT + i as u32, label, shortcut: String::new(), enabled: true, picture: None })
+                    })
+                    .collect();
+                let rect = self.control_rect(PSTYLE_MORE);
+                self.pages.menu = Some(Menu::at_button(rect, items, self.window_size()));
+                self.redraw();
+            }
+            MENU_DELETE => {
+                let Some(style) = current else { return };
+                let session = &mut self.session;
+                let done = text_styles::delete(&mut session.doc, &mut session.history, &style);
+                self.style_done(done);
+            }
+            _ => {}
+        }
+    }
+
+    /// Typing the style's name in place of its button.
+    fn start_style_rename(&mut self, style: String) {
+        let name = styles::find(&self.session.doc.text_styles, &style).map(|s| s.name.clone()).unwrap_or_default();
+        self.right.style_rename = Some(style);
+        self.right.state.editing = Some((PSTYLE_NAME, TextField::small(&name)));
+        self.redraw();
+    }
+
+    fn rename_style(&mut self, name: &str) {
+        let Some(style) = self.right.style_rename.take() else { return };
+        let session = &mut self.session;
+        match text_styles::rename(&mut session.doc, &mut session.history, &style, name) {
+            Ok(done) => self.style_done(done),
+            Err(text_styles::NameProblem::Taken) => self.toast(&tr!("style-name-taken", name = name.trim().to_string())),
+            Err(text_styles::NameProblem::Empty) => {}
+        }
+        self.redraw();
     }
 
     // --- The Typography list -------------------------------------------------------------

@@ -401,21 +401,40 @@ impl TextEdit {
         }
         let piece = frame.story.slice(range);
         let plain = piece.text.replace(LINE_BREAK, "\n");
-        let json = serde_json::to_string(&piece).ok()?;
+        let json = serde_json::to_string(&document::styles::StoryClip::of(doc, piece)).ok()?;
         Some((plain, json))
     }
 
     /// Paste text with its styles (from our own copy).
     pub fn paste_story(&mut self, doc: &mut Document, history: &mut History, json: &str) -> bool {
-        let Ok(piece) = serde_json::from_str::<Story>(json) else { return false };
-        if !piece.is_valid() {
+        let Ok(clip) = serde_json::from_str::<document::styles::StoryClip>(json) else { return false };
+        if !clip.story.is_valid() {
             return false;
         }
+        // Its styles come along (one step with the paste).
+        let (mut piece, styles) = clip.into_doc(doc);
         let Some(frame) = self.frame(doc) else { return false };
         let range = self.selection();
+        // The piece's first paragraph joins the one it lands in: its words
+        // keep their style's name (owner's answer, 13 Dec).
+        if let Some(into) = frame.story.paragraphs.get(frame.story.paragraph_index(range.start)) {
+            document::styles::keep_names_when_joining(&mut piece, into);
+        }
         let story = frame.story.replace_with(range.clone(), &piece);
         self.burst = None;
-        self.change(doc, history, story, range.start + piece.text.len(), None)
+        let Some(styles) = styles else { return self.change(doc, history, story, range.start + piece.text.len(), None) };
+        let Some(mut object) = doc.find_object(self.id).cloned() else { return false };
+        let ObjectKind::Text(f) = &mut object.kind else { return false };
+        f.story = story;
+        if history.execute(doc, Command::Batch(vec![Command::SetTextStyles { styles }, Command::Replace { object }])).is_err() {
+            return false;
+        }
+        self.last_step = history.latest_step();
+        self.anchor = range.start + piece.text.len();
+        self.caret = Caret::at(self.anchor);
+        self.goal_x = None;
+        self.pending = None;
+        true
     }
 
     /// Paste plain text from another program, in the style at the cursor.

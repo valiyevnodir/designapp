@@ -62,6 +62,8 @@ pub enum Command {
     SetGuideGrid { page: Id, grid: Option<GuideGrid> },
     /// A page's export settings (Step 18b).
     SetPageExport { page: Id, export: Option<crate::model::ExportSettings> },
+    /// All named text styles at once (Step 19c).
+    SetTextStyles { styles: Vec<crate::styles::TextStyle> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,6 +316,10 @@ impl Command {
                 let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
                 let old = std::mem::replace(&mut doc.pages[index].export, export);
                 Ok(Command::SetPageExport { page, export: old })
+            }
+            Command::SetTextStyles { styles } => {
+                let old = std::mem::replace(&mut doc.text_styles, styles);
+                Ok(Command::SetTextStyles { styles: old })
             }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.

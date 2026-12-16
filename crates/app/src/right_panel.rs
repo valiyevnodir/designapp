@@ -62,6 +62,8 @@ const CORNER_SIZE: u32 = 51;
 #[derive(Default)]
 pub struct RightPanel {
     pub state: PanelState,
+    /// The px document's three numbers, most recently typed first (Step 20b).
+    pub px_order: crate::page_panel::PxOrder,
     /// How far the panel is scrolled down (window pixels).
     pub scroll: f64,
     /// Dragging the panel's edge: where it started and the width then.
@@ -85,6 +87,9 @@ pub struct RightPanel {
     fake_pointer: Option<(f64, f64)>,
     /// Margins / bleed: all four sides together.
     pub margins_linked: bool,
+    /// Document and page sizes: width and height keep their proportion
+    /// (off by default: a side never changes by itself).
+    pub size_linked: bool,
     /// A text drag (weight slider, size label): its last undo step, and the
     /// value it started from.
     pub text_step: Option<u64>,
@@ -670,6 +675,7 @@ impl App {
             match e {
                 PanelEvent::Commit(id, text) if crate::page_panel::is_page_id(id) => self.page_commit(id, &text),
                 PanelEvent::ScrubStart(id) if crate::page_panel::is_page_id(id) => {
+                    self.page_typed(id);
                     self.right.live_step = false;
                     self.right.scrub_start = self.page_value(id);
                     self.right.scrub_count = self.page_count(id);
@@ -688,7 +694,7 @@ impl App {
                         let n = (n0 as i64 + steps).clamp(1, crate::page_panel::page_count_max(id) as i64) as u32;
                         self.page_count_command(id, n)
                     } else if let Some(start) = self.right.scrub_start {
-                        let (fine, normal, big) = self.unit().nudges();
+                        let (fine, normal, big) = self.page_scrub_unit(id).nudges();
                         let step = if self.canvas.shift { big } else if self.canvas.ctrl { fine } else { normal };
                         let value = Length::from_units(start.units() + step.units() * (dx / SCRUB_PX).round() as i64).max(Length::from_units(0));
                         self.page_length_command(id, value)

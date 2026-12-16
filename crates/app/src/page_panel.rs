@@ -9,7 +9,8 @@
 use crate::App;
 use document::edit::Command;
 use document::model::{GridFit, GridPattern, GuideGrid};
-use document::units::Length;
+use document::scale::{scale_document, Ratio};
+use document::units::{Density, Length};
 use editor::input::parse_length_at;
 use editor::pagesize::{self, SizeChange, PRESETS};
 use ui::{icon, tr, ChoiceOption, Control, Icon, Menu, MenuItem};
@@ -32,6 +33,8 @@ const PPI_PRESET: u32 = 215;
 const SEC_PIXELS: u32 = 216;
 const PAPER_W: u32 = 217;
 const PAPER_H: u32 = 218;
+/// The link between width and height (document, paper and page sizes).
+const SIZE_LINK: u32 = 219;
 const PPI_PRESETS: [f64; 4] = [72.0, 96.0, 150.0, 300.0];
 /// The fold-out's name in `folded_sections` (there: OPEN, it starts closed).
 const PIXELS_OPEN: &str = "pixels-open";
@@ -66,6 +69,66 @@ pub fn is_page_id(id: u32) -> bool {
 
 pub fn is_page_menu(id: u32) -> bool {
     (MENU_DOC..MENU_PAGE + 100).contains(&id)
+}
+
+/// The three numbers of a px document's size (Step 20b): pixels, ppi and
+/// the size on paper. Typing one changes the one of the other two that was
+/// typed longest ago (owner's answer 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qty {
+    Pixels,
+    Ppi,
+    Paper,
+}
+
+/// Most recently typed first. At the start the pixels count most and the
+/// size on paper least: typing px moves the size on paper, typing a ppi
+/// moves the size on paper, typing a size on paper moves the ppi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PxOrder(pub [Qty; 3]);
+
+impl Default for PxOrder {
+    fn default() -> Self {
+        PxOrder([Qty::Pixels, Qty::Ppi, Qty::Paper])
+    }
+}
+
+impl PxOrder {
+    /// The number that follows when `typed` is typed: the other one typed
+    /// longest ago.
+    pub fn follower(&self, typed: Qty) -> Qty {
+        *self.0.iter().rev().find(|q| **q != typed).expect("three numbers")
+    }
+
+    /// `typed` was just typed.
+    pub fn typed(&mut self, typed: Qty) {
+        let rest: Vec<Qty> = self.0.iter().copied().filter(|q| *q != typed).collect();
+        self.0 = [typed, rest[0], rest[1]];
+    }
+}
+
+/// `a * b / (c * d)` as a density (lowest terms; approximated only when it
+/// would not stay within `Density::LIMIT`).
+fn density_of(a: i64, b: i64, c: i64, d: i64) -> Option<Density> {
+    Density::from_fraction(a as i128 * b as i128, c as i128 * d as i128)
+}
+
+/// `size` with one side (`width` or not) set to `v` and the other in
+/// proportion (rounded once to the length unit).
+fn proportional(size: document::model::Size, width: bool, v: Length) -> document::model::Size {
+    let scale = |other: Length, along: Length| Ratio::reduced(v.units() as i128, along.units() as i128).map_or(other, |r| r.of(other));
+    if width {
+        document::model::Size { width: v, height: scale(size.height, size.width) }
+    } else {
+        document::model::Size { width: scale(size.width, size.height), height: v }
+    }
+}
+
+/// A px count typed (or dragged), as the length it has at `density`, back as
+/// a whole number of 1/1000 px (a typed "1920" is exactly 1920 px, even when
+/// the length it went through was rounded to the length unit).
+fn milli_pixels(density: Density, v: Length) -> i64 {
+    (density.pixels_in(v) * 1000.0).round() as i64
 }
 
 /// A ppi value for showing: up to 3 decimals, "ppi" after it.
@@ -125,6 +188,17 @@ impl App {
                 c.push(Control::Field { id, rect: [x0 + label_w, r[1], x0 + half, r[3]], text, label: Some((label.to_string(), [x0, r[1], x0 + label_w - 2.0, r[3]])), scrub: true });
             }
         };
+        // The width-height link at the end of a size row.
+        let link = |y: f64, c: &mut Vec<Control>| {
+            let r = row(y);
+            c.push(Control::IconButton {
+                id: SIZE_LINK,
+                rect: [right - 26.0, r[1], right, r[3]],
+                icon: icon(if self.right.size_linked { Icon::Link } else { Icon::Unlink }),
+                active: self.right.size_linked,
+                tip: tr!("panel-link-size"),
+            });
+        };
         let preset_text = |size: document::model::Size| match pagesize::preset_of(size) {
             Some(i) => format!("{} \u{25BE}", pagesize::preset_label(i, unit)),
             None => format!("{} \u{25BE}", tr!("page-custom")),
@@ -139,7 +213,8 @@ impl App {
         if section(SEC_SIZE, tr!("page-document-size"), "size", &mut y, c) {
             c.push(Control::Button { id: DOC_PRESET, rect: row(y), text: preset_text(info.document) });
             y += ROW;
-            pair((DOC_W, &tr!("size-w"), unit.format(info.document.width)), (DOC_H, &tr!("size-h"), unit.format(info.document.height)), y, 0.0, 18.0, c);
+            pair((DOC_W, &tr!("size-w"), unit.format(info.document.width)), (DOC_H, &tr!("size-h"), unit.format(info.document.height)), y, 30.0, 18.0, c);
+            link(y, c);
             y += ROW;
             turn(DOC_TURN, info.document, y, c);
             y += ROW;
@@ -165,7 +240,8 @@ impl App {
                     ppi_rows(&mut y, c);
                     let mm = document::units::Unit::Mm;
                     let paper = |l: Length| format!("{} mm", mm.format(l));
-                    pair((PAPER_W, &tr!("size-w"), paper(info.document.width)), (PAPER_H, &tr!("size-h"), paper(info.document.height)), y, 0.0, 18.0, c);
+                    pair((PAPER_W, &tr!("size-w"), paper(info.document.width)), (PAPER_H, &tr!("size-h"), paper(info.document.height)), y, 30.0, 18.0, c);
+                    link(y, c);
                     y += ROW;
                 }
             } else {
@@ -188,7 +264,8 @@ impl App {
             }
             c.push(Control::Button { id: PAGE_PRESET, rect: row(y), text: preset_text(info.page) });
             y += ROW;
-            pair((PAGE_W, &tr!("size-w"), unit.format(info.page.width)), (PAGE_H, &tr!("size-h"), unit.format(info.page.height)), y, 0.0, 18.0, c);
+            pair((PAGE_W, &tr!("size-w"), unit.format(info.page.width)), (PAGE_H, &tr!("size-h"), unit.format(info.page.height)), y, 30.0, 18.0, c);
+            link(y, c);
             y += ROW;
             turn(PAGE_TURN, info.page, y, c);
             y += ROW + 4.0;
@@ -349,11 +426,18 @@ impl App {
         let doc = &self.session.doc;
         let page = self.current_page_index();
         let anchor = self.canvas.tool.reference;
+        if let Some(command) = self.size_with_ppi(id, v) {
+            return command;
+        }
+        let sized = |size: document::model::Size, width: bool| {
+            if self.right.size_linked { SizeChange::Exact(proportional(size, width, v)) } else if width { SizeChange::Width(v) } else { SizeChange::Height(v) }
+        };
+        let page_size = doc.pages.get(page).map(|p| p.size()).unwrap_or(doc.page_size);
         match id {
-            DOC_W | PAPER_W => pagesize::command(doc, None, SizeChange::Width(v), anchor),
-            DOC_H | PAPER_H => pagesize::command(doc, None, SizeChange::Height(v), anchor),
-            PAGE_W => pagesize::command(doc, Some(page), SizeChange::Width(v), anchor),
-            PAGE_H => pagesize::command(doc, Some(page), SizeChange::Height(v), anchor),
+            DOC_W | PAPER_W => pagesize::command(doc, None, sized(doc.page_size, true), anchor),
+            DOC_H | PAPER_H => pagesize::command(doc, None, sized(doc.page_size, false), anchor),
+            PAGE_W => pagesize::command(doc, Some(page), sized(page_size, true), anchor),
+            PAGE_H => pagesize::command(doc, Some(page), sized(page_size, false), anchor),
             x if (MARGIN..MARGIN + 4).contains(&x) => pagesize::margin_command(doc, self.aids_target(), (x - MARGIN) as u8, v, self.right.margins_linked),
             x if x == GRID + 1 || x == GRID + 3 => pagesize::grid_command(doc, self.aids_target(), (x - GRID) as u8, None, Some(v)),
             x if (BLEED..BLEED + 4).contains(&x) => pagesize::bleed_command(doc, (x - BLEED) as u8, v, self.right.bleed_linked),
@@ -366,11 +450,91 @@ impl App {
         }
     }
 
-    /// A new pixel density: the size on paper stays, the px numbers follow
-    /// (Step 20, answer 2). None when it is the same or not usable.
+    /// The unit a page field's label drag steps in: the size on paper in
+    /// mm, everything else in the document's unit.
+    pub fn page_scrub_unit(&self, id: u32) -> document::units::Unit {
+        if id == PAPER_W || id == PAPER_H { document::units::Unit::Mm } else { self.session.doc.unit() }
+    }
+
+    /// Which of a px document's three numbers a field is (None: not one).
+    fn qty_of(&self, id: u32) -> Option<Qty> {
+        if !self.session.doc.unit().is_px() {
+            return None;
+        }
+        match id {
+            DOC_W | DOC_H => Some(Qty::Pixels),
+            DOC_PPI | PPI_PRESET => Some(Qty::Ppi),
+            PAPER_W | PAPER_H => Some(Qty::Paper),
+            _ => None,
+        }
+    }
+
+    /// Remember that one of the three numbers was typed (or dragged).
+    pub fn page_typed(&mut self, id: u32) {
+        if let Some(q) = self.qty_of(id) {
+            self.right.px_order.typed(q);
+        }
+    }
+
+    /// A new pixel density. In physical units the size on paper stays and
+    /// the px numbers follow (answer 2); in px the number typed longest ago
+    /// follows: the px numbers (the same), or the size on paper (the whole
+    /// document scales, pixels kept). None when nothing changes.
     fn ppi_command(&self, ppi: f64) -> Option<Command> {
-        let d = document::units::Density::from_ppi(ppi.clamp(1.0, 10_000.0))?;
-        (self.session.doc.ppi != Some(d)).then_some(Command::SetPpi { ppi: Some(d) })
+        let doc = &self.session.doc;
+        let d = Density::from_ppi(ppi.clamp(1.0, 10_000.0))?;
+        if doc.density() == d {
+            return None;
+        }
+        if doc.unit().is_px() && self.right.px_order.follower(Qty::Ppi) == Qty::Paper {
+            let r = Ratio::keeping_pixels(doc.density(), d)?;
+            return Some(scale_document(doc, r, Some(d)));
+        }
+        Some(Command::SetPpi { ppi: Some(d) })
+    }
+
+    /// The document size typed in px (`DOC_W`/`DOC_H`, as a length at the
+    /// current density) or on paper (`PAPER_W`/`PAPER_H`) in a px document,
+    /// when the ppi follows: px typed = the size on paper stays, the ppi
+    /// becomes px / size; size on paper typed = the pixels stay, the ppi
+    /// changes and the whole document scales. None = an ordinary page size
+    /// change (the size on paper or the px follow).
+    fn size_with_ppi(&self, id: u32, v: Length) -> Option<Option<Command>> {
+        let q = self.qty_of(id)?;
+        if q == Qty::Ppi || self.right.px_order.follower(q) != Qty::Ppi {
+            return None;
+        }
+        let doc = &self.session.doc;
+        let old = doc.density();
+        let along = if id == DOC_W || id == PAPER_W { doc.page_size.width } else { doc.page_size.height };
+        if v.units() <= 0 || along.units() <= 0 || v == along {
+            return Some(None);
+        }
+        Some(match q {
+            // New px over the same paper: density = old * v / along.
+            // Linked: the other side's px follow the new ppi (the shape on
+            // paper stays). Not linked: the other side keeps its px, so its
+            // size on paper changes with the ppi.
+            Qty::Pixels => density_of(milli_pixels(old, v), 1, 1000, along.units()).and_then(|d| {
+                let ppi = Command::SetPpi { ppi: Some(d) };
+                if self.right.size_linked {
+                    return Some(ppi);
+                }
+                let r = Ratio::keeping_pixels(old, d)?;
+                let size = doc.page_size;
+                let change = if id == DOC_W { SizeChange::Height(r.of(size.height)) } else { SizeChange::Width(r.of(size.width)) };
+                Some(match pagesize::command(doc, None, change, self.canvas.tool.reference) {
+                    Some(other) => Command::Batch(vec![ppi, other]),
+                    None => ppi,
+                })
+            }),
+            // The same px over new paper: density = old * along / v, all scaled by v / along.
+            _ => {
+                let d = density_of(old.pixels, along.units(), old.per.units(), v.units());
+                let r = Ratio::reduced(v.units() as i128, along.units() as i128);
+                d.zip(r).map(|(d, r)| scale_document(doc, r, Some(d)))
+            }
+        })
     }
 
     fn guide_grid_command(&self, columns: u32, column_gap: Length, rows: u32, row_gap: Length, fit: GridFit) -> Option<Command> {
@@ -396,6 +560,7 @@ impl App {
 
     /// A page field's typed text.
     pub fn page_commit(&mut self, id: u32, text: &str) {
+        self.page_typed(id);
         let unit = self.session.doc.unit();
         let count = |t: &str| t.trim().parse::<u32>().ok();
         let command = match self.page_count(id) {
@@ -465,6 +630,7 @@ impl App {
                 self.run_page_command(command);
             }
             MARGIN_LINK => self.right.margins_linked = !self.right.margins_linked,
+            SIZE_LINK => self.right.size_linked = !self.right.size_linked,
             BLEED_LINK => self.right.bleed_linked = !self.right.bleed_linked,
             GUIDE_REMOVE => {
                 let command = editor::guides::set_grid(&self.session.doc, page, None);
@@ -480,6 +646,7 @@ impl App {
 
     /// A choice button of the page settings.
     pub fn page_choose(&mut self, id: u32, i: usize) {
+        self.page_typed(id);
         let page = self.current_page_index();
         let anchor = self.canvas.tool.reference;
         let command = match id {
@@ -519,5 +686,79 @@ impl App {
         let (page, i) = if id >= MENU_PAGE { (Some(self.current_page_index()), id - MENU_PAGE) } else { (None, id - MENU_DOC) };
         let command = pagesize::command(&self.session.doc, page, SizeChange::Preset(i as usize), anchor);
         self.run_page_command(command);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The owner's examples (answer 7): what follows depends on what was
+    /// typed before.
+    #[test]
+    fn the_number_typed_longest_ago_follows() {
+        // Size on paper, then the ppi: the pixels follow.
+        let mut o = PxOrder::default();
+        o.typed(Qty::Paper);
+        assert_eq!(o.follower(Qty::Ppi), Qty::Pixels);
+        // Pixels, then the ppi: the size on paper follows.
+        let mut o = PxOrder::default();
+        o.typed(Qty::Pixels);
+        assert_eq!(o.follower(Qty::Ppi), Qty::Paper);
+        // Size on paper, then pixels: the ppi follows.
+        let mut o = PxOrder::default();
+        o.typed(Qty::Paper);
+        assert_eq!(o.follower(Qty::Pixels), Qty::Ppi);
+        // Nothing typed yet: px typed moves the size on paper (an ordinary
+        // page size change), a size on paper typed moves the ppi.
+        let o = PxOrder::default();
+        assert_eq!(o.follower(Qty::Pixels), Qty::Paper);
+        assert_eq!(o.follower(Qty::Paper), Qty::Ppi);
+    }
+
+    #[test]
+    fn a_street_screen_keeps_its_pixels_on_any_size_of_paper() {
+        // 1920 px wide at 72 ppi, typed as 3000 mm on paper: still 1920 px.
+        let old = Density::SCREEN;
+        let along = old.length_of(1920.0);
+        let v = Length::from_mm(3000.0);
+        let d = density_of(old.pixels, along.units(), old.per.units(), v.units()).unwrap();
+        assert_eq!(document::units::Unit::Px(d).of(v), 1920.0);
+        let r = Ratio::reduced(v.units() as i128, along.units() as i128).unwrap();
+        assert_eq!(r.of(along), v);
+    }
+
+    #[test]
+    fn linked_sizes_keep_their_proportion() {
+        let a4 = document::model::Size::a4();
+        let double = proportional(a4, true, Length::from_mm(420.0));
+        assert_eq!(double, document::model::Size::mm(420.0, 594.0));
+        assert_eq!(proportional(double, false, Length::from_mm(297.0)), a4);
+    }
+
+    /// Typing pixels and sizes on paper one after another, many times (the
+    /// ppi following each time), never gets stuck: the density stays within
+    /// its limit and every typed number lands exactly.
+    #[test]
+    fn pixels_and_paper_typed_in_turns_never_get_stuck() {
+        let mut d = Density::SCREEN;
+        let mut width = Length::from_mm(210.0);
+        let sizes = [123.4567, 3000.0, 17.3, 999.9999, 210.0, 1.5, 4567.8912];
+        let pixels = [1920.0, 1234.567, 3.0, 99999.999, 595.0, 7.125, 4000.0];
+        for round in 0..50 {
+            // Pixels typed: the size on paper stays, the ppi follows.
+            let px = pixels[round % pixels.len()];
+            let v = d.length_of(px);
+            d = density_of(milli_pixels(d, v), 1, 1000, width.units()).expect("pixels");
+            assert!((d.pixels_in(width) - px).abs() < 1e-6, "round {round}: {} px, not {px}", d.pixels_in(width));
+            // Size on paper typed: the pixels stay, the ppi follows.
+            let before = d.pixels_in(width);
+            let v = Length::from_mm(sizes[round % sizes.len()]);
+            d = density_of(d.pixels, width.units(), d.per.units(), v.units()).expect("paper");
+            width = Ratio::reduced(v.units() as i128, width.units() as i128).expect("ratio").of(width);
+            assert_eq!(width, v);
+            assert!((d.pixels_in(width) - before).abs() < 1e-6, "round {round}: pixels moved");
+            assert!(d.pixels as i128 <= Density::LIMIT && d.per.units() as i128 <= Density::LIMIT);
+        }
     }
 }

@@ -39,6 +39,9 @@ pub enum Command {
     SetUnit { unit: crate::units::Unit },
     /// Set the document's pixel density (None = not decided).
     SetPpi { ppi: Option<crate::units::Density> },
+    /// The whole document scaled (Step 20b, `scale::scale_document`): the
+    /// state is swapped in, the reverse holds the exact old one.
+    SetScaled { state: Box<crate::scale::Scaled> },
     /// Put a page (with its objects) at a place in the page list (0 = first).
     /// Its IDs must come from `Document::new_id`; a page without its own size
     /// must have the document page size.
@@ -204,6 +207,10 @@ impl Command {
                 let old = std::mem::replace(&mut doc.display_unit, unit);
                 let back = Command::SetUnit { unit: old };
                 Ok(if decide { Command::Batch(vec![back, Command::SetPpi { ppi: None }]) } else { back })
+            }
+            Command::SetScaled { state } => {
+                let old = state.swap_into(doc);
+                Ok(Command::SetScaled { state: Box::new(old) })
             }
             Command::SetPpi { ppi } => {
                 let old = std::mem::replace(&mut doc.ppi, ppi);

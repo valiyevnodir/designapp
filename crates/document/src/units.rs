@@ -151,7 +151,56 @@ fn gcd(a: i64, b: i64) -> i64 {
     a.max(1)
 }
 
+/// `num / den` (both above 0) as the closest fraction whose top and bottom
+/// are at most `limit`: the exact one in lowest terms when it fits, else the
+/// best approximation (continued fractions). None when not above 0.
+pub fn closest_fraction(num: i128, den: i128, limit: i128) -> Option<(i64, i64)> {
+    if num <= 0 || den <= 0 || limit < 1 {
+        return None;
+    }
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let (num, den) = (num / a, den / a);
+    if num <= limit && den <= limit {
+        return Some((i64::try_from(num).ok()?, i64::try_from(den).ok()?));
+    }
+    // Convergents h/k of the continued fraction of num/den.
+    let (mut h0, mut k0, mut h1, mut k1) = (0i128, 1i128, 1i128, 0i128);
+    let (mut n, mut d) = (num, den);
+    while d != 0 {
+        let q = n / d;
+        let (h2, k2) = (q * h1 + h0, q * k1 + k0);
+        if h2 > limit || k2 > limit {
+            // The best semiconvergent that still fits, if closer.
+            let t = ((limit - h0) / h1.max(1)).min((limit - k0) / k1.max(1)).min(q);
+            let (hs, ks) = (t * h1 + h0, t * k1 + k0);
+            let off = |h: i128, k: i128| (h as f64 / k as f64 - num as f64 / den as f64).abs();
+            let (h, k) = if t > 0 && ks > 0 && off(hs, ks) < off(h1, k1) { (hs, ks) } else { (h1, k1) };
+            if h <= 0 || k <= 0 {
+                return None;
+            }
+            return Some((h as i64, k as i64));
+        }
+        (h0, k0, h1, k1) = (h1, k1, h2, k2);
+        (n, d) = (d, n - q * d);
+    }
+    Some((h1 as i64, k1 as i64))
+}
+
 impl Density {
+    /// The most a density's two numbers may be (so that sums with them
+    /// never overflow): a density that would need more is approximated
+    /// (far below a millionth of a pixel over the largest page).
+    pub const LIMIT: i128 = 1_000_000_000_000;
+
+    /// `pixels / per` length units, kept within `LIMIT`.
+    pub fn from_fraction(pixels: i128, per: i128) -> Option<Density> {
+        let (p, l) = closest_fraction(pixels, per, Density::LIMIT)?;
+        Density::new(p, Length::from_units(l))
+    }
+
     /// 72 per inch (1 px = 1 pt): px documents start with it.
     pub const SCREEN: Density = Density { pixels: 1, per: Length::from_units(Length::UNITS_PER_POINT) };
     /// 300 per inch: other documents start with it.

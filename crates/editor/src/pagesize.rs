@@ -207,6 +207,8 @@ pub enum SizeChange {
     Preset(usize),
     Width(Length),
     Height(Length),
+    /// Both sides at once (a linked width and height).
+    Exact(Size),
     Sideways(bool),
 }
 
@@ -219,6 +221,7 @@ pub fn changed(size: Size, change: SizeChange) -> Option<Size> {
         }
         SizeChange::Width(w) => Size { width: w, ..size },
         SizeChange::Height(h) => Size { height: h, ..size },
+        SizeChange::Exact(new) => new,
         SizeChange::Sideways(s) if s != is_sideways(size) && size.width != size.height => turned(size),
         SizeChange::Sideways(_) => size,
     };

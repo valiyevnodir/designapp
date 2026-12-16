@@ -201,6 +201,7 @@ mod tests {
                 page_info: true,
                 ..Default::default()
             },
+            last_unit: document::units::Unit::Px(document::units::Density::SCREEN),
             print_folder: Some(PathBuf::from("/home/someone/Prints")),
             printed_on_printer: true,
         };

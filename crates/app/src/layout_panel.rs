@@ -10,7 +10,7 @@ use crate::App;
 use document::edit::Command;
 use document::model::{Direction, ItemAlign, Layout, ObjectKind, Sizing};
 use document::units::Length;
-use editor::input::parse_length;
+use editor::input::parse_length_at;
 use editor::props::{Change, LayoutChange};
 use ui::{icon, tr, ChoiceOption, Control, Icon};
 
@@ -59,7 +59,7 @@ impl App {
 
     /// The section's controls from `y` down; returns where the next section starts.
     pub fn layout_controls(&self, c: &mut Vec<Control>, mut y: f64, left: f64, right: f64) -> f64 {
-        let unit = self.session.doc.display_unit;
+        let unit = self.session.doc.unit();
         let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
         let Some(l) = self.selected_layout() else {
             // Anything else selected: one button.
@@ -242,7 +242,7 @@ impl App {
         let changes = if id == COLUMNS {
             text.trim().parse::<u32>().ok().filter(|n| (1..=1000).contains(n)).map(|n| vec![Change::Layout(LayoutChange::Columns(n))]).unwrap_or_default()
         } else {
-            parse_length(text, self.session.doc.display_unit).map(|v| self.layout_changes(id, v)).unwrap_or_default()
+            parse_length_at(text, self.session.doc.unit(), self.session.doc.density()).map(|v| self.layout_changes(id, v)).unwrap_or_default()
         };
         if self.apply_layout_changes(changes) {
             self.changed();

@@ -172,8 +172,7 @@ impl App {
         if self.canvas.ctrl {
             return at;
         }
-        let step = self.session.doc.display_unit.step().units();
-        Length::from_units((at.units() + step / 2) / step * step)
+        self.session.doc.unit().step().round(at)
     }
 
     pub fn tab_ruler_move(&mut self) {
@@ -236,7 +235,7 @@ impl App {
         items.push(UiItem::Rect { rect: [r[0] - 1.0, r[1] - 1.0, r[2] + 1.0, r[3] + 1.0], color: theme.divider, radius: 3.0 });
         items.push(UiItem::Rect { rect: r, color: theme.popup, radius: 3.0 });
         // Ticks in the document's unit, a number at each long one.
-        let unit = self.session.doc.display_unit;
+        let unit = self.session.doc.unit();
         let unit_pt = unit_length(unit).to_pt();
         let mut major = unit_pt;
         for m in [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0] {
@@ -322,13 +321,7 @@ impl App {
 
 /// One of the document's units in points' terms (1 mm, 1 cm, 1 pt, 1 in, 1 px).
 fn unit_length(unit: Unit) -> Length {
-    match unit {
-        Unit::Mm => Length::from_mm(1.0),
-        Unit::Cm => Length::from_mm(10.0),
-        Unit::Pt => Length::from_pt(1.0),
-        Unit::In => Length::from_pt(72.0),
-        Unit::Px => unit.step(),
-    }
+    unit.length(1.0)
 }
 
 /// A stop's mark: a short upright line with a foot showing its kind

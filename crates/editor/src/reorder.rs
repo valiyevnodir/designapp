@@ -8,6 +8,7 @@
 //! on release (or Esc) it is put back exactly as it was, and the real change
 //! is then made as one command.
 
+use document::units::Step;
 use crate::select::round_to_step;
 use document::bounds::{bounds, Bounds};
 use document::edit::{locate, Command, Parent};
@@ -222,7 +223,7 @@ impl Reorder {
     /// Drop the item: into its slot, or (without one) where it is, next to
     /// the frame it came from, on whole steps. One undo step. Returns true if
     /// anything changed.
-    pub fn finish(self, doc: &mut Document, history: &mut History, step: Length) -> bool {
+    pub fn finish(self, doc: &mut Document, history: &mut History, step: Step) -> bool {
         let slot = self.slot;
         let id = self.item.id;
         let home = self.home;
@@ -333,7 +334,7 @@ mod tests {
         let mut r = Reorder::start(&mut doc, ids[0], p(15.0, 15.0)).unwrap();
         r.update(&mut doc, 0, p(48.0, 15.0));
         assert!(r.slot_box(&doc).is_some());
-        assert!(r.finish(&mut doc, &mut h, mm(1.0)));
+        assert!(r.finish(&mut doc, &mut h, mm(1.0).into()));
         assert_eq!(order(&doc, frame), vec![ids[1], ids[2], ids[0]]);
         h.undo(&mut doc).unwrap();
         assert_eq!(doc.pages, start.pages);
@@ -346,7 +347,7 @@ mod tests {
         let mut r = Reorder::start(&mut doc, ids[1], p(30.0, 15.0)).unwrap();
         r.update(&mut doc, 0, p(30.3, 80.0));
         assert!(r.slot_box(&doc).is_none(), "outside any frame: no slot");
-        assert!(r.finish(&mut doc, &mut h, mm(1.0)));
+        assert!(r.finish(&mut doc, &mut h, mm(1.0).into()));
         assert_eq!(order(&doc, frame), vec![ids[0], ids[2]]);
         let b = bounds(doc.find_object(ids[1]).unwrap()).unwrap();
         assert_eq!((b.left, b.top), (mm(25.0), mm(75.0)), "where it was dropped, on whole mm");

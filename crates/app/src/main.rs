@@ -982,8 +982,10 @@ fn system_dark() -> Option<bool> {
 type Start = (Session, Option<Session>, Option<String>);
 
 fn open(path: Option<PathBuf>) -> Result<Start, Box<dyn Error>> {
-    let library = Settings::load().library;
-    let blank = || Session::new(dialogs::blank_document(), library.as_deref());
+    let settings = Settings::load();
+    let library = settings.library;
+    let unit = settings.last_unit;
+    let blank = || Session::new(dialogs::blank_document(unit), library.as_deref());
     match path {
         Some(p) => {
             // A file that cannot be opened: a new document, and the reason

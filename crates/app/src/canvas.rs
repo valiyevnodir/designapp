@@ -389,7 +389,7 @@ impl App {
         }
         let measuring = self.canvas.alt || self.canvas.measure_locked;
         if measuring && self.canvas.draw.is_none() && !tool.is_moving() {
-            let unit = doc.display_unit;
+            let unit = doc.unit();
             let at = self.page_point(self.pointer.0, self.pointer.1);
             if let (Some((sel, _)), Some(at), Some(page)) = (tool.selection_bounds(doc), at, doc.pages.get(self.viewport.page)) {
                 let inside = at.0 >= sel.left.to_pt() && at.0 <= sel.right.to_pt() && at.1 >= sel.top.to_pt() && at.1 <= sel.bottom.to_pt();
@@ -641,7 +641,7 @@ impl App {
             self.update_overlay();
             return;
         }
-        let step = self.session.doc.display_unit.step();
+        let step = self.session.doc.unit().step();
         if self.canvas.draw.is_some() {
             if let Some(page) = self.page_for_press(wx, wy) {
                 self.switch_page(page);
@@ -1100,7 +1100,7 @@ impl App {
         }
         // Arrow keys: 1 step of the unit; Ctrl 1/10, Shift 10 steps.
         if !alt {
-            let (fine, normal, big) = self.session.doc.display_unit.nudges();
+            let (fine, normal, big) = self.session.doc.unit().nudges();
             let step = if ctrl { fine } else if shift { big } else { normal };
             let zero = Length::from_units(0);
             let delta = match key {
@@ -1231,7 +1231,7 @@ impl App {
 
     pub fn auto_layout(&mut self) {
         let ids = self.canvas.tool.selection.ids.clone();
-        let step = self.session.doc.display_unit.step();
+        let step = self.session.doc.unit().step();
         let session = &mut self.session;
         let made = editor::autolayout::wrap(&mut session.doc, &ids, step)
             .and_then(|(c, frame)| session.history.execute(&mut session.doc, c).ok().map(|()| frame));

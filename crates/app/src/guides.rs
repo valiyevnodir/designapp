@@ -7,7 +7,7 @@ use crate::App;
 use document::model::{Guide, Slant};
 use document::units::Length;
 use editor::guides::FoundGuide;
-use editor::input::parse_length;
+use editor::input::{parse_length, parse_length_at};
 use ui::{FieldKey, Label, TextField, Widgets};
 use winit::keyboard::{Key, NamedKey};
 
@@ -169,7 +169,7 @@ impl App {
         if drag.existing.is_none() {
             drag.spread = self.canvas.ctrl;
         }
-        let (snap, step, aids) = (self.snap_distance(), doc.display_unit.step(), self.canvas.tool.aids);
+        let (snap, step, aids) = (self.snap_distance(), doc.unit().step(), self.canvas.tool.aids);
         match (self.point_on_page(wx, wy, drag.page), drag.slant) {
             (Some((x, y)), Some(slant)) => {
                 // A diagonal guide moves parallel, through the held point,
@@ -244,7 +244,7 @@ impl App {
             return false;
         }
         let Some(found) = self.guide_under(wx, wy) else { return false };
-        let unit = self.session.doc.display_unit;
+        let unit = self.session.doc.unit();
         let g = found.guide;
         let click = self.point_on_page(wx, wy, found.page).unwrap_or_default();
         let pivot = match g.slant {
@@ -374,14 +374,14 @@ impl App {
     /// understood changes nothing.
     fn apply_guide_box(&mut self) {
         let Some(b) = self.guides.edit.take() else { return };
-        let unit = self.session.doc.display_unit;
+        let unit = self.session.doc.unit();
         let (found, g) = (b.found, b.found.guide);
         let text = |i: usize| b.fields[i].2.text.as_str();
         let new_angle = parse_length(text(b.fields.len() - 1), document::units::Unit::Mm).ok().map(|l| l.to_mm());
         let doc = &self.session.doc;
         let command = match g.slant {
             // Diagonal: the point and the angle.
-            Some(_) => match (parse_length(text(0), unit).ok(), parse_length(text(1), unit).ok(), new_angle) {
+            Some(_) => match (parse_length_at(text(0), unit, self.session.doc.density()).ok(), parse_length_at(text(1), unit, self.session.doc.density()).ok(), new_angle) {
                 (Some(x), Some(y), Some(a)) => {
                     editor::guides::replace(doc, found.page, found.index, found.page, Guide::at_angle(x, y, a, g.spread))
                 }
@@ -390,7 +390,7 @@ impl App {
             // Straight: a new angle turns it around the double-clicked point;
             // otherwise the position.
             None => {
-                let at = parse_length(text(0), unit).ok();
+                let at = parse_length_at(text(0), unit, self.session.doc.density()).ok();
                 match (at, new_angle.filter(|a| (a - b.degrees).abs() > 1e-9)) {
                     (Some(at), Some(a)) => {
                         let p = if g.vertical { (at, b.pivot.1) } else { (b.pivot.0, at) };

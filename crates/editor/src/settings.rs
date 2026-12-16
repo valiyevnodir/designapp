@@ -61,6 +61,9 @@ pub struct Settings {
     /// exported start from them (each keeps its own once exported).
     #[serde(default)]
     pub last_export: document::model::ExportSettings,
+    /// The unit chosen last (Step 20): new documents start in it.
+    #[serde(default)]
+    pub last_unit: document::units::Unit,
     /// Printing (Step 18c): the folder the last "Print to file" went to;
     /// the print window starts there, the file named after the document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,6 +112,7 @@ impl Default for Settings {
             folded_sections: Vec::new(),
             panels_hidden: false,
             last_export: Default::default(),
+            last_unit: Default::default(),
             print_folder: None,
             printed_on_printer: false,
         }

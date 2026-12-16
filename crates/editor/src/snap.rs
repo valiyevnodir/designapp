@@ -3,6 +3,7 @@
 //! lines and with the edges and centers of other objects, when one is close.
 //! Without a snap, the chosen reference point lands on whole millimetres.
 
+use document::units::Step;
 use crate::hit::{self, Bounds};
 use document::model::{Document, Id, Object};
 use document::units::Length;
@@ -385,7 +386,7 @@ pub struct Axis<'a> {
     pub reference: Length,
     pub targets: &'a [Line],
     /// Without a snap, the reference point lands on whole steps of this size.
-    pub step: Length,
+    pub step: Step,
     /// Extra places for the low edge (equal spacing); may be empty.
     pub low_edges: &'a [Length],
 }
@@ -471,7 +472,7 @@ pub fn onto_slant(
 
 /// Snap one coordinate (an edge being dragged): to the closest target line
 /// within `distance`, otherwise to a whole step. `snapping` off: only the step.
-pub fn snap_value(v: Length, lines: &[Line], distance: Length, snapping: bool, step: Length) -> Length {
+pub fn snap_value(v: Length, lines: &[Line], distance: Length, snapping: bool, step: Step) -> Length {
     let closest = lines
         .iter()
         .map(|l| l.at)
@@ -490,7 +491,7 @@ pub fn snap_point(
     targets: &Targets,
     distance: Length,
     free: bool,
-    step: Length,
+    step: Step,
 ) -> ((Length, Length), Vec<Guide>) {
     if free {
         return (p, Vec::new());
@@ -606,7 +607,7 @@ mod tests {
             lines: [mm(10.0), mm(20.0), mm(30.0)],
             reference: mm(10.0),
             targets: &targets,
-            step: mm(1.0),
+            step: mm(1.0).into(),
             low_edges: &[],
         };
         // Moving 19.4 mm: the left edge reaches 29.4, the right edge 49.4 (0.6 from 50).
@@ -623,7 +624,7 @@ mod tests {
             lines: [mm(10.0), mm(22.5), mm(35.0)],
             reference: mm(22.5),
             targets: &[],
-            step: mm(1.0),
+            step: mm(1.0).into(),
             low_edges: &[],
         };
         // The center (22.5) moves 3.2 mm to 25.7 and lands on 26: a 3.5 mm move,

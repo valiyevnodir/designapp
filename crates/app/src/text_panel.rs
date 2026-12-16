@@ -11,7 +11,7 @@ use crate::App;
 use document::text::{Bullet, TabKind, TabStop, DEFAULT_TAB, LineSpacing, ListStyle, Numbering, VerticalTrim, TextAlign, TextCase, TextPosition, TextSizing, VerticalAlign, BUILTIN_FILE_FAMILY};
 use document::units::{Length, Unit};
 use editor::font_library::{FaceSource, FontLibrary};
-use editor::input::{hex_of, parse_hex_color, parse_length};
+use editor::input::{hex_of, parse_hex_color, parse_length, parse_length_at};
 use editor::text_fonts::{self, FamilyChoice, FontNote, StyleChoice};
 use document::styles;
 use editor::text_styles;
@@ -424,8 +424,8 @@ impl App {
             }
             HEX => parse_hex_color(text).map(|c| TextWhat::Chars(CharChange::Color(c))),
             _ if (TAB_POS..TAB_POS + MAX_TABS as u32).contains(&id) => {
-                let unit = self.session.doc.display_unit;
-                let at = parse_length(text, unit).ok().filter(|l| *l >= Length::ZERO);
+                let unit = self.session.doc.unit();
+                let at = parse_length_at(text, unit, self.session.doc.density()).ok().filter(|l| *l >= Length::ZERO);
                 let stops = self.text_props().and_then(|p| p.tabs.same().cloned());
                 match (at, stops) {
                     (Some(at), Some(stops)) => Some(TextWhat::Paragraphs(ParagraphChange::Tabs(moved_stop(stops, (id - TAB_POS) as usize, at)))),
@@ -492,7 +492,7 @@ impl App {
             }
             _ if (TAB_POS..TAB_POS + MAX_TABS as u32).contains(&id) => {
                 let Some(stops) = p.tabs.same().cloned() else { return };
-                let (fine, normal, large) = self.session.doc.display_unit.nudges();
+                let (fine, normal, large) = self.session.doc.unit().nudges();
                 let step = if self.canvas.shift { large } else if self.canvas.ctrl { fine } else { normal };
                 let at = Length::from_units((start as i64 + step.units() * (dx / 4.0).round() as i64).max(0));
                 // The stop keeps its row while dragged (sorted when the list is read next).
@@ -1130,7 +1130,7 @@ impl App {
                         y += ROW;
                     }
                     Some(stops) => {
-                        let unit = self.session.doc.display_unit;
+                        let unit = self.session.doc.unit();
                         let kinds = vec![
                             ChoiceOption { icon: Some(icon(Icon::AlignLeft)), text: None, tip: tr!("tab-left") },
                             ChoiceOption { icon: Some(icon(Icon::AlignCenter)), text: None, tip: tr!("tab-center") },

@@ -10,7 +10,7 @@ use crate::App;
 use document::edit::Command;
 use document::model::{GridFit, GridPattern, GuideGrid};
 use document::units::Length;
-use editor::input::parse_length;
+use editor::input::parse_length_at;
 use editor::pagesize::{self, SizeChange, PRESETS};
 use ui::{icon, tr, ChoiceOption, Control, Icon, Menu, MenuItem};
 
@@ -25,6 +25,16 @@ const DOC_PRESET: u32 = 210;
 const DOC_W: u32 = 211;
 const DOC_H: u32 = 212;
 const DOC_TURN: u32 = 213;
+/// Pixel density (Step 20): the ppi field, its ready-made values, the px
+/// fold-out (closed by default) and the size on paper inside it.
+const DOC_PPI: u32 = 214;
+const PPI_PRESET: u32 = 215;
+const SEC_PIXELS: u32 = 216;
+const PAPER_W: u32 = 217;
+const PAPER_H: u32 = 218;
+const PPI_PRESETS: [f64; 4] = [72.0, 96.0, 150.0, 300.0];
+/// The fold-out's name in `folded_sections` (there: OPEN, it starts closed).
+const PIXELS_OPEN: &str = "pixels-open";
 const PAGE_PRESET: u32 = 220;
 const PAGE_W: u32 = 221;
 const PAGE_H: u32 = 222;
@@ -58,6 +68,17 @@ pub fn is_page_menu(id: u32) -> bool {
     (MENU_DOC..MENU_PAGE + 100).contains(&id)
 }
 
+/// A ppi value for showing: up to 3 decimals, "ppi" after it.
+fn format_ppi(ppi: f64) -> String {
+    let t = format!("{ppi:.3}");
+    format!("{} ppi", t.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// The most a ppi count may be dragged to.
+pub fn page_count_max(id: u32) -> u32 {
+    if id == DOC_PPI { 10_000 } else { 1000 }
+}
+
 const ROW: f64 = 32.0;
 const FIELD_H: f64 = 26.0;
 
@@ -87,7 +108,7 @@ impl App {
         let doc = &self.session.doc;
         let page = self.viewport.page.min(doc.pages.len().saturating_sub(1));
         let Some(info) = pagesize::info(doc, page) else { return };
-        let unit = doc.display_unit;
+        let unit = doc.unit();
         let row = |y: f64| [left, y + (ROW - FIELD_H) / 2.0, right, y + (ROW + FIELD_H) / 2.0];
         let section = |id: u32, text: String, name: &str, y: &mut f64, c: &mut Vec<Control>| -> bool {
             let open = !self.folded(name);
@@ -121,7 +142,41 @@ impl App {
             pair((DOC_W, &tr!("size-w"), unit.format(info.document.width)), (DOC_H, &tr!("size-h"), unit.format(info.document.height)), y, 0.0, 18.0, c);
             y += ROW;
             turn(DOC_TURN, info.document, y, c);
-            y += ROW + 4.0;
+            y += ROW;
+            // Pixel density: in physical units always shown, with the size in
+            // px greyed below; in px a fold-out with the ppi and the size on
+            // paper (all three can be typed).
+            let density = doc.density();
+            let ppi_rows = |y: &mut f64, c: &mut Vec<Control>| {
+                let r = row(*y);
+                let label_w = 86.0;
+                c.push(Control::Field { id: DOC_PPI, rect: [r[0] + label_w, r[1], r[2], r[3]], text: format_ppi(density.ppi()), label: Some((tr!("page-ppi"), [r[0], r[1], r[0] + label_w - 2.0, r[3]])), scrub: true });
+                *y += ROW;
+                let names: Vec<ChoiceOption> = PPI_PRESETS.iter().map(|v| ChoiceOption { icon: None, text: Some(format!("{v}")), tip: format_ppi(*v) }).collect();
+                let selected = PPI_PRESETS.iter().position(|v| (v - density.ppi()).abs() < 1e-9);
+                c.push(Control::Choice { id: PPI_PRESET, rect: [r[0] + label_w, *y + (ROW - FIELD_H) / 2.0, r[2], *y + (ROW + FIELD_H) / 2.0], options: names, selected });
+                *y += ROW;
+            };
+            if unit.is_px() {
+                let open = self.folded(PIXELS_OPEN);
+                c.push(Control::Section { id: SEC_PIXELS, rect: [left, y + 2.0, right, y + ROW - 2.0], text: tr!("page-paper-and-ppi"), open });
+                y += ROW;
+                if open {
+                    ppi_rows(&mut y, c);
+                    let mm = document::units::Unit::Mm;
+                    let paper = |l: Length| format!("{} mm", mm.format(l));
+                    pair((PAPER_W, &tr!("size-w"), paper(info.document.width)), (PAPER_H, &tr!("size-h"), paper(info.document.height)), y, 0.0, 18.0, c);
+                    y += ROW;
+                }
+            } else {
+                ppi_rows(&mut y, c);
+                let px = document::units::Unit::Px(density);
+                let r = row(y);
+                let text = tr!("page-pixel-size", w = format!("{:.0}", px.of(info.document.width)), h = format!("{:.0}", px.of(info.document.height)));
+                c.push(Control::Note { rect: [r[0] + 86.0, y, r[2], y + ROW], text, dim: true });
+                y += ROW;
+            }
+            y += 4.0;
         }
         // This page.
         if section(SEC_PAGE, tr!("page-this-page", page = info.number), "page", &mut y, c) {
@@ -239,8 +294,8 @@ impl App {
         let g = info.page_grid.unwrap_or(info.grid);
         let (_, cgap, _, rgap, _) = self.guide_divide();
         Some(match id {
-            DOC_W => info.document.width,
-            DOC_H => info.document.height,
+            DOC_W | PAPER_W => info.document.width,
+            DOC_H | PAPER_H => info.document.height,
             PAGE_W => info.page.width,
             PAGE_H => info.page.height,
             x if x == MARGIN => m.top,
@@ -266,6 +321,7 @@ impl App {
         let g = document::aids::grid_of(doc, page);
         let (cols, _, rows, _, _) = self.guide_divide();
         match id {
+            DOC_PPI => Some(doc.density().ppi().round().max(1.0) as u32),
             GRID => Some(g.columns),
             x if x == GRID + 2 => Some(g.rows),
             GUIDE_GRID => Some(cols),
@@ -277,6 +333,7 @@ impl App {
     /// The command for a count typed (or dragged) into a page field.
     pub fn page_count_command(&self, id: u32, n: u32) -> Option<Command> {
         match id {
+            DOC_PPI => self.ppi_command(n as f64),
             x if x == GRID || x == GRID + 2 => pagesize::grid_command(&self.session.doc, self.aids_target(), (x - GRID) as u8, Some(n), None),
             x if x == GUIDE_GRID || x == GUIDE_GRID + 2 => {
                 let (mut c, cg, mut r, rg, fit) = self.guide_divide();
@@ -293,8 +350,8 @@ impl App {
         let page = self.current_page_index();
         let anchor = self.canvas.tool.reference;
         match id {
-            DOC_W => pagesize::command(doc, None, SizeChange::Width(v), anchor),
-            DOC_H => pagesize::command(doc, None, SizeChange::Height(v), anchor),
+            DOC_W | PAPER_W => pagesize::command(doc, None, SizeChange::Width(v), anchor),
+            DOC_H | PAPER_H => pagesize::command(doc, None, SizeChange::Height(v), anchor),
             PAGE_W => pagesize::command(doc, Some(page), SizeChange::Width(v), anchor),
             PAGE_H => pagesize::command(doc, Some(page), SizeChange::Height(v), anchor),
             x if (MARGIN..MARGIN + 4).contains(&x) => pagesize::margin_command(doc, self.aids_target(), (x - MARGIN) as u8, v, self.right.margins_linked),
@@ -307,6 +364,13 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// A new pixel density: the size on paper stays, the px numbers follow
+    /// (Step 20, answer 2). None when it is the same or not usable.
+    fn ppi_command(&self, ppi: f64) -> Option<Command> {
+        let d = document::units::Density::from_ppi(ppi.clamp(1.0, 10_000.0))?;
+        (self.session.doc.ppi != Some(d)).then_some(Command::SetPpi { ppi: Some(d) })
     }
 
     fn guide_grid_command(&self, columns: u32, column_gap: Length, rows: u32, row_gap: Length, fit: GridFit) -> Option<Command> {
@@ -332,11 +396,18 @@ impl App {
 
     /// A page field's typed text.
     pub fn page_commit(&mut self, id: u32, text: &str) {
-        let unit = self.session.doc.display_unit;
+        let unit = self.session.doc.unit();
         let count = |t: &str| t.trim().parse::<u32>().ok();
         let command = match self.page_count(id) {
+            // The ppi takes decimals and sums ("300", "300 ppi", "150*2").
+            Some(_) if id == DOC_PPI => {
+                let t = text.trim().trim_end_matches("ppi").trim_end_matches("dpi").trim();
+                editor::input::parse_number(t).and_then(|v| self.ppi_command(v))
+            }
             Some(_) => count(text).and_then(|n| self.page_count_command(id, n)),
-            None => parse_length(text, unit).ok().and_then(|v| self.page_length_command(id, v)),
+            // The size on paper: plain numbers in mm.
+            None if id == PAPER_W || id == PAPER_H => parse_length_at(text, document::units::Unit::Mm, self.session.doc.density()).ok().and_then(|v| self.page_length_command(id, v)),
+            None => parse_length_at(text, unit, self.session.doc.density()).ok().and_then(|v| self.page_length_command(id, v)),
         };
         self.run_page_command(command);
     }
@@ -346,8 +417,9 @@ impl App {
         let page = self.current_page_index();
         let anchor = self.canvas.tool.reference;
         match id {
-            SEC_SIZE | SEC_PAGE | SEC_MARGINS | SEC_GRID | SEC_BLEED | SEC_GUIDES => {
+            SEC_SIZE | SEC_PAGE | SEC_MARGINS | SEC_GRID | SEC_BLEED | SEC_GUIDES | SEC_PIXELS => {
                 let name = match id {
+                    SEC_PIXELS => PIXELS_OPEN,
                     SEC_SIZE => "size",
                     SEC_PAGE => "page",
                     SEC_MARGINS => "margins",
@@ -369,7 +441,7 @@ impl App {
             }
             DOC_PRESET | PAGE_PRESET => {
                 let base = if id == DOC_PRESET { MENU_DOC } else { MENU_PAGE };
-                let unit = self.session.doc.display_unit;
+                let unit = self.session.doc.unit();
                 let items = (0..PRESETS.len())
                     .map(|i| MenuItem { id: base + i as u32, label: pagesize::preset_label(i, unit), shortcut: String::new(), enabled: true, picture: None })
                     .collect();
@@ -411,6 +483,7 @@ impl App {
         let page = self.current_page_index();
         let anchor = self.canvas.tool.reference;
         let command = match id {
+            PPI_PRESET => PPI_PRESETS.get(i).and_then(|v| self.ppi_command(*v)),
             DOC_TURN => pagesize::command(&self.session.doc, None, SizeChange::Sideways(i == 1), anchor),
             PAGE_TURN => pagesize::command(&self.session.doc, Some(page), SizeChange::Sideways(i == 1), anchor),
             READY => {

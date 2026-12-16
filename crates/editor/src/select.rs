@@ -11,6 +11,7 @@
 //!   release records one undo step, Esc puts everything back.
 //! - Double-click a group: work inside it. Clicking outside it leaves it.
 
+use document::units::Step;
 use crate::hit::{self, Bounds};
 use crate::draw::Keys;
 use crate::snap::{self, Axis, Guide, RefPoint, Targets};
@@ -214,7 +215,7 @@ struct EdgeSnap<'a> {
     distance: Length,
     keys: Keys,
     snapping: bool,
-    step: Length,
+    step: Step,
 }
 
 /// One axis of a handle drag: the new low and high edges.
@@ -310,7 +311,7 @@ fn turned_snap(
         let cy = if my < 0 { top } else { bottom };
         let p = page(cx, cy);
         let start = (pt(p.x), pt(p.y));
-        let ((sx, sy), _) = snap::snap_point(start, targets, distance, false, Length::from_units(1));
+        let ((sx, sy), _) = snap::snap_point(start, targets, distance, false, Step::from(Length::from_units(1)));
         if (sx, sy) == start {
             return None;
         }
@@ -401,7 +402,7 @@ pub struct SelectTool {
     pub snapping: bool,
     /// Without a snap, the reference point lands on whole steps of this size
     /// (from the document's unit: 1 mm, 1 pt or 1/16 in).
-    pub step: Length,
+    pub step: Step,
     /// How far the last drag or arrow key moved the selection (for Ctrl+D,
     /// which repeats the move of a duplicate).
     pub last_move: Option<(Length, Length)>,
@@ -423,7 +424,7 @@ impl Default for SelectTool {
             gesture: Gesture::Idle,
             reference: RefPoint::default(),
             snapping: true,
-            step: Length::from_units(Length::UNITS_PER_MM),
+            step: Step::from(Length::from_units(Length::UNITS_PER_MM)),
             last_move: None,
             duplicated: None,
             aids: snap::AidSnap::default(),
@@ -452,13 +453,12 @@ fn deepest(objects: &[Object], at: (f64, f64), tol: f64, parent: Option<Id>) -> 
 
 /// Round to the nearest whole millimetre (halves round up).
 pub fn round_to_mm(l: Length) -> Length {
-    round_to_step(l, Length::from_units(Length::UNITS_PER_MM))
+    round_to_step(l, Step::from(Length::from_units(Length::UNITS_PER_MM)))
 }
 
 /// Round to the nearest whole step (1 mm, 1 pt, 1/16 in; halves round up).
-pub fn round_to_step(l: Length, step: Length) -> Length {
-    let s = step.units().max(1);
-    Length::from_units((l.units() + s / 2).div_euclid(s) * s)
+pub fn round_to_step(l: Length, step: Step) -> Length {
+    step.round(l)
 }
 
 fn pt(v: f64) -> Length {

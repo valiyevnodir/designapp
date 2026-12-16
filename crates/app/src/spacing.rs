@@ -126,7 +126,7 @@ impl App {
         };
         let mut size = Length::from_pt(g.size.to_pt() + g.sign() * (now - drag.start));
         if !self.canvas.ctrl {
-            size = editor::select::round_to_step(size, self.session.doc.display_unit.step());
+            size = editor::select::round_to_step(size, self.session.doc.unit().step());
         }
         // Gaps between objects may go below zero (they overlap); padding not.
         if g.kind != GapKind::Between {
@@ -220,7 +220,7 @@ impl App {
         } else {
             sp
         };
-        let unit = self.session.doc.display_unit;
+        let unit = self.session.doc.unit();
         for (i, g) in sp.gaps.iter().enumerate() {
             let hot = active == Some(i);
             // Padding marks only show when the mouse is on them.

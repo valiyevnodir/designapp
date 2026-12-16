@@ -917,8 +917,8 @@ fn draw_rulers(
     ctx.set_paint(back);
     ctx.fill_rect(&Rect::new(left, top, w, top + size));
     ctx.fill_rect(&Rect::new(left, top, left + size, h));
-    let unit = doc.display_unit;
-    let per_unit = Length::from_units(unit.units()).to_pt() * view.scale;
+    let unit = doc.unit();
+    let per_unit = unit.length(1.0).to_pt() * view.scale;
     let line_w = pixel_factor.round().max(1.0);
     let crisp = |v: f64| v.round() + if line_w as i64 % 2 == 1 { 0.5 } else { 0.0 };
     let digit_h = 6.0 * pixel_factor;

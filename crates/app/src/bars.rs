@@ -130,7 +130,7 @@ impl App {
 
         // The numbers, most important first: selection, page, mouse.
         let doc = &self.session.doc;
-        let unit = doc.display_unit;
+        let unit = doc.unit();
         let fmt = |l: Length| format!("{} {}", unit.format(l), unit.name());
         let mut numbers = Vec::new();
         if let Some((b, count)) = self.canvas.tool.selection_bounds(doc) {

@@ -7,6 +7,7 @@
 //! the document's unit; horizontal and vertical gaps are separate. No padding,
 //! no fill; the frame hugs its contents.
 
+use document::units::Step;
 use document::bounds::{bounds, Bounds};
 use document::edit::{locate, Command, Parent};
 use document::model::{
@@ -37,7 +38,7 @@ fn clusters(boxes: &[Bounds], horizontal: bool) -> Vec<Vec<usize>> {
 }
 
 /// The average gap between consecutive clusters, rounded to whole steps.
-fn average_gap(boxes: &[Bounds], groups: &[Vec<usize>], horizontal: bool, step: Length) -> Length {
+fn average_gap(boxes: &[Bounds], groups: &[Vec<usize>], horizontal: bool, step: Step) -> Length {
     if groups.len() < 2 {
         return Length::default();
     }
@@ -55,7 +56,7 @@ fn average_gap(boxes: &[Bounds], groups: &[Vec<usize>], horizontal: bool, step: 
 /// Wrap the objects in a new auto layout frame where the top-most of them was.
 /// They must be in the same page or group. Returns the command (one undo
 /// step) and the frame's ID.
-pub fn wrap(doc: &mut Document, ids: &[Id], step: Length) -> Option<(Command, Id)> {
+pub fn wrap(doc: &mut Document, ids: &[Id], step: Step) -> Option<(Command, Id)> {
     let mut placed: Vec<(Parent, usize, Id)> = ids
         .iter()
         .filter_map(|id| locate(doc, *id).map(|(p, i)| (p, i, *id)))
@@ -172,7 +173,7 @@ mod tests {
     fn a_rough_row_becomes_an_even_row() {
         // Gaps of 8 and 13 mm: the average 10.5 rounds to 11 mm.
         let (mut doc, ids) = page(&[(10.0, 10.0), (28.0, 11.0), (51.0, 9.0)]);
-        let (command, f) = wrap(&mut doc, &ids, mm(1.0)).unwrap();
+        let (command, f) = wrap(&mut doc, &ids, mm(1.0).into()).unwrap();
         command.apply(&mut doc).unwrap();
         let fr = frame(&doc, f);
         let l = fr.layout.unwrap();
@@ -186,7 +187,7 @@ mod tests {
     fn a_rough_grid_keeps_both_gaps() {
         // 2 x 2: 10 mm apart sideways, 20 mm up and down.
         let (mut doc, ids) = page(&[(10.0, 10.0), (30.5, 9.0), (9.5, 40.0), (30.0, 41.0)]);
-        let (command, f) = wrap(&mut doc, &ids, mm(1.0)).unwrap();
+        let (command, f) = wrap(&mut doc, &ids, mm(1.0).into()).unwrap();
         command.apply(&mut doc).unwrap();
         let l = frame(&doc, f).layout.unwrap();
         assert_eq!(l.direction, Direction::Grid { columns: 2 });
@@ -198,7 +199,7 @@ mod tests {
         let (mut doc, ids) = page(&[(10.0, 10.0), (10.0, 30.0)]);
         let start = doc.clone();
         let mut h = document::history::History::new();
-        let (command, f) = wrap(&mut doc, &ids, mm(1.0)).unwrap();
+        let (command, f) = wrap(&mut doc, &ids, mm(1.0).into()).unwrap();
         h.execute(&mut doc, command).unwrap();
         assert_eq!(frame(&doc, f).layout.unwrap().direction, Direction::Column);
         h.undo(&mut doc).unwrap();

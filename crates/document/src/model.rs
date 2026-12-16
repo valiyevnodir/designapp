@@ -29,8 +29,16 @@ pub struct Document {
     pub length_unit: String,
     /// The unit the user sees and types in (display only; values are always
     /// stored in `length_unit`). Older data without it uses mm.
+    /// Read it through `Document::unit` (which fills in the px density).
     #[serde(default)]
     pub display_unit: crate::units::Unit,
+    /// Pixels per length for the px unit, exports and placing pictures in px
+    /// documents (Step 20). None = not decided yet: an untouched document;
+    /// then px documents use 72 per inch and others 300 (`density`). It is
+    /// decided when the unit changes in a document holding objects (the old
+    /// unit's density is kept) or when the user sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppi: Option<crate::units::Density>,
     /// The next free ID. Only ever grows, so a deleted object's ID is never handed out again.
     pub next_id: u64,
     /// The document page size: every page without its own size has exactly
@@ -1123,12 +1131,33 @@ pub fn for_each_object(objects: &[Object], f: &mut impl FnMut(&Object)) {
 }
 
 impl Document {
+    /// The pixel density: the document's own, or (not decided yet) 72 per
+    /// inch for px documents and 300 for others.
+    pub fn density(&self) -> crate::units::Density {
+        use crate::units::Density;
+        self.ppi.unwrap_or(if self.display_unit.is_px() { Density::SCREEN } else { Density::PRINT })
+    }
+
+    /// The unit lengths are shown and typed in (px at the document's density).
+    pub fn unit(&self) -> crate::units::Unit {
+        match self.display_unit {
+            crate::units::Unit::Px(_) => crate::units::Unit::Px(self.density()),
+            u => u,
+        }
+    }
+
+    /// Does any page hold an object?
+    pub fn has_objects(&self) -> bool {
+        self.pages.iter().any(|p| !p.objects.is_empty())
+    }
+
     /// An empty document with no pages.
     pub fn new() -> Self {
         Document {
             format_version: FORMAT_VERSION,
             length_unit: LENGTH_UNIT.to_string(),
             display_unit: crate::units::Unit::default(),
+            ppi: None,
             next_id: 1,
             page_size: Size::a4(),
             facing_pages: false,

@@ -11,7 +11,7 @@ use crate::App;
 use document::edit::Command;
 use document::model::{Color, Id, Join, ObjectKind};
 use document::units::{Length, Unit};
-use editor::input::{hex_of, parse_hex_color, parse_length};
+use editor::input::{hex_of, parse_hex_color, parse_length_at};
 use editor::props::{self, Change, Shared};
 use ui::{tr, icon, ChoiceOption, Control, FieldKey, Icon, Panel, PanelEvent, PanelState, Widgets};
 use winit::keyboard::{Key, NamedKey};
@@ -184,7 +184,7 @@ impl App {
     }
 
     fn unit(&self) -> Unit {
-        self.session.doc.display_unit
+        self.session.doc.unit()
     }
 
     pub fn selected_props(&self) -> Option<props::Props> {
@@ -241,7 +241,7 @@ impl App {
         let units: Vec<ChoiceOption> = Unit::ALL.iter().map(|u| ChoiceOption { icon: None, text: Some(u.name().into()), tip: String::new() }).collect();
         c.push(Control::Note { rect: [left, y, left + 50.0, y + ROW], text: tr!("panel-units"), dim: true });
         let r = row(y);
-        c.push(Control::Choice { id: UNITS, rect: [left + 56.0, r[1], right, r[3]], options: units, selected: Unit::ALL.iter().position(|u| *u == unit) });
+        c.push(Control::Choice { id: UNITS, rect: [left + 56.0, r[1], right, r[3]], options: units, selected: Unit::ALL.iter().position(|u| u.same_kind(unit)) });
         y += ROW + 8.0;
 
         let Some(p) = self.selected_props() else {
@@ -685,7 +685,7 @@ impl App {
                     let command = if let Some(n0) = self.right.scrub_count {
                         // Counts: one more per 8 pixels (Shift: 10 more).
                         let steps = (dx / (2.0 * SCRUB_PX)).round() as i64 * if self.canvas.shift { 10 } else { 1 };
-                        let n = (n0 as i64 + steps).clamp(1, 1000) as u32;
+                        let n = (n0 as i64 + steps).clamp(1, crate::page_panel::page_count_max(id) as i64) as u32;
                         self.page_count_command(id, n)
                     } else if let Some(start) = self.right.scrub_start {
                         let (fine, normal, big) = self.unit().nudges();
@@ -892,9 +892,13 @@ impl App {
                 }
                 PanelEvent::Click(id) => self.click(id),
                 PanelEvent::Choose(UNITS, i) => {
-                    if let Some(unit) = Unit::ALL.get(i).copied().filter(|u| *u != self.unit()) {
+                    if let Some(unit) = Unit::ALL.get(i).copied().filter(|u| !u.same_kind(self.unit())) {
                         let session = &mut self.session;
                         if session.history.execute(&mut session.doc, Command::SetUnit { unit }).is_ok() {
+                            self.settings.last_unit = unit;
+                            if let Err(e) = self.settings.save() {
+                                eprintln!("Could not save the settings: {e}");
+                            }
                             self.changed();
                         }
                     }
@@ -971,7 +975,7 @@ impl App {
     /// colors; text that is not understood changes nothing.
     fn commit_field(&mut self, id: u32, text: &str) {
         if let Some(axis) = gap_axis(id) {
-            if let (Ok(v), Some(sp)) = (parse_length(text, self.unit()), self.selection_spacing()) {
+            if let (Ok(v), Some(sp)) = (parse_length_at(text, self.unit(), self.session.doc.density()), self.selection_spacing()) {
                 let mut live = false;
                 self.set_gap_live(&sp, editor::spacing::GapKind::Between, axis, v, &mut live);
                 if live {
@@ -983,7 +987,7 @@ impl App {
         let change = match id {
             FILL_HEX => parse_hex_color(text).map(|c| Change::Fill(Some(c))),
             OUTLINE_HEX => parse_hex_color(text).map(|c| Change::Outline(Some(c))),
-            _ => parse_length(text, self.unit()).ok().and_then(|v| self.change_for(id, v)),
+            _ => parse_length_at(text, self.unit(), self.session.doc.density()).ok().and_then(|v| self.change_for(id, v)),
         };
         if let Some(change) = change {
             self.apply_change(change);

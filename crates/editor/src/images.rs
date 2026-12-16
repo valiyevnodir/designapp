@@ -8,13 +8,13 @@
 
 use document::image::{natural_size, ImageData, DEFAULT_PPI};
 use document::model::{BoxShape, Document, ImageFill, ImageMode, Object, ObjectKind, Style};
-use document::units::{Length, Unit};
+use document::units::Length;
 
 
 /// The pixels per inch a newly placed picture gets.
 pub fn placing_ppi(doc: &Document, file_ppi: Option<f64>) -> f64 {
-    if doc.display_unit == Unit::Px {
-        return document::units::PIXELS_PER_INCH as f64;
+    if doc.unit().is_px() {
+        return doc.density().ppi();
     }
     file_ppi.unwrap_or(DEFAULT_PPI)
 }
@@ -38,8 +38,8 @@ pub fn placed(doc: &mut Document, page: usize, data: ImageData, file_ppi: Option
         Length::from_units((area.left.units() + area.right.units()) / 2),
         Length::from_units((area.top.units() + area.bottom.units()) / 2),
     ));
-    let step = doc.display_unit.nudges().1.units().max(1);
-    let round = |l: i64| Length::from_units((l as f64 / step as f64).round() as i64 * step);
+    let step = doc.unit().nudge();
+    let round = |l: i64| step.round(Length::from_units(l));
     let x = round(center.0.units() - w.units() / 2);
     let y = round(center.1.units() - h.units() / 2);
     let key = doc.add_image(data);
@@ -183,8 +183,8 @@ pub fn placed_row(doc: &mut Document, page: usize, pictures: Vec<(ImageData, Opt
         _ => (0, 0),
     }).collect();
     let total: i64 = sizes.iter().map(|s| s.0).sum::<i64>() + gap * (sizes.len() as i64 - 1);
-    let step = doc.display_unit.nudges().1.units().max(1);
-    let round = |l: i64| (l as f64 / step as f64).round() as i64 * step;
+    let step = doc.unit().nudge();
+    let round = |l: i64| step.round(Length::from_units(l)).units();
     let mut x = round(cx.units() - total / 2);
     for (o, (w, h)) in objects.iter_mut().zip(sizes) {
         if let ObjectKind::Rect(r) = &mut o.kind {
@@ -599,12 +599,14 @@ mod tests {
     }
 
     #[test]
-    fn pictures_get_300_per_inch_and_px_documents_72() {
+    fn pictures_get_300_per_inch_and_px_documents_their_own_density() {
         let mut doc = Document::new();
         assert_eq!(placing_ppi(&doc, None), 300.0);
         assert_eq!(placing_ppi(&doc, Some(150.0)), 150.0);
-        doc.display_unit = Unit::Px;
+        doc.display_unit = document::units::Unit::Px(document::units::Density::SCREEN);
         assert_eq!(placing_ppi(&doc, Some(150.0)), 72.0);
+        doc.ppi = document::units::Density::from_ppi(96.0);
+        assert_eq!(placing_ppi(&doc, Some(150.0)), 96.0);
     }
 
     #[test]

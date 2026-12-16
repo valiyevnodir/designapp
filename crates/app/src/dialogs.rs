@@ -95,8 +95,11 @@ pub fn picture_session(path: &Path, library: Option<&Path>) -> Result<Session, S
 }
 
 /// A new document: one A4 page.
-pub fn blank_document() -> Document {
+/// A new document: one A4 page, in the unit chosen last (its pixel
+/// density not decided yet).
+pub fn blank_document(unit: document::units::Unit) -> Document {
     let mut doc = Document::new();
+    doc.display_unit = unit;
     doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
     doc
 }
@@ -516,7 +519,8 @@ impl App {
     pub fn new_document(&mut self) {
         self.when_saved(&tr!("action-new-document"), |app| {
             let library = app.library();
-            app.install(Session::new(blank_document(), library.as_deref()));
+            let unit = app.settings.last_unit;
+            app.install(Session::new(blank_document(unit), library.as_deref()));
         });
     }
 

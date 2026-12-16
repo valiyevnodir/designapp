@@ -405,8 +405,8 @@ impl App {
         let (w, h) = (Length::from_pt(laid.width as f64), Length::from_pt(laid.height as f64));
         if let Some(v) = self.visible_area() {
             let half = |lo: Length, hi: Length, size: Length| Length::from_units((lo.units() + hi.units() - size.units()) / 2);
-            let step = self.session.doc.display_unit.nudges().1;
-            let round = |l: Length| Length::from_units((l.units() as f64 / step.units() as f64).round() as i64 * step.units());
+            let step = self.session.doc.unit().nudge();
+            let round = |l: Length| step.round(l);
             frame.x = round(half(v.left, v.right, w));
             frame.y = round(half(v.top, v.bottom, h));
         }

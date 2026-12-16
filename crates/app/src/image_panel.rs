@@ -91,7 +91,7 @@ impl App {
         c.push(Control::Field { id: PPI, rect: [r[0] + 30.0, r[1], r[0] + half, r[3]], text: ppi, label: Some((tr!("image-ppi"), [r[0], r[1], r[0] + 28.0, r[3]])), scrub: true });
         let x1 = r[0] + half + 8.0;
         if mode == Some(ImageMode::Tile) {
-            let unit = self.session.doc.display_unit;
+            let unit = self.session.doc.unit();
             let widths: Vec<Length> = pictured
                 .iter()
                 .filter_map(|o| editor::images::picture_rect(doc, o).map(|p| Length::from_pt(p[2] - p[0])))
@@ -170,7 +170,7 @@ impl App {
                 }
             }
             TILE => {
-                if let Ok(w) = editor::input::parse_length(text, self.session.doc.display_unit) {
+                if let Ok(w) = editor::input::parse_length_at(text, self.session.doc.unit(), self.session.doc.density()) {
                     self.set_tile(w, false);
                 }
             }
@@ -201,7 +201,7 @@ impl App {
                 self.set_ppi((start + steps * step).max(1.0), true);
             }
             TILE => {
-                let (fine, normal, big) = self.session.doc.display_unit.nudges();
+                let (fine, normal, big) = self.session.doc.unit().nudges();
                 let step = if self.canvas.shift { big } else if self.canvas.ctrl { fine } else { normal };
                 let w = Length::from_pt(start) + Length::from_units(step.units() * steps as i64);
                 self.set_tile(w, true);

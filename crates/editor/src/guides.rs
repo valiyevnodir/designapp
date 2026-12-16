@@ -2,6 +2,7 @@
 //! under the mouse, placing one with snapping, and the commands to add, move
 //! and delete them (each one undo step). No UI code.
 
+use document::units::Step;
 use crate::snap::{self, AidSnap};
 use document::edit::Command;
 use document::model::{Document, Guide, GuideGrid};
@@ -82,7 +83,7 @@ pub fn place(
     vertical: bool,
     raw: Length,
     distance: Length,
-    step: Length,
+    step: Step,
     aids: AidSnap,
     except: Option<(usize, usize)>,
 ) -> Length {
@@ -108,7 +109,7 @@ pub fn place_point(
     x: Length,
     y: Length,
     distance: Length,
-    step: Length,
+    step: Step,
     aids: AidSnap,
     except: Option<(usize, usize)>,
 ) -> (Length, Length) {
@@ -236,7 +237,7 @@ mod tests {
     #[test]
     fn guides_snap_or_land_on_whole_steps() {
         let doc = doc_with_guide();
-        let step = mm(1.0);
+        let step: Step = mm(1.0).into();
         let all = AidSnap::default();
         // Near the left margin (10 mm): snaps to it.
         assert_eq!(place(&doc, 0, true, mm(10.6), mm(1.0), step, all, None), mm(10.0));
@@ -244,7 +245,7 @@ mod tests {
         assert_eq!(place(&doc, 0, true, mm(33.4), mm(1.0), step, all, None), mm(33.0));
         // Moving the guide itself: it does not snap to where it was.
         assert_eq!(place(&doc, 0, true, mm(50.4), mm(1.0), step, all, Some((0, 0))), mm(50.0));
-        assert_eq!(place(&doc, 0, true, mm(50.6), mm(0.1), mm(0.1), all, Some((0, 0))), mm(50.6));
+        assert_eq!(place(&doc, 0, true, mm(50.6), mm(0.1), mm(0.1).into(), all, Some((0, 0))), mm(50.6));
     }
 
     #[test]
@@ -322,7 +323,7 @@ mod tests {
         // A halves grid in the margins crosses at (105, 148.5): the held point
         // lands exactly there from nearby.
         doc.pages[0].guide_grid = Some(GuideGrid { pattern: GridPattern::Halves, fit: GridFit::Margins });
-        let (x, y) = place_point(&doc, 0, mm(105.4), mm(148.9), mm(1.0), mm(1.0), AidSnap::default(), Some((0, 0)));
+        let (x, y) = place_point(&doc, 0, mm(105.4), mm(148.9), mm(1.0), mm(1.0).into(), AidSnap::default(), Some((0, 0)));
         assert_eq!((x, y), (mm(105.0), mm(148.5)));
         // Replacing it on the same page keeps one guide.
         let moved = Guide::at_angle(x, y, 30.0, false);

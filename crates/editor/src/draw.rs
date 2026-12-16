@@ -8,6 +8,7 @@
 //! - Alt: the start point is the center (rectangles and ellipses).
 //! - A click without dragging makes a 50 x 50 mm shape (a 50 mm line) there.
 
+use document::units::Step;
 use crate::snap::{self, Guide, Targets};
 use document::edit::{Command, Parent};
 use document::history::History;
@@ -84,7 +85,7 @@ pub struct DrawTool {
     drawing: Option<Drawing>,
     /// Without a snap, points land on whole steps of this size (from the
     /// document's unit: 1 mm, 1 pt or 1/16 in).
-    pub step: Length,
+    pub step: Step,
     /// Which layout aids (margins, bleed, guides) it snaps to: the shown ones.
     pub aids: snap::AidSnap,
 }
@@ -98,7 +99,7 @@ impl DrawTool {
         DrawTool {
             shape,
             drawing: None,
-            step: Length::from_units(Length::UNITS_PER_MM),
+            step: Step::from(Length::from_units(Length::UNITS_PER_MM)),
             aids: snap::AidSnap::default(),
         }
     }

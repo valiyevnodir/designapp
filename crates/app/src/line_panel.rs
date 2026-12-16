@@ -227,7 +227,7 @@ impl App {
             c.push(Control::Note { rect: [left, y, right, y + ROW], text: tr!("line-sides"), dim: true });
             y += ROW - 6.0;
             let names = [tr!("line-side-top"), tr!("line-side-right"), tr!("line-side-bottom"), tr!("line-side-left")];
-            let unit = self.session.doc.display_unit;
+            let unit = self.session.doc.unit();
             for (i, (side, name)) in sides.into_iter().zip(names).enumerate() {
                 let r = row(y);
                 let on = !matches!(side, Shared::Same(None));
@@ -377,8 +377,8 @@ impl App {
             return;
         }
         if (SIDE_W..SIDE_W + 4).contains(&id) {
-            let unit = self.session.doc.display_unit;
-            if let Ok(v) = editor::input::parse_length(text, unit) {
+            let unit = self.session.doc.unit();
+            if let Ok(v) = editor::input::parse_length_at(text, unit, self.session.doc.density()) {
                 let v = Length::from_units(v.units().max(0));
                 self.apply_props_change(Change::Side((id - SIDE_W) as usize, Some(v)));
             }
@@ -426,7 +426,7 @@ impl App {
             return;
         }
         if (SIDE_W..SIDE_W + 4).contains(&id) {
-            let (fine, normal, big) = self.session.doc.display_unit.nudges();
+            let (fine, normal, big) = self.session.doc.unit().nudges();
             let step = if self.canvas.shift { big } else if self.canvas.ctrl { fine } else { normal };
             let steps = (dx / 4.0).round() as i64;
             let v = Length::from_units((Length::from_pt(start).units() + step.units() * steps).max(0));

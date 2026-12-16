@@ -34,7 +34,11 @@ pub enum Command {
     /// the tree, and the same IDs inside it). The reverse holds the old version.
     Replace { object: Object },
     /// Show and type lengths in another unit (display only).
+    /// In a document holding objects whose density is not decided yet, the
+    /// OLD unit's density is kept (so px numbers never jump).
     SetUnit { unit: crate::units::Unit },
+    /// Set the document's pixel density (None = not decided).
+    SetPpi { ppi: Option<crate::units::Density> },
     /// Put a page (with its objects) at a place in the page list (0 = first).
     /// Its IDs must come from `Document::new_id`; a page without its own size
     /// must have the document page size.
@@ -193,8 +197,17 @@ impl Command {
                 Ok(Command::Replace { object: old })
             }
             Command::SetUnit { unit } => {
+                let decide = doc.ppi.is_none() && doc.has_objects();
+                if decide {
+                    doc.ppi = Some(doc.density());
+                }
                 let old = std::mem::replace(&mut doc.display_unit, unit);
-                Ok(Command::SetUnit { unit: old })
+                let back = Command::SetUnit { unit: old };
+                Ok(if decide { Command::Batch(vec![back, Command::SetPpi { ppi: None }]) } else { back })
+            }
+            Command::SetPpi { ppi } => {
+                let old = std::mem::replace(&mut doc.ppi, ppi);
+                Ok(Command::SetPpi { ppi: old })
             }
             Command::InsertPage { index, page } => {
                 check_new_page(doc, &page)?;
@@ -775,6 +788,29 @@ pub(crate) mod tests {
     fn changing_the_unit_is_reversible() {
         let doc = Document::sample();
         assert_reversible(&doc, Command::SetUnit { unit: crate::units::Unit::In });
+        assert_reversible(&doc, Command::SetPpi { ppi: crate::units::Density::from_ppi(150.0) });
+    }
+
+    #[test]
+    fn the_density_waits_until_the_document_holds_something() {
+        use crate::units::{Density, Unit};
+        let px = Unit::Px(Density::SCREEN);
+        // Untouched: switching to px gives 72 per inch, nothing is decided.
+        let mut empty = Document::new();
+        empty.pages.push(Document::sample().pages[0].clone());
+        empty.pages[0].objects.clear();
+        Command::SetUnit { unit: px }.apply(&mut empty).unwrap();
+        assert_eq!(empty.ppi, None);
+        assert_eq!(empty.density(), Density::SCREEN);
+        // With objects: switching keeps the old unit's density (300 from mm),
+        // and undoing forgets it again.
+        let mut doc = Document::sample();
+        let before = doc.clone();
+        let back = Command::SetUnit { unit: px }.apply(&mut doc).unwrap();
+        assert_eq!(doc.ppi, Some(Density::PRINT));
+        assert_eq!(doc.unit(), Unit::Px(Density::PRINT));
+        back.apply(&mut doc).unwrap();
+        assert_eq!(doc, before);
     }
 
     fn three_pages() -> Document {

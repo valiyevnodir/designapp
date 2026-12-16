@@ -5,7 +5,7 @@
 //! The result is rounded once, at the end, to the nearest length unit
 //! (1/360,000 mm), so `100/3` is 33.3333 mm to within 1/720,000 mm.
 
-use document::units::{Length, Unit};
+use document::units::{Density, Length, Unit};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,12 +40,25 @@ enum Value {
     Number(f64),
 }
 
-/// Read a typed length. Plain numbers are in `unit`.
+/// Read a typed length. Plain numbers are in `unit`; a typed "px" counts
+/// at the px unit's density, else at 72 per inch (use `parse_length_at` in a
+/// document, whose density applies).
 pub fn parse_length(text: &str, unit: Unit) -> Result<Length, InputError> {
+    let density = match unit {
+        Unit::Px(d) => d,
+        _ => Density::SCREEN,
+    };
+    parse_length_at(text, unit, density)
+}
+
+/// Read a typed length in a document: plain numbers are in `unit`, a typed
+/// "px" is a pixel at `density` (the document's).
+pub fn parse_length_at(text: &str, unit: Unit, density: Density) -> Result<Length, InputError> {
     let mut p = Parser {
         chars: text.trim().chars().collect(),
         pos: 0,
-        unit_mm: unit.units() as f64 / Length::UNITS_PER_MM as f64,
+        unit_mm: unit.of(Length::from_units(Length::UNITS_PER_MM)).recip(),
+        px_mm: Unit::Px(density).of(Length::from_units(Length::UNITS_PER_MM)).recip(),
     };
     if p.chars.is_empty() {
         return Err(InputError::Empty);
@@ -64,7 +77,7 @@ pub fn parse_length(text: &str, unit: Unit) -> Result<Length, InputError> {
 
 /// Read a typed plain number (sums allowed, like `300*2`), without a unit.
 pub fn parse_number(text: &str) -> Option<f64> {
-    let mut p = Parser { chars: text.trim().chars().collect(), pos: 0, unit_mm: 1.0 };
+    let mut p = Parser { chars: text.trim().chars().collect(), pos: 0, unit_mm: 1.0, px_mm: 25.4 / 72.0 };
     if p.chars.is_empty() {
         return None;
     }
@@ -81,6 +94,8 @@ struct Parser {
     pos: usize,
     /// How many mm one plain number is (the document's unit).
     unit_mm: f64,
+    /// How many mm one typed "px" is (the document's density).
+    px_mm: f64,
 }
 
 impl Parser {
@@ -206,8 +221,8 @@ impl Parser {
             "" => return Ok(Value::Number(n)),
             "mm" => 1.0,
             "cm" => 10.0,
-            // Pixels at 72 per inch for now (the DPI setting comes later).
-            "pt" | "px" => 25.4 / 72.0,
+            "pt" => 25.4 / 72.0,
+            "px" => self.px_mm,
             "in" => 25.4,
             other => return Err(InputError::UnknownUnit(other.to_string())),
         };
@@ -257,7 +272,10 @@ mod tests {
         assert_eq!(parse_length("2", Unit::In), Ok(mm(50.8)));
         assert_eq!(parse_length("2+1mm", Unit::In), Ok(mm(51.8)));
         assert_eq!(parse_length("72", Unit::Pt), Ok(mm(25.4)));
-        assert_eq!(parse_length("72", Unit::Px), Ok(mm(25.4)));
+        assert_eq!(parse_length("72", Unit::Px(Density::SCREEN)), Ok(mm(25.4)));
+        assert_eq!(parse_length_at("300px", Unit::Mm, Density::PRINT), Ok(mm(25.4)));
+        let screen = Density::new(1920, mm(3000.0)).unwrap();
+        assert_eq!(parse_length("1920", Unit::Px(screen)), Ok(mm(3000.0)));
         assert_eq!(parse_length("1in+72px", Unit::Mm), Ok(mm(50.8)));
         assert_eq!(parse_length("1.5", Unit::Cm), Ok(mm(15.0)));
         assert_eq!(parse_length("10/2", Unit::Cm), Ok(mm(50.0)));

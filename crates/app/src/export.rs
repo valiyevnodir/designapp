@@ -128,7 +128,8 @@ impl App {
         } else {
             doc.pages.get(self.current_page_index_export()).and_then(|p| p.export.clone())
         };
-        let mut s = own.unwrap_or_else(|| self.settings.last_export.clone());
+        // Never exported: the last used settings at the document's ppi (Step 20).
+        let mut s = own.unwrap_or_else(|| ExportSettings { ppi: doc.density().ppi(), ..self.settings.last_export.clone() });
         if self.selecting() && !s.format.is_picture() {
             s.format = ExportFormat::Png;
         }
@@ -238,7 +239,7 @@ impl App {
     fn bleed_note(&self) -> String {
         let doc = &self.session.doc;
         let b = doc.bleed;
-        let unit = doc.display_unit;
+        let unit = doc.unit();
         let values = [b.top, b.bottom, b.inside, b.outside];
         let text = if values.iter().all(|v| *v == values[0]) {
             if values[0].units() == 0 { tr!("export-bleed-none") } else { format!("{} {}", unit.format(values[0]), unit.name()) }

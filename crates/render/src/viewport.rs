@@ -18,6 +18,10 @@ pub struct Viewport {
     /// The canvas size in window pixels.
     pub width: f64,
     pub height: f64,
+    /// Window pixels per point at 100% = actual size (Step 20c; set by the
+    /// window from the screen's real size, or for px documents 1 document
+    /// px = 1 screen pixel). 0 = not known: 1 window pixel per point.
+    pub hundred: f64,
 }
 
 impl Viewport {
@@ -103,9 +107,25 @@ impl Viewport {
         }
     }
 
-    /// The zoom in percent (100 % = one window pixel per point).
+    /// Window pixels per point at 100%.
+    fn hundred(&self) -> f64 {
+        if self.hundred > 0.0 { self.hundred } else { 1.0 }
+    }
+
+    /// The zoom in percent (100 % = actual size, see `hundred`).
     pub fn zoom_percent(&self, doc: &Document) -> Option<f64> {
-        Some(self.view(doc)?.scale * 100.0)
+        Some(self.view(doc)?.scale / self.hundred() * 100.0)
+    }
+
+    /// Zoom to `percent` around the middle of the canvas (within the zoom
+    /// limits). 100 = actual size.
+    pub fn zoom_to(&mut self, doc: &Document, percent: f64) {
+        let Some(v) = self.view(doc) else { return };
+        if !percent.is_finite() || percent <= 0.0 {
+            return;
+        }
+        let factor = self.hundred() * percent / 100.0 / v.scale;
+        self.zoom_at(doc, factor, self.width / 2.0, self.height / 2.0);
     }
 }
 
@@ -128,6 +148,17 @@ mod tests {
         assert!((before.0 - after.0).abs() < 1e-3 && (before.1 - after.1).abs() < 1e-3);
         vp.zoom_at(&doc, 1e9, 0.0, 0.0);
         assert_eq!(vp.view(&doc).unwrap().scale, MAX_SCALE);
+    }
+
+    #[test]
+    fn zooming_to_a_percent_uses_actual_size() {
+        let (doc, mut vp) = setup();
+        vp.hundred = 2.5;
+        vp.zoom_to(&doc, 100.0);
+        assert!((vp.view(&doc).unwrap().scale - 2.5).abs() < 1e-12);
+        assert!((vp.zoom_percent(&doc).unwrap() - 100.0).abs() < 1e-9);
+        vp.zoom_to(&doc, 400.0);
+        assert!((vp.view(&doc).unwrap().scale - 10.0).abs() < 1e-12);
     }
 
     #[test]

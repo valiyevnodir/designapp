@@ -28,6 +28,8 @@ pub struct Dialogs {
     /// A short message at the bottom of the window and when it goes away.
     pub toast: Option<(String, std::time::Instant)>,
     answer: Option<Answer>,
+    /// The measuring field's text when the box was answered (Screen size…).
+    pub last_measure: Option<(String, f64)>,
     /// A file dialog is open: its result arrives here.
     pending: Option<(Receiver<Option<PathBuf>>, Picked)>,
     /// The current save problem was already explained (not asked again
@@ -232,7 +234,9 @@ impl App {
         if let Some(m) = self.dialogs.message.as_mut() {
             m.set_window(size);
         }
-        if let Some(i) = self.dialogs.message.as_ref().and_then(|m| m.button_at(p)) {
+        if self.dialogs.message.as_mut().is_some_and(|m| m.measure_click(p)) {
+            self.redraw();
+        } else if let Some(i) = self.dialogs.message.as_ref().and_then(|m| m.button_at(p)) {
             self.answer(Some(i));
         } else if let Some(page) = self.dialogs.message.as_ref().and_then(|m| m.page_at(p)) {
             self.answer(Some(ui::PAGE_CHOICE + page));
@@ -241,8 +245,33 @@ impl App {
 
     /// Enter = the main (first) button (with pages: the picked page),
     /// Esc = no choice, arrows pick a page.
-    pub fn message_key(&mut self, key: &winit::keyboard::Key<&str>) {
+    pub fn message_key(&mut self, key: &winit::keyboard::Key<&str>, text: Option<&str>) {
         use winit::keyboard::{Key, NamedKey};
+        // A measuring field takes the typing (Enter and Esc still answer).
+        if let Some(field) = self.dialogs.message.as_mut().and_then(|m| m.measure.as_mut()).map(|m| &mut m.field) {
+            use ui::FieldKey;
+            let (shift, ctrl) = (self.canvas.shift, self.canvas.ctrl);
+            let k = match key {
+                Key::Named(NamedKey::ArrowLeft) => Some(FieldKey::Left),
+                Key::Named(NamedKey::ArrowRight) => Some(FieldKey::Right),
+                Key::Named(NamedKey::Home) => Some(FieldKey::Home),
+                Key::Named(NamedKey::End) => Some(FieldKey::End),
+                Key::Named(NamedKey::Backspace) => Some(FieldKey::Backspace),
+                Key::Named(NamedKey::Delete) => Some(FieldKey::Delete),
+                Key::Character("a") if ctrl => Some(FieldKey::SelectAll),
+                _ => None,
+            };
+            let typed = !matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape));
+            match (k, text) {
+                (Some(k), _) => field.key(k, shift, ctrl),
+                (None, Some(t)) if typed && !ctrl && t.chars().all(|c| !c.is_control()) => field.insert(t),
+                _ => {}
+            }
+            if typed {
+                self.redraw();
+                return;
+            }
+        }
         let step = self.dialogs.message.as_ref().map_or(1, |m| m.row_step());
         let arrow = match key {
             Key::Named(NamedKey::ArrowLeft) => Some(-1),
@@ -267,7 +296,8 @@ impl App {
     }
 
     fn answer(&mut self, choice: Option<usize>) {
-        self.dialogs.message = None;
+        // A measuring field's text goes to the answer (View > Screen size…).
+        self.dialogs.last_measure = self.dialogs.message.take().and_then(|m| m.measure).map(|m| (m.field.text, m.length));
         self.dialogs.page_pictures = None;
         if let Some(stop) = self.dialogs.page_pictures_stop.take() {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);

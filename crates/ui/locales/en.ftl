@@ -18,7 +18,7 @@ tool-rectangle = Rectangle (R)
 tool-ellipse = Ellipse (O)
 tool-line = Line (L)
 tool-text = Text (T)
-bar-zoom = Zoom (click: fit the page, 0)
+bar-zoom = Zoom (100% = actual size)
 bar-undo = Undo (Ctrl+Z)
 bar-redo = Redo (Ctrl+Shift+Z)
 bar-reference = Reference point: what x and y measure
@@ -62,6 +62,8 @@ menu-find = Find and replace…
 menu-fit-the-page = Fit the page
 menu-zoom-in = Zoom in
 menu-zoom-out = Zoom out
+menu-actual-size = Actual size
+menu-screen-size = Screen size…
 menu-rulers = Rulers
 menu-guides = Guides
 menu-margins = Margins
@@ -126,6 +128,7 @@ search-hint = Type what you want to do
 
 button-ok = OK
 button-cancel = Cancel
+button-apply = Apply
 button-later = Later
 button-choose-folder = Choose folder…
 button-choose-another = Choose another folder…
@@ -575,3 +578,11 @@ style-based-on = Based on: { $name }…
 style-based-on-none = Based on…
 style-delete = Delete “{ $name }”
 style-name-taken = A style called “{ $name }” already exists
+
+## Screen size (Step 20c: actual size on this screen)
+
+screen-size-title = Screen size
+screen-size-text = DesignApp believes this screen is { $width } mm wide. Hold a ruler to the line below: it should be exactly { $length } mm. If it is not, type how long it really is.
+screen-size-unknown = This screen does not say how big it is. Hold a ruler to the line below: type how long it really is, and 100% will show your documents at their real size.
+screen-size-measures = The line measures
+screen-size-forget = Use the screen's own size

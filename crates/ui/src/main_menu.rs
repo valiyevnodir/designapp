@@ -66,6 +66,9 @@ pub enum MenuMode {
     Bar,
     /// Ctrl+/: the search field and the results.
     Search,
+    /// A value field on top (the zoom button's menu, Step 20c: type a %),
+    /// then the entries, never filtered by what is typed.
+    Value,
 }
 
 const ROW_H: f64 = 28.0;
@@ -95,6 +98,19 @@ impl MainMenu {
         MainMenu { mode: MenuMode::Bar, ..MainMenu::new(at, entries, window) }
     }
 
+    /// A field showing `value` (all selected, ready to type over) above the
+    /// entries; Enter with no entry picked = the typed value
+    /// (`typed_value`).
+    pub fn with_value(at: (f64, f64), entries: Vec<MenuEntry>, window: (f64, f64), value: &str) -> MainMenu {
+        MainMenu { mode: MenuMode::Value, search: TextField::new(value), ..MainMenu::new(at, entries, window) }
+    }
+
+    /// The text typed into a value field, when Enter should use it (no
+    /// entry picked with the arrow keys).
+    pub fn typed_value(&self) -> Option<&str> {
+        (self.mode == MenuMode::Value && self.hot.is_none()).then_some(self.search.text.as_str())
+    }
+
     /// The command search: every entry can be found, none listed until typed.
     pub fn search_only(at: (f64, f64), entries: Vec<MenuEntry>, window: (f64, f64)) -> MainMenu {
         MainMenu { mode: MenuMode::Search, ..MainMenu::new(at, entries, window) }
@@ -105,7 +121,7 @@ impl MainMenu {
     }
 
     fn searching(&self) -> bool {
-        !self.search.text.trim().is_empty()
+        self.mode != MenuMode::Value && !self.search.text.trim().is_empty()
     }
 
     /// Every entry that does something, with its place in the menu.
@@ -348,10 +364,10 @@ impl MainMenu {
             if k == 0 && self.has_field() {
                 let field = [r[0] + PAD + 4.0, r[1] + PAD + 4.0, r[2] - PAD - 4.0, r[1] + PAD + SEARCH_H - 6.0];
                 out.extend(self.search.draw(field, true, theme));
-                if self.search.text.is_empty() {
+                if self.search.text.is_empty() && self.mode != MenuMode::Value {
                     out.push(UiItem::Text { x: field[0] + 8.0, y: field[1] + 5.0, size: text_size(), weight: 400, color: theme.dim, text: crate::tr!("search-placeholder") });
                 }
-                if c.rows.is_empty() {
+                if c.rows.is_empty() && self.mode != MenuMode::Value {
                     let hint = if self.searching() { crate::tr!("search-nothing") } else { crate::tr!("search-hint") };
                     out.push(UiItem::Text { x: r[0] + SIDE, y: c.top + 7.0, size: text_size(), weight: 400, color: theme.dim, text: hint });
                 }
@@ -450,5 +466,17 @@ mod tests {
         fn clone_rect(&self) -> [f64; 4] {
             self.rect
         }
+    }
+
+    #[test]
+    fn a_value_menu_keeps_its_entries_and_enter_uses_the_typed_value() {
+        let entries = vec![MenuEntry::action(1, "Fit", "0", true), MenuEntry::action(2, "Actual size", "", true)];
+        let mut m = MainMenu::with_value((10.0, 10.0), entries, (800.0, 600.0), "44%");
+        m.type_text("150");
+        assert_eq!(m.typed_value(), Some("150"));
+        assert_eq!(m.rows_shown().len(), 2, "typing never filters the entries");
+        m.step(true);
+        assert_eq!(m.typed_value(), None);
+        assert_eq!(m.chosen(), Some(1));
     }
 }

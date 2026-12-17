@@ -43,6 +43,11 @@ const SNAPPING: u32 = 3028;
 const CLIP: u32 = 3029;
 const PANELS: u32 = 3030;
 const TAB_RULER: u32 = 3036;
+const ACTUAL: u32 = 3037;
+const SCREEN_SIZE: u32 = 3038;
+/// The zoom menu's ready-made zooms (+ 0..4).
+const ZOOM_PERCENT: u32 = 3100;
+const ZOOM_PERCENTS: [f64; 4] = [50.0, 100.0, 200.0, 400.0];
 /// Memory use: Automatic, Light, Balanced, Fast.
 const MEMORY: u32 = 3031; // + 0..4
 const GROUP: u32 = 3040;
@@ -137,9 +142,11 @@ impl App {
             E::group(
                 &tr!("menu-view"),
                 vec![
-                    E::action(FIT, &tr!("menu-fit-the-page"), "0", true),
+                    E::action(FIT, &tr!("menu-fit-the-page"), "0 / Ctrl+0", true),
+                    E::action(ACTUAL, &tr!("menu-actual-size"), "Shift+0", true),
                     E::action(ZOOM_IN, &tr!("menu-zoom-in"), "Ctrl+=", true),
                     E::action(ZOOM_OUT, &tr!("menu-zoom-out"), "Ctrl+-", true),
+                    E::action(SCREEN_SIZE, &tr!("menu-screen-size"), "", true),
                     E::switch(RULERS, &tr!("menu-rulers"), "Shift+R", st.show_rulers).line(),
                     E::switch(TAB_RULER, &tr!("menu-tab-ruler"), "", st.show_tab_ruler),
                     E::switch(GUIDES, &tr!("menu-guides"), "Ctrl+;", st.show_guides),
@@ -325,7 +332,10 @@ impl App {
                 menu.leave_group();
             }
             Key::Named(NamedKey::Enter) => {
-                if !menu.enter_group() {
+                if let Some(text) = menu.typed_value().map(str::to_string) {
+                    self.close_main_menu();
+                    self.zoom_typed(&text);
+                } else if !menu.enter_group() {
                     if let Some(id) = menu.chosen() {
                         self.close_main_menu();
                         self.menu_action(id);
@@ -353,6 +363,24 @@ impl App {
         let s = letter.to_string();
         self.key(Key::Character(&s), Some(letter));
         (self.canvas.ctrl, self.canvas.shift, self.canvas.alt) = keep;
+    }
+
+    /// The zoom button's menu (Step 20c), under its field for any %.
+    pub fn zoom_entries(&self) -> Vec<MenuEntry> {
+        type E = MenuEntry;
+        let mut out = vec![
+            E::action(FIT, &tr!("menu-fit-the-page"), "0 / Ctrl+0", true),
+            E::action(ACTUAL, &tr!("menu-actual-size"), "Shift+0", true),
+            E::action(ZOOM_IN, &tr!("menu-zoom-in"), "Ctrl+=", true),
+            E::action(ZOOM_OUT, &tr!("menu-zoom-out"), "Ctrl+-", true),
+        ];
+        let now = self.viewport.zoom_percent(&self.session.doc).map(f64::round);
+        for (i, p) in ZOOM_PERCENTS.iter().enumerate() {
+            let e = E::switch(ZOOM_PERCENT + i as u32, &format!("{p:.0}%"), "", now == Some(*p));
+            out.push(if i == 0 { e.line() } else { e });
+        }
+        out.push(E::action(SCREEN_SIZE, &tr!("menu-screen-size"), "", true).line());
+        out
     }
 
     /// Zoom around the middle of the canvas.
@@ -404,6 +432,9 @@ impl App {
             }
             ZOOM_IN => self.zoom_step(true),
             ZOOM_OUT => self.zoom_step(false),
+            ACTUAL => self.zoom_to(100.0),
+            SCREEN_SIZE => self.open_screen_size(),
+            _ if (ZOOM_PERCENT..ZOOM_PERCENT + 4).contains(&id) => self.zoom_to(ZOOM_PERCENTS[(id - ZOOM_PERCENT) as usize]),
             RULERS => self.view_switch(|s| s.show_rulers = !s.show_rulers),
             GUIDES => self.toggle_guides(),
             MARGINS => self.view_switch(|s| s.show_margins = !s.show_margins),

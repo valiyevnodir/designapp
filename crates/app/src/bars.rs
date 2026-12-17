@@ -324,7 +324,11 @@ impl App {
             CLOSE => self.quit_requested = true,
             UNDO => self.undo(false),
             REDO => self.undo(true),
-            ZOOM => self.viewport.fit(),
+            ZOOM => {
+                if let Some(rect) = self.widgets.buttons.iter().find(|b| b.id == ZOOM).map(|b| b.rect) {
+                    self.open_zoom_menu(rect);
+                }
+            }
             _ if crate::find_bar::is_find_button(id) => self.find_button(id),
             _ if (REFERENCE..REFERENCE + 9).contains(&id) => {
                 let point = REF_POINTS[(id - REFERENCE) as usize];

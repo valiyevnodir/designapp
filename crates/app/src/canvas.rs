@@ -106,6 +106,13 @@ pub fn shortcut_letter(key: &Key<&str>, physical: PhysicalKey) -> Option<char> {
     if physical == PhysicalKey::Code(winit::keyboard::KeyCode::Slash) {
         return Some('/');
     }
+    // The number keys by their place (Shift+0 types ")" on many layouts,
+    // AZERTY types "à" without Shift).
+    if let PhysicalKey::Code(code) = physical {
+        if let Some(d) = code.to_string().strip_prefix("Digit").and_then(|d| d.chars().next()) {
+            return Some(d);
+        }
+    }
     if let Key::Character(c) = key {
         if let Some(ch) = c.chars().next().filter(char::is_ascii) {
             return Some(ch.to_ascii_lowercase());
@@ -229,6 +236,8 @@ impl App {
             }
             self.canvas.next_disk_check = Some(now + DISK_CHECK_INTERVAL);
             self.update_title();
+            // The window may have gone to another screen (Wayland tells no one).
+            self.update_monitor();
             // Fast memory use follows the memory free right now.
             if self.memory == editor::memory::MemoryMode::Fast {
                 self.apply_memory();
@@ -1063,6 +1072,17 @@ impl App {
         }
         if shift && !ctrl && !alt && letter == Some('r') {
             self.toggle_rulers_and_guides();
+            return true;
+        }
+        // Actual size: Shift+0 (Figma) or Ctrl+1 (InDesign).
+        if !alt && ((shift && !ctrl && letter == Some('0')) || (ctrl && !shift && letter == Some('1'))) {
+            self.zoom_to(100.0);
+            return true;
+        }
+        // Ctrl+0 fits the page, like 0.
+        if ctrl && !shift && !alt && letter == Some('0') {
+            self.viewport.fit();
+            self.update_overlay();
             return true;
         }
         if ctrl && !alt {

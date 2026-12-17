@@ -30,6 +30,7 @@ mod right_panel;
 mod spacing;
 mod text_panel;
 mod text;
+mod zoom;
 
 use editor::session::{self, Session};
 use editor::settings::Settings;
@@ -71,6 +72,8 @@ struct App {
     rotate_cursors: Vec<winit::cursor::CustomCursor>,
     /// How the picture gets into the window.
     screen: Option<Screen>,
+    /// The screen (monitor) the window is on, for actual size (Step 20c).
+    monitor: zoom::Monitor,
     /// Where the mouse is: on the canvas (`pointer`, canvas pixels) and in
     /// the window (`mouse`, window pixels).
     pointer: (f64, f64),
@@ -316,6 +319,7 @@ impl App {
         let shown = self.preedit_document();
         // The toolbar, built for every picture so it always shows the
         // current zoom, save state, selection and mouse position.
+        self.update_hundred();
         self.widgets = self.build_widgets();
         // Screen readers get the description of what this picture shows.
         self.access_update();
@@ -533,7 +537,11 @@ impl ApplicationHandler for App {
             WindowEvent::DataTransferReceived { serial, value, .. } => self.transfer_received(serial, value.as_ref()),
             // Closing saves first (a failed save asks).
             WindowEvent::CloseRequested => self.request_quit(),
-            WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resized(),
+            WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.resized();
+                self.update_monitor();
+            }
+            WindowEvent::Moved(_) => self.update_monitor(),
             WindowEvent::RedrawRequested => self.draw(),
             // Screen readers follow which window has the keyboard.
             WindowEvent::Focused(on) => self.access_focus(on),
@@ -869,7 +877,7 @@ impl ApplicationHandler for App {
                 let key = event.logical_key.as_ref();
                 let letter = canvas::shortcut_letter(&key, event.physical_key);
                 if self.message_open() {
-                    self.message_key(&key);
+                    self.message_key(&key, event.text.as_deref());
                     return;
                 }
                 // Ctrl+C / X / V in whichever text field is being typed in.
@@ -1034,6 +1042,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         window: None,
         rotate_cursors: Vec::new(),
         screen: None,
+        monitor: Default::default(),
         pointer: (0.0, 0.0),
         mouse: (0.0, 0.0),
         widgets: ui::Widgets::default(),

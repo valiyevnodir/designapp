@@ -24,7 +24,23 @@ pub struct MessageBox {
     pub page_hot: Option<usize>,
     /// The first row of pages shown.
     pub first_row: usize,
+    /// A line to measure with a ruler and a field for its length (View >
+    /// Screen size…, Step 20c).
+    pub measure: Option<Measure>,
 }
+
+/// A line `line` window pixels long under the text, then "`label` [field] mm".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measure {
+    pub line: f64,
+    /// The line's length in mm as believed.
+    pub length: f64,
+    pub field: crate::TextField,
+    pub label: String,
+}
+
+const MEASURE_H: f64 = 86.0;
+const MEASURE_FIELD_W: f64 = 90.0;
 
 const PAGES_WIDTH: f64 = 600.0;
 const CELL_W: f64 = 140.0;
@@ -50,6 +66,7 @@ impl MessageBox {
             pages: Vec::new(),
             page_hot: None,
             first_row: 0,
+            measure: None,
         }
     }
 
@@ -59,7 +76,31 @@ impl MessageBox {
     }
 
     fn width(&self) -> f64 {
-        if self.pages.is_empty() { WIDTH } else { PAGES_WIDTH }
+        let measure = self.measure.as_ref().map_or(0.0, |m| m.line + 2.0 * PAD + 8.0);
+        if self.pages.is_empty() { WIDTH.max(measure) } else { PAGES_WIDTH }
+    }
+
+    /// The measuring line's ends (x0, x1, y) and the field's rectangle.
+    fn measure_parts(&self) -> Option<((f64, f64, f64), [f64; 4])> {
+        let m = self.measure.as_ref()?;
+        let r = self.rect();
+        let top = r[1] + PAD + TITLE_H + 6.0 + LINE_H * self.lines().len() as f64 + 10.0;
+        let x0 = r[0] + (self.width() - m.line) / 2.0;
+        let fx = r[0] + PAD + label_width(&m.label) + 10.0;
+        let fy = top + 40.0;
+        Some(((x0, x0 + m.line, top + 14.0), [fx, fy, fx + MEASURE_FIELD_W, fy + 28.0]))
+    }
+
+    /// A press in the measuring field places the cursor (true: it was there).
+    pub fn measure_click(&mut self, p: (f64, f64)) -> bool {
+        let Some((_, f)) = self.measure_parts() else { return false };
+        if !(p.0 >= f[0] && p.0 < f[2] && p.1 >= f[1] && p.1 < f[3]) {
+            return false;
+        }
+        if let Some(m) = self.measure.as_mut() {
+            m.field.click(p.0 - f[0] - 6.0, false);
+        }
+        true
     }
 
     fn columns(&self) -> usize {
@@ -158,6 +199,7 @@ impl MessageBox {
     /// The box (left, top, right, bottom), in the middle of the window.
     pub fn rect(&self) -> [f64; 4] {
         let grid = if self.pages.is_empty() { 0.0 } else { 10.0 + self.rows_shown() as f64 * CELL_H };
+        let grid = grid + if self.measure.is_some() { MEASURE_H } else { 0.0 };
         let h = PAD * 2.0 + TITLE_H + 6.0 + LINE_H * self.lines().len() as f64 + grid + 16.0 + BUTTON_H;
         let x = ((self.window.0 - self.width()) / 2.0).max(4.0);
         let y = ((self.window.1 - h) / 2.5).max(4.0);
@@ -233,6 +275,17 @@ impl MessageBox {
             let number = (i + 1).to_string();
             let x = c[0] + (CELL_W - label_width(&number)) / 2.0;
             out.push(UiItem::Text { x, y: rect[3] + 6.0, size: text_size(), weight: 400, color: theme.text, text: number });
+        }
+        if let (Some(m), Some(((x0, x1, ly), f))) = (self.measure.as_ref(), self.measure_parts()) {
+            // The line on whole pixels, with ticks at both ends.
+            let (x0, x1, ly) = (x0.round(), x1.round(), ly.round());
+            out.push(UiItem::Rect { rect: [x0, ly, x1, ly + 2.0], color: theme.text, radius: 0.0 });
+            out.push(UiItem::Rect { rect: [x0, ly - 8.0, x0 + 1.0, ly + 10.0], color: theme.text, radius: 0.0 });
+            out.push(UiItem::Rect { rect: [x1 - 1.0, ly - 8.0, x1, ly + 10.0], color: theme.text, radius: 0.0 });
+            let y = f[1] + (f[3] - f[1] - text_size() * 1.2) / 2.0;
+            out.push(UiItem::Text { x: r[0] + PAD, y, size: text_size(), weight: 400, color: theme.text, text: m.label.clone() });
+            out.extend(m.field.draw(f, true, theme));
+            out.push(UiItem::Text { x: f[2] + 8.0, y, size: text_size(), weight: 400, color: theme.text, text: "mm".into() });
         }
         if self.rows() > self.rows_shown() {
             // A thin scroll bar at the right of the grid.

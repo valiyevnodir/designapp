@@ -72,6 +72,11 @@ pub struct Settings {
     /// printer (not on "Print to file").
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub printed_on_printer: bool,
+    /// Screens whose real width was measured by hand (Step 20c, View >
+    /// Screen size…): the screen's name -> its width in mm. Wins over the
+    /// size the screen reports.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub screen_widths: std::collections::BTreeMap<String, f64>,
 }
 
 /// The left panel's width at first.
@@ -115,6 +120,7 @@ impl Default for Settings {
             last_unit: Default::default(),
             print_folder: None,
             printed_on_printer: false,
+            screen_widths: Default::default(),
         }
     }
 }
@@ -204,6 +210,7 @@ mod tests {
             last_unit: document::units::Unit::Px(document::units::Density::SCREEN),
             print_folder: Some(PathBuf::from("/home/someone/Prints")),
             printed_on_printer: true,
+            screen_widths: [("eDP-1".to_string(), 309.5)].into(),
         };
         settings.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), settings);

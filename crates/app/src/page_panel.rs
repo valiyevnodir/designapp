@@ -426,16 +426,12 @@ impl App {
         let doc = &self.session.doc;
         let page = self.current_page_index();
         let anchor = self.canvas.tool.reference;
-        if let Some(command) = self.size_with_ppi(id, v) {
-            return command;
-        }
         let sized = |size: document::model::Size, width: bool| {
             if self.right.size_linked { SizeChange::Exact(proportional(size, width, v)) } else if width { SizeChange::Width(v) } else { SizeChange::Height(v) }
         };
         let page_size = doc.pages.get(page).map(|p| p.size()).unwrap_or(doc.page_size);
         match id {
-            DOC_W | PAPER_W => pagesize::command(doc, None, sized(doc.page_size, true), anchor),
-            DOC_H | PAPER_H => pagesize::command(doc, None, sized(doc.page_size, false), anchor),
+            DOC_W | PAPER_W | DOC_H | PAPER_H => self.px_rules().size(id, v).ok().flatten(),
             PAGE_W => pagesize::command(doc, Some(page), sized(page_size, true), anchor),
             PAGE_H => pagesize::command(doc, Some(page), sized(page_size, false), anchor),
             x if (MARGIN..MARGIN + 4).contains(&x) => pagesize::margin_command(doc, self.aids_target(), (x - MARGIN) as u8, v, self.right.margins_linked),
@@ -456,85 +452,33 @@ impl App {
         if id == PAPER_W || id == PAPER_H { document::units::Unit::Mm } else { self.session.doc.unit() }
     }
 
-    /// Which of a px document's three numbers a field is (None: not one).
-    fn qty_of(&self, id: u32) -> Option<Qty> {
-        if !self.session.doc.unit().is_px() {
-            return None;
-        }
-        match id {
-            DOC_W | DOC_H => Some(Qty::Pixels),
-            DOC_PPI | PPI_PRESET => Some(Qty::Ppi),
-            PAPER_W | PAPER_H => Some(Qty::Paper),
-            _ => None,
-        }
-    }
-
     /// Remember that one of the three numbers was typed (or dragged).
     pub fn page_typed(&mut self, id: u32) {
-        if let Some(q) = self.qty_of(id) {
+        if let Some(q) = qty_of(&self.session.doc, id) {
             self.right.px_order.typed(q);
         }
     }
 
-    /// A new pixel density. In physical units the size on paper stays and
-    /// the px numbers follow (answer 2); in px the number typed longest ago
-    /// follows: the px numbers (the same), or the size on paper (the whole
-    /// document scales, pixels kept). None when nothing changes.
-    fn ppi_command(&self, ppi: f64) -> Option<Command> {
-        let doc = &self.session.doc;
-        let d = Density::from_ppi(ppi.clamp(1.0, 10_000.0))?;
-        if doc.density() == d {
-            return None;
-        }
-        if doc.unit().is_px() && self.right.px_order.follower(Qty::Ppi) == Qty::Paper {
-            let r = Ratio::keeping_pixels(doc.density(), d)?;
-            return Some(scale_document(doc, r, Some(d)));
-        }
-        Some(Command::SetPpi { ppi: Some(d) })
+    /// The size rules with this window's state (order typed, link, reference point).
+    fn px_rules(&self) -> PxRules<'_> {
+        PxRules { doc: &self.session.doc, order: self.right.px_order, linked: self.right.size_linked, anchor: self.canvas.tool.reference }
     }
 
-    /// The document size typed in px (`DOC_W`/`DOC_H`, as a length at the
-    /// current density) or on paper (`PAPER_W`/`PAPER_H`) in a px document,
-    /// when the ppi follows: px typed = the size on paper stays, the ppi
-    /// becomes px / size; size on paper typed = the pixels stay, the ppi
-    /// changes and the whole document scales. None = an ordinary page size
-    /// change (the size on paper or the px follow).
-    fn size_with_ppi(&self, id: u32, v: Length) -> Option<Option<Command>> {
-        let q = self.qty_of(id)?;
-        if q == Qty::Ppi || self.right.px_order.follower(q) != Qty::Ppi {
-            return None;
-        }
-        let doc = &self.session.doc;
-        let old = doc.density();
-        let along = if id == DOC_W || id == PAPER_W { doc.page_size.width } else { doc.page_size.height };
-        if v.units() <= 0 || along.units() <= 0 || v == along {
-            return Some(None);
-        }
-        Some(match q {
-            // New px over the same paper: density = old * v / along.
-            // Linked: the other side's px follow the new ppi (the shape on
-            // paper stays). Not linked: the other side keeps its px, so its
-            // size on paper changes with the ppi.
-            Qty::Pixels => density_of(milli_pixels(old, v), 1, 1000, along.units()).and_then(|d| {
-                let ppi = Command::SetPpi { ppi: Some(d) };
-                if self.right.size_linked {
-                    return Some(ppi);
-                }
-                let r = Ratio::keeping_pixels(old, d)?;
-                let size = doc.page_size;
-                let change = if id == DOC_W { SizeChange::Height(r.of(size.height)) } else { SizeChange::Width(r.of(size.width)) };
-                Some(match pagesize::command(doc, None, change, self.canvas.tool.reference) {
-                    Some(other) => Command::Batch(vec![ppi, other]),
-                    None => ppi,
-                })
-            }),
-            // The same px over new paper: density = old * along / v, all scaled by v / along.
-            _ => {
-                let d = density_of(old.pixels, along.units(), old.per.units(), v.units());
-                let r = Ratio::reduced(v.units() as i128, along.units() as i128);
-                d.zip(r).map(|(d, r)| scale_document(doc, r, Some(d)))
+    fn ppi_command(&self, ppi: f64) -> Option<Command> {
+        self.px_rules().ppi(ppi).ok().flatten()
+    }
+
+    /// Explain a refused document size or ppi (only for typed numbers and
+    /// choices, never while a label is dragged).
+    fn explain_refusal(&mut self, refusal: Refusal) {
+        let text = match refusal {
+            Refusal::Paper(size) => {
+                let mm = document::units::Unit::Mm;
+                tr!("page-size-refused", w = mm.format(size.width), h = mm.format(size.height))
             }
-        })
+            Refusal::Ppi(ppi) => tr!("page-ppi-refused", ppi = format_ppi(ppi)),
+        };
+        self.toast(&text);
     }
 
     fn guide_grid_command(&self, columns: u32, column_gap: Length, rows: u32, row_gap: Length, fit: GridFit) -> Option<Command> {
@@ -563,12 +507,29 @@ impl App {
         self.page_typed(id);
         let unit = self.session.doc.unit();
         let count = |t: &str| t.trim().parse::<u32>().ok();
-        let command = match self.page_count(id) {
+        // The document size and the ppi: a refused number is explained.
+        let rule = match id {
             // The ppi takes decimals and sums ("300", "300 ppi", "150*2").
-            Some(_) if id == DOC_PPI => {
+            DOC_PPI => {
                 let t = text.trim().trim_end_matches("ppi").trim_end_matches("dpi").trim();
-                editor::input::parse_number(t).and_then(|v| self.ppi_command(v))
+                editor::input::parse_number(t).map(|v| self.px_rules().ppi(v))
             }
+            // The size on paper: plain numbers in mm.
+            PAPER_W | PAPER_H => parse_length_at(text, document::units::Unit::Mm, self.session.doc.density()).ok().map(|v| self.px_rules().size(id, v)),
+            DOC_W | DOC_H => parse_length_at(text, unit, self.session.doc.density()).ok().map(|v| self.px_rules().size(id, v)),
+            _ => None,
+        };
+        if let Some(rule) = rule {
+            match rule {
+                Ok(command) => self.run_page_command(command),
+                Err(refusal) => {
+                    self.explain_refusal(refusal);
+                    self.update_overlay();
+                }
+            }
+            return;
+        }
+        let command = match self.page_count(id) {
             Some(_) => count(text).and_then(|n| self.page_count_command(id, n)),
             // The size on paper: plain numbers in mm.
             None if id == PAPER_W || id == PAPER_H => parse_length_at(text, document::units::Unit::Mm, self.session.doc.density()).ok().and_then(|v| self.page_length_command(id, v)),
@@ -650,7 +611,13 @@ impl App {
         let page = self.current_page_index();
         let anchor = self.canvas.tool.reference;
         let command = match id {
-            PPI_PRESET => PPI_PRESETS.get(i).and_then(|v| self.ppi_command(*v)),
+            PPI_PRESET => match PPI_PRESETS.get(i).map(|v| self.px_rules().ppi(*v)) {
+                Some(Err(refusal)) => {
+                    self.explain_refusal(refusal);
+                    None
+                }
+                rule => rule.and_then(|r| r.ok().flatten()),
+            },
             DOC_TURN => pagesize::command(&self.session.doc, None, SizeChange::Sideways(i == 1), anchor),
             PAGE_TURN => pagesize::command(&self.session.doc, Some(page), SizeChange::Sideways(i == 1), anchor),
             READY => {
@@ -686,6 +653,153 @@ impl App {
         let (page, i) = if id >= MENU_PAGE { (Some(self.current_page_index()), id - MENU_PAGE) } else { (None, id - MENU_DOC) };
         let command = pagesize::command(&self.session.doc, page, SizeChange::Preset(i as usize), anchor);
         self.run_page_command(command);
+    }
+}
+
+/// Which of a px document's three numbers a field is (None: not one).
+fn qty_of(doc: &document::model::Document, id: u32) -> Option<Qty> {
+    if !doc.unit().is_px() {
+        return None;
+    }
+    match id {
+        DOC_W | DOC_H => Some(Qty::Pixels),
+        DOC_PPI | PPI_PRESET => Some(Qty::Ppi),
+        PAPER_W | PAPER_H => Some(Qty::Paper),
+        _ => None,
+    }
+}
+
+/// The rules for the document size, the ppi and (in px) the size on paper:
+/// what a typed (or dragged) number changes. Kept apart from the window so
+/// tests can type long sequences.
+pub struct PxRules<'a> {
+    pub doc: &'a document::model::Document,
+    pub order: PxOrder,
+    pub linked: bool,
+    pub anchor: editor::snap::RefPoint,
+}
+
+/// Why a typed number was refused: the page would leave PDF's limits on
+/// paper (1.06 to 5080 mm a side; the size it would have had), or the ppi
+/// would leave 1 to 10,000.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Refusal {
+    Paper(document::model::Size),
+    Ppi(f64),
+}
+
+/// Ok(None): nothing changes.
+pub type Rule = Result<Option<Command>, Refusal>;
+
+impl PxRules<'_> {
+    /// A new pixel density. In physical units the size on paper stays and
+    /// the px numbers follow (answer 2); in px the number typed longest ago
+    /// follows: the px numbers (the same), or the size on paper (the whole
+    /// document scales, pixels kept).
+    pub fn ppi(&self, ppi: f64) -> Rule {
+        let doc = self.doc;
+        if !(1.0..=10_000.0).contains(&ppi) {
+            return Err(Refusal::Ppi(ppi));
+        }
+        let Some(d) = Density::from_ppi(ppi) else { return Ok(None) };
+        if doc.density() == d {
+            return Ok(None);
+        }
+        if doc.unit().is_px() && self.order.follower(Qty::Ppi) == Qty::Paper {
+            let Some(r) = Ratio::keeping_pixels(doc.density(), d) else { return Ok(None) };
+            return self.check(scale_document(doc, r, Some(d)));
+        }
+        Ok(Some(Command::SetPpi { ppi: Some(d) }))
+    }
+
+    /// The document size typed: `DOC_W`/`DOC_H` (in the document unit; in
+    /// px a length at the current density) or `PAPER_W`/`PAPER_H` (px
+    /// documents only).
+    pub fn size(&self, id: u32, v: Length) -> Rule {
+        if let Some(rule) = self.size_with_ppi(id, v) {
+            return rule;
+        }
+        let width = id == DOC_W || id == PAPER_W;
+        let size = self.doc.page_size;
+        let new = if self.linked {
+            proportional(size, width, v)
+        } else if width {
+            document::model::Size { width: v, ..size }
+        } else {
+            document::model::Size { height: v, ..size }
+        };
+        if !pagesize::within_limits(new) {
+            return Err(Refusal::Paper(new));
+        }
+        Ok(pagesize::command(self.doc, None, SizeChange::Exact(new), self.anchor))
+    }
+
+    /// The command, unless the document it makes has a page outside PDF's
+    /// limits or a ppi outside 1 to 10,000 (tried on a copy).
+    fn check(&self, command: Command) -> Rule {
+        let mut copy = self.doc.clone();
+        if command.clone().apply(&mut copy).is_err() {
+            return Ok(None);
+        }
+        let sizes = std::iter::once(copy.page_size).chain(copy.pages.iter().map(|p| p.size()));
+        for size in sizes {
+            if !pagesize::within_limits(size) {
+                return Err(Refusal::Paper(size));
+            }
+        }
+        let ppi = copy.density().ppi();
+        if !(1.0..=10_000.0).contains(&ppi) {
+            return Err(Refusal::Ppi(ppi));
+        }
+        Ok(Some(command))
+    }
+
+    /// The document size typed in px (`DOC_W`/`DOC_H`, as a length at the
+    /// current density) or on paper (`PAPER_W`/`PAPER_H`) in a px document,
+    /// when the ppi follows: px typed = the size on paper stays, the ppi
+    /// becomes px / size; size on paper typed = the pixels stay, the ppi
+    /// changes and the whole document scales. None = an ordinary page size
+    /// change (the size on paper or the px follow).
+    fn size_with_ppi(&self, id: u32, v: Length) -> Option<Rule> {
+        let q = qty_of(self.doc, id)?;
+        if q == Qty::Ppi || self.order.follower(q) != Qty::Ppi {
+            return None;
+        }
+        let doc = self.doc;
+        let old = doc.density();
+        let width = id == DOC_W || id == PAPER_W;
+        let along = if width { doc.page_size.width } else { doc.page_size.height };
+        if v.units() <= 0 || along.units() <= 0 || v == along {
+            return Some(Ok(None));
+        }
+        let command = match q {
+            // New px over the same paper: density = old * v / along.
+            // Linked: the other side's px follow the new ppi (the shape on
+            // paper stays). Not linked: the other side keeps its px, so its
+            // size on paper changes with the ppi.
+            Qty::Pixels => density_of(milli_pixels(old, v), 1, 1000, along.units()).and_then(|d| {
+                let ppi = Command::SetPpi { ppi: Some(d) };
+                if self.linked {
+                    return Some(ppi);
+                }
+                let r = Ratio::keeping_pixels(old, d)?;
+                let size = doc.page_size;
+                let other = if width { document::model::Size { height: r.of(size.height), ..size } } else { document::model::Size { width: r.of(size.width), ..size } };
+                Some(match pagesize::command(doc, None, SizeChange::Exact(other), self.anchor) {
+                    Some(resize) => Command::Batch(vec![ppi, resize]),
+                    None if other == size => ppi,
+                    // Outside the limits: refused by the check below.
+                    None => Command::Batch(vec![ppi, Command::SetDocumentPageSize { size: other }]),
+                })
+            }),
+            // The same px over new paper: density = old * along / v, all scaled by v / along.
+            _ => {
+                let d = density_of(old.pixels, along.units(), old.per.units(), v.units());
+                let r = Ratio::reduced(v.units() as i128, along.units() as i128);
+                d.zip(r).map(|(d, r)| scale_document(doc, r, Some(d)))
+            }
+        };
+        Some(command.map_or(Ok(None), |c| self.check(c)))
     }
 }
 
@@ -760,5 +874,115 @@ mod tests {
             assert!((d.pixels_in(width) - before).abs() < 1e-6, "round {round}: pixels moved");
             assert!(d.pixels as i128 <= Density::LIMIT && d.per.units() as i128 <= Density::LIMIT);
         }
+    }
+
+    /// Long random sequences of typing px, sizes on paper and ppi (link on
+    /// and off): every typed number must land, and the number typed just
+    /// before it must stay. Prints every case that does not.
+    #[test]
+    fn every_typed_number_lands_and_the_one_before_stays() {
+        use document::units::Unit;
+        let mut seed: u64 = 0x2545F4914F6CDD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut failures = Vec::new();
+        let mut refused = 0;
+        for run in 0..40 {
+            let mut doc = crate::dialogs::blank_document(Unit::Px(Density::SCREEN));
+            doc.ppi = Some(Density::SCREEN);
+            let mut order = PxOrder::default();
+            for step in 0..60 {
+                let linked = next() % 2 == 0;
+                let px = |d: &document::model::Document| (d.density().pixels_in(d.page_size.width), d.density().pixels_in(d.page_size.height));
+                let mm = |d: &document::model::Document| (d.page_size.width.to_mm(), d.page_size.height.to_mm());
+                let before = (px(&doc), mm(&doc), doc.density().ppi());
+                let what = next() % 5;
+                let (id, q, value) = match what {
+                    0 | 1 => (if what == 0 { DOC_W } else { DOC_H }, Qty::Pixels, (next() % 8000 + 50) as f64),
+                    2 | 3 => (if what == 2 { PAPER_W } else { PAPER_H }, Qty::Paper, (next() % 2000 + 20) as f64),
+                    _ => (DOC_PPI, Qty::Ppi, (next() % 600 + 20) as f64),
+                };
+                let locked = order.0[0];
+                order.typed(q);
+                let rules = PxRules { doc: &doc, order, linked, anchor: editor::snap::RefPoint::TopLeft };
+                let command = match q {
+                    Qty::Ppi => rules.ppi(value),
+                    Qty::Pixels => rules.size(id, doc.density().length_of(value)),
+                    Qty::Paper => rules.size(id, Length::from_mm(value)),
+                };
+                let label = format!("run {run} step {step}: {q:?} {} = {value} (linked {linked}, locked {locked:?}) from px {:?} mm {:?} ppi {}", if id == DOC_W || id == PAPER_W { "W" } else if id == DOC_PPI { "" } else { "H" }, before.0, before.1, before.2);
+                let command = match command {
+                    Err(Refusal::Paper(size)) => {
+                        if pagesize::within_limits(size) {
+                            failures.push(format!("{label}: refused a page that fits"));
+                        }
+                        refused += 1;
+                        continue;
+                    }
+                    Err(Refusal::Ppi(p)) => {
+                        if (1.0..=10_000.0).contains(&p) {
+                            failures.push(format!("{label}: refused a ppi that fits"));
+                        }
+                        refused += 1;
+                        continue;
+                    }
+                    Ok(None) => {
+                        let now = match id {
+                            DOC_W => before.0 .0,
+                            DOC_H => before.0 .1,
+                            PAPER_W => before.1 .0,
+                            PAPER_H => before.1 .1,
+                            _ => before.2,
+                        };
+                        if (now - value).abs() > 0.0005 {
+                            failures.push(format!("{label}: NOTHING HAPPENED"));
+                        }
+                        continue;
+                    }
+                    Ok(Some(command)) => command,
+                };
+                if command.apply(&mut doc).is_err() {
+                    failures.push(format!("{label}: command failed"));
+                    continue;
+                }
+                let after = (px(&doc), mm(&doc), doc.density().ppi());
+                if !pagesize::within_limits(doc.page_size) {
+                    failures.push(format!("{label}: the page left PDF's limits: mm {:?}", after.1));
+                }
+                let shown = match id {
+                    DOC_W => after.0 .0,
+                    DOC_H => after.0 .1,
+                    PAPER_W => after.1 .0,
+                    PAPER_H => after.1 .1,
+                    _ => after.2,
+                };
+                // Lengths are whole 1/360,000 mm: at very high ppi one of them
+                // is a visible part of a pixel.
+                let unit_px = doc.density().pixels_in(Length::from_units(1));
+                let tolerance = if q == Qty::Ppi { 0.0005 } else { 0.00005_f64.max(unit_px) };
+                if (shown - value).abs() > tolerance {
+                    failures.push(format!("{label}: shows {shown}"));
+                }
+                // The one typed before (if another) keeps its numbers.
+                let kept = match locked {
+                    Qty::Pixels if q != Qty::Pixels => (before.0 .0 - after.0 .0).abs().max((before.0 .1 - after.0 .1).abs()) < 0.001 || !linked && q == Qty::Paper,
+                    Qty::Paper if q != Qty::Paper => (before.1 .0 - after.1 .0).abs().max((before.1 .1 - after.1 .1).abs()) < 0.0001 || !linked && q == Qty::Pixels,
+                    Qty::Ppi if q != Qty::Ppi => (before.2 - after.2).abs() < 0.0005,
+                    _ => true,
+                };
+                if !kept {
+                    failures.push(format!("{label}: the {locked:?} typed before changed: px {:?} mm {:?} ppi {}", after.0, after.1, after.2));
+                }
+            }
+        }
+        for f in failures.iter().take(40) {
+            println!("{f}");
+        }
+        println!("{refused} refused (outside PDF's limits)");
+        assert!(failures.is_empty(), "{} failures", failures.len());
     }
 }

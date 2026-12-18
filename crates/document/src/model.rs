@@ -417,6 +417,12 @@ pub struct ExportSettings {
     /// PDF for print: a line with the file name, page number and date.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub page_info: bool,
+    /// PDF for print (Step 20d): pictures sharper than this many pixels per
+    /// inch are brought down to exactly it (lossless); None = Original (every
+    /// picture keeps its pixels). Cropped pictures keep only the part shown
+    /// either way. File > Print uses the same choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_ppi: Option<f64>,
 }
 
 impl Default for ExportSettings {
@@ -431,6 +437,7 @@ impl Default for ExportSettings {
             range: String::new(),
             crop_marks: false,
             page_info: false,
+            picture_ppi: None,
         }
     }
 }

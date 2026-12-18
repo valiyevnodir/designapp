@@ -66,6 +66,9 @@ pub(crate) struct FontSet {
     pub(crate) groups: Vec<String>,
     /// The opacities used (1/1000), each a graphics state `/GSn` (Step 17a).
     pub(crate) alphas: Vec<u16>,
+    /// Pictures reworked for print (Step 20d): the exact place (own space,
+    /// points) of each shape's new picture, by the shape.
+    pub(crate) exact_pictures: HashMap<crate::model::Id, [f64; 4]>,
 }
 
 impl FontSet {

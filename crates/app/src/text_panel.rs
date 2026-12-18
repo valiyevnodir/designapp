@@ -1527,7 +1527,7 @@ pub(crate) enum TextWhat {
 }
 
 /// A text cut into lines of at most `width` pixels (by words).
-fn wrap(text: &str, width: f64) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: f64) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {

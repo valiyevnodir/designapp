@@ -198,7 +198,7 @@ pub fn part_file(doc: &Document, key: &str, part: [f64; 4], ppi: f64) -> Option<
 }
 
 /// A rectangle of rows of samples (any bits per pixel).
-fn crop(look: &Look, width: u32, data: &[u8], (l, t, r, b): (u32, u32, u32, u32)) -> Vec<u8> {
+pub(crate) fn crop(look: &Look, width: u32, data: &[u8], (l, t, r, b): (u32, u32, u32, u32)) -> Vec<u8> {
     let row = look.row_bytes(width);
     let new_row = look.row_bytes(r - l);
     let bpp = look.colors.channels() as usize * look.bits as usize;
@@ -224,7 +224,7 @@ fn crop(look: &Look, width: u32, data: &[u8], (l, t, r, b): (u32, u32, u32, u32)
 /// A picture's stored pixels, upright, with their own look: JPEGs read in
 /// their own colours (gray, RGB or CMYK) and turned by their orientation; a
 /// PNG's own data unpacked; fax data as 1-bit gray.
-fn upright_pixels(data: &ImageData) -> Option<(Look, Vec<u8>, Option<Vec<u8>>)> {
+pub(crate) fn upright_pixels(data: &ImageData) -> Option<(Look, Vec<u8>, Option<Vec<u8>>)> {
     match data {
         ImageData::Pixels { look, data, alpha, .. } => Some((look.clone(), data.clone(), alpha.clone())),
         ImageData::Packed { width, height, look, packing: Packing::Png, bytes } => {

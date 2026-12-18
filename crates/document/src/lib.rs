@@ -17,6 +17,7 @@ pub mod pages;
 pub mod pdf;
 pub mod scale;
 pub mod picture_file;
+pub mod print_pictures;
 mod pdf_text;
 pub mod styles;
 pub mod text;

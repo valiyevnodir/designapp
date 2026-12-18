@@ -29,6 +29,8 @@ const ONE_FILE: u32 = 1508;
 const CROP_MARKS: u32 = 1509;
 const PAGE_INFO: u32 = 1510;
 const EXPORT: u32 = 1511;
+const PIC_PPI: u32 = 1512;
+const PIC_PRESET: u32 = 1513;
 
 pub fn is_export_id(id: u32) -> bool {
     (1500..1550).contains(&id)
@@ -47,6 +49,10 @@ const FOLD_KEY: &str = "export";
 const ROW: f64 = 32.0;
 const FIELD_H: f64 = 26.0;
 const PRESETS: [f64; 3] = [72.0, 150.0, 300.0];
+/// Pictures in a PDF for print (Step 20d): Original, then these.
+const PICTURE_PRESETS: [f64; 3] = [300.0, 150.0, 100.0];
+/// A label drag on "Pictures" starts here when it says Original.
+const PICTURE_START: f64 = 300.0;
 
 /// The section's state (in the right panel's state).
 #[derive(Default)]
@@ -223,6 +229,25 @@ impl App {
                 y += ROW;
             }
         } else {
+            // Pictures (Step 20d): Original or a resolution they come down to.
+            let r = row(y);
+            let text = s.picture_ppi.map_or_else(|| tr!("export-original"), format_ppi);
+            c.push(Control::Field { id: PIC_PPI, rect: [left + 88.0, r[1], right, r[3]], text, label: Some((tr!("export-pictures"), [left, r[1], left + 86.0, r[3]])), scrub: true });
+            y += ROW;
+            let r = row(y);
+            let mut names = vec![tr!("export-original")];
+            names.extend(PICTURE_PRESETS.iter().map(|v| format!("{v}")));
+            let selected = match s.picture_ppi {
+                None => Some(0),
+                Some(v) => PICTURE_PRESETS.iter().position(|p| (*p - v).abs() < 1e-9).map(|i| i + 1),
+            };
+            c.push(Control::Choice { id: PIC_PRESET, rect: [left + 88.0, r[1], right, r[3]], options: options(&names), selected });
+            y += ROW;
+            for line in crate::text_panel::wrap(&tr!("export-pictures-hint"), right - left) {
+                c.push(Control::Note { rect: [left, y, right, y + 20.0], text: line, dim: true });
+                y += 20.0;
+            }
+            y += ROW - 20.0;
             c.push(Control::Toggle { id: CROP_MARKS, rect: row(y), label: tr!("export-crop-marks"), on: s.crop_marks });
             y += ROW;
             c.push(Control::Toggle { id: PAGE_INFO, rect: row(y), label: tr!("export-page-info"), on: s.page_info });
@@ -370,6 +395,7 @@ impl App {
         match id {
             PAGES => s.pages = [ExportPages::This, ExportPages::All, ExportPages::Range][i.min(2)],
             PPI_PRESET => s.ppi = PRESETS[i.min(2)],
+            PIC_PRESET => s.picture_ppi = if i == 0 { None } else { Some(PICTURE_PRESETS[(i - 1).min(2)]) },
             _ => return,
         }
         self.set_export(s);
@@ -383,9 +409,16 @@ impl App {
             return;
         }
         let t = text.trim().trim_end_matches('%').trim_end_matches("ppi").trim();
+        // Empty or "Original" = every picture keeps its pixels.
+        if id == PIC_PPI && (t.is_empty() || t.eq_ignore_ascii_case(&tr!("export-original")) || t.eq_ignore_ascii_case("original")) {
+            s.picture_ppi = None;
+            self.set_export(s);
+            return;
+        }
         let Some(v) = editor::input::parse_number(t) else { return };
         match id {
             PPI if v > 0.0 => s.ppi = v.clamp(1.0, 10000.0),
+            PIC_PPI if v > 0.0 => s.picture_ppi = Some(v.clamp(1.0, 10000.0)),
             QUALITY => s.quality = v.round().clamp(1.0, 100.0) as u8,
             _ => return,
         }
@@ -394,7 +427,11 @@ impl App {
 
     pub fn export_scrub_start(&mut self, id: u32) {
         let s = self.export_settings();
-        self.right.export.scrub = Some(if id == QUALITY { s.quality as f64 } else { s.ppi });
+        self.right.export.scrub = Some(match id {
+            QUALITY => s.quality as f64,
+            PIC_PPI => s.picture_ppi.unwrap_or(PICTURE_START),
+            _ => s.ppi,
+        });
         self.right.export.live = Some(s);
         self.begin_endless_drag();
     }
@@ -409,7 +446,12 @@ impl App {
             live.quality = (start + steps * step).round().clamp(1.0, 100.0) as u8;
         } else {
             let step = if self.canvas.shift { 10.0 } else if self.canvas.ctrl { 0.1 } else { 1.0 };
-            live.ppi = ((start + steps * step) * 10.0).round().clamp(10.0, 100000.0) / 10.0;
+            let v = ((start + steps * step) * 10.0).round().clamp(10.0, 100000.0) / 10.0;
+            if id == PIC_PPI {
+                live.picture_ppi = Some(v);
+            } else {
+                live.ppi = v;
+            }
         }
         self.redraw();
     }
@@ -501,7 +543,7 @@ impl App {
                 let pages: Vec<usize> = items.iter().filter_map(|i| if let Item::Page(p) = i { Some(*p) } else { None }).collect();
                 let file = paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let info = s.page_info.then(|| pages.iter().map(|p| page_info_line(&file, *p + 1, doc.pages.len(), &when)).collect());
-                let options = document::pdf::PrintOptions { crop_marks: s.crop_marks, info, title, page_only: false, paper: None };
+                let options = document::pdf::PrintOptions { crop_marks: s.crop_marks, info, title, page_only: false, paper: None, picture_ppi: s.picture_ppi };
                 export_print_pdf(&doc, &pages, &options, &paths[0])
             } else if items.len() > 1 && paths.len() == 1 {
                 export_one_tiff(&doc, &items, &paths[0], s.ppi, see_through)
@@ -625,7 +667,7 @@ mod tests {
         // A PDF for print of two pages with the information line.
         let path = dir.join("print.pdf");
         let info = Some(vec![page_info_line("print.pdf", 1, 2, "2026-12-08 12:00"), page_info_line("print.pdf", 2, 2, "2026-12-08 12:00")]);
-        let options = document::pdf::PrintOptions { crop_marks: true, info, title: "Sample".into(), page_only: false, paper: None };
+        let options = document::pdf::PrintOptions { crop_marks: true, info, title: "Sample".into(), page_only: false, paper: None, picture_ppi: None };
         let done = export_print_pdf(&doc, &[0, 1], &options, &path).unwrap();
         assert!(done.contains("print.pdf"), "{done}");
         let pdf = std::fs::read(&path).unwrap();

@@ -580,7 +580,7 @@ impl ImageData {
 /// (16 bits: the high byte; CMYK: a plain conversion; palettes looked up;
 /// fewer than 8 bits: spread over 0..255). Colour profiles are not applied
 /// on screen yet (the colour step).
-fn to_screen(look: &Look, width: u32, height: u32, data: &[u8]) -> Option<(u8, Vec<u8>)> {
+pub(crate) fn to_screen(look: &Look, width: u32, height: u32, data: &[u8]) -> Option<(u8, Vec<u8>)> {
     let row = look.row_bytes(width);
     if data.len() < row * height as usize {
         return None;

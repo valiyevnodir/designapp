@@ -466,6 +466,8 @@ struct PageWriter<'a> {
     line_start: Option<(Length, Length)>,
     /// The pictures the document uses, in order: picture n is `/Im<n+1>`.
     images: Vec<String>,
+    /// The object being drawn (its picture may have an exact place).
+    drawing: Option<crate::model::Id>,
 }
 
 impl PageWriter<'_> {
@@ -572,7 +574,8 @@ impl PageWriter<'_> {
         let Some(data) = self.doc.image_data.get(&fill.image) else { return };
         let Some(b) = crate::turn::own_box(kind) else { return };
         let b = [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
-        let rect = crate::image::placement(fill, data.shown_size(), b);
+        let exact = self.drawing.and_then(|id| self.fonts.exact_pictures.get(&id)).copied();
+        let rect = exact.unwrap_or_else(|| crate::image::placement(fill, data.shown_size(), b));
         self.out.push_str("q\n");
         shape(self);
         self.out.push_str("W n\n");
@@ -750,6 +753,7 @@ impl PageWriter<'_> {
     }
 
     fn object(&mut self, object: &DocObject) {
+        self.drawing = Some(object.id);
         {
             match &object.kind {
                 // A group: its contents as one transparency group (Step
@@ -984,6 +988,7 @@ fn objects_content(doc: &Document, page: &Page, fonts: &mut FontSet) -> String {
         out: String::new(),
         line_start: None,
         images: crate::image::used_images(doc),
+        drawing: None,
     };
     writer.objects(&page.objects);
     writer.out
@@ -1467,6 +1472,10 @@ pub struct PrintOptions {
     /// margins): each sheet is scaled to fit inside the margins, keeping its
     /// proportions, and centred there. None = the sheet is the paper.
     pub paper: Option<Paper>,
+    /// Pictures sharper than this (pixels per inch) are brought down to it
+    /// (Step 20d); None = their own pixels. Cropped pictures keep only the
+    /// part shown either way.
+    pub picture_ppi: Option<f64>,
 }
 
 /// A paper to print on (points): size and margins (left, top, right, bottom).
@@ -1524,9 +1533,14 @@ const INFO_SIZE_PT: f64 = 8.0;
 /// page, BleedBox = page + bleed. Fonts embedded (only the letters used),
 /// pictures at their full resolution, no editable data and nothing attached.
 pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Result<Vec<u8>> {
+    // Cropped pictures cut to the part shown, sharper ones brought down to
+    // the chosen resolution (Step 20d), on a copy.
+    let prepared = crate::print_pictures::prepare(doc, pages, options.picture_ppi);
+    let doc = &prepared.doc;
     let mut pdf = PdfDoc::with_version("1.7");
     let pages_id = pdf.new_object_id();
     let mut fonts = FontSet::default();
+    fonts.exact_pictures = prepared.exact;
     let mm = |v: f64| Length::from_mm(v);
     let marks_wanted = options.crop_marks || options.info.is_some();
     struct Sheet {
@@ -2266,7 +2280,7 @@ mod print_tests {
         };
         let id = doc.new_id();
         doc.pages[0].objects.push(DocObject::new(id, ObjectKind::Rect(rect)));
-        let options = PrintOptions { crop_marks: true, info: Some(vec!["Poster   Page 1".into()]), title: "Poster".into(), page_only: false, paper: None };
+        let options = PrintOptions { crop_marks: true, info: Some(vec!["Poster   Page 1".into()]), title: "Poster".into(), page_only: false, paper: None, picture_ppi: None };
         let bytes = print_pdf(&doc, &[0], &options).unwrap();
         let pdf = PdfDoc::load_mem(&bytes).unwrap();
         let pages = pdf.get_pages();

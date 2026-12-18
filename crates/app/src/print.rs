@@ -41,6 +41,8 @@ impl App {
             return;
         }
         let current = self.viewport.page.min(doc.pages.len() - 1);
+        // Pictures as the Export section says for this page (Step 20d).
+        let picture_ppi = doc.pages[current].export.as_ref().unwrap_or(&self.settings.last_export).picture_ppi;
         let title = self.session.name().to_string();
         // "Print to file" starts in the last folder used, named after the
         // document (unless the last print went to a printer).
@@ -52,7 +54,7 @@ impl App {
         let (tx, rx) = channel();
         self.dialogs.printing = Some(rx);
         std::thread::spawn(move || {
-            let answer = portal_print(&doc, current, &title, start_file);
+            let answer = portal_print(&doc, current, &title, start_file, picture_ppi);
             let _ = tx.send(answer);
             if let Some(p) = proxy {
                 p.wake_up();
@@ -136,13 +138,13 @@ fn chosen_paper(chosen: &Chosen) -> Option<document::pdf::Paper> {
 }
 
 /// The PDF to print, from what the print window chose.
-fn print_bytes(doc: &document::model::Document, current: usize, title: &str, chosen: &Chosen) -> Result<Vec<u8>, String> {
+fn print_bytes(doc: &document::model::Document, current: usize, title: &str, chosen: &Chosen, picture_ppi: Option<f64>) -> Result<Vec<u8>, String> {
     let pages = chosen_pages(chosen, doc.pages.len(), current);
     // To a file: KDE's portal copies our PDF as it is, so the paper is ours
     // to apply; to a printer it gives the paper to the printing system.
     let to_file = chosen.contains_key("output-uri");
     let paper = if to_file { chosen_paper(chosen) } else { None };
-    let options = document::pdf::PrintOptions { title: title.to_string(), page_only: true, paper, ..Default::default() };
+    let options = document::pdf::PrintOptions { title: title.to_string(), page_only: true, paper, picture_ppi, ..Default::default() };
     document::pdf::print_pdf(doc, &pages, &options).map_err(|e| e.to_string())
 }
 
@@ -205,14 +207,14 @@ fn write_print_file(bytes: &[u8], title: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
-fn portal_print(doc: &document::model::Document, current: usize, title: &str, start_file: Option<PathBuf>) -> PrintAnswer {
+fn portal_print(doc: &document::model::Document, current: usize, title: &str, start_file: Option<PathBuf>, picture_ppi: Option<f64>) -> PrintAnswer {
     // No session bus at all: nothing to print with.
     let Ok(conn) = zbus::blocking::Connection::session() else {
         return PrintAnswer::NotAvailable;
     };
     let page = &doc.pages[current];
     let size = (page.width.to_mm(), page.height.to_mm());
-    let make = |chosen: &Chosen| -> Result<PathBuf, String> { write_print_file(&print_bytes(doc, current, title, chosen)?, title) };
+    let make = |chosen: &Chosen| -> Result<PathBuf, String> { write_print_file(&print_bytes(doc, current, title, chosen, picture_ppi)?, title) };
     match portal_print_inner(&conn, size, title, start_file, make) {
         Ok(answer) => answer,
         Err(e) => {
@@ -382,7 +384,7 @@ fn request(
 
 /// Other systems: their own printing comes with those platforms.
 #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios"))))]
-fn portal_print(_doc: &document::model::Document, _current: usize, _title: &str, _start_file: Option<PathBuf>) -> PrintAnswer {
+fn portal_print(_doc: &document::model::Document, _current: usize, _title: &str, _start_file: Option<PathBuf>, _picture_ppi: Option<f64>) -> PrintAnswer {
     PrintAnswer::NotAvailable
 }
 
@@ -426,6 +428,6 @@ mod tests {
     fn no_portal_means_not_available() {
         let mut doc = document::model::Document::new();
         doc.add_page(document::units::Length::from_mm(100.0), document::units::Length::from_mm(50.0));
-        assert!(matches!(portal_print(&doc, 0, "Test", None), PrintAnswer::NotAvailable));
+        assert!(matches!(portal_print(&doc, 0, "Test", None, None), PrintAnswer::NotAvailable));
     }
 }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
 use document::edit::Command;
-use document::model::{ExportPages, ExportSettings};
+use document::model::{ExportPages, ExportSettings, PicturePacking};
 use document::picture_file::ExportFormat;
 use ui::{tr, ChoiceOption, Control, Menu, MenuItem};
 
@@ -31,6 +31,9 @@ const PAGE_INFO: u32 = 1510;
 const EXPORT: u32 = 1511;
 const PIC_PPI: u32 = 1512;
 const PIC_PRESET: u32 = 1513;
+const PIC_PACK: u32 = 1514;
+const CUT_PICTURES: u32 = 1515;
+const MORE: u32 = 1516;
 
 pub fn is_export_id(id: u32) -> bool {
     (1500..1550).contains(&id)
@@ -45,6 +48,9 @@ pub fn is_export_menu(id: u32) -> bool {
 
 /// Its name in `folded_sections`.
 const FOLD_KEY: &str = "export";
+
+/// "More options" (PDF): closed unless this is in `folded_sections`.
+const MORE_OPEN: &str = "export-more-open";
 
 const ROW: f64 = 32.0;
 const FIELD_H: f64 = 26.0;
@@ -229,29 +235,69 @@ impl App {
                 y += ROW;
             }
         } else {
-            // Pictures (Step 20d): Original or a resolution they come down to.
-            let r = row(y);
-            let text = s.picture_ppi.map_or_else(|| tr!("export-original"), format_ppi);
-            c.push(Control::Field { id: PIC_PPI, rect: [left + 88.0, r[1], right, r[3]], text, label: Some((tr!("export-pictures"), [left, r[1], left + 86.0, r[3]])), scrub: true });
+            // PDF: everything else folded under "More options" (owner, 20 Dec),
+            // closed until opened.
+            let more = self.settings.folded_sections.iter().any(|k| k == MORE_OPEN);
+            c.push(Control::Section { id: MORE, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: tr!("export-more"), open: more });
             y += ROW;
-            let r = row(y);
-            let mut names = vec![tr!("export-original")];
-            names.extend(PICTURE_PRESETS.iter().map(|v| format!("{v}")));
-            let selected = match s.picture_ppi {
-                None => Some(0),
-                Some(v) => PICTURE_PRESETS.iter().position(|p| (*p - v).abs() < 1e-9).map(|i| i + 1),
-            };
-            c.push(Control::Choice { id: PIC_PRESET, rect: [left + 88.0, r[1], right, r[3]], options: options(&names), selected });
-            y += ROW;
-            for line in crate::text_panel::wrap(&tr!("export-pictures-hint"), right - left) {
-                c.push(Control::Note { rect: [left, y, right, y + 20.0], text: line, dim: true });
-                y += 20.0;
+            if more {
+                let hint = |text: String, y: &mut f64, c: &mut Vec<Control>| {
+                    for line in crate::text_panel::wrap(&text, right - left) {
+                        c.push(Control::Note { rect: [left, *y, right, *y + 20.0], text: line, dim: true });
+                        *y += 20.0;
+                    }
+                    *y += ROW - 20.0;
+                };
+                // Compression (owner, 20 Dec): None (as stored), Lossless zip, Lossy JPEG.
+                c.push(Control::Note { rect: [left, y, right, y + ROW], text: tr!("export-compression"), dim: true });
+                y += ROW - 6.0;
+                let names = [tr!("export-compress-none"), tr!("export-compress-zip"), tr!("export-compress-jpeg")];
+                let selected = match s.picture_packing {
+                    PicturePacking::Fast => 0,
+                    PicturePacking::Smaller => 1,
+                    PicturePacking::Jpeg => 2,
+                };
+                c.push(Control::Choice { id: PIC_PACK, rect: row(y), options: options(&names), selected: Some(selected) });
+                y += ROW;
+                if s.picture_packing == PicturePacking::Jpeg {
+                    let r = row(y);
+                    c.push(Control::Field { id: QUALITY, rect: [left + 88.0, r[1], right, r[3]], text: format!("{}%", s.quality), label: Some((tr!("export-quality"), [left, r[1], left + 86.0, r[3]])), scrub: true });
+                    y += ROW;
+                }
+                hint(
+                    match s.picture_packing {
+                        PicturePacking::Fast => tr!("export-compress-none-hint"),
+                        PicturePacking::Smaller => tr!("export-compress-zip-hint"),
+                        PicturePacking::Jpeg => tr!("export-compress-jpeg-hint"),
+                    },
+                    &mut y,
+                    c,
+                );
+                // Pictures (Step 20d): Original or a resolution they come down to.
+                let r = row(y);
+                let text = s.picture_ppi.map_or_else(|| tr!("export-original"), format_ppi);
+                c.push(Control::Field { id: PIC_PPI, rect: [left + 88.0, r[1], right, r[3]], text, label: Some((tr!("export-pictures"), [left, r[1], left + 86.0, r[3]])), scrub: true });
+                y += ROW;
+                let r = row(y);
+                let mut names = vec![tr!("export-original")];
+                names.extend(PICTURE_PRESETS.iter().map(|v| format!("{v}")));
+                let selected = match s.picture_ppi {
+                    None => Some(0),
+                    Some(v) => PICTURE_PRESETS.iter().position(|p| (*p - v).abs() < 1e-9).map(|i| i + 1),
+                };
+                c.push(Control::Choice { id: PIC_PRESET, rect: [left + 88.0, r[1], right, r[3]], options: options(&names), selected });
+                y += ROW;
+                hint(tr!("export-pictures-hint"), &mut y, c);
+                // Cropped JPEGs: whole with the rest hidden, or cut without
+                // loss on their own grid.
+                c.push(Control::Toggle { id: CUT_PICTURES, rect: row(y), label: tr!("export-cut-pictures"), on: s.cut_pictures });
+                y += ROW;
+                hint(if s.cut_pictures { tr!("export-cut-pictures-on") } else { tr!("export-cut-pictures-off") }, &mut y, c);
+                c.push(Control::Toggle { id: CROP_MARKS, rect: row(y), label: tr!("export-crop-marks"), on: s.crop_marks });
+                y += ROW;
+                c.push(Control::Toggle { id: PAGE_INFO, rect: row(y), label: tr!("export-page-info"), on: s.page_info });
+                y += ROW;
             }
-            y += ROW - 20.0;
-            c.push(Control::Toggle { id: CROP_MARKS, rect: row(y), label: tr!("export-crop-marks"), on: s.crop_marks });
-            y += ROW;
-            c.push(Control::Toggle { id: PAGE_INFO, rect: row(y), label: tr!("export-page-info"), on: s.page_info });
-            y += ROW;
             c.push(Control::Note { rect: [left, y, right, y + ROW], text: self.bleed_note(), dim: true });
             y += ROW;
         }
@@ -339,6 +385,20 @@ impl App {
                 }
                 self.save_settings_quietly();
             }
+            MORE => {
+                let folded = &mut self.settings.folded_sections;
+                match folded.iter().position(|k| k == MORE_OPEN) {
+                    Some(i) => {
+                        folded.remove(i);
+                    }
+                    None => folded.push(MORE_OPEN.into()),
+                }
+                self.save_settings_quietly();
+            }
+            CUT_PICTURES => {
+                s.cut_pictures = !s.cut_pictures;
+                self.set_export(s);
+            }
             FORMAT => self.open_format_list(),
             ONE_FILE => {
                 s.one_file = !s.one_file;
@@ -396,6 +456,7 @@ impl App {
             PAGES => s.pages = [ExportPages::This, ExportPages::All, ExportPages::Range][i.min(2)],
             PPI_PRESET => s.ppi = PRESETS[i.min(2)],
             PIC_PRESET => s.picture_ppi = if i == 0 { None } else { Some(PICTURE_PRESETS[(i - 1).min(2)]) },
+            PIC_PACK => s.picture_packing = [PicturePacking::Fast, PicturePacking::Smaller, PicturePacking::Jpeg][i.min(2)],
             _ => return,
         }
         self.set_export(s);
@@ -543,7 +604,7 @@ impl App {
                 let pages: Vec<usize> = items.iter().filter_map(|i| if let Item::Page(p) = i { Some(*p) } else { None }).collect();
                 let file = paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let info = s.page_info.then(|| pages.iter().map(|p| page_info_line(&file, *p + 1, doc.pages.len(), &when)).collect());
-                let options = document::pdf::PrintOptions { crop_marks: s.crop_marks, info, title, page_only: false, paper: None, picture_ppi: s.picture_ppi };
+                let options = document::pdf::PrintOptions { crop_marks: s.crop_marks, info, title, page_only: false, paper: None, picture_ppi: s.picture_ppi, picture_packing: (s.picture_packing, s.quality), cut_pictures: s.cut_pictures };
                 export_print_pdf(&doc, &pages, &options, &paths[0])
             } else if items.len() > 1 && paths.len() == 1 {
                 export_one_tiff(&doc, &items, &paths[0], s.ppi, see_through)
@@ -667,7 +728,7 @@ mod tests {
         // A PDF for print of two pages with the information line.
         let path = dir.join("print.pdf");
         let info = Some(vec![page_info_line("print.pdf", 1, 2, "2026-12-08 12:00"), page_info_line("print.pdf", 2, 2, "2026-12-08 12:00")]);
-        let options = document::pdf::PrintOptions { crop_marks: true, info, title: "Sample".into(), page_only: false, paper: None, picture_ppi: None };
+        let options = document::pdf::PrintOptions { crop_marks: true, info, title: "Sample".into(), page_only: false, paper: None, picture_ppi: None, picture_packing: Default::default(), cut_pictures: false };
         let done = export_print_pdf(&doc, &[0, 1], &options, &path).unwrap();
         assert!(done.contains("print.pdf"), "{done}");
         let pdf = std::fs::read(&path).unwrap();

@@ -112,8 +112,22 @@ fn tiff_of(width: u32, height: u32, look: &Look, data: &[u8], alpha: Option<&[u8
         return None;
     }
     let body = interleave(look, width, height, data, alpha)?;
-    let fields = Tiff { width, height, bits: look.bits as u16, samples: samples + alpha.is_some() as u16, extra: alpha.is_some(), photometric, compression: 1, icc: look.icc.as_deref().map(|v| v.as_slice()), ppi, colormap, tags: Vec::new() };
+    // Packed with Deflate (lossless; owner, 18 Dec: copies used to be
+    // uncompressed, hundreds of MB for big photos), unless that is no smaller.
+    let (body, compression) = match deflate_fast(&body) {
+        Some(packed) if packed.len() < body.len() => (packed, 8),
+        _ => (body, 1),
+    };
+    let fields = Tiff { width, height, bits: look.bits as u16, samples: samples + alpha.is_some() as u16, extra: alpha.is_some(), photometric, compression, icc: look.icc.as_deref().map(|v| v.as_slice()), ppi, colormap, tags: Vec::new() };
     Some(fields.file(&body))
+}
+
+/// zlib data at Flate's fast level (TIFF compression 8).
+fn deflate_fast(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::with_capacity(data.len() / 2), flate2::Compression::fast());
+    z.write_all(data).ok()?;
+    z.finish().ok()
 }
 
 /// A file of stored pixels: a TIFF when `tiff` (or CMYK, which PNG cannot
@@ -173,8 +187,10 @@ pub fn rgba_file(doc: &Document, key: &str, width: u32, height: u32, rgba: &[u8]
 /// The part `part` = [left, top, right, bottom] (0..1 of the upright
 /// picture) of picture `key` as a file of its own kind, cut from the stored
 /// pixels (bits, colours, palette, profile and see-through kept): TIFFs and
-/// CMYK give a TIFF, the rest a PNG (a JPEG is not packed again: its pixels
-/// go into a PNG, or a TIFF for CMYK). The whole picture gives `own_file`.
+/// CMYK give a TIFF, the rest a PNG. A JPEG whose part starts on its own
+/// 8/16-pixel grid is cut without loss and stays a JPEG (`jpeg_cut`; owner,
+/// 18 Dec); otherwise its pixels go into a PNG, or a TIFF for CMYK (a copy
+/// cannot hide extra pixels). The whole picture gives `own_file`.
 pub fn part_file(doc: &Document, key: &str, part: [f64; 4], ppi: f64) -> Option<(Vec<u8>, String)> {
     let data = doc.image_data.get(key)?.in_memory()?;
     let (sw, sh) = data.shown_size();
@@ -189,6 +205,12 @@ pub fn part_file(doc: &Document, key: &str, part: [f64; 4], ppi: f64) -> Option<
     }
     if (l, t, r, b) == (0, 0, sw, sh) {
         return own_file(doc, key, ppi);
+    }
+    if let ImageData::Jpeg { bytes, width, height, orientation, .. } = data.as_ref() {
+        let stored = crate::jpeg_cut::shown_to_stored(*orientation, (*width, *height), (l, t, r, b));
+        if let Some((cut, _)) = crate::jpeg_cut::cut(bytes, stored, true) {
+            return Some((cut, "jpg".to_string()));
+        }
     }
     let (look, data, alpha) = upright_pixels(&data)?;
     let cut = crop(&look, sw, &data, (l, t, r, b));
@@ -544,6 +566,23 @@ mod tests {
         }
         // The whole picture is the JPEG itself.
         assert_eq!(part_file(&doc, &key, [0.0, 0.0, 1.0, 1.0], 300.0).unwrap(), (jpeg, "jpg".to_string()));
+    }
+
+    #[test]
+    fn a_part_on_the_jpegs_grid_stays_a_jpeg_cut_without_loss() {
+        let jpeg = crate::image::tests::jpeg(64, 48);
+        let (doc, key) = doc_with(crate::image::import(&jpeg).unwrap(), None);
+        // From x = 32, y = 16 (on its 16-pixel grid) to 50 x 41.
+        let (file, ext) = part_file(&doc, &key, [0.5, 1.0 / 3.0, 50.0 / 64.0, 41.0 / 48.0], 300.0).unwrap();
+        assert_eq!(ext, "jpg");
+        let part = image::load_from_memory(&file).unwrap().to_rgb8();
+        assert_eq!(part.dimensions(), (18, 25));
+        let whole = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        for y in 0..23 {
+            for x in 0..16 {
+                assert_eq!(part.get_pixel(x, y), whole.get_pixel(x + 32, y + 16), "({x}, {y})");
+            }
+        }
     }
 
     #[test]

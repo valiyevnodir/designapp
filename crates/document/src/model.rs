@@ -423,6 +423,38 @@ pub struct ExportSettings {
     /// either way. File > Print uses the same choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture_ppi: Option<f64>,
+    /// PDF for print: how pictures are compressed (owner, 18-20 Dec 2026):
+    /// None (as stored), Lossless zip, Lossy JPEG. JPEG files that are not
+    /// cut or shrunk always stay byte for byte.
+    #[serde(default, skip_serializing_if = "PicturePacking::is_fast")]
+    pub picture_packing: PicturePacking,
+    /// PDF for print: cropped JPEGs (not made smaller) are cut without loss
+    /// on their own 8/16-pixel grid instead of kept whole with the rest
+    /// hidden (owner, 18 and 20 Dec: off by default; apps that ignore the
+    /// hiding, like LibreOffice Draw, then show at most 15 pixels more).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_pictures: bool,
+}
+
+/// How a PDF for print packs pictures held as pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PicturePacking {
+    /// Lossless, quick (Flate at its fast level, as the working file).
+    #[default]
+    Fast,
+    /// Lossless, about a quarter smaller, several times slower (Flate at
+    /// its normal level after PNG row predictors).
+    Smaller,
+    /// Lossy JPEG at the export's quality (gray and colour pictures; CMYK
+    /// and black-and-white fax pictures stay lossless; see-through stays
+    /// lossless beside it).
+    Jpeg,
+}
+
+impl PicturePacking {
+    pub fn is_fast(&self) -> bool {
+        *self == PicturePacking::Fast
+    }
 }
 
 impl Default for ExportSettings {
@@ -438,6 +470,8 @@ impl Default for ExportSettings {
             crop_marks: false,
             page_info: false,
             picture_ppi: None,
+            picture_packing: PicturePacking::Fast,
+            cut_pictures: false,
         }
     }
 }

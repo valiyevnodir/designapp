@@ -9,6 +9,7 @@ pub mod fonts;
 pub mod geometry;
 pub mod history;
 pub mod image;
+pub mod jpeg_cut;
 pub mod layers;
 pub mod layout;
 pub mod load;

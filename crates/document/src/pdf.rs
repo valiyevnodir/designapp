@@ -4,7 +4,7 @@
 use crate::bounds::{bounds, Bounds};
 use crate::geometry::{ellipse_segments, rect_segments};
 use crate::pages;
-use crate::model::{Color, Document, Join, Object as DocObject, ObjectKind, Page, Point, Segment, Style};
+use crate::model::{Color, Document, Join, Object as DocObject, ObjectKind, Page, PicturePacking, Point, Segment, Style};
 use crate::units::Length;
 use crate::pdf_text::{FaceUse, FontSet};
 use crate::text::TextFrame;
@@ -88,7 +88,7 @@ struct PictureStreams {
 /// is copied packed).
 /// `image_streams` of several pictures, packed on several cores at once
 /// (Step 15f-2: a layered file brings dozens of big pictures).
-fn picture_streams_at_once(todo: &[(&String, &crate::image::ImageData)]) -> HashMap<String, Option<PictureStreams>> {
+fn picture_streams_at_once(todo: &[(&String, &crate::image::ImageData)], packing: (PicturePacking, u8)) -> HashMap<String, Option<PictureStreams>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4).min(todo.len().max(1));
     let next = AtomicUsize::new(0);
@@ -98,7 +98,10 @@ fn picture_streams_at_once(todo: &[(&String, &crate::image::ImageData)]) -> Hash
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some((key, data)) = todo.get(i) else { break };
-                let made = image_streams(key, data);
+                let made = match packing.0 {
+                    PicturePacking::Fast => image_streams(key, data),
+                    _ => print_streams(key, data, packing),
+                };
                 if let Ok(mut out) = out.lock() {
                     out.insert((*key).clone(), made);
                 }
@@ -121,6 +124,143 @@ fn pack_pixels(stream: &mut Stream) {
         if packed.len() < stream.content.len() {
             stream.set_content(packed);
             stream.dict.set("Filter", "FlateDecode");
+        }
+    }
+}
+
+/// Packs a picture's pixels with Flate at its normal level after PNG row
+/// predictors, each row with the filter that suits it best (as PNG files
+/// do): lossless, about a quarter smaller than `pack_pixels` for photos and
+/// several times slower (PDF for print, `PicturePacking::Smaller`).
+fn pack_pixels_smaller(stream: &mut Stream, width: u32, height: u32, values: u8, bits: u8) {
+    use std::io::Write;
+    let row = (width as usize * values as usize * bits as usize).div_ceil(8);
+    let step = (values as usize * bits as usize).div_ceil(8).max(1);
+    if row == 0 || stream.content.len() < row * height as usize {
+        return;
+    }
+    let mut filtered = Vec::with_capacity((row + 1) * height as usize);
+    let zero = vec![0u8; row];
+    let mut best = vec![0u8; row];
+    let mut trial = vec![0u8; row];
+    for y in 0..height as usize {
+        let cur = &stream.content[y * row..(y + 1) * row];
+        let up = if y == 0 { &zero[..] } else { &stream.content[(y - 1) * row..y * row] };
+        let mut best_kind = 0u8;
+        let mut best_cost = u64::MAX;
+        for kind in 0u8..5 {
+            for i in 0..row {
+                let a = if i >= step { cur[i - step] } else { 0 };
+                let b = up[i];
+                let c = if i >= step { up[i - step] } else { 0 };
+                let guess = match kind {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((a as u16 + b as u16) / 2) as u8,
+                    _ => paeth(a, b, c),
+                };
+                trial[i] = cur[i].wrapping_sub(guess);
+            }
+            // The usual rule of thumb: the smallest sum of the differences
+            // read as signed numbers.
+            let cost: u64 = trial.iter().map(|&v| (v as i8).unsigned_abs() as u64).sum();
+            if cost < best_cost {
+                best_cost = cost;
+                best_kind = kind;
+                best.copy_from_slice(&trial);
+            }
+        }
+        filtered.push(best_kind);
+        filtered.extend_from_slice(&best);
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::with_capacity(filtered.len() / 3), flate2::Compression::default());
+    if encoder.write_all(&filtered).is_err() {
+        return;
+    }
+    if let Ok(packed) = encoder.finish() {
+        if packed.len() < stream.content.len() {
+            stream.set_content(packed);
+            stream.dict.set("Filter", "FlateDecode");
+            stream.dict.set(
+                "DecodeParms",
+                dictionary! {
+                    "Predictor" => 15,
+                    "Colors" => values as i64,
+                    "BitsPerComponent" => bits as i64,
+                    "Columns" => width as i64,
+                },
+            );
+        }
+    }
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i16 + b as i16 - c as i16;
+    let (pa, pb, pc) = ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// A picture for a PDF for print packed the chosen way (`PicturePacking`
+/// Smaller or Jpeg). JPEG files stay byte for byte, fax data as it is, a
+/// PNG's own packed data as it is (Smaller); everything else is unpacked
+/// and packed again.
+fn print_streams(key: &str, data: &crate::image::ImageData, packing: (PicturePacking, u8)) -> Option<PictureStreams> {
+    use crate::image::{Colors, ImageData, Look, Packing};
+    let owned;
+    let data = match data {
+        ImageData::InFile(f) => {
+            if matches!(f.form, crate::image::InFileForm::Jpeg { .. } | crate::image::InFileForm::Packed { packing: Packing::Fax { .. }, .. }) {
+                return in_file_streams(f);
+            }
+            owned = f.read()?;
+            &owned
+        }
+        other => other,
+    };
+    let (width, height) = (data.raw_size().0, data.raw_size().1);
+    let jpeg_wanted = packing.0 == PicturePacking::Jpeg;
+    match data {
+        ImageData::Jpeg { .. } | ImageData::InFile(_) | ImageData::Packed { packing: Packing::Fax { .. }, .. } => image_streams(key, data),
+        ImageData::Packed { look, .. } if !jpeg_wanted || look.colors == Colors::Cmyk => image_streams(key, data),
+        ImageData::Pixels { look, data: pixels, alpha, .. } if !jpeg_wanted || look.colors == Colors::Cmyk => {
+            let mut main = Stream::new(picture_dict(key, width, height, look.bits), pixels.clone());
+            pack_pixels_smaller(&mut main, width, height, look.colors.channels(), look.bits);
+            let mask = alpha.as_ref().map(|a| {
+                let mut m = Stream::new(mask_dict(width, height, look.alpha_bits()), a.clone());
+                pack_pixels_smaller(&mut m, width, height, 1, look.alpha_bits());
+                m
+            });
+            Some(PictureStreams { main, mask, look: look.clone() })
+        }
+        _ => {
+            // Lossy: 8-bit gray or RGB as a JPEG (palettes looked up, 16
+            // bits brought to 8); see-through packed losslessly beside it.
+            let icc = match data {
+                ImageData::Pixels { look, .. } | ImageData::Packed { look, .. } => look.icc.clone(),
+                _ => None,
+            };
+            let (channels, pixels, alpha) = data.pixels()?;
+            let mut out = Vec::new();
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, packing.1.clamp(1, 100));
+            let kind = if channels == 1 { image::ExtendedColorType::L8 } else { image::ExtendedColorType::Rgb8 };
+            image::ImageEncoder::write_image(encoder, &pixels, width, height, kind).ok()?;
+            let mut dict = picture_dict(key, width, height, 8);
+            dict.set("Filter", "DCTDecode");
+            let mut main = Stream::new(dict, out);
+            main.allows_compression = false;
+            let mask = alpha.map(|a| {
+                let mut m = Stream::new(mask_dict(width, height, 8), a.into_owned());
+                pack_pixels_smaller(&mut m, width, height, 1, 8);
+                m
+            });
+            Some(PictureStreams { main, mask, look: Look { colors: if channels == 1 { Colors::Gray } else { Colors::Rgb }, bits: 8, icc } })
         }
     }
 }
@@ -995,7 +1135,7 @@ fn objects_content(doc: &Document, page: &Page, fonts: &mut FontSet) -> String {
 }
 
 /// Everything an object paints, also contents sticking out of a frame.
-fn painted_extent(object: &DocObject) -> Option<Bounds> {
+pub(crate) fn painted_extent(object: &DocObject) -> Option<Bounds> {
     let own = bounds(object);
     let inner = object
         .children()
@@ -1009,7 +1149,7 @@ fn painted_extent(object: &DocObject) -> Option<Bounds> {
 }
 
 /// Overlap with some area (only touching at an edge does not count).
-fn overlaps(a: &Bounds, b: &Bounds) -> bool {
+pub(crate) fn overlaps(a: &Bounds, b: &Bounds) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
@@ -1335,6 +1475,7 @@ fn shared_resources(
     let mut blob_bytes = 0u64;
     let groups = std::mem::take(&mut fonts.groups);
     let alphas = std::mem::take(&mut fonts.alphas);
+    let packing = fonts.picture_packing;
     let font_list = fonts.write(pdf)?;
     let mut resources = if font_list.is_empty() {
         dictionary! {}
@@ -1358,7 +1499,7 @@ fn shared_resources(
     let used = crate::image::used_images(doc);
     let todo: Vec<(&String, &crate::image::ImageData)> =
         used.iter().filter(|k| !images.contains_key(*k)).filter_map(|k| doc.image_data.get(k).map(|d| (k, d.as_ref()))).collect();
-    let mut made = picture_streams_at_once(&todo);
+    let mut made = picture_streams_at_once(&todo, packing);
     for (i, key) in used.iter().enumerate() {
         if let Some(&(id, _)) = images.get(key) {
             pictures.set(format!("Im{}", i + 1), id);
@@ -1476,6 +1617,11 @@ pub struct PrintOptions {
     /// (Step 20d); None = their own pixels. Cropped pictures keep only the
     /// part shown either way.
     pub picture_ppi: Option<f64>,
+    /// How pictures are compressed, and the JPEG quality (1-100).
+    pub picture_packing: (PicturePacking, u8),
+    /// Cropped JPEGs cut without loss on their own grid (else whole, the
+    /// rest hidden).
+    pub cut_pictures: bool,
 }
 
 /// A paper to print on (points): size and margins (left, top, right, bottom).
@@ -1535,12 +1681,13 @@ const INFO_SIZE_PT: f64 = 8.0;
 pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Result<Vec<u8>> {
     // Cropped pictures cut to the part shown, sharper ones brought down to
     // the chosen resolution (Step 20d), on a copy.
-    let prepared = crate::print_pictures::prepare(doc, pages, options.picture_ppi);
+    let prepared = crate::print_pictures::prepare(doc, pages, options.picture_ppi, options.cut_pictures, options.page_only);
     let doc = &prepared.doc;
     let mut pdf = PdfDoc::with_version("1.7");
     let pages_id = pdf.new_object_id();
     let mut fonts = FontSet::default();
     fonts.exact_pictures = prepared.exact;
+    fonts.picture_packing = options.picture_packing;
     let mm = |v: f64| Length::from_mm(v);
     let marks_wanted = options.crop_marks || options.info.is_some();
     struct Sheet {
@@ -2280,7 +2427,7 @@ mod print_tests {
         };
         let id = doc.new_id();
         doc.pages[0].objects.push(DocObject::new(id, ObjectKind::Rect(rect)));
-        let options = PrintOptions { crop_marks: true, info: Some(vec!["Poster   Page 1".into()]), title: "Poster".into(), page_only: false, paper: None, picture_ppi: None };
+        let options = PrintOptions { crop_marks: true, info: Some(vec!["Poster   Page 1".into()]), title: "Poster".into(), page_only: false, paper: None, picture_ppi: None, picture_packing: Default::default(), cut_pictures: false };
         let bytes = print_pdf(&doc, &[0], &options).unwrap();
         let pdf = PdfDoc::load_mem(&bytes).unwrap();
         let pages = pdf.get_pages();

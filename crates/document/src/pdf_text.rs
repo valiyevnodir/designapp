@@ -69,6 +69,9 @@ pub(crate) struct FontSet {
     /// Pictures reworked for print (Step 20d): the exact place (own space,
     /// points) of each shape's new picture, by the shape.
     pub(crate) exact_pictures: HashMap<crate::model::Id, [f64; 4]>,
+    /// How pictures held as pixels are packed, and the JPEG quality (PDF
+    /// for print; the working file always packs Fast).
+    pub(crate) picture_packing: (crate::model::PicturePacking, u8),
 }
 
 impl FontSet {

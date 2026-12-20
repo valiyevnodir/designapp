@@ -47,6 +47,11 @@ impl Menu {
         let mut menu = Menu { at, items, hot: None };
         let (w, h) = menu.size();
         menu.at = (at.0.min(window.0 - w - 4.0).max(4.0), at.1.min(window.1 - h - 4.0).max(4.0));
+        // No room below the point: open above it rather than over it (the
+        // release of the press that opened it would choose an entry).
+        if menu.at.1 < at.1 && at.1 - 2.0 - h >= 4.0 {
+            menu.at.1 = at.1 - 2.0 - h;
+        }
         menu
     }
 

@@ -72,6 +72,9 @@ pub(crate) struct FontSet {
     /// How pictures held as pixels are packed, and the JPEG quality (PDF
     /// for print; the working file always packs Fast).
     pub(crate) picture_packing: (crate::model::PicturePacking, u8),
+    /// Master sides already written as a group (Step 21): (master, left
+    /// side?, height of the page it is drawn on in length units) -> n of `/GrN`.
+    pub(crate) masters: HashMap<(crate::model::Id, bool, i64), usize>,
 }
 
 impl FontSet {

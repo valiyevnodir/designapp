@@ -86,6 +86,9 @@ pub struct Document {
     /// without them get the ready-made set.
     #[serde(default = "crate::styles::ready_set")]
     pub text_styles: Vec<crate::styles::TextStyle>,
+    /// Master pages (Step 21).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masters: Vec<Master>,
 }
 
 /// A font used in a document. Its details are always kept (so the document
@@ -343,8 +346,55 @@ pub struct Page {
     /// How the pages were last exported from this page (Step 18b).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<ExportSettings>,
+    /// The master page this page uses (Step 21; None: no master). With
+    /// facing pages the page shows the master's side it sits on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master: Option<Id>,
     /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
+}
+
+/// A master page (Step 21): objects shown behind the own objects of every
+/// page that uses it. It has a left and a right side; a page shows the side
+/// it sits on in its spread (pages standing alone show the right side), so a
+/// page that moves to the other side takes the other side by itself. Its
+/// objects lie in page coordinates (from the page's top-left corner).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Master {
+    pub id: Id,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Object>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub right: Vec<Object>,
+}
+
+impl Master {
+    /// The objects of the side a page on `side` shows.
+    pub fn side(&self, side: crate::pages::Side) -> &[Object] {
+        match side {
+            crate::pages::Side::Left => &self.left,
+            _ => &self.right,
+        }
+    }
+
+    /// Both sides' objects (left first).
+    pub fn all(&self) -> impl Iterator<Item = &Object> {
+        self.left.iter().chain(&self.right)
+    }
+
+    /// The name a new master gets: "A-Master", "B-Master" ... (the first
+    /// letter not taken), then "Master 27" ...
+    pub fn next_name(masters: &[Master]) -> String {
+        let taken = |n: &str| masters.iter().any(|m| m.name == n);
+        for c in 'A'..='Z' {
+            let name = format!("{c}-Master");
+            if !taken(&name) {
+                return name;
+            }
+        }
+        (masters.len() + 1..).map(|n| format!("Master {n}")).find(|n| !taken(n)).unwrap_or_default()
+    }
 }
 
 impl Page {
@@ -384,6 +434,11 @@ pub struct Object {
     /// settings on the layer): None = never, the last-used settings apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<ExportSettings>,
+    /// A page's own copy of a master object (Step 21, "Detach from
+    /// master"): the master object it came from, so linking the page to the
+    /// master again can take the copy away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_master: Option<Id>,
     #[serde(flatten)]
     pub kind: ObjectKind,
 }
@@ -1103,6 +1158,7 @@ impl Object {
             opacity: FULL_OPACITY,
             locked: false,
             export: None,
+            from_master: None,
             kind,
         }
     }
@@ -1212,7 +1268,52 @@ impl Document {
             originals: Default::default(),
             picture_kinds: Default::default(),
             text_styles: crate::styles::ready_set(),
+            masters: Vec::new(),
         }
+    }
+
+    /// The master page with this ID.
+    pub fn master(&self, id: Id) -> Option<&Master> {
+        self.masters.iter().find(|m| m.id == id)
+    }
+
+    /// The master objects the page at `index` shows behind its own (its
+    /// master's side for the page's place in its spread).
+    pub fn master_objects(&self, index: usize) -> &[Object] {
+        let Some(page) = self.pages.get(index) else { return &[] };
+        match page.master.and_then(|id| self.master(id)) {
+            Some(m) => m.side(crate::pages::side(self, index)),
+            None => &[],
+        }
+    }
+
+    /// Every object list of the document: each page's, then each master
+    /// side's (for walks that must see master objects too: fonts, pictures,
+    /// layout, scaling).
+    pub fn object_lists(&self) -> impl Iterator<Item = &Vec<Object>> {
+        self.pages.iter().map(|p| &p.objects).chain(self.masters.iter().flat_map(|m| [&m.left, &m.right]))
+    }
+
+    /// An object on a master page (with everything inside the masters'
+    /// groups and frames), to change it.
+    pub fn find_master_object_mut(&mut self, id: Id) -> Option<&mut Object> {
+        fn find(list: &mut [Object], id: Id) -> Option<&mut Object> {
+            for o in list {
+                if o.id == id {
+                    return Some(o);
+                }
+                if let Some(found) = o.children_mut().and_then(|c| find(c, id)) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        self.masters.iter_mut().find_map(|m| find(&mut m.left, id).or_else(|| find(&mut m.right, id)))
+    }
+
+    /// `object_lists`, to change them.
+    pub fn object_lists_mut(&mut self) -> impl Iterator<Item = &mut Vec<Object>> {
+        self.pages.iter_mut().map(|p| &mut p.objects).chain(self.masters.iter_mut().flat_map(|m| [&mut m.left, &mut m.right]))
     }
 
     /// Hand out a new ID. IDs start at 1 and are never reused.
@@ -1259,6 +1360,7 @@ impl Document {
             guides: Vec::new(),
             guide_grid: None,
             export: None,
+            master: None,
             objects: Vec::new(),
         });
         self.pages.last_mut().expect("a page was just added")

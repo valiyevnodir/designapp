@@ -630,8 +630,8 @@ pub fn sample_document() -> crate::model::Document {
 /// in it nor built in (they are shown in Source Sans 3 until they are there).
 pub fn missing_families(doc: &Document) -> Vec<String> {
     let mut wanted: Vec<String> = Vec::new();
-    for page in &doc.pages {
-        crate::model::for_each_object(&page.objects, &mut |o| {
+    for list in doc.object_lists() {
+        crate::model::for_each_object(list, &mut |o| {
             if let crate::model::ObjectKind::Text(t) = &o.kind {
                 for run in &t.story.runs {
                     if !wanted.contains(&run.style.family) {
@@ -665,8 +665,8 @@ fn builtin_keys() -> &'static [(&'static str, String)] {
 /// longer used leave the list. Runs after every change (`layout::relayout`).
 pub fn sync_fonts(doc: &mut Document) {
     let mut used: Vec<String> = Vec::new();
-    for page in &doc.pages {
-        crate::model::for_each_object(&page.objects, &mut |o| {
+    for list in doc.object_lists() {
+        crate::model::for_each_object(list, &mut |o| {
             if let crate::model::ObjectKind::Text(t) = &o.kind {
                 for run in &layout(doc, t).runs {
                     if !used.contains(&run.font_key) {

@@ -33,6 +33,12 @@ pub fn relayout(doc: &mut Document) {
         };
         relayout_list(&mut page.objects, area);
     }
+    // Master pages are laid out on the document page size.
+    let area = Bounds { left: Length::default(), top: Length::default(), right: doc.page_size.width, bottom: doc.page_size.height };
+    for m in &mut doc.masters {
+        relayout_list(&mut m.left, area);
+        relayout_list(&mut m.right, area);
+    }
 }
 
 /// Text frames with an automatic size take the size of their text (before
@@ -41,8 +47,8 @@ pub fn relayout(doc: &mut Document) {
 fn size_text_frames(doc: &mut Document) {
     use crate::text::TextSizing;
     let mut sizes = Vec::new();
-    for page in &doc.pages {
-        crate::model::for_each_object(&page.objects, &mut |o| {
+    for list in doc.object_lists() {
+        crate::model::for_each_object(list, &mut |o| {
             if let ObjectKind::Text(t) = &o.kind {
                 if t.sizing != TextSizing::Fixed {
                     let l = crate::text::layout(doc, t);
@@ -53,7 +59,8 @@ fn size_text_frames(doc: &mut Document) {
         });
     }
     for (id, width, height) in sizes {
-        if let Some(Object { kind: ObjectKind::Text(t), .. }) = doc.find_object_mut(id) {
+        let target = if doc.find_object(id).is_some() { doc.find_object_mut(id) } else { doc.find_master_object_mut(id) };
+        if let Some(Object { kind: ObjectKind::Text(t), .. }) = target {
             if (t.width, t.height) == (width, height) {
                 continue;
             }

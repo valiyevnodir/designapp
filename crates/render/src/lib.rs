@@ -464,6 +464,14 @@ pub fn render_page(doc: &Document, index: usize, scale: f64, see_through: bool) 
     let own = View { scale, left: 0.0, top: 0.0 };
     let partner = document::pages::partner(doc, index);
     let left_page = document::pages::side(doc, index) == document::pages::Side::Left;
+    // Master objects first (Step 21), the spread's left page's below.
+    if let (Some((other, dx)), false) = (partner, left_page) {
+        draw_objects(&mut ctx, doc, doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 });
+    }
+    draw_objects(&mut ctx, doc, doc.master_objects(index), &own);
+    if let (Some((other, dx)), true) = (partner, left_page) {
+        draw_objects(&mut ctx, doc, doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 });
+    }
     if let (Some((other, _)), false) = (partner, left_page) {
         let dx = partner.map_or(0.0, |p| p.1.to_pt());
         draw_objects(&mut ctx, doc, &doc.pages[other].objects, &View { scale, left: dx * scale, top: 0.0 });
@@ -628,6 +636,7 @@ fn draw_pages(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: 
         ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
         ctx.fill_path(&paper_path);
         ctx.set_aliasing_threshold(None);
+        draw_spread_masters(ctx, doc, &spread, &positions, view, &paper_path);
         let sticks_out = extent != paper;
         for &i in &spread {
             let page_view = view.shifted(positions[i].0.to_pt(), positions[i].1.to_pt());
@@ -978,6 +987,24 @@ fn draw_rulers(
         }
         ctx.stroke_path(&marks);
     }
+}
+
+/// The master objects of a spread's pages (Step 21), below all the pages'
+/// own objects, left page's first, cut to the spread's paper (`paper`, in
+/// window pixels): as they print.
+fn draw_spread_masters(ctx: &mut RenderContext, doc: &Document, spread: &[usize], positions: &[(Length, Length)], view: &View, paper: &BezPath) {
+    if spread.iter().all(|&i| doc.master_objects(i).is_empty()) {
+        return;
+    }
+    ctx.set_fill_rule(Fill::NonZero);
+    ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
+    ctx.push_clip_layer(paper);
+    ctx.set_aliasing_threshold(None);
+    for &i in spread {
+        let page_view = view.shifted(positions[i].0.to_pt(), positions[i].1.to_pt());
+        draw_objects(ctx, doc, doc.master_objects(i), &page_view);
+    }
+    ctx.pop_layer();
 }
 
 /// The objects of page `i` (the current page's sliding items shifted).

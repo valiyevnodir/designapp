@@ -1366,8 +1366,8 @@ pub fn used_images(doc: &crate::model::Document) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    for page in &doc.pages {
-        walk(&page.objects, &mut out);
+    for list in doc.object_lists() {
+        walk(list, &mut out);
     }
     out
 }

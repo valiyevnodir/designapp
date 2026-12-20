@@ -3,7 +3,7 @@
 //! length grows or shrinks by the same exact ratio: pages, margins, columns,
 //! bleed, guides, objects, outlines, corners, text sizes, spacing, indents,
 //! tab stops, auto layout gaps and padding, picture tiles, own dashes and the
-//! named styles. Positions are page-relative, so pages scale round their
+//! named styles, master pages. Positions are page-relative, so pages scale round their
 //! top-left corner. One undo step: the command swaps the whole scaled state
 //! in, its reverse puts the exact old state back (no rounding on the way back).
 
@@ -53,6 +53,7 @@ pub struct Scaled {
     pub ppi: Option<Density>,
     pub pages: Vec<Page>,
     pub text_styles: Vec<TextStyle>,
+    pub masters: Vec<crate::model::Master>,
 }
 
 impl Scaled {
@@ -65,6 +66,7 @@ impl Scaled {
             ppi: doc.ppi,
             pages: doc.pages.clone(),
             text_styles: doc.text_styles.clone(),
+            masters: doc.masters.clone(),
         }
     }
 
@@ -78,6 +80,7 @@ impl Scaled {
         doc.ppi = self.ppi;
         doc.pages = self.pages;
         doc.text_styles = self.text_styles;
+        doc.masters = self.masters;
         old
     }
 }
@@ -94,6 +97,9 @@ pub fn scale_document(doc: &Document, r: Ratio, ppi: Option<Density>) -> Command
     margins(&mut s.bleed, r);
     for p in &mut s.pages {
         page(p, r);
+    }
+    for m in &mut s.masters {
+        m.left.iter_mut().chain(m.right.iter_mut()).for_each(|o| object(o, r));
     }
     for st in &mut s.text_styles {
         for setting in &mut st.settings {

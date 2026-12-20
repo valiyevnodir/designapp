@@ -59,6 +59,12 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const ADD: u32 = 1;
 const DUPLICATE: u32 = 2;
 const DELETE: u32 = 3;
+/// Master page entries (Step 21): make one, detach, and choose one (no
+/// master = `MASTER_NONE`, the masters in order from `MASTER_FIRST`).
+const MAKE_MASTER: u32 = 10;
+const DETACH_MASTER: u32 = 11;
+const MASTER_NONE: u32 = 12;
+const MASTER_FIRST: u32 = 100;
 
 /// A press on a page picture: maybe the start of a drag.
 struct PagePress {
@@ -416,6 +422,7 @@ impl App {
                     MenuItem { id: DUPLICATE, label: tr!("menu-duplicate-page"), shortcut: "Ctrl+Shift+D".into(), enabled: true, picture: None },
                     MenuItem { id: DELETE, label: tr!("menu-delete-page"), shortcut: tr!("key-delete"), enabled: last, picture: None },
                 ];
+                let items = items.into_iter().chain(self.master_menu_items(page)).collect();
                 self.pages.menu = Some(Menu::new(p, items, self.window_size()));
             }
             _ if right => {}
@@ -883,6 +890,49 @@ impl App {
         });
     }
 
+    /// The master page entries of a page's right-click menu: make a master,
+    /// the master in use ✓ (or none), detach.
+    fn master_menu_items(&self, page: usize) -> Vec<MenuItem> {
+        let doc = &self.session.doc;
+        let Some(p) = doc.pages.get(page) else { return Vec::new() };
+        let item = |id, label: String, enabled| MenuItem { id, label, shortcut: String::new(), enabled, picture: None };
+        let mark = |on: bool, name: String| if on { format!("✓ {name}") } else { format!("     {name}") };
+        let mut items = vec![item(MAKE_MASTER, tr!("menu-make-master"), true)];
+        if !doc.masters.is_empty() {
+            items.push(item(MASTER_NONE, mark(p.master.is_none(), tr!("menu-no-master")), true));
+            for (i, m) in doc.masters.iter().enumerate() {
+                items.push(item(MASTER_FIRST + i as u32, mark(p.master == Some(m.id), m.name.clone()), true));
+            }
+            items.push(item(DETACH_MASTER, tr!("menu-detach-master"), !doc.master_objects(page).is_empty()));
+        }
+        items
+    }
+
+    /// Make a master from the current page (and its spread partner).
+    pub fn make_master(&mut self) {
+        let current = self.viewport.page;
+        self.page_command(|doc| editor::masters::make_from_page(doc, current).map(|(c, _)| (c, current)));
+    }
+
+    /// The current page uses the master at `index` in the list (None: no
+    /// master); its detached copies of master objects go.
+    pub fn choose_master(&mut self, index: Option<usize>) {
+        let current = self.viewport.page;
+        self.page_command(|doc| {
+            let master = match index {
+                Some(i) => Some(doc.masters.get(i)?.id),
+                None => None,
+            };
+            editor::masters::set_master(doc, current, master).map(|c| (c, current))
+        });
+    }
+
+    /// The current page gets its own copies of its master's objects.
+    pub fn detach_master(&mut self) {
+        let current = self.viewport.page;
+        self.page_command(|doc| editor::masters::detach(doc, current).map(|c| (c, current)));
+    }
+
     // --- The menu ----------------------------------------------------------------
 
     pub fn menu_open(&self) -> bool {
@@ -939,6 +989,10 @@ impl App {
             ADD => self.add_page(false),
             DUPLICATE => self.add_page(true),
             DELETE => self.delete_page(),
+            MAKE_MASTER => self.make_master(),
+            DETACH_MASTER => self.detach_master(),
+            MASTER_NONE => self.choose_master(None),
+            MASTER_FIRST..1000 => self.choose_master(Some((id - MASTER_FIRST) as usize)),
             _ if crate::page_panel::is_page_menu(id) => self.page_menu_choose(id),
             _ if crate::text_panel::is_text_menu(id) => self.text_menu_choose(id),
             _ if crate::line_panel::is_arrow_menu(id) => self.arrow_menu_choose(id),

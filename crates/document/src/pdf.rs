@@ -1165,6 +1165,52 @@ pub(crate) fn page_content(doc: &Document, index: usize, fonts: &mut FontSet) ->
 /// `page_content`, taking the partner's objects that reach into the page
 /// grown by `grow` (Export for print: into its bleed).
 fn page_content_with(doc: &Document, index: usize, fonts: &mut FontSet, grow: crate::aids::Sides) -> String {
+    let masters = masters_content(doc, index, fonts);
+    masters + &own_content_with(doc, index, fonts, grow)
+}
+
+/// The master objects a page shows (Step 21): each master side is drawn
+/// ONCE as a group (`/GrN`) that every page using it draws; in a spread the
+/// other page's master too (moved by the page offset; the page edge cuts
+/// it), the left page's below the right page's.
+fn masters_content(doc: &Document, index: usize, fonts: &mut FontSet) -> String {
+    let page = &doc.pages[index];
+    let form = |of: usize, fonts: &mut FontSet| -> Option<usize> {
+        let master = doc.pages[of].master.and_then(|id| doc.master(id))?;
+        let side = pages::side(doc, of);
+        let objects = master.side(side);
+        if objects.is_empty() {
+            return None;
+        }
+        let key = (master.id, side == pages::Side::Left, page.height.units());
+        if let Some(&n) = fonts.masters.get(&key) {
+            return Some(n);
+        }
+        // Written with this page's height, so the y flip matches.
+        let on = Page { objects: objects.to_vec(), ..page.clone() };
+        let inner = objects_content(doc, &on, fonts);
+        if inner.trim().is_empty() {
+            return None;
+        }
+        fonts.groups.push(inner);
+        let n = fonts.groups.len();
+        fonts.masters.insert(key, n);
+        Some(n)
+    };
+    let own = form(index, fonts).map(|n| format!("/Gr{n} Do\n")).unwrap_or_default();
+    let Some((other, dx)) = pages::partner(doc, index) else {
+        return own;
+    };
+    let shifted = form(other, fonts).map(|n| format!("q\n1 0 0 1 {} 0 cm\n/Gr{n} Do\nQ\n", fmt_pt(dx))).unwrap_or_default();
+    if pages::side(doc, index) == pages::Side::Left {
+        own + &shifted
+    } else {
+        shifted + &own
+    }
+}
+
+/// The page's own objects (and its spread partner's reaching onto it).
+fn own_content_with(doc: &Document, index: usize, fonts: &mut FontSet, grow: crate::aids::Sides) -> String {
     let page = &doc.pages[index];
     let own = objects_content(doc, page, fonts);
     let Some((other, dx)) = pages::partner(doc, index) else {
@@ -1197,6 +1243,27 @@ fn page_content_with(doc: &Document, index: usize, fonts: &mut FontSet, grow: cr
     } else {
         shifted + &own
     }
+}
+
+/// A copy of the document where every page holds its master objects as its
+/// own (at the back, with new IDs) and there are no masters (PDF for print).
+pub(crate) fn flatten_masters(doc: &Document) -> Document {
+    let mut flat = doc.clone();
+    if flat.masters.is_empty() {
+        return flat;
+    }
+    for i in 0..flat.pages.len() {
+        let mut copies = flat.master_objects(i).to_vec();
+        for o in &mut copies {
+            flat.renumber(o);
+        }
+        let page = &mut flat.pages[i];
+        copies.append(&mut page.objects);
+        page.objects = copies;
+        page.master = None;
+    }
+    flat.masters.clear();
+    flat
 }
 
 /// How far a group's box reaches from the page's corner (points): more than
@@ -1681,7 +1748,10 @@ const INFO_SIZE_PT: f64 = 8.0;
 pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Result<Vec<u8>> {
     // Cropped pictures cut to the part shown, sharper ones brought down to
     // the chosen resolution (Step 20d), on a copy.
-    let prepared = crate::print_pictures::prepare(doc, pages, options.picture_ppi, options.cut_pictures, options.page_only);
+    // Master objects become each page's own objects first (Step 21), so
+    // their pictures are cut and brought down like any other.
+    let flat = flatten_masters(doc);
+    let prepared = crate::print_pictures::prepare(&flat, pages, options.picture_ppi, options.cut_pictures, options.page_only);
     let doc = &prepared.doc;
     let mut pdf = PdfDoc::with_version("1.7");
     let pages_id = pdf.new_object_id();
@@ -1886,6 +1956,7 @@ mod tests {
             guides: Vec::new(),
             guide_grid: None,
             export: None,
+            master: None,
             objects: Vec::new(),
         };
         for kind in kinds {
@@ -1965,6 +2036,40 @@ mod tests {
         assert_eq!(group.get(b"S").unwrap().as_name().unwrap(), b"Transparency");
         let loaded = crate::load::from_pdf_bytes(&bytes).unwrap();
         assert_eq!(loaded.pages[0].objects.len(), doc.pages[0].objects.len());
+    }
+
+    #[test]
+    fn a_master_is_written_once_and_shown_on_every_page_using_it() {
+        let mut doc = Document::new();
+        let size = doc.page_size;
+        for _ in 0..3 {
+            doc.add_page(size.width, size.height);
+        }
+        let id = doc.new_id();
+        let shape = doc.new_id();
+        doc.masters.push(crate::model::Master {
+            id,
+            name: "A-Master".into(),
+            left: Vec::new(),
+            right: vec![DocObject::new(shape, rect(0.0, RED))],
+        });
+        doc.pages[0].master = Some(id);
+        doc.pages[2].master = Some(id);
+        let bytes = to_pdf_bytes(&doc).unwrap();
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let contents: Vec<String> = pdf.get_pages().values().map(|&p| String::from_utf8(pdf.get_page_content(p)).unwrap()).collect();
+        assert_eq!(contents[0].trim(), "/Gr1 Do");
+        assert_eq!(contents[1].trim(), "");
+        assert_eq!(contents[2].trim(), "/Gr1 Do");
+        // The file opens unchanged, master and all.
+        let loaded = crate::load::from_pdf_bytes(&bytes).unwrap();
+        assert_eq!(loaded.masters, doc.masters);
+        assert_eq!(loaded.pages[2].master, Some(id));
+        // For print the master's objects are the pages' own.
+        let flat = flatten_masters(&doc);
+        assert!(flat.masters.is_empty());
+        assert_eq!(flat.pages.iter().map(|p| p.objects.len()).collect::<Vec<_>>(), vec![1, 0, 1]);
+        assert_ne!(flat.pages[0].objects[0].id, flat.pages[2].objects[0].id);
     }
 
     #[test]

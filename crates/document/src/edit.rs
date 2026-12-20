@@ -71,6 +71,12 @@ pub enum Command {
     SetPageExport { page: Id, export: Option<crate::model::ExportSettings> },
     /// All named text styles at once (Step 19c).
     SetTextStyles { styles: Vec<crate::styles::TextStyle> },
+    /// All master pages at once (Step 21). Their IDs and their objects' IDs
+    /// must come from `Document::new_id`. A page whose master is no longer
+    /// listed keeps the ID but shows no master (use `SetPageMaster` too).
+    SetMasters { masters: Vec<crate::model::Master> },
+    /// The master page a page uses (None: none). The master must exist.
+    SetPageMaster { page: Id, master: Option<Id> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +89,7 @@ pub enum EditError {
     /// A replacement must hold the same objects (by ID) as the original.
     ContentsDiffer(Id),
     NoSuchPage(Id),
+    NoSuchMaster(Id),
     /// A document always keeps at least one page.
     LastPage,
     /// A page that follows the document size must have exactly that size.
@@ -116,6 +123,7 @@ impl fmt::Display for EditError {
                 write!(f, "ID {} was not handed out by the document", id.get())
             }
             EditError::NoSuchPage(id) => write!(f, "there is no page with ID {}", id.get()),
+            EditError::NoSuchMaster(id) => write!(f, "there is no master page with ID {}", id.get()),
             EditError::LastPage => write!(f, "the last page cannot be deleted"),
             EditError::PageSizeDiffers(id) => write!(
                 f,
@@ -340,6 +348,40 @@ impl Command {
             Command::SetTextStyles { styles } => {
                 let old = std::mem::replace(&mut doc.text_styles, styles);
                 Ok(Command::SetTextStyles { styles: old })
+            }
+            Command::SetMasters { masters } => {
+                let mut seen = HashSet::new();
+                for m in &masters {
+                    if m.id.get() == 0 || m.id.get() >= doc.next_id {
+                        return Err(EditError::IdNotAllocated(m.id));
+                    }
+                    if !seen.insert(m.id) {
+                        return Err(EditError::IdInUse(m.id));
+                    }
+                    let mut problem = None;
+                    for list in [&m.left, &m.right] {
+                        for_each_object(list, &mut |o| {
+                            if problem.is_none() && (o.id.get() == 0 || o.id.get() >= doc.next_id) {
+                                problem = Some(EditError::IdNotAllocated(o.id));
+                            }
+                        });
+                    }
+                    if let Some(p) = problem {
+                        return Err(p);
+                    }
+                }
+                let old = std::mem::replace(&mut doc.masters, masters);
+                Ok(Command::SetMasters { masters: old })
+            }
+            Command::SetPageMaster { page, master } => {
+                let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
+                if let Some(m) = master {
+                    if doc.master(m).is_none() {
+                        return Err(EditError::NoSuchMaster(m));
+                    }
+                }
+                let old = std::mem::replace(&mut doc.pages[index].master, master);
+                Ok(Command::SetPageMaster { page, master: old })
             }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.

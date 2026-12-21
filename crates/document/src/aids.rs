@@ -16,14 +16,17 @@ pub struct Sides {
     pub bottom: Length,
 }
 
-/// The margins that apply to the page at `index`: its own, or the document's.
+/// The margins that apply to the page at `index`: its own, its master's
+/// (Step 21b), or the document's.
 pub fn margins_of(doc: &Document, index: usize) -> Margins {
-    doc.pages[index].margins.unwrap_or(doc.margins)
+    let page = &doc.pages[index];
+    page.margins.or_else(|| doc.master_page(index).and_then(|m| m.margins)).unwrap_or(doc.margins)
 }
 
 /// The columns and rows that apply to the page at `index`.
 pub fn grid_of(doc: &Document, index: usize) -> LayoutGrid {
-    doc.pages[index].grid.unwrap_or(doc.grid)
+    let page = &doc.pages[index];
+    page.grid.or_else(|| doc.master_page(index).and_then(|m| m.grid)).unwrap_or(doc.grid)
 }
 
 /// Inside/outside as left/right for the page's place: on a left page of a
@@ -121,13 +124,19 @@ pub fn bleed_box(doc: &Document, index: usize) -> Bounds {
     }
 }
 
+/// The hand-made guides of the master side the page at `index` shows (Step
+/// 21b): drawn and snapped to on the page, moved only on the master.
+pub fn master_guides(doc: &Document, index: usize) -> &[Guide] {
+    doc.master_page(index).map_or(&[], |m| &m.guides[..])
+}
+
 /// The golden ratio's small part: 1 - 1/phi = (3 - sqrt 5) / 2.
 const GOLDEN_SMALL: f64 = 0.381_966_011_250_105_1;
 
 /// The lines of the page's guide grid, worked out for its size and margins
 /// now (so they adapt when those change). Exact to the length unit.
 pub fn grid_guides(doc: &Document, index: usize) -> Vec<Guide> {
-    let Some(grid) = doc.pages.get(index).and_then(|p| p.guide_grid) else {
+    let Some(grid) = doc.pages.get(index).and_then(|p| p.guide_grid.or_else(|| doc.master_page(index).and_then(|m| m.guide_grid))) else {
         return Vec::new();
     };
     let page = &doc.pages[index];

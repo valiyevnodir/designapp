@@ -291,6 +291,7 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>) -> R
 
     let mut document: Document =
         serde_json::from_value(doc_value).map_err(|e| LoadError::BadData(e.to_string()))?;
+    document.fix_master_sides();
     document.check_ids().map_err(LoadError::BadData)?;
     document.fix_page_sizes();
     // The stored fonts: any attached file whose bytes are exactly a font the

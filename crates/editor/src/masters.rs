@@ -1,5 +1,6 @@
 //! Master pages (Step 21): making one from a page, choosing a page's master,
-//! detaching a page from its master and linking it again. Each action is one
+//! detaching a page from its master and linking it again; new, duplicate,
+//! rename and delete (Step 21b). Each action is one
 //! command (one undo step).
 //!
 //! Owner's answers (20 Dec): a page shows its master's side for where it sits
@@ -10,8 +11,23 @@
 //! not) and shows the master again; the page's other objects stay.
 
 use document::edit::{Command, Parent};
-use document::model::{Document, Id, Master, Object};
+use document::model::{Document, Id, Master, Object, Page};
 use document::pages::{self, Side};
+
+/// A master side page: the document page size, these objects, and the
+/// margins, columns and guide grid of the page it was made from.
+fn side_from(doc: &mut Document, objects: Vec<Object>, like: Option<usize>) -> Page {
+    let mut page = Page::blank(doc.new_id(), doc.page_size, objects);
+    if let Some(i) = like {
+        let master = doc.master_page(i).cloned();
+        let p = &doc.pages[i];
+        page.margins = p.margins.or(master.as_ref().and_then(|m| m.margins));
+        page.grid = p.grid.or(master.as_ref().and_then(|m| m.grid));
+        page.guide_grid = p.guide_grid.or(master.as_ref().and_then(|m| m.guide_grid));
+        page.guides = master.map(|m| m.guides).unwrap_or_default();
+    }
+    page
+}
 
 /// A new master made from what the page at `index` shows (its master's
 /// objects and its own), with the next free name ("A-Master" ...). In a
@@ -34,15 +50,16 @@ pub fn make_from_page(doc: &mut Document, index: usize) -> Option<(Command, Id)>
     };
     let (left, right) = if spread.len() == 2 {
         let (l, r) = (shown(doc, spread[0]), shown(doc, spread[1]));
-        (fresh(doc, l), fresh(doc, r))
+        let (l, r) = (fresh(doc, l), fresh(doc, r));
+        (side_from(doc, l, Some(spread[0])), side_from(doc, r, Some(spread[1])))
     } else {
         let one = shown(doc, index);
-        (fresh(doc, one.clone()), fresh(doc, one))
+        let (l, r) = (fresh(doc, one.clone()), fresh(doc, one));
+        (side_from(doc, l, Some(index)), side_from(doc, r, Some(index)))
     };
     let id = doc.new_id();
-    let mut masters = doc.masters.clone();
-    masters.push(Master { id, name: Master::next_name(&doc.masters), left, right });
-    let mut commands = vec![Command::SetMasters { masters }];
+    let name = Master::next_name(&doc.masters);
+    let mut commands = vec![Command::InsertMaster { index: doc.masters.len(), master: Master { id, name, left, right } }];
     for &i in &spread {
         let page = &doc.pages[i];
         // Front first, so each delete leaves the others where they are.
@@ -52,6 +69,77 @@ pub fn make_from_page(doc: &mut Document, index: usize) -> Option<(Command, Id)>
         commands.push(Command::SetPageMaster { page: page.id, master: Some(id) });
     }
     Some((Command::Batch(commands), id))
+}
+
+/// A new empty master ("+" in the Masters list) with the next free name.
+pub fn new_master(doc: &mut Document) -> (Command, Id) {
+    let (left, right) = (side_from(doc, Vec::new(), None), side_from(doc, Vec::new(), None));
+    let id = doc.new_id();
+    let name = Master::next_name(&doc.masters);
+    (Command::InsertMaster { index: doc.masters.len(), master: Master { id, name, left, right } }, id)
+}
+
+/// A copy of a master (everything with new IDs), right after it.
+pub fn duplicate(doc: &mut Document, id: Id) -> Option<(Command, Id)> {
+    let saved = doc.saved_form().into_owned();
+    let index = saved.masters.iter().position(|m| m.id == id)?;
+    let mut copy = saved.masters[index].clone();
+    copy.id = doc.new_id();
+    for side in [&mut copy.left, &mut copy.right] {
+        side.id = doc.new_id();
+        for o in &mut side.objects {
+            doc.renumber(o);
+        }
+    }
+    copy.name = Master::next_name(&saved.masters);
+    let new = copy.id;
+    Some((Command::InsertMaster { index: index + 1, master: copy }, new))
+}
+
+/// Rename a master; None when the name is empty or another master has it.
+pub fn rename(doc: &Document, id: Id, name: &str) -> Option<Command> {
+    let name = name.trim();
+    let current = doc.master(id)?;
+    if name.is_empty() || name == current.name || doc.masters.iter().any(|m| m.id != id && m.name == name) {
+        return None;
+    }
+    Some(Command::RenameMaster { id, name: name.to_string() })
+}
+
+/// The pages (indices) that use a master.
+pub fn users(doc: &Document, id: Id) -> Vec<usize> {
+    let pages = doc.editing.as_ref().map_or(&doc.pages, |e| &e.pages);
+    pages.iter().enumerate().filter(|(_, p)| p.master == Some(id)).map(|(i, _)| i).collect()
+}
+
+/// Delete a master. `keep` = the pages using it detach first (they keep its
+/// objects as their own); otherwise they simply lose its objects (Ctrl+Z
+/// brings everything back). One undo step.
+pub fn delete(doc: &mut Document, id: Id, keep: bool) -> Option<Command> {
+    // Only with the pages shown (leave the master's editing first).
+    if doc.editing.is_some() {
+        return None;
+    }
+    doc.master(id)?;
+    let mut commands = Vec::new();
+    for i in users(doc, id) {
+        if keep {
+            commands.push(detach(doc, i)?);
+        } else {
+            commands.push(Command::SetPageMaster { page: doc.pages[i].id, master: None });
+        }
+    }
+    commands.push(Command::DeleteMaster { id });
+    Some(Command::Batch(commands))
+}
+
+/// Detach every page using a master (they keep its objects as their own).
+pub fn detach_all(doc: &mut Document, id: Id) -> Option<Command> {
+    if doc.editing.is_some() {
+        return None;
+    }
+    let commands: Vec<Command> = users(doc, id).into_iter().filter_map(|i| detach(doc, i)).collect();
+    (!commands.is_empty()).then_some(Command::Batch(commands))
 }
 
 /// The page at `index` uses `master` (None: no master). Linking to a master
@@ -75,20 +163,34 @@ pub fn set_master(doc: &Document, index: usize, master: Option<Id>) -> Option<Co
 
 /// "Detach from master": the page gets its own copies of the master objects
 /// it shows (at the back, in the same order, each remembering the master
-/// object it came from) and no longer uses a master.
+/// object it came from), the master's margins, columns and guide grid where
+/// it has none of its own, and its guides; it no longer uses a master.
 pub fn detach(doc: &mut Document, index: usize) -> Option<Command> {
     let page = doc.pages.get(index)?;
     page.master?;
-    let page_id = page.id;
-    let originals = doc.master_objects(index).to_vec();
+    let page = page.clone();
+    let side = doc.master_page(index)?.clone();
     let mut commands = Vec::new();
-    for (at, original) in originals.iter().enumerate() {
+    for (at, original) in side.objects.iter().enumerate() {
         let mut copy = original.clone();
         doc.renumber(&mut copy);
         copy.from_master = Some(original.id);
-        commands.push(Command::Insert { parent: Parent::Page(page_id), index: at, object: copy });
+        commands.push(Command::Insert { parent: Parent::Page(page.id), index: at, object: copy });
     }
-    commands.push(Command::SetPageMaster { page: page_id, master: None });
+    if page.margins.is_none() && side.margins.is_some() {
+        commands.push(Command::SetMargins { page: Some(page.id), margins: side.margins });
+    }
+    if page.grid.is_none() && side.grid.is_some() {
+        commands.push(Command::SetGrid { page: Some(page.id), grid: side.grid });
+    }
+    if page.guide_grid.is_none() && side.guide_grid.is_some() {
+        commands.push(Command::SetGuideGrid { page: page.id, grid: side.guide_grid });
+    }
+    if !side.guides.is_empty() {
+        let guides = page.guides.iter().chain(&side.guides).cloned().collect();
+        commands.push(Command::SetGuides { page: page.id, guides });
+    }
+    commands.push(Command::SetPageMaster { page: page.id, master: None });
     Some(Command::Batch(commands))
 }
 
@@ -139,7 +241,7 @@ mod tests {
         assert_eq!(doc.pages[0].master, Some(master));
         assert_eq!(doc.master_objects(0).len(), 1);
         assert_eq!(doc.master(master).unwrap().name, "A-Master");
-        assert_eq!(doc.master(master).unwrap().left.len(), 1);
+        assert_eq!(doc.master(master).unwrap().left.objects.len(), 1);
         // Another page takes it.
         let c = set_master(&doc, 2, Some(master)).unwrap();
         history.execute(&mut doc, c).unwrap();
@@ -151,7 +253,7 @@ mod tests {
         history.execute(&mut doc, c).unwrap();
         assert_eq!(doc.pages[2].master, None);
         assert_eq!(doc.pages[2].objects.len(), 2);
-        let source = doc.master(master).unwrap().right[0].id;
+        let source = doc.master(master).unwrap().right.objects[0].id;
         assert_eq!(doc.pages[2].objects[0].from_master, Some(source));
         // Link again: the copy goes, the page's own object stays.
         let c = set_master(&doc, 2, Some(master)).unwrap();
@@ -179,23 +281,103 @@ mod tests {
         let (command, master) = make_from_page(&mut doc, 2).unwrap();
         command.apply(&mut doc).unwrap();
         let m = doc.master(master).unwrap().clone();
-        assert_eq!((m.left.len(), m.right.len()), (1, 1));
+        assert_eq!((m.left.objects.len(), m.right.objects.len()), (1, 1));
         assert_eq!(m.name, "A-Master");
         assert_eq!(doc.pages[1].master, Some(master));
         assert_eq!(doc.pages[2].master, Some(master));
         assert_eq!(side_of(&doc, 1), Side::Left);
-        assert_eq!(doc.master_objects(1)[0].id, m.left[0].id);
+        assert_eq!(doc.master_objects(1)[0].id, m.left.objects[0].id);
         // Page 1 (right side alone) given the master shows the right side;
         // moved to be the third page it is a right page again, moved second
         // it is a left page and shows the left side.
         let c = set_master(&doc, 0, Some(master)).unwrap();
         c.apply(&mut doc).unwrap();
-        assert_eq!(doc.master_objects(0)[0].id, m.right[0].id);
+        assert_eq!(doc.master_objects(0)[0].id, m.right.objects[0].id);
         let id = doc.pages[0].id;
         Command::MovePage { id, index: 1 }.apply(&mut doc).unwrap();
         assert_eq!(side_of(&doc, 1), Side::Left);
-        assert_eq!(doc.master_objects(1)[0].id, m.left[0].id);
+        assert_eq!(doc.master_objects(1)[0].id, m.left.objects[0].id);
         // A second master gets the next letter.
         assert_eq!(Master::next_name(&doc.masters), "B-Master");
+    }
+
+    #[test]
+    fn margins_typed_while_editing_a_master_are_the_masters_and_its_pages_show_them() {
+        let mut doc = three_pages();
+        let mut history = History::default();
+        let (c, master) = new_master(&mut doc);
+        history.execute(&mut doc, c).unwrap();
+        let c = set_master(&doc, 0, Some(master)).unwrap();
+        history.execute(&mut doc, c).unwrap();
+        let document_margins = doc.margins;
+        // Typed into the master's side (the panel targets it while editing).
+        assert!(doc.start_editing(master));
+        let c = crate::pagesize::margin_command(&doc, Some(0), 0, Length::from_mm(30.0), false).unwrap();
+        history.execute(&mut doc, c).unwrap();
+        doc.leave_editing();
+        // The document's margins are untouched; page 1 follows the master,
+        // page 2 (no master) the document.
+        assert_eq!(doc.margins, document_margins);
+        assert_eq!(crate::pagesize::info(&doc, 0).unwrap().margins.top, Length::from_mm(30.0));
+        assert_eq!(document::aids::margins_of(&doc, 0).top, Length::from_mm(30.0));
+        assert_eq!(document::aids::margins_of(&doc, 1), document_margins);
+    }
+
+    #[test]
+    fn a_master_is_edited_as_pages_and_undo_and_saving_work_in_both_views() {
+        let mut doc = three_pages();
+        doc.facing_pages = true;
+        let mut history = History::default();
+        let (c, master) = new_master(&mut doc);
+        history.execute(&mut doc, c).unwrap();
+        let c = set_master(&doc, 1, Some(master)).unwrap();
+        history.execute(&mut doc, c).unwrap();
+        // Editing: the master's two sides are the pages, as one spread.
+        assert!(doc.start_editing(master));
+        assert_eq!(doc.pages.len(), 2);
+        assert_eq!(pages::spreads(&doc), vec![vec![0, 1]]);
+        assert_eq!(side_of(&doc, 0), Side::Left);
+        let left = doc.pages[0].id;
+        let s = square(&mut doc, 10.0);
+        history.execute(&mut doc, Command::Insert { parent: Parent::Page(left), index: 0, object: s }).unwrap();
+        let margins = document::model::Margins::all(Length::from_mm(20.0));
+        history.execute(&mut doc, Command::SetMargins { page: Some(left), margins: Some(margins) }).unwrap();
+        assert_eq!(doc.pages[0].objects.len(), 1);
+        // Saved: the pages, with the master holding the square.
+        let saved = doc.saved_form().into_owned();
+        assert_eq!(saved.pages.len(), 3);
+        assert!(saved.editing.is_none());
+        assert_eq!(saved.master(master).unwrap().left.objects.len(), 1);
+        // Page 2 (left side) shows it and takes the master's margins.
+        assert_eq!(saved.master_objects(1).len(), 1);
+        assert_eq!(document::aids::margins_of(&saved, 1), margins);
+        // Back to the pages; undo still works on the master's side.
+        doc.leave_editing();
+        assert_eq!(doc, saved);
+        history.undo(&mut doc).unwrap();
+        history.undo(&mut doc).unwrap();
+        assert!(doc.master_objects(1).is_empty());
+        // Rename, duplicate, delete keeping the look.
+        let c = rename(&doc, master, "Chapter").unwrap();
+        history.execute(&mut doc, c).unwrap();
+        assert!(rename(&doc, master, " ").is_none());
+        let (c, copy) = duplicate(&mut doc, master).unwrap();
+        history.execute(&mut doc, c).unwrap();
+        assert_eq!(doc.masters.len(), 2);
+        assert_ne!(doc.master(copy).unwrap().left.id, doc.master(master).unwrap().left.id);
+        let s = square(&mut doc, 30.0);
+        let right = doc.master(master).unwrap().left.id;
+        history.execute(&mut doc, Command::Insert { parent: Parent::Page(right), index: 0, object: s }).unwrap();
+        let c = delete(&mut doc, master, true).unwrap();
+        history.execute(&mut doc, c).unwrap();
+        assert!(doc.master(master).is_none());
+        assert_eq!(doc.pages[1].master, None);
+        assert_eq!(doc.pages[1].objects.len(), 1);
+        history.undo(&mut doc).unwrap();
+        assert_eq!(doc.pages[1].master, Some(master));
+        assert!(doc.pages[1].objects.is_empty());
+        let c = delete(&mut doc, master, false).unwrap();
+        history.execute(&mut doc, c).unwrap();
+        assert!(doc.pages[1].objects.is_empty());
     }
 }

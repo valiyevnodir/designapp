@@ -278,9 +278,12 @@ impl App {
         let (inside, outside) = if info.facing { (tr!("side-inside"), tr!("side-outside")) } else { (tr!("side-left"), tr!("side-right")) };
         let own = info.page_margins.is_some() || info.page_grid.is_some();
         if section(SEC_MARGINS, tr!("page-margins"), "margins", &mut y, c) {
-            let r = row(y);
-            c.push(Control::Toggle { id: OWN_AIDS, rect: r, label: tr!("page-own-aids", page = info.number), on: own });
-            y += ROW;
+            // A master being edited has its own margins (no switch).
+            if self.session.doc.editing.is_none() {
+                let r = row(y);
+                c.push(Control::Toggle { id: OWN_AIDS, rect: r, label: tr!("page-own-aids", page = info.number), on: own });
+                y += ROW;
+            }
             let m = info.page_margins.unwrap_or(info.margins);
             pair((MARGIN, &tr!("side-top"), unit.format(m.top)), (MARGIN + 1, &tr!("side-bottom"), unit.format(m.bottom)), y, 30.0, 54.0, c);
             y += ROW;
@@ -358,8 +361,12 @@ impl App {
     /// its own, otherwise the document's (None).
     fn aids_target(&self) -> Option<usize> {
         let page = self.current_page_index();
-        let p = self.session.doc.pages.get(page)?;
-        (p.margins.is_some() || p.grid.is_some()).then_some(page)
+        let doc = &self.session.doc;
+        let p = doc.pages.get(page)?;
+        // A master being edited (Step 21b): always its own side's; a page
+        // whose master has its own: the page's (the document's would not show).
+        let master_own = doc.master_page(page).is_some_and(|m| m.margins.is_some() || m.grid.is_some());
+        (doc.editing.is_some() || master_own || p.margins.is_some() || p.grid.is_some()).then_some(page)
     }
 
     /// A length field's value now (for dragging its label).
@@ -586,7 +593,7 @@ impl App {
                 self.viewport.fit();
             }
             OWN_AIDS => {
-                let own = self.aids_target().is_some();
+                let own = self.session.doc.pages.get(page).is_some_and(|p| p.margins.is_some() || p.grid.is_some());
                 let command = pagesize::own_aids(&self.session.doc, page, !own);
                 self.run_page_command(command);
             }

@@ -38,6 +38,8 @@ pub struct Theme {
     pub text: Rgba,
     pub dim: Rgba,
     pub hover: Rgba,
+    /// The faint violet behind the master pages in the page list.
+    pub tint: Rgba,
     pub pressed: Rgba,
     pub active: Rgba,
     pub active_text: Rgba,
@@ -59,6 +61,7 @@ impl Theme {
             text: Rgba(30, 30, 30, 255),
             dim: Rgba(110, 110, 110, 255),
             hover: Rgba(0, 0, 0, 20),
+            tint: Rgba(120, 90, 220, 26),
             pressed: Rgba(0, 0, 0, 40),
             active: Rgba(13, 153, 255, 255),
             active_text: Rgba(255, 255, 255, 255),
@@ -78,6 +81,7 @@ impl Theme {
             text: Rgba(236, 236, 236, 255),
             dim: Rgba(160, 160, 160, 255),
             hover: Rgba(255, 255, 255, 24),
+            tint: Rgba(150, 120, 255, 34),
             pressed: Rgba(255, 255, 255, 44),
             active: Rgba(13, 153, 255, 255),
             active_text: Rgba(255, 255, 255, 255),
@@ -153,8 +157,13 @@ pub struct Widgets {
     /// Small pictures of the document's pages: (page index, where, the
     /// visible part they are cut to).
     pub pages: Vec<(usize, [f64; 4], [f64; 4])>,
+    /// Small pictures of pages found by id (master sides, waiting pages;
+    /// Step 21b): (page id, where, visible part).
+    pub page_ids: Vec<(document::model::Id, [f64; 4], [f64; 4])>,
     /// Plain colored boxes (lines, marks, covers), drawn over the pages.
     pub rects: Vec<([f64; 4], Rgba)>,
+    /// Background areas, drawn under page pictures (the masters' tint).
+    pub backs: Vec<([f64; 4], Rgba)>,
     /// Panel controls (drawn over the bars, like the labels).
     pub panel: Vec<UiItem>,
     /// Icons outside buttons: (character, left, top, size, dim).
@@ -215,8 +224,14 @@ impl Widgets {
             let y = if *divider_on_top { r[1] } else { r[3] - 1.0 };
             out.push(UiItem::Rect { rect: [r[0], y, r[2], y + 1.0], color: theme.divider, radius: 0.0 });
         }
+        for &(rect, color) in &self.backs {
+            out.push(UiItem::Rect { rect, color, radius: 0.0 });
+        }
         for &(page, rect, clip) in &self.pages {
             out.push(UiItem::Page { page, rect, clip });
+        }
+        for &(id, rect, clip) in &self.page_ids {
+            out.push(UiItem::PageById { id, rect, clip });
         }
         for &(rect, color) in &self.rects {
             out.push(UiItem::Rect { rect, color, radius: 0.0 });

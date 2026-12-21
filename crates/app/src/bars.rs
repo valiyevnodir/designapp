@@ -282,7 +282,22 @@ impl App {
         let sx = after + 6.0;
         let st = (TITLE_H - TITLE_BUTTON) / 2.0;
         out.buttons.push(Button { id: SAVE, rect: [sx, st, sx + TITLE_BUTTON, st + TITLE_BUTTON], icon: Some(icon(state_icon)), label: None, active: false, tip: state_tip });
-        if app_x > sx + TITLE_BUTTON + 12.0 && app_x + app_w < buttons_start - 12.0 {
+        let mut end = sx + TITLE_BUTTON;
+        // Editing a master (Step 21b): "› A-Master" after the name.
+        let doc = &self.session.doc;
+        if let Some(m) = doc.editing.as_ref().and_then(|e| doc.master(e.master)) {
+            let arrow = "\u{203A}".to_string();
+            let mx = end + 8.0;
+            let master_room = (limit - mx - 16.0).max(0.0);
+            let name = ui::fit(&m.name, master_room, ui::text_size(), 400);
+            if !name.is_empty() {
+                out.labels.push(Label { x: mx, y: text_y, text: arrow.clone(), dim: true });
+                let x = mx + ui::label_width(&arrow) + 6.0;
+                end = x + ui::label_width(&name);
+                out.labels.push(Label { x, y: text_y, text: name, dim: false });
+            }
+        }
+        if app_x > end + 12.0 && app_x + app_w < buttons_start - 12.0 {
             out.labels.push(Label { x: app_x, y: text_y, text: app_name, dim: true });
         }
         // A thin line between the title row and the toolbar.
@@ -330,6 +345,7 @@ impl App {
                 }
             }
             _ if crate::find_bar::is_find_button(id) => self.find_button(id),
+            crate::masters_panel::MASTER_ADD_BUTTON => self.add_master(),
             _ if (REFERENCE..REFERENCE + 9).contains(&id) => {
                 let point = REF_POINTS[(id - REFERENCE) as usize];
                 self.canvas.tool.reference = point;

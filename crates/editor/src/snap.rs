@@ -251,7 +251,8 @@ fn add_aids(doc: &Document, index: usize, aids: AidSnap, t: &mut Targets) {
             }
         };
         // Straight guides only (snapping onto diagonal ones is its own kind).
-        for g in page.guides.iter().chain(document::aids::grid_guides(doc, index).iter()).filter(|g| g.slant.is_none()) {
+        let master = document::aids::master_guides(doc, index);
+        for g in page.guides.iter().chain(master).chain(document::aids::grid_guides(doc, index).iter()).filter(|g| g.slant.is_none()) {
             add(g, zero);
         }
         // The other page's spread guides run across this page too.
@@ -263,7 +264,7 @@ fn add_aids(doc: &Document, index: usize, aids: AidSnap, t: &mut Targets) {
                 t.slants.push(document::model::Slant { x: s.x + dx, ..s });
             }
         }
-        t.slants.extend(page.guides.iter().filter_map(|g| g.slant));
+        t.slants.extend(page.guides.iter().chain(master).filter_map(|g| g.slant));
     }
 }
 

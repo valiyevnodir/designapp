@@ -99,7 +99,8 @@ pub fn scale_document(doc: &Document, r: Ratio, ppi: Option<Density>) -> Command
         page(p, r);
     }
     for m in &mut s.masters {
-        m.left.iter_mut().chain(m.right.iter_mut()).for_each(|o| object(o, r));
+        page(&mut m.left, r);
+        page(&mut m.right, r);
     }
     for st in &mut s.text_styles {
         for setting in &mut st.settings {

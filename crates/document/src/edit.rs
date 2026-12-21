@@ -71,10 +71,13 @@ pub enum Command {
     SetPageExport { page: Id, export: Option<crate::model::ExportSettings> },
     /// All named text styles at once (Step 19c).
     SetTextStyles { styles: Vec<crate::styles::TextStyle> },
-    /// All master pages at once (Step 21). Their IDs and their objects' IDs
-    /// must come from `Document::new_id`. A page whose master is no longer
-    /// listed keeps the ID but shows no master (use `SetPageMaster` too).
-    SetMasters { masters: Vec<crate::model::Master> },
+    /// Put a master page into the list (Step 21). Its IDs (also its sides'
+    /// and their objects') must come from `Document::new_id`.
+    InsertMaster { index: usize, master: crate::model::Master },
+    /// Remove a master page (no page may use it).
+    DeleteMaster { id: Id },
+    /// Give a master page another name.
+    RenameMaster { id: Id, name: String },
     /// The master page a page uses (None: none). The master must exist.
     SetPageMaster { page: Id, master: Option<Id> },
 }
@@ -90,6 +93,8 @@ pub enum EditError {
     ContentsDiffer(Id),
     NoSuchPage(Id),
     NoSuchMaster(Id),
+    /// A master still used by pages cannot be removed.
+    MasterInUse(Id),
     /// A document always keeps at least one page.
     LastPage,
     /// A page that follows the document size must have exactly that size.
@@ -123,6 +128,7 @@ impl fmt::Display for EditError {
                 write!(f, "ID {} was not handed out by the document", id.get())
             }
             EditError::NoSuchPage(id) => write!(f, "there is no page with ID {}", id.get()),
+            EditError::MasterInUse(id) => write!(f, "the master page with ID {} is still used by pages", id.get()),
             EditError::NoSuchMaster(id) => write!(f, "there is no master page with ID {}", id.get()),
             EditError::LastPage => write!(f, "the last page cannot be deleted"),
             EditError::PageSizeDiffers(id) => write!(
@@ -143,9 +149,17 @@ impl Command {
     /// every auto layout frame is laid out again (positions inside them follow
     /// from their settings, so undo gives back exactly the same document).
     pub fn apply(self, doc: &mut Document) -> Result<Command, EditError> {
-        let reverse = self.apply_inner(doc)?;
-        crate::layout::relayout(doc);
-        Ok(reverse)
+        // Always on the saved form (a master being edited put back), so a
+        // command means the same in both views (Step 21b).
+        let editing = doc.leave_editing();
+        let result = self.apply_inner(doc);
+        if result.is_ok() {
+            crate::layout::relayout(doc);
+        }
+        if let Some(master) = editing {
+            doc.start_editing(master);
+        }
+        result
     }
 
     fn apply_inner(self, doc: &mut Document) -> Result<Command, EditError> {
@@ -155,8 +169,8 @@ impl Command {
                     return Err(EditError::NoSuchObject(missing));
                 }
                 let set: HashSet<Id> = ids.iter().copied().collect();
-                for page in &mut doc.pages {
-                    move_listed(&mut page.objects, &set, dx, dy);
+                for list in doc.object_lists_mut() {
+                    move_listed(list, &set, dx, dy);
                 }
                 Ok(Command::Move {
                     ids,
@@ -275,7 +289,9 @@ impl Command {
                     return Err(EditError::BadPageSize);
                 }
                 let old = std::mem::replace(&mut doc.page_size, size);
-                for page in doc.pages.iter_mut().filter(|p| !p.own_size) {
+                // Master sides always have the document page size.
+                let sides = doc.masters.iter_mut().flat_map(|m| [&mut m.left, &mut m.right]);
+                for page in doc.pages.iter_mut().filter(|p| !p.own_size).chain(sides) {
                     page.width = size.width;
                     page.height = size.height;
                 }
@@ -295,8 +311,8 @@ impl Command {
                     if margins.is_some_and(|m| !m.is_valid()) {
                         return Err(EditError::BadSetting);
                     }
-                    let index = doc.page_index(id).ok_or(EditError::NoSuchPage(id))?;
-                    let old = std::mem::replace(&mut doc.pages[index].margins, margins);
+                    let target = doc.page_by_id_mut(id).ok_or(EditError::NoSuchPage(id))?;
+                    let old = std::mem::replace(&mut target.margins, margins);
                     Ok(Command::SetMargins { page: Some(id), margins: old })
                 }
             },
@@ -310,8 +326,8 @@ impl Command {
                     if grid.is_some_and(|g| !g.is_valid()) {
                         return Err(EditError::BadSetting);
                     }
-                    let index = doc.page_index(id).ok_or(EditError::NoSuchPage(id))?;
-                    let old = std::mem::replace(&mut doc.pages[index].grid, grid);
+                    let target = doc.page_by_id_mut(id).ok_or(EditError::NoSuchPage(id))?;
+                    let old = std::mem::replace(&mut target.grid, grid);
                     Ok(Command::SetGrid { page: Some(id), grid: old })
                 }
             },
@@ -323,8 +339,8 @@ impl Command {
                 Ok(Command::SetBleed { bleed: old })
             }
             Command::SetGuides { page, guides } => {
-                let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
-                let old = std::mem::replace(&mut doc.pages[index].guides, guides);
+                let target = doc.page_by_id_mut(page).ok_or(EditError::NoSuchPage(page))?;
+                let old = std::mem::replace(&mut target.guides, guides);
                 Ok(Command::SetGuides { page, guides: old })
             }
             Command::SetGuideGrid { page, grid } => {
@@ -336,42 +352,57 @@ impl Command {
                 }) {
                     return Err(EditError::BadSetting);
                 }
-                let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
-                let old = std::mem::replace(&mut doc.pages[index].guide_grid, grid);
+                let target = doc.page_by_id_mut(page).ok_or(EditError::NoSuchPage(page))?;
+                let old = std::mem::replace(&mut target.guide_grid, grid);
                 Ok(Command::SetGuideGrid { page, grid: old })
             }
             Command::SetPageExport { page, export } => {
-                let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
-                let old = std::mem::replace(&mut doc.pages[index].export, export);
+                let target = doc.page_by_id_mut(page).ok_or(EditError::NoSuchPage(page))?;
+                let old = std::mem::replace(&mut target.export, export);
                 Ok(Command::SetPageExport { page, export: old })
             }
             Command::SetTextStyles { styles } => {
                 let old = std::mem::replace(&mut doc.text_styles, styles);
                 Ok(Command::SetTextStyles { styles: old })
             }
-            Command::SetMasters { masters } => {
-                let mut seen = HashSet::new();
-                for m in &masters {
-                    if m.id.get() == 0 || m.id.get() >= doc.next_id {
-                        return Err(EditError::IdNotAllocated(m.id));
-                    }
-                    if !seen.insert(m.id) {
-                        return Err(EditError::IdInUse(m.id));
-                    }
-                    let mut problem = None;
-                    for list in [&m.left, &m.right] {
-                        for_each_object(list, &mut |o| {
-                            if problem.is_none() && (o.id.get() == 0 || o.id.get() >= doc.next_id) {
-                                problem = Some(EditError::IdNotAllocated(o.id));
-                            }
-                        });
-                    }
-                    if let Some(p) = problem {
-                        return Err(p);
-                    }
+            Command::InsertMaster { index, master } => {
+                if index > doc.masters.len() {
+                    return Err(EditError::IndexOutOfRange { index, len: doc.masters.len() });
                 }
-                let old = std::mem::replace(&mut doc.masters, masters);
-                Ok(Command::SetMasters { masters: old })
+                let mut problem = None;
+                let mut check = |id: Id| {
+                    if problem.is_none() {
+                        if id.get() == 0 || id.get() >= doc.next_id {
+                            problem = Some(EditError::IdNotAllocated(id));
+                        } else if doc.find_object(id).is_some() || doc.all_pages().any(|p| p.id == id) || doc.master(id).is_some() {
+                            problem = Some(EditError::IdInUse(id));
+                        }
+                    }
+                };
+                check(master.id);
+                for side in [&master.left, &master.right] {
+                    check(side.id);
+                    for_each_object(&side.objects, &mut |o| check(o.id));
+                }
+                if let Some(p) = problem {
+                    return Err(p);
+                }
+                let id = master.id;
+                doc.masters.insert(index, master);
+                Ok(Command::DeleteMaster { id })
+            }
+            Command::DeleteMaster { id } => {
+                let index = doc.masters.iter().position(|m| m.id == id).ok_or(EditError::NoSuchMaster(id))?;
+                if doc.pages.iter().any(|p| p.master == Some(id)) {
+                    return Err(EditError::MasterInUse(id));
+                }
+                let master = doc.masters.remove(index);
+                Ok(Command::InsertMaster { index, master })
+            }
+            Command::RenameMaster { id, name } => {
+                let m = doc.masters.iter_mut().find(|m| m.id == id).ok_or(EditError::NoSuchMaster(id))?;
+                let old = std::mem::replace(&mut m.name, name);
+                Ok(Command::RenameMaster { id, name: old })
             }
             Command::SetPageMaster { page, master } => {
                 let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
@@ -410,9 +441,7 @@ impl Command {
 
 /// Where an object is: its parent and its place in the parent's list.
 pub fn locate(doc: &Document, id: Id) -> Option<(Parent, usize)> {
-    doc.pages
-        .iter()
-        .find_map(|page| locate_in(&page.objects, Parent::Page(page.id), id))
+    doc.all_pages().find_map(|page| locate_in(&page.objects, Parent::Page(page.id), id))
 }
 
 fn locate_in(objects: &[Object], parent: Parent, id: Id) -> Option<(Parent, usize)> {
@@ -430,11 +459,7 @@ fn locate_in(objects: &[Object], parent: Parent, id: Id) -> Option<(Parent, usiz
 /// The list of objects of a page or a group.
 fn children_mut(doc: &mut Document, parent: Parent) -> Option<&mut Vec<Object>> {
     match parent {
-        Parent::Page(id) => doc
-            .pages
-            .iter_mut()
-            .find(|p| p.id == id)
-            .map(|p| &mut p.objects),
+        Parent::Page(id) => doc.page_by_id_mut(id).map(|p| &mut p.objects),
         // A group or a frame.
         Parent::Group(id) => doc.find_object_mut(id)?.children_mut(),
     }

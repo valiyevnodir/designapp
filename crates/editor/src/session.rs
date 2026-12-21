@@ -256,8 +256,12 @@ impl Session {
             }
         }
         self.layout = None;
-        let layout = save_whole_with_layout(&self.doc, &target).map_err(|e| SaveProblem::Disk(e.to_string()))?;
-        let checked = confirm(&target, &self.doc)?;
+        // Saved with the pages shown, also while a master is edited.
+        let (layout, checked) = {
+            let saved = self.doc.saved_form();
+            let layout = save_whole_with_layout(&saved, &target).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+            (layout, confirm(&target, &saved)?)
+        };
         self.layout = Some(layout);
         self.use_file(checked);
         self.saves += 1;
@@ -276,7 +280,8 @@ impl Session {
     /// the editable data in them is exactly this document. (The whole file is
     /// read back and checked at each tidy-up.)
     fn add_to_end(&self, target: &Path, layout: &FileLayout) -> Result<(FileLayout, std::collections::BTreeMap<document::update::ObjectId, document::image::Span>), SaveProblem> {
-        let update = document::update::update_bytes(&self.doc, layout).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+        let saved = self.doc.saved_form();
+        let update = document::update::update_bytes(&saved, layout).map_err(|e| SaveProblem::Disk(e.to_string()))?;
         append_to_path(target, layout.len, &update.bytes).map_err(|e| SaveProblem::Disk(e.to_string()))?;
         let back = read_from(target, layout.len).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
         if back != update.bytes {
@@ -289,7 +294,7 @@ impl Session {
             .cloned()
             .ok_or_else(|| SaveProblem::NotConfirmed("no document data".to_string()))
             .and_then(|v| serde_json::from_value(v).map_err(|e| SaveProblem::NotConfirmed(e.to_string())))?;
-        if data != without_bytes(&self.doc) {
+        if data != without_bytes(&saved) {
             return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
         }
         Ok((update.layout, update.streams))
@@ -349,7 +354,7 @@ impl Session {
         if self.state != SaveState::Saved || !self.layout.as_ref().is_some_and(FileLayout::tidy_due) {
             return None;
         }
-        Some(TidyJob { doc: self.doc.clone(), target: self.file.clone()?, saves: self.saves })
+        Some(TidyJob { doc: self.doc.saved_form().into_owned(), target: self.file.clone()?, saves: self.saves })
     }
 
     /// A background tidy-up finished: its file replaces the library file if
@@ -390,7 +395,7 @@ impl Session {
             return;
         }
         let Some(target) = self.file.clone() else { return };
-        let done = TidyJob { doc: self.doc.clone(), target, saves: self.saves }.run();
+        let done = TidyJob { doc: self.doc.saved_form().into_owned(), target, saves: self.saves }.run();
         self.finish_tidy(done);
     }
 

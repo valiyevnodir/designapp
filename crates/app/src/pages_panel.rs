@@ -53,7 +53,7 @@ const BELOW_LAST_PX: f64 = 20.0;
 /// Holding dragged layers over a closed page this long opens its layers.
 const SPRING: Duration = Duration::from_millis(500);
 /// Two clicks on one row this close in time = a double-click (rename).
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+pub(crate) const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// Page menu entries.
 const ADD: u32 = 1;
@@ -100,7 +100,13 @@ enum Mark {
 #[derive(Default)]
 pub struct PagesPanel {
     /// How far the list is scrolled down (window pixels).
-    scroll: f64,
+    pub(crate) scroll: f64,
+    /// A press on a master row (Step 21b), and the master a menu is for.
+    pub(crate) master_press: Option<crate::masters_panel::MasterPress>,
+    pub(crate) menu_master: Option<Id>,
+    /// The current page and list scroll before a master was opened (Esc
+    /// goes back there).
+    pub(crate) before_master: Option<(usize, f64)>,
     press: Option<PagePress>,
     layer_press: Option<LayerPress>,
     /// Dragging the panel's edge: where it started and the width then.
@@ -110,21 +116,21 @@ pub struct PagesPanel {
     /// The right-click menu, open.
     pub menu: Option<Menu>,
     /// The current page the list last showed (to scroll to a new one).
-    shown_current: Option<usize>,
+    pub(crate) shown_current: Option<usize>,
     /// Edge scrolling while dragging: when the list last moved.
     edge_last: Option<Instant>,
     /// The panel width the canvas was last laid out for.
     pub applied_width: Option<f64>,
     /// Pages whose layers are open, and open groups and frames (not saved).
-    open_pages: HashSet<Id>,
+    pub(crate) open_pages: HashSet<Id>,
     open_groups: HashSet<Id>,
     /// The selection and current page the open state last followed.
     last_selection: Vec<Id>,
     layers_current: Option<usize>,
     /// The last click on a layer row (for double-clicks).
-    last_row_click: Option<(Instant, Id)>,
+    pub(crate) last_row_click: Option<(Instant, Id)>,
     /// A layer being renamed, and its field.
-    rename: Option<(Id, TextField)>,
+    pub(crate) rename: Option<(Id, TextField)>,
     /// Dragged layers held over a closed page picture: which, since when.
     spring: Option<(usize, Instant)>,
     /// The mouse is over this layer row (its object's blue box shows).
@@ -165,6 +171,40 @@ enum Hit {
     Layer(usize, Id),
     /// The eye / lock at a layer row's end (Step 17a).
     Switch(Id, editor::layers::Switch),
+    /// Step 21b: the Masters title (folds), its "+", a master's name, a
+    /// master's side picture (0 = left or the only one), a page waiting
+    /// while a master is edited.
+    MastersFold,
+    MasterAdd,
+    MasterName(Id),
+    MasterSide(Id, usize),
+    Waiting(usize),
+}
+
+/// The fold key of the Masters part (in `Settings::folded_sections`).
+pub(crate) const MASTERS_FOLD: &str = "masters";
+/// A master's name line.
+const NAME_H: f64 = 24.0;
+/// A master spread side by side must be at least this part of the
+/// panel's picture width tall, else its sides go one under the other.
+const SHORTEST_SPREAD: f64 = 0.4;
+
+/// The whole list as laid out (window pixels).
+pub(crate) struct ListLayout {
+    rows: Vec<Row>,
+    pub(crate) extras: Vec<Extra>,
+    total: f64,
+}
+
+/// The parts of the list that are not the pages (Step 21b).
+pub(crate) enum Extra {
+    MastersTitle { row: [f64; 4], fold: [f64; 4], add: [f64; 4] },
+    MasterName { id: Id, row: [f64; 4] },
+    MasterSide { id: Id, side: usize, page: Id, picture: [f64; 4], area: [f64; 4] },
+    /// The tint behind all the masters.
+    MastersBack { rect: [f64; 4] },
+    PagesTitle { row: [f64; 4] },
+    Waiting { index: usize, page: Id, picture: [f64; 4], area: [f64; 4] },
 }
 
 /// Width of the eye and lock buttons at a layer row's end.
@@ -200,7 +240,7 @@ fn kind_icon(kind: &ObjectKind) -> char {
 }
 
 /// `text` cut with "…" to fit `width` pixels.
-fn fitted(text: &str, width: f64) -> String {
+pub(crate) fn fitted(text: &str, width: f64) -> String {
     if ui::label_width(text) <= width {
         return text.to_string();
     }
@@ -238,51 +278,184 @@ impl App {
     /// The list's top and bottom (window pixels).
     fn list_area(&self) -> (f64, f64) {
         let (_, h) = self.window_size();
-        (TOOLBAR_H + HEADER_H, h)
+        (TOOLBAR_H, h)
+    }
+
+    /// The list's top and bottom (for the Masters part).
+    pub(crate) fn list_top_bottom(&self) -> (f64, f64) {
+        self.list_area()
+    }
+
+    /// The page whose picture is under a window point.
+    pub(crate) fn page_picture_at(&self, p: (f64, f64)) -> Option<usize> {
+        match self.hit(p) {
+            Some(Hit::Page(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// A page picture's rectangle (window pixels).
+    pub(crate) fn page_picture_rect(&self, page: usize) -> Option<[f64; 4]> {
+        self.page_rows().0.get(page).map(|r| r.picture)
+    }
+
+    /// The label under a page picture: its number, or while a master is
+    /// edited which side it is.
+    fn page_label(&self, i: usize) -> String {
+        let doc = &self.session.doc;
+        if doc.editing.is_none() {
+            return (i + 1).to_string();
+        }
+        match document::pages::side(doc, i) {
+            document::pages::Side::Left => tr!("master-left"),
+            document::pages::Side::Right => tr!("master-right"),
+            // One side: the master's name above says it all.
+            document::pages::Side::Single => String::new(),
+        }
     }
 
     /// Where every page and layer row is now (scrolled), and the list's full height.
     fn page_rows(&self) -> (Vec<Row>, f64) {
+        let layout = self.list_layout();
+        (layout.rows, layout.total)
+    }
+
+    /// The whole list (Step 21b): the "Masters" title, each master's name
+    /// with its side pictures (while it is edited its sides are the pages,
+    /// with their layers), the "Pages" title and the pages (while a master
+    /// is edited, small pictures of the pages waiting).
+    pub(crate) fn list_layout(&self) -> ListLayout {
         let scale = self.thumb_scale();
         let width = self.left_width();
         let (top, _) = self.list_area();
-        let selected = &self.canvas.tool.selection.ids;
+        let doc = &self.session.doc;
+        let editing = doc.editing.as_ref().map(|e| e.master);
+        let folded = editing.is_none() && self.settings.folded_sections.iter().any(|s| s == MASTERS_FOLD);
         let mut y = top - self.pages.scroll;
         let mut rows = Vec::new();
-        for (i, page) in self.session.doc.pages.iter().enumerate() {
-            let (w, h) = ((page.width.to_pt() * scale).round().max(4.0), (page.height.to_pt() * scale).round().max(4.0));
+        let mut extras = Vec::new();
+        // A small picture with a label under it (masters' sides, waiting pages).
+        let thumb = |w: f64, h: f64, y: f64, label: bool| {
+            let (w, h) = ((w * scale).round().max(4.0), (h * scale).round().max(4.0));
             let x = ((width - w) / 2.0).round();
             let picture = [x, y + ROW_TOP, x + w, y + ROW_TOP + h];
-            let number_top = picture[3];
-            let number_w = ui::label_width(&(i + 1).to_string());
-            let group_x = ((width - (14.0 + 4.0 + number_w)) / 2.0).round();
-            let toggle = [group_x - 6.0, number_top, group_x + 16.0, number_top + NUMBER_H];
-            let page_area = [0.0, y, width, number_top + NUMBER_H];
-            let mut ly = number_top + NUMBER_H;
-            let mut lines = Vec::new();
-            let mut empty = None;
-            if self.pages.open_pages.contains(&page.id) {
-                for row in layers::rows(page, &self.pages.open_groups, selected) {
-                    let x = LAYER_LEFT + LAYER_INDENT * row.depth as f64;
-                    let chevron = row.has_children.then_some([x, ly, x + 16.0, ly + LAYER_H]);
-                    lines.push(Line { rect: [0.0, ly, width, ly + LAYER_H], chevron, icon_x: x + 16.0, text_x: x + 16.0 + 20.0, row });
-                    ly += LAYER_H;
+            let end = picture[3] + if label { NUMBER_H } else { 4.0 } + ROW_BOTTOM;
+            (picture, [0.0, y, width, end])
+        };
+        let title = |y: f64| [0.0, y, width, y + HEADER_H];
+        let row = title(y);
+        extras.push(Extra::MastersTitle { row, fold: [0.0, y, width - 40.0, y + HEADER_H], add: [width - 34.0, y + 3.0, width - 8.0, y + HEADER_H - 3.0] });
+        y += HEADER_H;
+        if !folded {
+            let tint_top = y;
+            let box_w = width - 2.0 * SIDE;
+            for m in &doc.masters {
+                extras.push(Extra::MasterName { id: m.id, row: [0.0, y, width, y + NAME_H] });
+                y += NAME_H;
+                if editing == Some(m.id) {
+                    for (i, page) in doc.pages.iter().enumerate() {
+                        let r = self.page_row(i, page, y, scale, width);
+                        y = r.row[3];
+                        rows.push(r);
+                    }
+                    continue;
                 }
-                if lines.is_empty() {
-                    empty = Some([0.0, ly, width, ly + LAYER_H]);
-                    ly += LAYER_H;
+                // One spread picture (owner, 21 Dec): the two sides side by
+                // side, as wide as the panel allows; one under the other only
+                // when side by side would be too short to see.
+                let sides: Vec<&document::model::Page> = if doc.facing_pages { vec![&m.left, &m.right] } else { vec![&m.right] };
+                let spread_w: f64 = sides.iter().map(|p| p.width.to_pt()).sum();
+                let spread_h = sides.iter().map(|p| p.height.to_pt()).fold(0.0, f64::max);
+                let s = scale.min(box_w / spread_w);
+                let beside = sides.len() == 1 || spread_h * s >= SHORTEST_SPREAD * box_w;
+                if beside {
+                    let total = (spread_w * s).round();
+                    let mut x = ((width - total) / 2.0).round();
+                    let top = y + ROW_TOP;
+                    let bottom = top + (spread_h * s).round().max(4.0);
+                    for (side, page) in sides.iter().enumerate() {
+                        let w = (page.width.to_pt() * s).round().max(4.0);
+                        let h = (page.height.to_pt() * s).round().max(4.0);
+                        let picture = [x, bottom - h, x + w, bottom];
+                        let area = [if side == 0 { 0.0 } else { x }, y, if side + 1 == sides.len() { width } else { x + w }, bottom + ROW_TOP];
+                        extras.push(Extra::MasterSide { id: m.id, side, page: page.id, picture, area });
+                        x += w;
+                    }
+                    y = bottom + ROW_TOP;
+                } else {
+                    // One under the other, touching, like one spread folded
+                    // across (owner, 21 Dec): only the thin line between them.
+                    let mut top = y + ROW_TOP;
+                    for (side, page) in sides.iter().enumerate() {
+                        let w = (page.width.to_pt() * scale).round().max(4.0);
+                        let h = (page.height.to_pt() * scale).round().max(4.0);
+                        let x = ((width - w) / 2.0).round();
+                        let picture = [x, top, x + w, top + h];
+                        let area = [0.0, if side == 0 { y } else { top }, width, top + h + if side + 1 == sides.len() { ROW_TOP } else { 0.0 }];
+                        extras.push(Extra::MasterSide { id: m.id, side, page: page.id, picture, area });
+                        top += h;
+                    }
+                    y = top + ROW_TOP;
                 }
-                ly += 4.0;
             }
-            let end = ly + ROW_BOTTOM;
-            rows.push(Row { row: [0.0, y, width, end], picture, page_area, toggle, number_x: group_x + 18.0, lines, empty });
-            y = end;
+            if !doc.masters.is_empty() {
+                extras.push(Extra::MastersBack { rect: [0.0, tint_top, width - 1.0, y] });
+            }
+        }
+        extras.push(Extra::PagesTitle { row: title(y) });
+        y += HEADER_H;
+        match &doc.editing {
+            Some(e) => {
+                for (index, page) in e.pages.iter().enumerate() {
+                    let (picture, area) = thumb(page.width.to_pt(), page.height.to_pt(), y, true);
+                    extras.push(Extra::Waiting { index, page: page.id, picture, area });
+                    y = area[3];
+                }
+            }
+            None => {
+                for (i, page) in doc.pages.iter().enumerate() {
+                    let r = self.page_row(i, page, y, scale, width);
+                    y = r.row[3];
+                    rows.push(r);
+                }
+            }
         }
         let total = y + self.pages.scroll - top + ROW_TOP;
-        (rows, total)
+        ListLayout { rows, extras, total }
     }
 
-    fn clamp_page_scroll(&mut self) {
+    /// One page's part of the list, starting at `y`.
+    fn page_row(&self, i: usize, page: &document::model::Page, y: f64, scale: f64, width: f64) -> Row {
+        let selected = &self.canvas.tool.selection.ids;
+        let (w, h) = ((page.width.to_pt() * scale).round().max(4.0), (page.height.to_pt() * scale).round().max(4.0));
+        let x = ((width - w) / 2.0).round();
+        let picture = [x, y + ROW_TOP, x + w, y + ROW_TOP + h];
+        let number_top = picture[3];
+        let number_w = ui::label_width(&self.page_label(i));
+        let group_x = ((width - (14.0 + 4.0 + number_w)) / 2.0).round();
+        let toggle = [group_x - 6.0, number_top, group_x + 16.0, number_top + NUMBER_H];
+        let page_area = [0.0, y, width, number_top + NUMBER_H];
+        let mut ly = number_top + NUMBER_H;
+        let mut lines = Vec::new();
+        let mut empty = None;
+        if self.pages.open_pages.contains(&page.id) {
+            for row in layers::rows(page, &self.pages.open_groups, selected) {
+                let x = LAYER_LEFT + LAYER_INDENT * row.depth as f64;
+                let chevron = row.has_children.then_some([x, ly, x + 16.0, ly + LAYER_H]);
+                lines.push(Line { rect: [0.0, ly, width, ly + LAYER_H], chevron, icon_x: x + 16.0, text_x: x + 16.0 + 20.0, row });
+                ly += LAYER_H;
+            }
+            if lines.is_empty() {
+                empty = Some([0.0, ly, width, ly + LAYER_H]);
+                ly += LAYER_H;
+            }
+            ly += 4.0;
+        }
+        let end = ly + ROW_BOTTOM;
+        Row { row: [0.0, y, width, end], picture, page_area, toggle, number_x: group_x + 18.0, lines, empty }
+    }
+
+    pub(crate) fn clamp_page_scroll(&mut self) {
         let (top, bottom) = self.list_area();
         let (_, total) = self.page_rows();
         self.pages.scroll = self.pages.scroll.clamp(0.0, (total - (bottom - top)).max(0.0));
@@ -305,7 +478,23 @@ impl App {
         if p.1 < top || p.1 >= bottom {
             return None;
         }
-        let (rows, _) = self.page_rows();
+        let ListLayout { rows, extras, .. } = self.list_layout();
+        for e in &extras {
+            match *e {
+                Extra::MastersTitle { add, fold, .. } => {
+                    if inside(&add, p) {
+                        return Some(Hit::MasterAdd);
+                    }
+                    if inside(&fold, p) {
+                        return Some(Hit::MastersFold);
+                    }
+                }
+                Extra::MasterName { id, row } if inside(&row, p) => return Some(Hit::MasterName(id)),
+                Extra::MasterSide { id, side, area, .. } if inside(&area, p) => return Some(Hit::MasterSide(id, side)),
+                Extra::Waiting { index, area, .. } if inside(&area, p) => return Some(Hit::Waiting(index)),
+                _ => {}
+            }
+        }
         for (i, r) in rows.iter().enumerate() {
             if inside(&r.toggle, p) {
                 return Some(Hit::Toggle(i));
@@ -339,6 +528,9 @@ impl App {
 
     /// Something holds the panel (a page or layer drag, the width handle).
     pub fn panel_holding(&self) -> bool {
+        if self.pages.master_press.is_some() {
+            return true;
+        }
         self.pages.press.is_some() || self.pages.layer_press.is_some() || self.pages.resizing.is_some()
     }
 
@@ -410,8 +602,11 @@ impl App {
             }
             self.apply_rename();
         }
+        let editing = self.session.doc.editing.is_some();
         let hit = self.hit(p);
         match hit {
+            // While a master is edited its sides have no page menu.
+            Some(Hit::Page(_) | Hit::Toggle(_)) if right && editing => {}
             Some(Hit::Page(page) | Hit::Toggle(page)) if right => {
                 // The page becomes current, then its menu opens.
                 self.pages.focused = true;
@@ -466,7 +661,29 @@ impl App {
                 let ids = if self.canvas.tool.selection.ids.contains(&id) { self.canvas.tool.selection.ids.clone() } else { vec![id] };
                 self.pages.layer_press = Some(LayerPress { page, id, start: p, dragging: false, ids, was_selected, shift });
             }
+            Some(Hit::MastersFold) if !right => {
+                let folded = &mut self.settings.folded_sections;
+                match folded.iter().position(|s| s == MASTERS_FOLD) {
+                    Some(i) => {
+                        folded.remove(i);
+                    }
+                    None => folded.push(MASTERS_FOLD.to_string()),
+                }
+                if let Err(e) = self.settings.save() {
+                    eprintln!("Could not save the settings: {e}");
+                }
+                self.clamp_page_scroll();
+            }
+            Some(Hit::MasterAdd) if !right => self.add_master(),
+            Some(Hit::MasterName(id)) => self.masters_press(p, id, None, right),
+            Some(Hit::MasterSide(id, side)) => self.masters_press(p, id, Some(side), right),
+            Some(Hit::Waiting(index)) if !right => {
+                // A click on a page: back from the master to that page.
+                self.end_master_edit();
+                self.go_to_page_from_list(index, true);
+            }
             None => self.pages.focused = true,
+            _ => {}
         }
         self.update_overlay();
     }
@@ -476,6 +693,10 @@ impl App {
         if let Some((start_x, start_w)) = self.pages.resizing {
             self.settings.left_panel_width = (start_w + p.0 - start_x).clamp(MIN_WIDTH, MAX_WIDTH);
             self.canvas_area_changed();
+            return;
+        }
+        if self.pages.master_press.is_some() {
+            self.masters_moved(p);
             return;
         }
         if let Some(press) = self.pages.press.as_mut() {
@@ -537,6 +758,10 @@ impl App {
         }
         self.pages.edge_last = None;
         self.pages.spring = None;
+        if self.pages.master_press.is_some() {
+            self.masters_release();
+            return;
+        }
         if let Some(press) = self.pages.layer_press.take() {
             if press.dragging {
                 if let Some((drop, _)) = self.drop_at(self.mouse, &press.ids) {
@@ -570,7 +795,7 @@ impl App {
     pub fn panel_cancel(&mut self) -> bool {
         self.pages.edge_last = None;
         self.pages.spring = None;
-        let had = self.pages.press.take().is_some() | self.pages.layer_press.take().is_some();
+        let had = self.pages.press.take().is_some() | self.pages.layer_press.take().is_some() | self.pages.master_press.take().is_some();
         if had {
             self.update_overlay();
         }
@@ -782,6 +1007,9 @@ impl App {
     /// The rename field (window pixels), if its row is shown.
     fn rename_field_rect(&self) -> Option<[f64; 4]> {
         let (id, _) = self.pages.rename.as_ref()?;
+        if self.session.doc.master(*id).is_some() {
+            return self.master_rename_rect(*id);
+        }
         let (rows, _) = self.page_rows();
         let line = rows.iter().flat_map(|r| r.lines.iter()).find(|l| l.row.id == *id)?;
         Some([line.text_x - ui::FIELD_PAD, line.rect[1] + 1.0, line.rect[2] - 6.0, line.rect[3] - 1.0])
@@ -791,6 +1019,10 @@ impl App {
     /// empty or the type name = no own name).
     pub fn apply_rename(&mut self) {
         let Some((id, field)) = self.pages.rename.take() else { return };
+        if self.apply_master_rename(id, &field.text) {
+            self.update_overlay();
+            return;
+        }
         let session = &mut self.session;
         if layers::rename(&session.doc, id, &field.text).is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok()) {
             self.changed();
@@ -851,6 +1083,10 @@ impl App {
     /// A page change as one undo step; `make` gives the command and the page
     /// to show afterwards.
     fn page_command(&mut self, make: impl FnOnce(&mut Document) -> Option<(Command, usize)>) {
+        // While a master is edited the list shows its sides: no page actions.
+        if self.session.doc.editing.is_some() {
+            return;
+        }
         let session = &mut self.session;
         let done = make(&mut session.doc).and_then(|(command, then)| session.history.execute(&mut session.doc, command).ok().map(|_| then));
         if let Some(then) = done {
@@ -989,6 +1225,7 @@ impl App {
             ADD => self.add_page(false),
             DUPLICATE => self.add_page(true),
             DELETE => self.delete_page(),
+            crate::masters_panel::MASTER_EDIT..=crate::masters_panel::MASTER_DELETE => self.master_menu_choose(id),
             MAKE_MASTER => self.make_master(),
             DETACH_MASTER => self.detach_master(),
             MASTER_NONE => self.choose_master(None),
@@ -1038,6 +1275,7 @@ impl App {
         // Everything in the list is cut to its visible part (never over the
         // title row or the toolbar).
         let first_rect = out.rects.len();
+        self.list_extras_widgets(out, top, bottom);
         let text_y = |r: &[f64; 4]| r[1] + ((r[3] - r[1]) - ui::text_size() * 1.2) / 2.0;
         let renaming = self.pages.rename.as_ref().map(|(id, _)| *id);
         for (i, r) in rows.iter().enumerate() {
@@ -1046,6 +1284,9 @@ impl App {
             }
             let pic = r.picture;
             out.pages.push((i, pic, [0.0, top, width, bottom]));
+            if let Some(m) = doc.pages.get(i).and_then(|p| p.master) {
+                master_badge(out, theme, doc, m, pic, top, bottom);
+            }
             // The picture's edge: blue for the current page.
             let (color, t) = if i == current { (theme.active, 2.0) } else { (theme.divider, 1.0) };
             out.rects.push(([pic[0] - t, pic[1] - t, pic[2] + t, pic[1]], color));
@@ -1063,7 +1304,7 @@ impl App {
                 let open = doc.pages.get(i).is_some_and(|pg| self.pages.open_pages.contains(&pg.id));
                 let chevron = icon(if open { Icon::ChevronDown } else { Icon::ChevronRight });
                 out.icons.push((chevron, r.toggle[0] + 6.0, r.toggle[1] + (NUMBER_H - 14.0) / 2.0, 14.0, true));
-                out.labels.push(Label { x: r.number_x, y: text_y(&r.toggle), text: (i + 1).to_string(), dim: i != current });
+                out.labels.push(Label { x: r.number_x, y: text_y(&r.toggle), text: self.page_label(i), dim: i != current });
             }
             // The layer rows.
             if let Some(e) = r.empty.filter(|e| shown(e) && e[1] >= top) {
@@ -1157,11 +1398,7 @@ impl App {
                 out.fields.push((rect, field.clone(), true));
             }
         }
-        out.rects.push(([0.0, top - 1.0, width - 1.0, top], theme.divider));
-        let ty = TOOLBAR_H + (HEADER_H - ui::text_size() * 1.2) / 2.0;
-        out.labels.push(Label { x: 12.0, y: ty, text: tr!("pages-title"), dim: false });
-        let count = format!("{}", doc.pages.len());
-        out.labels.push(Label { x: width - 12.0 - ui::label_width(&count), y: ty, text: count, dim: true });
+        self.masters_widgets(out);
         out.menu = self.pages.menu.clone();
         out.main_menu = self.main_menu.clone();
         out.message = self.dialogs.message.clone().map(|mut m| {
@@ -1169,6 +1406,116 @@ impl App {
             m
         });
     }
+}
+
+impl App {
+    /// The list's titles, masters and waiting pages (Step 21b).
+    fn list_extras_widgets(&self, out: &mut Widgets, top: f64, bottom: f64) {
+        let width = self.left_width();
+        let theme = &self.theme;
+        let doc = &self.session.doc;
+        let text_h = ui::text_size() * 1.2;
+        let clip = [0.0, top, width, bottom];
+        let renaming = self.pages.rename.as_ref().map(|(id, _)| *id);
+        let editing = doc.editing.as_ref().map(|e| e.master);
+        let frame = |out: &mut Widgets, p: [f64; 4]| {
+            out.rects.push(([p[0] - 1.0, p[1] - 1.0, p[2] + 1.0, p[1]], theme.divider));
+            out.rects.push(([p[0] - 1.0, p[3], p[2] + 1.0, p[3] + 1.0], theme.divider));
+            out.rects.push(([p[0] - 1.0, p[1], p[0], p[3]], theme.divider));
+            out.rects.push(([p[2], p[1], p[2] + 1.0, p[3]], theme.divider));
+        };
+        let under = |out: &mut Widgets, p: [f64; 4], text: String| {
+            if !text.is_empty() && p[3] >= top && p[3] + NUMBER_H <= bottom {
+                let x = ((p[0] + p[2]) / 2.0 - ui::label_width(&text) / 2.0).round();
+                out.labels.push(Label { x, y: p[3] + (NUMBER_H - text_h) / 2.0, text, dim: true });
+            }
+        };
+        let mut prev_side: Option<[f64; 4]> = None;
+        for e in &self.list_layout().extras {
+            match e {
+                Extra::MastersTitle { row, add, .. } => {
+                    if row[1] < top {
+                        continue;
+                    }
+                    let folded = editing.is_none() && self.settings.folded_sections.iter().any(|s| s == MASTERS_FOLD);
+                    let ty = row[1] + (HEADER_H - text_h) / 2.0;
+                    out.icons.push((icon(if folded { Icon::ChevronRight } else { Icon::ChevronDown }), 8.0, row[1] + (HEADER_H - 14.0) / 2.0, 14.0, true));
+                    out.labels.push(Label { x: 26.0, y: ty, text: tr!("masters-title"), dim: false });
+                    out.buttons.push(ui::Button { id: crate::masters_panel::MASTER_ADD_BUTTON, rect: *add, icon: Some(icon(Icon::Plus)), label: None, active: false, tip: tr!("master-add-tip") });
+                }
+                Extra::MasterName { id, row } => {
+                    if editing == Some(*id) {
+                        out.rects.push(([row[0], row[1], width - 1.0, row[3]], theme.selection));
+                    }
+                    if row[1] < top || renaming == Some(*id) {
+                        continue;
+                    }
+                    let name = doc.master(*id).map(|m| m.name.clone()).unwrap_or_default();
+                    out.labels.push(Label { x: 12.0, y: row[1] + (NAME_H - text_h) / 2.0, text: fitted(&name, width - 24.0), dim: editing != Some(*id) });
+                }
+                Extra::MasterSide { page, picture, side, .. } => {
+                    out.page_ids.push((*page, *picture, clip));
+                    // The second side shares the first one's edge: one thin
+                    // line between them, like the fold of one spread.
+                    let p = *picture;
+                    if *side == 0 {
+                        frame(out, p);
+                    } else if prev_side.is_some_and(|q: [f64; 4]| q[3] <= p[1]) {
+                        out.rects.push(([p[0] - 1.0, p[3], p[2] + 1.0, p[3] + 1.0], theme.divider));
+                        out.rects.push(([p[0] - 1.0, p[1], p[0], p[3]], theme.divider));
+                        out.rects.push(([p[2], p[1], p[2] + 1.0, p[3]], theme.divider));
+                    } else {
+                        out.rects.push(([p[0], p[1] - 1.0, p[2] + 1.0, p[1]], theme.divider));
+                        out.rects.push(([p[0], p[3], p[2] + 1.0, p[3] + 1.0], theme.divider));
+                        out.rects.push(([p[2], p[1], p[2] + 1.0, p[3]], theme.divider));
+                    }
+                    prev_side = Some(p);
+                }
+                Extra::MastersBack { rect } => {
+                    let r = [rect[0], rect[1].max(top), rect[2], rect[3].min(bottom)];
+                    if r[3] > r[1] {
+                        out.backs.push((r, theme.tint));
+                    }
+                }
+                Extra::PagesTitle { row } => {
+                    out.rects.push(([0.0, row[1], width - 1.0, row[1] + 1.0], theme.divider));
+                    if row[1] < top {
+                        continue;
+                    }
+                    let ty = row[1] + (HEADER_H - text_h) / 2.0;
+                    out.labels.push(Label { x: 12.0, y: ty, text: tr!("pages-title"), dim: false });
+                    let count = doc.editing.as_ref().map_or(doc.pages.len(), |e| e.pages.len()).to_string();
+                    out.labels.push(Label { x: width - 12.0 - ui::label_width(&count), y: ty, text: count, dim: true });
+                }
+                Extra::Waiting { index, page, picture, .. } => {
+                    out.page_ids.push((*page, *picture, clip));
+                    frame(out, *picture);
+                    if let Some(m) = doc.editing.as_ref().and_then(|e| e.pages.get(*index)).and_then(|p| p.master) {
+                        master_badge(out, theme, doc, m, *picture, top, bottom);
+                    }
+                    under(out, *picture, (index + 1).to_string());
+                }
+            }
+        }
+    }
+}
+
+/// The letter of the master a page uses ("A" for "A-Master"), in a small box
+/// at the picture's top-left corner (InDesign's way; owner, 21 Dec).
+fn master_badge(out: &mut Widgets, theme: &ui::Theme, doc: &document::model::Document, master: Id, pic: [f64; 4], top: f64, bottom: f64) {
+    let Some(m) = doc.master(master) else { return };
+    let Some(letter) = m.name.chars().find(|c| c.is_alphanumeric()) else { return };
+    let letter: String = letter.to_uppercase().collect();
+    let size = ui::text_size() * 1.2;
+    let w = (ui::label_width(&letter) + 8.0).max(size + 2.0).round();
+    let r = [pic[0] + 3.0, pic[1] + 3.0, pic[0] + 3.0 + w, pic[1] + 3.0 + size + 2.0];
+    if r[1] < top || r[3] > bottom || r[2] > pic[2] || r[3] > pic[3] {
+        return;
+    }
+    out.rects.push(([r[0] - 1.0, r[1] - 1.0, r[2] + 1.0, r[3] + 1.0], theme.divider));
+    out.rects.push((r, theme.bar));
+    let x = ((r[0] + r[2]) / 2.0 - ui::label_width(&letter) / 2.0).round();
+    out.labels.push(Label { x, y: r[1] + 1.0, text: letter, dim: false });
 }
 
 /// The drop place for the line between row `gap - 1` and row `gap` of a

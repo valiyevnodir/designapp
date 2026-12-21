@@ -2047,11 +2047,12 @@ mod tests {
         }
         let id = doc.new_id();
         let shape = doc.new_id();
+        let (left, right) = (doc.new_id(), doc.new_id());
         doc.masters.push(crate::model::Master {
             id,
             name: "A-Master".into(),
-            left: Vec::new(),
-            right: vec![DocObject::new(shape, rect(0.0, RED))],
+            left: Page::blank(left, size, Vec::new()),
+            right: Page::blank(right, size, vec![DocObject::new(shape, rect(0.0, RED))]),
         });
         doc.pages[0].master = Some(id);
         doc.pages[2].master = Some(id);

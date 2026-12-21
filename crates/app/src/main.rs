@@ -21,6 +21,7 @@ mod focus;
 mod layout_panel;
 mod line_panel;
 mod main_menu;
+mod masters_panel;
 mod page_panel;
 mod pages_panel;
 mod print;

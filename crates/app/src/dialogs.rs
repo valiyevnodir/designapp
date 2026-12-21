@@ -639,7 +639,7 @@ impl App {
                 app.save_now();
                 return;
             }
-            if let Err(e) = document::file::save_to_path(&app.session.doc, &path) {
+            if let Err(e) = document::file::save_to_path(&app.session.doc.saved_form(), &path) {
                 app.tell(&tr!("ask-could-not-save-copy"), &e.to_string());
             }
         });

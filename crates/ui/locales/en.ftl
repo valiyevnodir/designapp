@@ -466,6 +466,22 @@ guide-angle = Angle
 key-delete = Delete
 layers-empty = No objects
 pages-title = Pages
+masters-title = Masters
+master-add-tip = New master page
+master-edit = Edit
+master-rename = Rename…
+master-duplicate = Duplicate
+master-detach-all = Detach all pages
+master-delete = Delete…
+master-left = Left
+master-right = Right
+ask-delete-master = Delete “{ $name }”?
+ask-delete-master-text = { $count ->
+    [one] One page uses this master. It can keep the master's objects as its own, or lose them with the master (Ctrl+Z brings them back).
+   *[other] { $count } pages use this master. They can keep the master's objects as their own, or lose them with the master (Ctrl+Z brings them back).
+}
+button-keep-on-pages = Keep on the pages
+button-delete-with-master = Delete them too
 
 ## Screen readers
 

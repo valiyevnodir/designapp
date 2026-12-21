@@ -105,12 +105,23 @@ pub fn info(doc: &Document, index: usize) -> Option<PageInfo> {
         page: page.size(),
         own_size: page.own_size,
         facing: doc.facing_pages,
-        margins: doc.margins,
-        grid: doc.grid,
+        margins: fallback_margins(doc, index),
+        grid: fallback_grid(doc, index),
         page_margins: page.margins,
         page_grid: page.grid,
         bleed: doc.bleed,
     })
+}
+
+/// The margins a page without its own follows: its master side's when the
+/// master has its own (Step 21b), else the document's.
+pub fn fallback_margins(doc: &Document, index: usize) -> Margins {
+    doc.master_page(index).and_then(|m| m.margins).unwrap_or(doc.margins)
+}
+
+/// The columns and rows a page without its own follows (see `fallback_margins`).
+pub fn fallback_grid(doc: &Document, index: usize) -> LayoutGrid {
+    doc.master_page(index).and_then(|m| m.grid).unwrap_or(doc.grid)
 }
 
 /// One side of margins or bleed: 0 top, 1 bottom, 2 inside (left without
@@ -140,7 +151,7 @@ pub fn margin_command(doc: &Document, page: Option<usize>, side: u8, value: Leng
         }
         Some(i) => {
             let p = doc.pages.get(i)?;
-            let old = p.margins.unwrap_or(doc.margins);
+            let old = p.margins.unwrap_or(fallback_margins(doc, i));
             let new = with_side(old, side, value, linked);
             (new.is_valid() && Some(new) != p.margins).then_some(Command::SetMargins { page: Some(p.id), margins: Some(new) })
         }
@@ -153,7 +164,7 @@ pub fn margin_command(doc: &Document, page: Option<usize>, side: u8, value: Leng
 pub fn grid_command(doc: &Document, page: Option<usize>, which: u8, count: Option<u32>, gap: Option<Length>) -> Option<Command> {
     let old = match page {
         None => doc.grid,
-        Some(i) => doc.pages.get(i)?.grid.unwrap_or(doc.grid),
+        Some(i) => doc.pages.get(i)?.grid.unwrap_or(fallback_grid(doc, i)),
     };
     let mut new = old;
     match which {
@@ -190,7 +201,7 @@ pub fn own_aids(doc: &Document, page: usize, on: bool) -> Option<Command> {
         return None;
     }
     let (margins, grid) = if on {
-        (Some(p.margins.unwrap_or(doc.margins)), Some(p.grid.unwrap_or(doc.grid)))
+        (Some(p.margins.unwrap_or(fallback_margins(doc, page))), Some(p.grid.unwrap_or(fallback_grid(doc, page))))
     } else {
         (None, None)
     };

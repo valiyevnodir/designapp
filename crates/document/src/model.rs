@@ -89,6 +89,9 @@ pub struct Document {
     /// Master pages (Step 21).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub masters: Vec<Master>,
+    /// A master being edited (Step 21b; never saved).
+    #[serde(skip)]
+    pub editing: Option<Editing>,
 }
 
 /// A font used in a document. Its details are always kept (so the document
@@ -355,32 +358,49 @@ pub struct Page {
 }
 
 /// A master page (Step 21): objects shown behind the own objects of every
-/// page that uses it. It has a left and a right side; a page shows the side
-/// it sits on in its spread (pages standing alone show the right side), so a
-/// page that moves to the other side takes the other side by itself. Its
-/// objects lie in page coordinates (from the page's top-left corner).
+/// page that uses it. It has a left and a right side, each a page of the
+/// document page size with its own objects, margins, columns and guides; a
+/// page shows the side it sits on in its spread (pages standing alone show
+/// the right side), so a page that moves to the other side takes the other
+/// side by itself. Pages without their own margins, columns or guide grid
+/// take the side's (Step 21b).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Master {
     pub id: Id,
     pub name: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub left: Vec<Object>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub right: Vec<Object>,
+    #[serde(deserialize_with = "side_page")]
+    pub left: Page,
+    #[serde(deserialize_with = "side_page")]
+    pub right: Page,
+}
+
+/// A master side as saved: a page, or (Step 21a files) only its objects;
+/// those get their page's ID and size after loading (`fix_master_sides`).
+fn side_page<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Page, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Side {
+        Page(Box<Page>),
+        Objects(Vec<Object>),
+    }
+    Ok(match Side::deserialize(d)? {
+        Side::Page(p) => *p,
+        Side::Objects(objects) => Page::blank(Id(0), Size { width: Length::from_units(1), height: Length::from_units(1) }, objects),
+    })
 }
 
 impl Master {
-    /// The objects of the side a page on `side` shows.
-    pub fn side(&self, side: crate::pages::Side) -> &[Object] {
+    /// The page of the side a page on `side` shows.
+    pub fn side_page(&self, side: crate::pages::Side) -> &Page {
         match side {
             crate::pages::Side::Left => &self.left,
             _ => &self.right,
         }
     }
 
-    /// Both sides' objects (left first).
-    pub fn all(&self) -> impl Iterator<Item = &Object> {
-        self.left.iter().chain(&self.right)
+    /// The objects of the side a page on `side` shows.
+    pub fn side(&self, side: crate::pages::Side) -> &[Object] {
+        &self.side_page(side).objects
     }
 
     /// The name a new master gets: "A-Master", "B-Master" ... (the first
@@ -397,7 +417,35 @@ impl Master {
     }
 }
 
+/// Editing a master (Step 21b): its sides are shown and edited as the
+/// document's pages (left and right side as one spread with facing pages,
+/// else the right side alone), and the real pages wait here. Commands always
+/// work on the saved form (`Document::saved_form`), so undo and saving are
+/// the same in both views.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Editing {
+    pub master: Id,
+    pub pages: Vec<Page>,
+}
+
 impl Page {
+    /// An empty page with nothing of its own.
+    pub fn blank(id: Id, size: Size, objects: Vec<Object>) -> Page {
+        Page {
+            id,
+            width: size.width,
+            height: size.height,
+            own_size: false,
+            margins: None,
+            grid: None,
+            guides: Vec::new(),
+            guide_grid: None,
+            export: None,
+            master: None,
+            objects,
+        }
+    }
+
     pub fn size(&self) -> Size {
         Size {
             width: self.width,
@@ -1269,6 +1317,7 @@ impl Document {
             picture_kinds: Default::default(),
             text_styles: crate::styles::ready_set(),
             masters: Vec::new(),
+            editing: None,
         }
     }
 
@@ -1291,7 +1340,7 @@ impl Document {
     /// side's (for walks that must see master objects too: fonts, pictures,
     /// layout, scaling).
     pub fn object_lists(&self) -> impl Iterator<Item = &Vec<Object>> {
-        self.pages.iter().map(|p| &p.objects).chain(self.masters.iter().flat_map(|m| [&m.left, &m.right]))
+        self.pages.iter().map(|p| &p.objects).chain(self.masters.iter().flat_map(|m| [&m.left.objects, &m.right.objects]))
     }
 
     /// An object on a master page (with everything inside the masters'
@@ -1308,12 +1357,12 @@ impl Document {
             }
             None
         }
-        self.masters.iter_mut().find_map(|m| find(&mut m.left, id).or_else(|| find(&mut m.right, id)))
+        self.masters.iter_mut().find_map(|m| find(&mut m.left.objects, id).or_else(|| find(&mut m.right.objects, id)))
     }
 
     /// `object_lists`, to change them.
     pub fn object_lists_mut(&mut self) -> impl Iterator<Item = &mut Vec<Object>> {
-        self.pages.iter_mut().map(|p| &mut p.objects).chain(self.masters.iter_mut().flat_map(|m| [&mut m.left, &mut m.right]))
+        self.pages.iter_mut().map(|p| &mut p.objects).chain(self.masters.iter_mut().flat_map(|m| [&mut m.left.objects, &mut m.right.objects]))
     }
 
     /// Hand out a new ID. IDs start at 1 and are never reused.
@@ -1382,15 +1431,132 @@ impl Document {
         self.pages.iter().position(|p| p.id == id)
     }
 
-    /// The object with this ID, on any page, at any depth.
+    /// The object with this ID, on any page (also a master's side), at any
+    /// depth.
     pub fn find_object(&self, id: Id) -> Option<&Object> {
-        self.pages.iter().find_map(|p| find_in(&p.objects, id))
+        self.all_pages().find_map(|p| find_in(&p.objects, id))
     }
 
     pub fn find_object_mut(&mut self, id: Id) -> Option<&mut Object> {
-        self.pages
-            .iter_mut()
-            .find_map(|p| find_in_mut(&mut p.objects, id))
+        self.all_pages_mut().find_map(|p| find_in_mut(&mut p.objects, id))
+    }
+
+    /// The pages, then the masters' sides (Step 21b), then the pages waiting
+    /// while a master is edited.
+    pub fn all_pages(&self) -> impl Iterator<Item = &Page> {
+        let waiting = self.editing.iter().flat_map(|e| e.pages.iter());
+        self.pages.iter().chain(self.masters.iter().flat_map(|m| [&m.left, &m.right])).chain(waiting)
+    }
+
+    pub fn all_pages_mut(&mut self) -> impl Iterator<Item = &mut Page> {
+        let waiting = self.editing.iter_mut().flat_map(|e| e.pages.iter_mut());
+        self.pages.iter_mut().chain(self.masters.iter_mut().flat_map(|m| [&mut m.left, &mut m.right])).chain(waiting)
+    }
+
+    /// A page or master side by its ID.
+    pub fn page_by_id_mut(&mut self, id: Id) -> Option<&mut Page> {
+        self.all_pages_mut().find(|p| p.id == id)
+    }
+
+    /// Any page by its id (a page, a page waiting while a master is edited,
+    /// or a master side) with the master objects it shows under its own:
+    /// for the small pictures in the page list.
+    pub fn shown_page(&self, id: Id) -> Option<(&Page, &[Object])> {
+        if let Some(i) = self.pages.iter().position(|p| p.id == id) {
+            return Some((&self.pages[i], self.master_objects(i)));
+        }
+        if let Some(e) = &self.editing {
+            if let Some(j) = e.pages.iter().position(|p| p.id == id) {
+                let page = &e.pages[j];
+                let side = if !self.facing_pages {
+                    crate::pages::Side::Single
+                } else if j.is_multiple_of(2) {
+                    crate::pages::Side::Right
+                } else {
+                    crate::pages::Side::Left
+                };
+                let objects = page.master.and_then(|m| self.master(m)).map_or(&[][..], |m| {
+                    let side_id = m.side_page(side).id;
+                    // The master being edited lies in the pages for now.
+                    match self.pages.iter().find(|p| p.id == side_id) {
+                        Some(p) if e.master == m.id => &p.objects[..],
+                        _ => m.side(side),
+                    }
+                });
+                return Some((page, objects));
+            }
+        }
+        self.masters.iter().flat_map(|m| [&m.left, &m.right]).find(|p| p.id == id).map(|p| (p, &[][..]))
+    }
+
+    /// The master side the page at `index` shows (None: no master).
+    pub fn master_page(&self, index: usize) -> Option<&Page> {
+        let master = self.master(self.pages.get(index)?.master?)?;
+        Some(master.side_page(crate::pages::side(self, index)))
+    }
+
+    /// Show a master's sides as the pages, to edit them (Step 21b). False
+    /// when another master is being edited or there is no such master.
+    pub fn start_editing(&mut self, id: Id) -> bool {
+        if self.editing.is_some() {
+            return false;
+        }
+        let facing = self.facing_pages;
+        let Some(m) = self.masters.iter_mut().find(|m| m.id == id) else { return false };
+        let take = |side: &mut Page| {
+            let placeholder = Page::blank(side.id, side.size(), Vec::new());
+            std::mem::replace(side, placeholder)
+        };
+        let shown = if facing { vec![take(&mut m.left), take(&mut m.right)] } else { vec![take(&mut m.right)] };
+        let waiting = std::mem::replace(&mut self.pages, shown);
+        self.editing = Some(Editing { master: id, pages: waiting });
+        true
+    }
+
+    /// Back to the pages: the master's sides go back into it. Returns the
+    /// master that was being edited.
+    pub fn leave_editing(&mut self) -> Option<Id> {
+        let e = self.editing.take()?;
+        let sides = std::mem::replace(&mut self.pages, e.pages);
+        if let Some(m) = self.masters.iter_mut().find(|m| m.id == e.master) {
+            for side in sides {
+                if side.id == m.left.id {
+                    m.left = side;
+                } else if side.id == m.right.id {
+                    m.right = side;
+                }
+            }
+        }
+        Some(e.master)
+    }
+
+    /// The document as it is saved: with the pages shown, not a master.
+    pub fn saved_form(&self) -> std::borrow::Cow<'_, Document> {
+        if self.editing.is_none() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut doc = self.clone();
+        doc.leave_editing();
+        std::borrow::Cow::Owned(doc)
+    }
+
+    /// Master sides read from a Step 21a file (objects only) get their own
+    /// page ID and the document page size.
+    pub fn fix_master_sides(&mut self) {
+        let size = self.page_size;
+        for i in 0..self.masters.len() {
+            for left in [true, false] {
+                let needs = { let m = &self.masters[i]; if left { m.left.id.0 == 0 } else { m.right.id.0 == 0 } };
+                if needs {
+                    let id = self.new_id();
+                    let m = &mut self.masters[i];
+                    let side = if left { &mut m.left } else { &mut m.right };
+                    side.id = id;
+                    side.width = size.width;
+                    side.height = size.height;
+                }
+            }
+        }
     }
 
     /// Check the IDs: none is 0, none appears twice, and all are below `next_id`
@@ -1413,7 +1579,10 @@ impl Document {
                 problem = Some(format!("ID {} is used twice", id.0));
             }
         };
-        for page in &self.pages {
+        for m in &self.masters {
+            check(m.id);
+        }
+        for page in self.all_pages() {
             check(page.id);
             for_each_object(&page.objects, &mut |o| check(o.id));
         }

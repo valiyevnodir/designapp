@@ -69,6 +69,9 @@ pub enum UiItem {
     /// filling `rect`: white paper with its objects, cut at the page edges
     /// and at `clip` (a scrolled list's visible part).
     Page { page: usize, rect: [f64; 4], clip: [f64; 4] },
+    /// A small picture of any page found by its id (a master side, or a page
+    /// waiting while a master is edited; Step 21b), like `Page`.
+    PageById { id: document::model::Id, rect: [f64; 4], clip: [f64; 4] },
     /// A small picture (`Thumb`) filling `rect`, keeping its proportions
     /// (centered); None = not ready yet (a light box).
     Picture { rect: [f64; 4], thumb: Option<Thumb> },
@@ -187,8 +190,18 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                 ctx.set_paint(Gradient::new_linear((r.x0, r.y0), (r.x1, r.y0)).with_stops(stops.as_slice()));
                 ctx.fill_rect(&r);
             }
-            UiItem::Page { page, rect, clip } => {
-                let Some(p) = doc.pages.get(*page) else { continue };
+            UiItem::Page { rect, clip, .. } | UiItem::PageById { rect, clip, .. } => {
+                let (p, masters) = match item {
+                    UiItem::PageById { id, .. } => match doc.shown_page(*id) {
+                        Some(found) => found,
+                        None => continue,
+                    },
+                    UiItem::Page { page, .. } => match doc.pages.get(*page) {
+                        Some(p) => (p, doc.master_objects(*page)),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
                 let r = kurbo::Rect::new(rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor);
                 let c = kurbo::Rect::new(clip[0] * factor, clip[1] * factor, clip[2] * factor, clip[3] * factor);
                 let visible = r.intersect(c);
@@ -201,7 +214,7 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                 let scale = r.width() / p.width.to_pt().max(1e-9);
                 let view = crate::View { scale, left: r.x0, top: r.y0 };
                 ctx.push_clip_layer(&visible.to_path(0.1));
-                crate::draw_objects(ctx, doc, doc.master_objects(*page), &view);
+                crate::draw_objects(ctx, doc, masters, &view);
                 crate::draw_objects(ctx, doc, &p.objects, &view);
                 ctx.pop_layer();
             }

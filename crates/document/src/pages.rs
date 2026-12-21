@@ -142,6 +142,10 @@ pub enum Side {
 
 /// The side of the page at `index` (0 = first page).
 pub fn side(doc: &Document, index: usize) -> Side {
+    if doc.editing.is_some() && doc.facing_pages {
+        // A master being edited: its left and right side as one spread.
+        return if index == 0 { Side::Left } else { Side::Right };
+    }
     if !doc.facing_pages {
         Side::Single
     } else if index.is_multiple_of(2) {
@@ -157,6 +161,9 @@ pub fn spreads(doc: &Document) -> Vec<Vec<usize>> {
     let count = doc.pages.len();
     if !doc.facing_pages {
         return (0..count).map(|i| vec![i]).collect();
+    }
+    if doc.editing.is_some() {
+        return vec![(0..count).collect()];
     }
     let mut result = Vec::new();
     if count > 0 {

@@ -33,11 +33,11 @@ pub fn relayout(doc: &mut Document) {
         };
         relayout_list(&mut page.objects, area);
     }
-    // Master pages are laid out on the document page size.
-    let area = Bounds { left: Length::default(), top: Length::default(), right: doc.page_size.width, bottom: doc.page_size.height };
     for m in &mut doc.masters {
-        relayout_list(&mut m.left, area);
-        relayout_list(&mut m.right, area);
+        for side in [&mut m.left, &mut m.right] {
+            let area = Bounds { left: Length::default(), top: Length::default(), right: side.width, bottom: side.height };
+            relayout_list(&mut side.objects, area);
+        }
     }
 }
 

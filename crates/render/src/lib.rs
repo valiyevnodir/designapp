@@ -845,6 +845,12 @@ fn draw_aids(ctx: &mut RenderContext, doc: &Document, shown: AidsShown, moving: 
                 }
             }
             let page_view = view.shifted(px, py);
+            // The master's own guides (Step 21b): shown, not draggable here.
+            for g in document::aids::master_guides(doc, i) {
+                if let Some(seg) = document::aids::guide_segment(doc, i, g) {
+                    stroke_guide(ctx, &page_view, seg, pixel_factor);
+                }
+            }
             for (k, g) in page.guides.iter().enumerate() {
                 if moving == Some((i, k)) {
                     continue;

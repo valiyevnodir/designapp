@@ -1227,6 +1227,11 @@ impl App {
             }
             Some(false) => self.set_tool(None),
             None => {
+                // Nothing to cancel while a master is edited: back to the pages.
+                if self.canvas.tool.selection.ids.is_empty() && self.canvas.held.is_none() && self.session.doc.editing.is_some() {
+                    self.end_master_edit();
+                    return;
+                }
                 if self.canvas.tool.escape(&mut self.session.doc) {
                     self.changed();
                 }

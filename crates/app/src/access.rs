@@ -128,7 +128,7 @@ fn object_label(o: &Object) -> String {
     match &o.kind {
         // A text frame without its own name is called by its text: say the text once.
         ObjectKind::Text(t) => {
-            let text: String = t.story.text.replace(['\n', '\u{2028}'], " ").chars().take(400).collect();
+            let text: String = t.story.text.replace(['\n', '\u{2028}'], " ").replace([document::text::PAGE_NUMBER, document::text::PAGE_COUNT], "#").chars().take(400).collect();
             if o.name.is_some() { format!("{name}: {text}") } else { text }
         }
         _ => name,

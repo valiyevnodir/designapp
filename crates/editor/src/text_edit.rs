@@ -332,7 +332,7 @@ impl TextEdit {
             self.goal_x = None;
             return;
         }
-        let layout = text::layout(doc, frame);
+        let layout = text::layout_for(doc, self.id, frame);
         let (caret, goal) = layout.move_caret(frame.story.text.len(), self.caret, how, self.goal_x);
         self.caret = caret;
         self.goal_x = goal;
@@ -353,7 +353,7 @@ impl TextEdit {
     /// The cursor position under a page point (points).
     pub fn index_at(&self, doc: &Document, at: (f64, f64)) -> Option<Caret> {
         let frame = self.frame(doc)?;
-        let layout = text::layout(doc, frame);
+        let layout = text::layout_for(doc, self.id, frame);
         // A turned frame: the point taken into the frame's own upright space.
         let kind = ObjectKind::Text(frame.clone());
         let at = match document::turn::matrix_pt(&kind) {
@@ -461,7 +461,7 @@ impl TextEdit {
     /// What to draw: the cursor or the highlighted selection, in page points.
     pub fn view(&self, doc: &Document) -> Option<TextEditView> {
         let frame = self.frame(doc)?;
-        let layout = text::layout(doc, frame);
+        let layout = text::layout_for(doc, self.id, frame);
         let (fx, fy) = (frame.x.to_pt(), frame.y.to_pt());
         let range = self.selection();
         if range.is_empty() {

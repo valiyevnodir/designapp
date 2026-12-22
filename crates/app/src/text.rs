@@ -110,6 +110,19 @@ impl App {
         }
     }
 
+    /// A special character (page number, page count) at the cursor: typed
+    /// like a letter, its own undo step.
+    pub fn insert_char(&mut self, c: char) {
+        if let Some(edit) = self.typing.edit.as_mut() {
+            edit.break_burst();
+        }
+        let text = c.to_string();
+        self.text_change(|e, doc, h| e.insert(doc, h, &text));
+        if let Some(edit) = self.typing.edit.as_mut() {
+            edit.break_burst();
+        }
+    }
+
     /// The input method's half-typed letters changed (empty: none).
     pub fn set_preedit(&mut self, text: String, cursor: Option<(usize, usize)>) {
         self.typing.preedit = (!text.is_empty()).then_some((text, cursor));
@@ -297,7 +310,7 @@ impl App {
         if let (Some((text, cursor)), Some(doc)) = (&self.typing.preedit, self.preedit_document()) {
             // Half-typed letters: underlined; the cursor inside them.
             let Some(ObjectKind::Text(t)) = doc.find_object(edit.id).map(|o| &o.kind) else { return };
-            let layout = document::text::layout(&doc, t);
+            let layout = document::text::layout_for(&doc, edit.id, t);
             let start = edit.selection().start;
             let (fx, fy) = (t.x.to_pt(), t.y.to_pt());
             for (l, _, r, b) in layout.selection_rects(start..start + text.len()) {

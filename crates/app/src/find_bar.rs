@@ -410,7 +410,7 @@ impl App {
         let v = v.shifted(px.to_pt(), py.to_pt());
         let (ox, oy) = self.canvas_origin();
         let turn = document::turn::matrix_pt(&object.kind);
-        let layout = document::text::layout(doc, t);
+        let layout = document::text::layout_for(doc, id, t);
         let (fx, fy) = (t.x.to_pt(), t.y.to_pt());
         let mut out = Vec::new();
         for range in ranges {

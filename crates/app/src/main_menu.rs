@@ -65,6 +65,8 @@ const ITALIC: u32 = 3061;
 const BIGGER: u32 = 3062;
 const SMALLER: u32 = 3063;
 const TYPOGRAPHY: u32 = 3064;
+const INSERT_PAGE_NUMBER: u32 = 3065;
+const INSERT_PAGE_COUNT: u32 = 3066;
 const ADD_PAGE: u32 = 3070;
 const DUPLICATE_PAGE: u32 = 3071;
 const DELETE_PAGE: u32 = 3072;
@@ -228,6 +230,7 @@ impl App {
                     E::action(BIGGER, &tr!("menu-bigger"), "Ctrl+Shift+>", text),
                     E::action(SMALLER, &tr!("menu-smaller"), "Ctrl+Shift+<", text),
                     E::action(TYPOGRAPHY, &tr!("menu-typography"), "", text).line(),
+                    E::group(&tr!("menu-insert"), self.insert_entries()).line(),
                 ],
             ),
             E::group(
@@ -399,6 +402,15 @@ impl App {
         out
     }
 
+    /// Text > Insert (Step 21c): special characters typed at the cursor.
+    fn insert_entries(&self) -> Vec<MenuEntry> {
+        let typing = self.is_editing_text();
+        vec![
+            MenuEntry::action(INSERT_PAGE_NUMBER, &tr!("menu-insert-page-number"), "", typing),
+            MenuEntry::action(INSERT_PAGE_COUNT, &tr!("menu-insert-page-count"), "", typing),
+        ]
+    }
+
     /// The right-click menu on the page (Step 21b-2): editing, grouping,
     /// hide/lock, flipping, auto layout, and the master entries (one master
     /// object or a detached copy under the pointer, the page's master).
@@ -415,6 +427,7 @@ impl App {
             E::action(DELETE, &tr!("menu-delete"), &tr!("key-delete"), edit),
         ];
         if typing {
+            out.push(E::group(&tr!("menu-insert"), self.insert_entries()).line());
             return out;
         }
         out.extend([
@@ -619,6 +632,8 @@ impl App {
             ITALIC => self.press_shortcut(true, false, false, 'i'),
             BIGGER => self.press_shortcut(true, true, false, '>'),
             SMALLER => self.press_shortcut(true, true, false, '<'),
+            INSERT_PAGE_NUMBER => self.insert_char(document::text::PAGE_NUMBER),
+            INSERT_PAGE_COUNT => self.insert_char(document::text::PAGE_COUNT),
             TYPOGRAPHY => {
                 self.right.typography = true;
                 self.right.font_list = None;

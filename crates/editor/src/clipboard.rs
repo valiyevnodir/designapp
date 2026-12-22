@@ -701,17 +701,25 @@ pub fn story_html(story: &document::text::Story) -> String {
 /// The text of the selected objects' text frames (also inside groups and
 /// frames), as plain text and as HTML; None without text.
 pub fn objects_text(doc: &Document, ids: &[Id]) -> Option<(String, String)> {
-    let frames: Vec<&document::text::TextFrame> = crate::text_style::text_frames(doc, ids)
+    let frames: Vec<(Id, &document::text::TextFrame)> = crate::text_style::text_frames(doc, ids)
         .into_iter()
         .filter_map(|id| match &doc.find_object(id)?.kind {
-            ObjectKind::Text(t) => Some(t),
+            ObjectKind::Text(t) => Some((id, t)),
             _ => None,
         })
         .collect();
     if frames.is_empty() {
         return None;
     }
-    let plain = frames.iter().map(|f| f.story.text.replace('\u{2028}', "\n")).collect::<Vec<_>>().join("\n\n");
-    let html = frames.iter().map(|f| story_html(&f.story)).collect::<String>();
+    // Page numbers written out as the numbers of the frames' pages.
+    let stories: Vec<document::text::Story> = frames
+        .iter()
+        .map(|(id, f)| {
+            let page = document::pages::page_of_object(doc, *id).map(|i| doc.pages[i].id);
+            document::text::on_page(doc, page, || document::text::story_written(doc, &f.story))
+        })
+        .collect();
+    let plain = stories.iter().map(|s| s.text.replace('\u{2028}', "\n")).collect::<Vec<_>>().join("\n\n");
+    let html = stories.iter().map(story_html).collect::<String>();
     Some((plain, html))
 }

@@ -56,6 +56,11 @@ pub(crate) enum FaceUse {
     Missing,
 }
 
+/// A master side drawn as a group: (master, left side?, page height in
+/// length units, master objects the page detached, the page's place when
+/// the side holds page numbers).
+pub(crate) type MasterKey = (crate::model::Id, bool, i64, Vec<crate::model::Id>, Option<usize>);
+
 /// All fonts used by a document's pages, collected while the pages are
 /// written, then added to the PDF once.
 #[derive(Default)]
@@ -74,7 +79,7 @@ pub(crate) struct FontSet {
     pub(crate) picture_packing: (crate::model::PicturePacking, u8),
     /// Master sides already written as a group (Step 21): (master, left
     /// side?, height of the page it is drawn on in length units) -> n of `/GrN`.
-    pub(crate) masters: HashMap<(crate::model::Id, bool, i64, Vec<crate::model::Id>), usize>,
+    pub(crate) masters: HashMap<MasterKey, usize>,
 }
 
 impl FontSet {

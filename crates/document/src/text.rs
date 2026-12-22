@@ -17,6 +17,105 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The page number (Step 21c): one character in the text that shows the
+/// number of the page the text is on ("#" on a master, which many pages
+/// share). One character, so every place in the text stays the same; it is
+/// drawn as the number's letters in its own style. Unicode keeps U+FDD0..
+/// U+FDEF for a program's own use: never real text.
+pub const PAGE_NUMBER: char = '\u{FDD0}';
+/// The number of pages of the document (Step 21c).
+pub const PAGE_COUNT: char = '\u{FDD1}';
+
+/// Whether a text holds a page number or a page count.
+pub fn has_fields(text: &str) -> bool {
+    text.contains([PAGE_NUMBER, PAGE_COUNT])
+}
+
+thread_local! {
+    /// The number of the page being drawn or edited (None: a master, or
+    /// no page in particular: "#").
+    static PAGE_SHOWN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The number a page shows, by its ID: its place among the document's
+/// pages (also while a master is edited); None for a master's side.
+pub fn page_number_text(doc: &Document, page: crate::model::Id) -> Option<String> {
+    let i = doc.real_pages().iter().position(|p| p.id == page)?;
+    Some((i + 1).to_string())
+}
+
+/// Run `f` with text showing the numbers of the page with this ID (a
+/// master's side or None: "#"). Text laid out inside comes out with that
+/// page's number.
+pub fn on_page<R>(doc: &Document, page: Option<crate::model::Id>, f: impl FnOnce() -> R) -> R {
+    let number = page.and_then(|id| page_number_text(doc, id));
+    let before = PAGE_SHOWN.with(|c| c.replace(number));
+    let out = f();
+    PAGE_SHOWN.with(|c| *c.borrow_mut() = before);
+    out
+}
+
+/// Whether any text among these objects (at any depth) holds a page
+/// number or count.
+pub fn any_fields(objects: &[crate::model::Object]) -> bool {
+    let mut found = false;
+    for o in objects {
+        crate::model::for_each_object(std::slice::from_ref(o), &mut |o| {
+            if let crate::model::ObjectKind::Text(t) = &o.kind {
+                found |= has_fields(&t.story.text);
+            }
+        });
+    }
+    found
+}
+
+/// The layout of the text frame with this object ID as its page shows it
+/// (its page's number; "#" on a master).
+pub fn layout_for(doc: &Document, id: crate::model::Id, frame: &TextFrame) -> Arc<TextLayout> {
+    if !has_fields(&frame.story.text) {
+        return layout(doc, frame);
+    }
+    let page = crate::pages::page_of_object(doc, id).map(|i| doc.pages[i].id);
+    on_page(doc, page, || layout(doc, frame))
+}
+
+/// A story with its page numbers and counts written out as letters in
+/// their styles (for other programs: HTML).
+pub fn story_written(doc: &Document, story: &Story) -> Story {
+    if !has_fields(&story.text) {
+        return story.clone();
+    }
+    let (n, c) = field_texts(doc);
+    let mut out = story.clone();
+    let marks: Vec<(usize, char)> = story.text.char_indices().filter(|(_, c)| *c == PAGE_NUMBER || *c == PAGE_COUNT).collect();
+    for (i, ch) in marks.into_iter().rev() {
+        let style = out.style_at(i).cloned().unwrap_or_else(CharStyle::standard);
+        out = out.replace(i..i + ch.len_utf8(), if ch == PAGE_NUMBER { &n } else { &c }, &style);
+    }
+    out
+}
+
+/// `on_page` for the page at this place in `doc.pages`.
+pub fn on_page_at<R>(doc: &Document, index: usize, f: impl FnOnce() -> R) -> R {
+    on_page(doc, doc.pages.get(index).map(|p| p.id), f)
+}
+
+/// The letters a page number and a page count show now.
+fn field_texts(doc: &Document) -> (String, String) {
+    let number = PAGE_SHOWN.with(|c| c.borrow().clone()).unwrap_or_else(|| "#".to_string());
+    (number, doc.real_pages().len().to_string())
+}
+
+/// Plain text of a story piece with its page numbers and counts written
+/// out (for other programs: copying, HTML).
+pub fn fields_written(doc: &Document, text: &str) -> String {
+    if !has_fields(text) {
+        return text.to_string();
+    }
+    let (n, c) = field_texts(doc);
+    text.replace(PAGE_NUMBER, &n).replace(PAGE_COUNT, &c)
+}
+
 /// A text frame: a box on the page and the story in it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextFrame {
@@ -1322,6 +1421,8 @@ struct Engine {
     latest: HashMap<String, Arc<TextLayout>>,
     /// (font blob, face, feature tag) -> the glyphs the feature changes.
     features: HashMap<(u64, u32, [u8; 4]), Arc<std::collections::HashSet<u32>>>,
+    /// What page numbers and page counts show in the layout being made.
+    fields: (String, String),
 }
 
 thread_local! {
@@ -1341,6 +1442,7 @@ impl Engine {
             cache: HashMap::new(),
             latest: HashMap::new(),
             features: HashMap::new(),
+            fields: (String::new(), String::new()),
         };
         for (_, bytes) in fonts::builtin_fonts() {
             e.register(&fonts::font_key(bytes), Arc::new(bytes.to_vec()));
@@ -1396,12 +1498,15 @@ pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
     // Text in a fixed box can sit lower (middle, bottom).
     let lower = (frame.sizing == TextSizing::Fixed && frame.valign != VerticalAlign::Top)
         .then(|| (frame.valign, frame.height.units()));
+    // Page numbers: the same text lays out differently on each page.
+    let fields = if has_fields(&frame.story.text) { field_texts(doc) } else { (String::new(), String::new()) };
     let key = format!(
-        "{}|{:?}|{:?}|{:?}|{}",
+        "{}|{:?}|{:?}|{:?}|{:?}|{}",
         serde_json::to_string(&frame.story).unwrap_or_default(),
         width,
         lower,
         frame.trim,
+        fields,
         // The font files at hand (a font found later lays the text out again).
         doc.font_data.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",")
     );
@@ -1414,6 +1519,7 @@ pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
         for (k, bytes) in &doc.font_data {
             engine.register(k, bytes.clone());
         }
+        engine.fields = fields;
         let mut laid = lay_out(engine, &frame.story, width);
         // Vertical trim: from the first line's capitals to the last baseline.
         if frame.trim == VerticalTrim::CapToBaseline {
@@ -1564,6 +1670,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
             setup(&mut layout);
         }
         let mut tabs_seen: Vec<(usize, f32, f32, f32)> = Vec::new();
+        let mut fields_seen: Vec<(usize, char, f32, f32)> = Vec::new();
         // Vertical trim's edges: the capitals of the first line (the
         // tallest capitals on it), the baseline of the last.
         if i == 0 {
@@ -1601,13 +1708,19 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                 for cluster in run.visual_clusters() {
                     let range = cluster.text_range();
                     let n = cluster.glyphs().count();
-                    if para_text.get(range.clone()) == Some("\t") {
+                    let piece = para_text.get(range.clone());
+                    if piece == Some("\t") {
                         skip.extend(gi..gi + n);
                         tabs_seen.push((range.start, cx + left, cx + cluster.advance() + left, glyph_run.baseline() + y));
                     }
+                    let field = piece.and_then(|t| t.chars().next()).filter(|c| *c == PAGE_NUMBER || *c == PAGE_COUNT);
+                    if let Some(c) = field {
+                        skip.extend(gi..gi + n);
+                        fields_seen.push((range.start, c, cx + left, glyph_run.baseline() + y));
+                    }
                     gi += n;
                     cx += cluster.advance();
-                    if para_text.get(range.clone()) == Some("\t") {
+                    if piece == Some("\t") || field.is_some() {
                         continue;
                     }
                     let chars = para_text.get(range).unwrap_or("").to_string();
@@ -1690,11 +1803,20 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
             let st = story.style_at(para_start + at).cloned().unwrap_or_else(CharStyle::standard);
             out.runs.extend(leader_runs(engine, &st, &fit.leader, x0, x1, base));
         }
+        // Page numbers and counts: their letters where their characters are.
+        for (at, c, x, base) in fields_seen {
+            let st = field_style(engine, story, para_start + at);
+            let shown = if c == PAGE_NUMBER { engine.fields.0.clone() } else { engine.fields.1.clone() };
+            let laid = field_layout(engine, &st, &shown);
+            let top = laid.lines().next().map_or(0.0, |l| l.metrics().baseline);
+            let shift = ink(&st, false).shift;
+            out.runs.extend(marker_runs(engine, &laid, x, base - top + shift, Some(&shown)));
+        }
         // The marker on the first line's baseline, at the left indent.
         if let Some((marker, _)) = &markers[i] {
             let base = |l: &parley::Layout<Ink>| l.lines().next().map_or(0.0, |line| line.metrics().baseline);
             let dy = y + base(&layout) - base(marker);
-            out.runs.extend(marker_runs(engine, marker, style.indent_left.to_pt() as f32, dy));
+            out.runs.extend(marker_runs(engine, marker, style.indent_left.to_pt() as f32, dy, None));
         }
         let height = layout.height();
         out.paragraphs.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, left, layout });
@@ -1708,7 +1830,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
 }
 
 /// A list marker's glyphs, moved to its place.
-fn marker_runs(engine: &Engine, marker: &parley::Layout<Ink>, dx: f32, dy: f32) -> Vec<GlyphRun> {
+fn marker_runs(engine: &Engine, marker: &parley::Layout<Ink>, dx: f32, dy: f32, copied: Option<&str>) -> Vec<GlyphRun> {
     let mut out = Vec::new();
     for line in marker.lines() {
         for item in line.items() {
@@ -1730,7 +1852,8 @@ fn marker_runs(engine: &Engine, marker: &parley::Layout<Ink>, dx: f32, dy: f32) 
             for cluster in run.visual_clusters() {
                 let mut gs = cluster.glyphs();
                 if let Some(first) = gs.next() {
-                    texts.push((first.id, String::new()));
+                    let chars = copied.and_then(|t| t.get(cluster.text_range())).unwrap_or("").to_string();
+                    texts.push((first.id, chars));
                 }
                 for other in gs {
                     texts.push((other.id, String::new()));
@@ -1749,6 +1872,32 @@ fn marker_runs(engine: &Engine, marker: &parley::Layout<Ink>, dx: f32, dy: f32) 
         }
     }
     out
+}
+
+/// What a page number's character is laid out as (same length in bytes):
+/// a narrow no-break space, widened to the number.
+const FIELD_STAND_IN: &str = "\u{202F}";
+
+/// The style a page number or count is drawn in: its character's, without
+/// lines (the text's own lines run under it), in a font that is there.
+fn field_style(engine: &mut Engine, story: &Story, at: usize) -> CharStyle {
+    let mut st = story.style_at(at).cloned().unwrap_or_else(CharStyle::standard);
+    st.underline = false;
+    st.strike = false;
+    if !st.family.contains(',') && engine.fonts.collection.family_id(&st.family).is_none() {
+        st.family = BUILTIN_FILE_FAMILY.to_string();
+        st.axes.clear();
+    }
+    st
+}
+
+/// A page number's or count's letters laid out on one line.
+fn field_layout(engine: &mut Engine, style: &CharStyle, text: &str) -> parley::Layout<Ink> {
+    let mut builder = engine.layout.ranged_builder(&mut engine.fonts, text, 1.0, false);
+    push_style(&mut builder, style, None);
+    let mut layout = builder.build(text);
+    layout.break_all_lines(None);
+    layout
 }
 
 /// A tab as laid out: its byte in the paragraph, the extra width given to
@@ -1891,7 +2040,7 @@ fn leader_runs(engine: &mut Engine, style: &CharStyle, leader: &str, x0: f32, x1
     if last < first || last - first > 20_000 {
         return Vec::new();
     }
-    let mut out = marker_runs(engine, &layout, 0.0, baseline - base);
+    let mut out = marker_runs(engine, &layout, 0.0, baseline - base, None);
     for run in &mut out {
         let (glyphs, texts) = (run.glyphs.clone(), run.texts.clone());
         run.glyphs.clear();
@@ -2024,6 +2173,25 @@ fn lay_out_paragraph(
             }
         }
     }
+    // Page numbers and counts: an invisible character of the same length
+    // (a narrow no-break space: no line break inside "Page 12"; an
+    // invisible joiner would be dropped by the shaping) made as wide as the
+    // number; the number's letters are drawn there afterwards.
+    let mut field_widths: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
+    if has_fields(text) {
+        for (i, c) in text.char_indices() {
+            if c != PAGE_NUMBER && c != PAGE_COUNT {
+                continue;
+            }
+            let r = i..i + c.len_utf8();
+            shown_text.replace_range(r.clone(), FIELD_STAND_IN);
+            let st = field_style(engine, story, start + i);
+            let shown = if c == PAGE_NUMBER { engine.fields.0.clone() } else { engine.fields.1.clone() };
+            let width = field_layout(engine, &st, &shown).width();
+            let own = field_layout(engine, &resolve(&story.style_at(start + i).cloned().unwrap_or_else(CharStyle::standard)), FIELD_STAND_IN).width();
+            field_widths.push((r, width - own));
+        }
+    }
     let shown = shown_text.as_str();
     let mut builder = engine.layout.ranged_builder(&mut engine.fonts, shown, 1.0, false);
     let base = story.style_at(start.saturating_sub(usize::from(text.is_empty() && start > 0))).cloned().unwrap_or_else(CharStyle::standard);
@@ -2057,6 +2225,9 @@ fn lay_out_paragraph(
             let css = list.join(", ");
             builder.push(StyleProperty::FontFeatures(parley::style::FontFeatures::Source(std::borrow::Cow::Owned(css))), r);
         }
+    }
+    for (r, width) in field_widths {
+        builder.push(StyleProperty::LetterSpacing(width), r);
     }
     // Tabs: each tab character is widened to reach its stop.
     for t in tabs {
@@ -2398,6 +2569,35 @@ mod tests {
         f.story.paragraphs[0].indent_left = Length::from_pt(20.0);
         let x = xs(&layout(&doc, &f));
         assert!((x[0] - 20.0).abs() < 0.01 && (x[2] - 36.0).abs() < 0.01, "{x:?}");
+    }
+
+    #[test]
+    fn a_page_number_shows_each_pages_own_number_and_keeps_its_place_in_the_text() {
+        let mut doc = Document::sample_pages(12);
+        let plain = layout(&doc, &frame("Page 12 of 12", TextSizing::AutoWidth, 0.0));
+        let f = frame(&format!("Page {PAGE_NUMBER} of {PAGE_COUNT}"), TextSizing::AutoWidth, 0.0);
+        let last = doc.pages[11].id;
+        let numbered = on_page(&doc, Some(last), || layout(&doc, &f));
+        assert!((numbered.width - plain.width).abs() < 0.5, "{} vs {}", numbered.width, plain.width);
+        let copied: String = numbered.runs.iter().flat_map(|r| r.texts.iter().map(|t| t.1.clone())).collect();
+        for part in ["Page", "12", "of"] {
+            assert!(copied.contains(part), "{copied}");
+        }
+        let glyphs = |l: &TextLayout| l.runs.iter().map(|r| r.glyphs.len()).sum::<usize>();
+        assert_eq!(glyphs(&numbered), glyphs(&plain));
+        // On a master (no page): "#".
+        let master = layout(&doc, &f);
+        assert!(master.width < numbered.width);
+        // The first page: "1", narrower than "12".
+        let first = on_page(&doc, Some(doc.pages[0].id), || layout(&doc, &f));
+        assert!(first.width < numbered.width);
+        // The cursor steps over the number as one character.
+        let after = "Page ".len() + PAGE_NUMBER.len_utf8();
+        let (x, _, _) = numbered.caret_line(Caret::at(after)).expect("a cursor");
+        let (x5, _, _) = plain.caret_line(Caret::at("Page 12".len())).expect("a cursor");
+        assert!((x - x5).abs() < 0.5, "{x} vs {x5}");
+        doc.pages.truncate(3);
+        assert_eq!(fields_written(&doc, &f.story.text), "Page # of 3");
     }
 
     fn frame(text: &str, sizing: TextSizing, width_mm: f64) -> TextFrame {

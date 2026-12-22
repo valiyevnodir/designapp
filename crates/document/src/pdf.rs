@@ -1185,13 +1185,15 @@ fn masters_content(doc: &Document, index: usize, fonts: &mut FontSet) -> String 
             return None;
         }
         let gone: Vec<crate::model::Id> = master.side(side).iter().map(|o| o.id).filter(|id| doc.pages[of].detached.contains(id)).collect();
-        let key = (master.id, master.side_page(side).id == master.left.id, page.height.units(), gone);
+        // A master holding page numbers (Step 21c) is drawn for each page.
+        let numbered = crate::text::any_fields(&objects).then_some(of);
+        let key = (master.id, master.side_page(side).id == master.left.id, page.height.units(), gone, numbered);
         if let Some(&n) = fonts.masters.get(&key) {
             return Some(n);
         }
         // Written with this page's height, so the y flip matches.
         let on = Page { objects: objects.to_vec(), ..page.clone() };
-        let inner = objects_content(doc, &on, fonts);
+        let inner = crate::text::on_page_at(doc, of, || objects_content(doc, &on, fonts));
         if inner.trim().is_empty() {
             return None;
         }
@@ -1215,7 +1217,7 @@ fn masters_content(doc: &Document, index: usize, fonts: &mut FontSet) -> String 
 /// The page's own objects (and its spread partner's reaching onto it).
 fn own_content_with(doc: &Document, index: usize, fonts: &mut FontSet, grow: crate::aids::Sides) -> String {
     let page = &doc.pages[index];
-    let own = objects_content(doc, page, fonts);
+    let own = crate::text::on_page_at(doc, index, || objects_content(doc, page, fonts));
     let Some((other, dx)) = pages::partner(doc, index) else {
         return own;
     };
@@ -1240,7 +1242,7 @@ fn own_content_with(doc: &Document, index: usize, fonts: &mut FontSet, grow: cra
         objects: reaching,
         ..page.clone()
     };
-    let shifted = format!("q\n1 0 0 1 {} 0 cm\n{}Q\n", fmt_pt(dx), objects_content(doc, &borrowed, fonts));
+    let shifted = format!("q\n1 0 0 1 {} 0 cm\n{}Q\n", fmt_pt(dx), crate::text::on_page_at(doc, other, || objects_content(doc, &borrowed, fonts)));
     if pages::side(doc, index) == pages::Side::Left {
         own + &shifted
     } else {
@@ -2077,6 +2079,59 @@ mod tests {
         assert!(flat.masters.is_empty());
         assert_eq!(flat.pages.iter().map(|p| p.objects.len()).collect::<Vec<_>>(), vec![1, 0, 1]);
         assert_ne!(flat.pages[0].objects[0].id, flat.pages[2].objects[0].id);
+    }
+
+    #[test]
+    fn a_master_with_a_page_number_is_drawn_for_each_page_with_its_number() {
+        use crate::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing};
+        let mut doc = Document::new();
+        let size = doc.page_size;
+        for _ in 0..3 {
+            doc.add_page(size.width, size.height);
+        }
+        let id = doc.new_id();
+        let text = doc.new_id();
+        let (left, right) = (doc.new_id(), doc.new_id());
+        let frame = TextFrame {
+            turn: Default::default(),
+            x: Length::from_mm(10.0),
+            y: Length::from_mm(10.0),
+            width: Length::from_mm(50.0),
+            height: Length::from_mm(10.0),
+            sizing: TextSizing::AutoWidth,
+            valign: Default::default(),
+            trim: Default::default(),
+            story: Story::plain(&format!("Page {} of {}", crate::text::PAGE_NUMBER, crate::text::PAGE_COUNT), CharStyle::standard(), ParagraphStyle::standard()),
+        };
+        doc.masters.push(crate::model::Master {
+            id,
+            name: "A-Master".into(),
+            left: Page::blank(left, size, Vec::new()),
+            right: Page::blank(right, size, vec![DocObject::new(text, ObjectKind::Text(frame))]),
+            one_page: true,
+            shows_left: false,
+        });
+        for p in &mut doc.pages {
+            p.master = Some(id);
+        }
+        crate::layout::relayout(&mut doc);
+        let bytes = to_pdf_bytes(&doc).unwrap();
+        let pdf = PdfDoc::load_mem(&bytes).unwrap();
+        let contents: Vec<String> = pdf.get_pages().values().map(|&p| String::from_utf8(pdf.get_page_content(p)).unwrap()).collect();
+        // One drawing per page (each has its own number).
+        assert_eq!(contents.iter().map(|c| c.trim().to_string()).collect::<Vec<_>>(), vec!["/Gr1 Do", "/Gr2 Do", "/Gr3 Do"]);
+        let path = std::env::temp_dir().join(format!("designapp-page-numbers-{}.pdf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        if let Ok(out) = std::process::Command::new("pdftotext").arg(&path).arg("-").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for n in 1..=3 {
+                assert!(text.contains(&format!("Page {n} of 3")), "{text}");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        // Opens unchanged.
+        let loaded = crate::load::from_pdf_bytes(&bytes).unwrap();
+        assert_eq!(loaded.masters, doc.masters);
     }
 
     #[test]

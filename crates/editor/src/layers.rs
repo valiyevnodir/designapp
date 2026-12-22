@@ -46,7 +46,10 @@ pub fn shown_name(object: &Object) -> String {
         return name.clone();
     }
     if let ObjectKind::Text(t) = &object.kind {
-        let line = t.story.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        // Page numbers and counts read as "#" (the same text shows other
+        // numbers on other pages).
+        let text = t.story.text.replace([document::text::PAGE_NUMBER, document::text::PAGE_COUNT], "#");
+        let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
         if !line.is_empty() {
             let mut short: String = line.chars().take(40).collect();
             if line.chars().count() > 40 {

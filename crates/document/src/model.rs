@@ -1468,6 +1468,15 @@ impl Document {
         }
     }
 
+    /// The document's pages, also while a master is edited (then
+    /// `pages` holds the master's sides and these wait).
+    pub fn real_pages(&self) -> &[Page] {
+        match &self.editing {
+            Some(e) => &e.pages,
+            None => &self.pages,
+        }
+    }
+
     /// Where the page with this ID is (0 = first page), if it exists.
     pub fn page_index(&self, id: Id) -> Option<usize> {
         self.pages.iter().position(|p| p.id == id)

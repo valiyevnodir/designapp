@@ -47,11 +47,14 @@ pub fn relayout(doc: &mut Document) {
 fn size_text_frames(doc: &mut Document) {
     use crate::text::TextSizing;
     let mut sizes = Vec::new();
-    for list in doc.object_lists() {
+    // A page's text is measured with its page's number (masters with "#").
+    let pages = doc.pages.len();
+    for (i, list) in doc.object_lists().enumerate() {
+        let page = (i < pages).then(|| doc.pages[i].id);
         crate::model::for_each_object(list, &mut |o| {
             if let ObjectKind::Text(t) = &o.kind {
                 if t.sizing != TextSizing::Fixed {
-                    let l = crate::text::layout(doc, t);
+                    let l = crate::text::on_page(doc, page, || crate::text::layout(doc, t));
                     let width = if t.sizing == TextSizing::AutoWidth { Length::from_pt(l.width as f64) } else { t.width };
                     sizes.push((o.id, width, Length::from_pt(l.height as f64)));
                 }

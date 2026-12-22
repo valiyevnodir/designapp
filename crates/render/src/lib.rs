@@ -466,19 +466,19 @@ pub fn render_page(doc: &Document, index: usize, scale: f64, see_through: bool) 
     let left_page = document::pages::side(doc, index) == document::pages::Side::Left;
     // Master objects first (Step 21), the spread's left page's below.
     if let (Some((other, dx)), false) = (partner, left_page) {
-        draw_objects(&mut ctx, doc, &doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 });
+        document::text::on_page_at(doc, other, || draw_objects(&mut ctx, doc, &doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 }));
     }
-    draw_objects(&mut ctx, doc, &doc.master_objects(index), &own);
+    document::text::on_page_at(doc, index, || draw_objects(&mut ctx, doc, &doc.master_objects(index), &own));
     if let (Some((other, dx)), true) = (partner, left_page) {
-        draw_objects(&mut ctx, doc, &doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 });
+        document::text::on_page_at(doc, other, || draw_objects(&mut ctx, doc, &doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 }));
     }
     if let (Some((other, _)), false) = (partner, left_page) {
         let dx = partner.map_or(0.0, |p| p.1.to_pt());
-        draw_objects(&mut ctx, doc, &doc.pages[other].objects, &View { scale, left: dx * scale, top: 0.0 });
+        document::text::on_page_at(doc, other, || draw_objects(&mut ctx, doc, &doc.pages[other].objects, &View { scale, left: dx * scale, top: 0.0 }));
     }
-    draw_objects(&mut ctx, doc, &page.objects, &own);
+    document::text::on_page_at(doc, index, || draw_objects(&mut ctx, doc, &page.objects, &own));
     if let (Some((other, dx)), true) = (partner, left_page) {
-        draw_objects(&mut ctx, doc, &doc.pages[other].objects, &View { scale, left: dx.to_pt() * scale, top: 0.0 });
+        document::text::on_page_at(doc, other, || draw_objects(&mut ctx, doc, &doc.pages[other].objects, &View { scale, left: dx.to_pt() * scale, top: 0.0 }));
     }
     PICTURES_NOW.with(|n| n.set(false));
     Some((w, h, finish_export(ctx, w, h)))
@@ -1008,13 +1008,18 @@ fn draw_spread_masters(ctx: &mut RenderContext, doc: &Document, spread: &[usize]
     ctx.set_aliasing_threshold(None);
     for &i in spread {
         let page_view = view.shifted(positions[i].0.to_pt(), positions[i].1.to_pt());
-        draw_objects(ctx, doc, &doc.master_objects(i), &page_view);
+        document::text::on_page_at(doc, i, || draw_objects(ctx, doc, &doc.master_objects(i), &page_view));
     }
     ctx.pop_layer();
 }
 
 /// The objects of page `i` (the current page's sliding items shifted).
 fn draw_page_objects(ctx: &mut RenderContext, doc: &Document, i: usize, current: usize, overlay: &Overlay, view: &View) {
+    // Page numbers in the text show this page's number.
+    document::text::on_page_at(doc, i, || draw_page_objects_numbered(ctx, doc, i, current, overlay, view));
+}
+
+fn draw_page_objects_numbered(ctx: &mut RenderContext, doc: &Document, i: usize, current: usize, overlay: &Overlay, view: &View) {
     if i == current && !overlay.slides.is_empty() {
         // Draw a copy with the sliding objects shifted.
         let mut shifted = doc.pages[i].objects.clone();
@@ -1937,6 +1942,53 @@ mod tests {
         let (_, _, clear) = render_page(&doc, 0, 0.5, true).unwrap();
         assert_eq!(clear[3], 0, "see-through background");
         assert!(render_page(&doc, 0, 100.0, false).is_none(), "too big");
+    }
+
+    #[test]
+    fn a_master_page_number_shows_each_pages_own_number() {
+        use document::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing};
+        let mut doc = Document::new();
+        let size = doc.page_size;
+        for _ in 0..3 {
+            doc.add_page(size.width, size.height);
+        }
+        let (id, text, left, right) = (doc.new_id(), doc.new_id(), doc.new_id(), doc.new_id());
+        let style = CharStyle { size: document::units::Length::from_pt(48.0), ..CharStyle::standard() };
+        let frame = TextFrame {
+            turn: Default::default(),
+            x: document::units::Length::from_mm(20.0),
+            y: document::units::Length::from_mm(20.0),
+            width: document::units::Length::from_mm(50.0),
+            height: document::units::Length::from_mm(10.0),
+            sizing: TextSizing::AutoWidth,
+            valign: Default::default(),
+            trim: Default::default(),
+            story: Story::plain(&format!("Page {}", document::text::PAGE_NUMBER), style, ParagraphStyle::standard()),
+        };
+        doc.masters.push(document::model::Master {
+            id,
+            name: "A-Master".into(),
+            left: document::model::Page::blank(left, size, Vec::new()),
+            right: document::model::Page::blank(right, size, vec![Object::new(text, ObjectKind::Text(frame))]),
+            one_page: true,
+            shows_left: false,
+        });
+        for p in &mut doc.pages {
+            p.master = Some(id);
+        }
+        document::layout::relayout(&mut doc);
+        let pictures: Vec<(u32, u32, Vec<u8>)> = (0..3).map(|i| render_page(&doc, i, 1.0, false).unwrap()).collect();
+        assert_ne!(pictures[0].2, pictures[1].2);
+        assert_ne!(pictures[1].2, pictures[2].2);
+        if let Ok(dir) = std::env::var("DESIGNAPP_TEST_OUT") {
+            for (i, (w, h, px)) in pictures.iter().enumerate() {
+                let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
+                for c in px.chunks(4) {
+                    ppm.extend_from_slice(&c[..3]);
+                }
+                std::fs::write(format!("{dir}/page{}.ppm", i + 1), ppm).unwrap();
+            }
+        }
     }
 
     /// A 100 x 200 pt page drawn at 1 pixel per point, 10 pixels from the corner,

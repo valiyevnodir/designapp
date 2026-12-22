@@ -219,7 +219,12 @@ impl App {
     pub fn copy_selection(&mut self) -> bool {
         let items = if let Some(edit) = &self.typing.edit {
             let Some((plain, json)) = edit.copy(&self.session.doc) else { return false };
-            let html = serde_json::from_str::<Story>(&json).map(|s| clip::story_html(&s)).unwrap_or_default();
+            // Page numbers go to other programs as the numbers they show.
+            let doc = &self.session.doc;
+            let page = document::pages::page_of_object(doc, edit.id).map(|i| doc.pages[i].id);
+            let written = |s: &Story| document::text::on_page(doc, page, || document::text::story_written(doc, s));
+            let plain = document::text::on_page(doc, page, || document::text::fields_written(doc, &plain));
+            let html = serde_json::from_str::<Story>(&json).map(|s| clip::story_html(&written(&s))).unwrap_or_default();
             vec![(Some(TEXT_MIME), json.into_bytes()), (Some(clip::HTML_MIME), html.into_bytes()), (None, plain.into_bytes())]
         } else {
             let doc = &self.session.doc;

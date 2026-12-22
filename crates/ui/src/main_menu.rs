@@ -56,6 +56,10 @@ pub struct MainMenu {
     /// How it opened: under a menu title of the menu bar (no search field),
     /// or as the command search (only the search field and its results).
     pub mode: MenuMode,
+    /// Opened at the pointer by a right-click: where there is no room below
+    /// (or to the right) it opens above (or left of) the pointer, never
+    /// pushed over it, so the release of the click chooses nothing.
+    pub at_pointer: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +94,12 @@ struct Column<'a> {
 
 impl MainMenu {
     pub fn new(at: (f64, f64), entries: Vec<MenuEntry>, window: (f64, f64)) -> MainMenu {
-        MainMenu { at, entries, search: TextField::new(""), open: Vec::new(), hot: None, window, mode: MenuMode::Full }
+        MainMenu { at, entries, search: TextField::new(""), open: Vec::new(), hot: None, window, mode: MenuMode::Full, at_pointer: false }
+    }
+
+    /// A right-click menu: these entries at the pointer (no search field).
+    pub fn context(at: (f64, f64), entries: Vec<MenuEntry>, window: (f64, f64)) -> MainMenu {
+        MainMenu { mode: MenuMode::Bar, at_pointer: true, ..MainMenu::new(at, entries, window) }
     }
 
     /// One menu of the menu bar: these entries, opening under its title.
@@ -180,8 +189,17 @@ impl MainMenu {
         let field = if self.has_field() { SEARCH_H } else { 0.0 };
         let w = Self::width_of(&rows).max(if self.mode == MenuMode::Search || self.searching() { SEARCH_W } else { MIN_W });
         let h = PAD * 2.0 + field + ROW_H * rows.len().max(usize::from(self.mode != MenuMode::Bar)) as f64;
-        let x = self.at.0.min(self.window.0 - w - 4.0).max(4.0);
-        let y = self.at.1.min(self.window.1 - h - 4.0).max(4.0);
+        let (mut ax, mut ay) = self.at;
+        if self.at_pointer {
+            if ax + w > self.window.0 - 4.0 {
+                ax -= w;
+            }
+            if ay + h > self.window.1 - 4.0 {
+                ay -= h;
+            }
+        }
+        let x = ax.min(self.window.0 - w - 4.0).max(4.0);
+        let y = ay.min(self.window.1 - h - 4.0).max(4.0);
         out.push(Column { rect: [x, y, x + w, y + h], top: y + PAD + field, rows });
         if self.searching() {
             return out;

@@ -70,6 +70,22 @@ const DUPLICATE_PAGE: u32 = 3071;
 const DELETE_PAGE: u32 = 3072;
 const FACING: u32 = 3073;
 const TOOL: u32 = 3080; // + 0..5
+// The right-click menu's master entries (Step 21b-2).
+const CTX_DETACH_OBJECT: u32 = 3200;
+const CTX_BACK_TO_MASTER: u32 = 3201;
+const CTX_MAKE_MASTER: u32 = 3202;
+const CTX_DETACH_PAGE: u32 = 3203;
+const CTX_MAKE_SPREAD: u32 = 3204;
+const CTX_MASTER: u32 = 3210; // + 0 = none, 1.. = the masters
+
+/// What a right-click on the page was over (Step 21b-2).
+pub struct ContextTarget {
+    pub page: usize,
+    /// A master object the page shows (no object of its own on top).
+    pub master_object: Option<document::model::Id>,
+    /// The page's own copy of a master object it detached.
+    pub copy: Option<document::model::Id>,
+}
 
 /// The menu bar's titles (the groups of `menu_entries`, in order).
 pub const MENU_TITLE_IDS: [&str; 7] = ["menu-file", "menu-edit", "menu-view", "menu-tools", "menu-object", "menu-text", "menu-page"];
@@ -383,6 +399,147 @@ impl App {
         out
     }
 
+    /// The right-click menu on the page (Step 21b-2): editing, grouping,
+    /// hide/lock, flipping, auto layout, and the master entries (one master
+    /// object or a detached copy under the pointer, the page's master).
+    pub fn context_entries(&self) -> Vec<MenuEntry> {
+        type E = MenuEntry;
+        let selected = !self.canvas.tool.selection.ids.is_empty();
+        let typing = self.is_editing_text();
+        let edit = selected && !typing;
+        let mut out = vec![
+            E::action(CUT, &tr!("menu-cut"), "Ctrl+X", selected || typing),
+            E::action(COPY, &tr!("menu-copy"), "Ctrl+C", selected || typing),
+            E::action(PASTE, &tr!("menu-paste"), "Ctrl+V", true),
+            E::action(DUPLICATE, &tr!("menu-duplicate"), "Ctrl+D", edit),
+            E::action(DELETE, &tr!("menu-delete"), &tr!("key-delete"), edit),
+        ];
+        if typing {
+            return out;
+        }
+        out.extend([
+            E::action(GROUP, &tr!("menu-group-selection"), "Ctrl+G", edit).line(),
+            E::action(UNGROUP, &tr!("menu-ungroup"), "Ctrl+Shift+G", edit),
+            E::action(AUTO_LAYOUT, &tr!("menu-add-auto-layout"), "Shift+A", edit),
+            E::action(FLIP_H, &tr!("menu-flip-horizontal"), "Shift+H", edit).line(),
+            E::action(FLIP_V, &tr!("menu-flip-vertical"), "Shift+V", edit),
+            E::action(HIDE, &tr!("menu-hide-show"), "Ctrl+Shift+H", edit).line(),
+            E::action(LOCK, &tr!("menu-lock-unlock"), "Ctrl+Shift+L", edit),
+        ]);
+        let doc = &self.session.doc;
+        let Some(target) = self.context.as_ref() else { return out };
+        // While a master is edited its sides are the pages: no master entries.
+        if doc.editing.is_some() {
+            return out;
+        }
+        let Some(page) = doc.pages.get(target.page) else { return out };
+        let mut first = true;
+        let mut push = |e: MenuEntry, out: &mut Vec<MenuEntry>| {
+            out.push(if first { e.line() } else { e });
+            first = false;
+        };
+        if target.master_object.is_some() {
+            push(E::action(CTX_DETACH_OBJECT, &tr!("menu-detach-master"), "", true), &mut out);
+        }
+        if target.copy.is_some() {
+            push(E::action(CTX_BACK_TO_MASTER, &tr!("menu-back-to-master"), "", true), &mut out);
+        }
+        let mut masters = vec![E::action(CTX_MAKE_MASTER, &tr!("menu-make-master"), "", true)];
+        if editor::masters::in_two_page_spread(doc, target.page) {
+            masters.push(E::action(CTX_MAKE_SPREAD, &tr!("menu-make-master-spread"), "", true));
+        }
+        if !doc.masters.is_empty() {
+            masters.push(E::switch(CTX_MASTER, &tr!("menu-no-master"), "", page.master.is_none()).line());
+            for (i, m) in doc.masters.iter().enumerate() {
+                masters.push(E::switch(CTX_MASTER + 1 + i as u32, &m.name, "", page.master == Some(m.id)));
+            }
+            masters.push(E::action(CTX_DETACH_PAGE, &tr!("menu-detach-page"), "", page.master.is_some()).line());
+        }
+        push(E::group(&tr!("menu-master-page"), masters), &mut out);
+        out
+    }
+
+    /// The right button went down on the page: what is under the pointer is
+    /// selected as a click would select it (unless it already is), then the
+    /// menu opens at the pointer.
+    pub fn open_context_menu(&mut self) {
+        let (wx, wy) = self.pointer;
+        if self.is_editing_text() {
+            let tol = self.tolerance();
+            if !self.page_point(wx, wy).is_some_and(|at| self.in_edited_text(at, tol)) {
+                self.finish_text_edit();
+            }
+        }
+        let mut target = None;
+        if !self.is_editing_text() && self.canvas.draw.is_none() {
+            if let Some(page) = self.page_for_press(wx, wy) {
+                self.switch_page(page);
+            }
+            if let Some(at) = self.page_point(wx, wy) {
+                let tol = self.tolerance();
+                let page = self.viewport.page;
+                let doc = &self.session.doc;
+                // An object a click would select: select it (one click).
+                if self.canvas.tool.hover(doc, page, at, tol).is_some() {
+                    self.canvas.last_click = None;
+                    let keep = (self.canvas.shift, self.canvas.ctrl, self.canvas.alt);
+                    (self.canvas.shift, self.canvas.ctrl, self.canvas.alt) = (false, false, false);
+                    self.press(false);
+                    self.release();
+                    (self.canvas.shift, self.canvas.ctrl, self.canvas.alt) = keep;
+                    self.canvas.last_click = None;
+                }
+                let doc = &self.session.doc;
+                let own = doc.pages.get(page).and_then(|p| editor::hit::top_most(&p.objects, at.0, at.1, tol));
+                let copy = own.filter(|o| o.from_master.is_some_and(|m| doc.pages[page].detached.contains(&m))).map(|o| o.id);
+                let master_object = if own.is_none() { editor::masters::master_object_at(doc, page, at, tol) } else { None };
+                target = Some(ContextTarget { page, master_object, copy });
+            }
+        }
+        self.context = target;
+        self.pages.menu = None;
+        self.menu_title_open = None;
+        self.main_menu = Some(MainMenu::context(self.mouse, self.context_entries(), self.window_size()));
+        self.update_overlay();
+        self.redraw();
+    }
+
+    /// The master entries of the right-click menu.
+    fn context_action(&mut self, id: u32) {
+        let Some(target) = self.context.take() else { return };
+        let page = target.page;
+        let session = &mut self.session;
+        let (command, select) = match id {
+            CTX_DETACH_OBJECT => match target.master_object.and_then(|m| editor::masters::detach_object(&mut session.doc, page, m)) {
+                Some((c, copy)) => (Some(c), Some(copy)),
+                None => (None, None),
+            },
+            CTX_BACK_TO_MASTER => (target.copy.and_then(|c| editor::masters::back_to_master(&session.doc, page, c)), None),
+            CTX_MAKE_MASTER => (editor::masters::make_from_page(&mut session.doc, page, false).map(|(c, _)| c), None),
+            CTX_MAKE_SPREAD => (editor::masters::make_from_page(&mut session.doc, page, true).map(|(c, _)| c), None),
+            CTX_DETACH_PAGE => (editor::masters::detach(&mut session.doc, page), None),
+            _ => {
+                let master = match id - CTX_MASTER {
+                    0 => None,
+                    i => match session.doc.masters.get(i as usize - 1) {
+                        Some(m) => Some(m.id),
+                        None => return,
+                    },
+                };
+                (editor::masters::set_master(&session.doc, page, master), None)
+            }
+        };
+        let Some(command) = command else { return };
+        if session.history.execute(&mut session.doc, command).is_ok() {
+            self.canvas.tool.clear();
+            if let Some(id) = select {
+                self.canvas.tool.selection.ids = vec![id];
+            }
+            self.changed();
+        }
+        self.update_overlay();
+    }
+
     /// Zoom around the middle of the canvas.
     pub fn zoom_step(&mut self, zoom_in: bool) {
         let (cx, cy) = (self.viewport.width / 2.0, self.viewport.height / 2.0);
@@ -475,6 +632,7 @@ impl App {
                 self.run_page_command(Some(document::edit::Command::SetFacingPages { on }));
             }
             _ if (TOOL..TOOL + 5).contains(&id) => self.set_tool(TOOLS[(id - TOOL) as usize].2),
+            _ if (CTX_DETACH_OBJECT..CTX_MASTER + 1000).contains(&id) => self.context_action(id),
             _ => {}
         }
         self.redraw();

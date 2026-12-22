@@ -111,6 +111,8 @@ struct App {
     /// The main menu, open (and which menu bar title it belongs to).
     main_menu: Option<ui::MainMenu>,
     menu_title_open: Option<usize>,
+    /// What the last right-click on the page was over.
+    context: Option<main_menu::ContextTarget>,
     /// The last press on the title row (a second one soon after = maximize).
     title_press: Option<std::time::Instant>,
     /// The pointer shows a window-resize arrow (put back when leaving the edge).
@@ -806,6 +808,8 @@ impl ApplicationHandler for App {
                     (ElementState::Pressed, Some(MouseButton::Middle)) if on_bar => {}
                     (ElementState::Pressed, Some(MouseButton::Middle)) => self.press(true),
                     (ElementState::Released, Some(MouseButton::Left | MouseButton::Middle)) => self.release(),
+                    // The right-click menu on the page.
+                    (ElementState::Pressed, Some(MouseButton::Right)) if !on_bar && !self.guide_box_open() && self.canvas.held.is_none() && !self.typing.dragging => self.open_context_menu(),
                     _ => {}
                 }
             }
@@ -1064,6 +1068,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         resized_at: None,
         main_menu: None,
         menu_title_open: None,
+        context: None,
         title_press: None,
         edge_cursor: false,
         doc_rename: None,

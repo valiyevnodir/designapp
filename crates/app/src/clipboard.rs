@@ -27,6 +27,7 @@ use wl_clipboard_rs::{copy, paste};
 /// The last paste: the pasted objects, how far from the original they went,
 /// the step between pastes, and how far they were moved afterwards.
 pub struct PasteMemory {
+    pub page: Option<Id>,
     pub ids: Vec<Id>,
     applied: (Length, Length),
     last_step: (Length, Length),
@@ -354,24 +355,26 @@ impl App {
     }
 
     fn paste_objects(&mut self, json: &str) {
-        self.page_in_view();
+        let visible = self.paste_area();
         let page = self.viewport.page;
-        let visible = self.visible_area();
+        let page_id = self.session.doc.pages.get(page).map(|p| p.id);
         // If the last pasted objects were moved, this paste repeats the move
         // (like Ctrl+D); a paste right after a paste keeps the last step.
         let zero = (Length::default(), Length::default());
         let (offset, step) = match &self.canvas.paste_memory {
-            Some(p) => {
+            // The repeated move only on the page the last copy went to
+            // (moved to another page, its numbers mean another place).
+            Some(p) if p.page == page_id => {
                 let step = if p.moved != zero { p.moved } else { p.last_step };
                 ((p.applied.0 + step.0, p.applied.1 + step.1), step)
             }
-            None => (zero, zero),
+            _ => (zero, zero),
         };
         let session = &mut self.session;
         let pasted = clip::paste(&mut session.doc, page, json, visible, offset)
             .and_then(|(command, ids)| session.history.execute(&mut session.doc, command).ok().map(|()| ids));
         if let Some(ids) = pasted {
-            self.canvas.paste_memory = Some(PasteMemory { ids: ids.clone(), applied: offset, last_step: step, moved: zero });
+            self.canvas.paste_memory = Some(PasteMemory { page: page_id, ids: ids.clone(), applied: offset, last_step: step, moved: zero });
             self.canvas.tool.clear();
             self.canvas.tool.selection.ids = ids;
             self.changed();
@@ -387,7 +390,7 @@ impl App {
     /// A new text frame with the story; `styles`: the document's new text
     /// styles list (pasted text brought its styles), in the same undo step.
     fn paste_text_frame_with(&mut self, story: Story, styles: Option<Vec<document::styles::TextStyle>>) {
-        self.page_in_view();
+        let visible = self.paste_area();
         let page = self.viewport.page;
         let Some(page_id) = self.session.doc.pages.get(page).map(|p| p.id) else { return };
         let mut frame = TextFrame { turn: Default::default(),
@@ -403,7 +406,7 @@ impl App {
         // Lay it out once to know its size, then center it in the view.
         let laid = document::text::layout(&self.session.doc, &frame);
         let (w, h) = (Length::from_pt(laid.width as f64), Length::from_pt(laid.height as f64));
-        if let Some(v) = self.visible_area() {
+        if let Some(v) = visible {
             let half = |lo: Length, hi: Length, size: Length| Length::from_units((lo.units() + hi.units() - size.units()) / 2);
             let step = self.session.doc.unit().nudge();
             let round = |l: Length| step.round(l);

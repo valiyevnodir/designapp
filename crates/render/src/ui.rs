@@ -214,7 +214,7 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                 let scale = r.width() / p.width.to_pt().max(1e-9);
                 let view = crate::View { scale, left: r.x0, top: r.y0 };
                 ctx.push_clip_layer(&visible.to_path(0.1));
-                crate::draw_objects(ctx, doc, masters, &view);
+                crate::draw_objects(ctx, doc, &masters, &view);
                 crate::draw_objects(ctx, doc, &p.objects, &view);
                 ctx.pop_layer();
             }

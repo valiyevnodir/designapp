@@ -64,6 +64,7 @@ const DELETE: u32 = 3;
 const MAKE_MASTER: u32 = 10;
 const DETACH_MASTER: u32 = 11;
 const MASTER_NONE: u32 = 12;
+const MAKE_MASTER_SPREAD: u32 = 13;
 const MASTER_FIRST: u32 = 100;
 
 /// A press on a page picture: maybe the start of a drag.
@@ -303,8 +304,9 @@ impl App {
     /// edited which side it is.
     fn page_label(&self, i: usize) -> String {
         let doc = &self.session.doc;
-        if doc.editing.is_none() {
-            return (i + 1).to_string();
+        let Some(e) = &doc.editing else { return (i + 1).to_string() };
+        if doc.master(e.master).is_some_and(|m| m.one_page) {
+            return String::new();
         }
         match document::pages::side(doc, i) {
             document::pages::Side::Left => tr!("master-left"),
@@ -363,7 +365,7 @@ impl App {
                 // One spread picture (owner, 21 Dec): the two sides side by
                 // side, as wide as the panel allows; one under the other only
                 // when side by side would be too short to see.
-                let sides: Vec<&document::model::Page> = if doc.facing_pages { vec![&m.left, &m.right] } else { vec![&m.right] };
+                let sides: Vec<&document::model::Page> = m.shown_sides(doc.facing_pages);
                 let spread_w: f64 = sides.iter().map(|p| p.width.to_pt()).sum();
                 let spread_h = sides.iter().map(|p| p.height.to_pt()).fold(0.0, f64::max);
                 let s = scale.min(box_w / spread_w);
@@ -605,8 +607,13 @@ impl App {
         let editing = self.session.doc.editing.is_some();
         let hit = self.hit(p);
         match hit {
-            // While a master is edited its sides have no page menu.
-            Some(Hit::Page(_) | Hit::Toggle(_)) if right && editing => {}
+            // While a master is edited its sides (shown as pages) open the
+            // master's own menu.
+            Some(Hit::Page(_) | Hit::Toggle(_)) if right && editing => {
+                if let Some(id) = self.session.doc.editing.as_ref().map(|e| e.master) {
+                    self.masters_press(p, id, None, true);
+                }
+            }
             Some(Hit::Page(page) | Hit::Toggle(page)) if right => {
                 // The page becomes current, then its menu opens.
                 self.pages.focused = true;
@@ -620,6 +627,9 @@ impl App {
                 let items = items.into_iter().chain(self.master_menu_items(page)).collect();
                 self.pages.menu = Some(Menu::new(p, items, self.window_size()));
             }
+            // A master's name or picture: its menu (right) or open/drag (left).
+            Some(Hit::MasterName(id)) => self.masters_press(p, id, None, right),
+            Some(Hit::MasterSide(id, side)) => self.masters_press(p, id, Some(side), right),
             _ if right => {}
             Some(Hit::Toggle(page)) => {
                 self.pages.focused = true;
@@ -662,21 +672,39 @@ impl App {
                 self.pages.layer_press = Some(LayerPress { page, id, start: p, dragging: false, ids, was_selected, shift });
             }
             Some(Hit::MastersFold) if !right => {
+                // While a master is open, folding the masters also closes it
+                // (back to the page that was current before), and the list
+                // keeps the pages where they were.
+                let pages_top = |app: &Self| {
+                    app.list_layout().extras.iter().find_map(|e| match e {
+                        Extra::PagesTitle { row, .. } => Some(row[1]),
+                        _ => None,
+                    })
+                };
+                let editing = self.session.doc.editing.is_some();
+                if editing {
+                    self.end_master_edit();
+                }
+                let before = pages_top(self);
                 let folded = &mut self.settings.folded_sections;
                 match folded.iter().position(|s| s == MASTERS_FOLD) {
-                    Some(i) => {
+                    Some(i) if !editing => {
                         folded.remove(i);
                     }
+                    Some(_) => {}
                     None => folded.push(MASTERS_FOLD.to_string()),
                 }
                 if let Err(e) = self.settings.save() {
                     eprintln!("Could not save the settings: {e}");
                 }
+                if editing {
+                    if let (Some(a), Some(b)) = (before, pages_top(self)) {
+                        self.pages.scroll += b - a;
+                    }
+                }
                 self.clamp_page_scroll();
             }
             Some(Hit::MasterAdd) if !right => self.add_master(),
-            Some(Hit::MasterName(id)) => self.masters_press(p, id, None, right),
-            Some(Hit::MasterSide(id, side)) => self.masters_press(p, id, Some(side), right),
             Some(Hit::Waiting(index)) if !right => {
                 // A click on a page: back from the master to that page.
                 self.end_master_edit();
@@ -1134,6 +1162,9 @@ impl App {
         let item = |id, label: String, enabled| MenuItem { id, label, shortcut: String::new(), enabled, picture: None };
         let mark = |on: bool, name: String| if on { format!("✓ {name}") } else { format!("     {name}") };
         let mut items = vec![item(MAKE_MASTER, tr!("menu-make-master"), true)];
+        if editor::masters::in_two_page_spread(doc, page) {
+            items.push(item(MAKE_MASTER_SPREAD, tr!("menu-make-master-spread"), true));
+        }
         if !doc.masters.is_empty() {
             items.push(item(MASTER_NONE, mark(p.master.is_none(), tr!("menu-no-master")), true));
             for (i, m) in doc.masters.iter().enumerate() {
@@ -1144,10 +1175,11 @@ impl App {
         items
     }
 
-    /// Make a master from the current page (and its spread partner).
-    pub fn make_master(&mut self) {
+    /// Make a master from the current page (one page), or from its whole
+    /// spread (left + right).
+    pub fn make_master(&mut self, spread: bool) {
         let current = self.viewport.page;
-        self.page_command(|doc| editor::masters::make_from_page(doc, current).map(|(c, _)| (c, current)));
+        self.page_command(|doc| editor::masters::make_from_page(doc, current, spread).map(|(c, _)| (c, current)));
     }
 
     /// The current page uses the master at `index` in the list (None: no
@@ -1225,8 +1257,9 @@ impl App {
             ADD => self.add_page(false),
             DUPLICATE => self.add_page(true),
             DELETE => self.delete_page(),
-            crate::masters_panel::MASTER_EDIT..=crate::masters_panel::MASTER_DELETE => self.master_menu_choose(id),
-            MAKE_MASTER => self.make_master(),
+            crate::masters_panel::MASTER_EDIT..=crate::masters_panel::MASTER_KEEP_RIGHT => self.master_menu_choose(id),
+            MAKE_MASTER => self.make_master(false),
+            MAKE_MASTER_SPREAD => self.make_master(true),
             DETACH_MASTER => self.detach_master(),
             MASTER_NONE => self.choose_master(None),
             MASTER_FIRST..1000 => self.choose_master(Some((id - MASTER_FIRST) as usize)),

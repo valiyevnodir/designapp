@@ -23,6 +23,10 @@ pub const MASTER_RENAME: u32 = 21;
 pub const MASTER_DUPLICATE: u32 = 22;
 pub const MASTER_DETACH_ALL: u32 = 23;
 pub const MASTER_DELETE: u32 = 24;
+/// Add a left side / one page only (Step 21b-3).
+pub const MASTER_SIDES: u32 = 25;
+pub const MASTER_KEEP_LEFT: u32 = 26;
+pub const MASTER_KEEP_RIGHT: u32 = 27;
 
 /// The "+" of the Masters title.
 pub const MASTER_ADD_BUTTON: u32 = 4201;
@@ -57,13 +61,26 @@ impl App {
         }
         let users = !editor::masters::users(&self.session.doc, id).is_empty();
         let item = |id, label: String, enabled| MenuItem { id, label, shortcut: String::new(), enabled, picture: None };
-        let items = vec![
+        let mut items = vec![
             item(MASTER_EDIT, tr!("master-edit"), true),
             item(MASTER_RENAME, tr!("master-rename"), true),
             item(MASTER_DUPLICATE, tr!("master-duplicate"), true),
+        ];
+        // Sides only matter with facing pages.
+        if self.session.doc.facing_pages {
+            match self.session.doc.master(id) {
+                Some(m) if m.one_page => items.push(item(MASTER_SIDES, if m.shows_left { tr!("master-add-right") } else { tr!("master-add-left") }, true)),
+                Some(_) => {
+                    items.push(item(MASTER_KEEP_LEFT, tr!("master-keep-left"), true));
+                    items.push(item(MASTER_KEEP_RIGHT, tr!("master-keep-right"), true));
+                }
+                None => {}
+            }
+        }
+        items.extend([
             item(MASTER_DETACH_ALL, tr!("master-detach-all"), users),
             item(MASTER_DELETE, tr!("master-delete"), true),
-        ];
+        ]);
         self.pages.menu_master = Some(id);
         self.pages.menu = Some(Menu::new(p, items, self.window_size()));
     }
@@ -112,11 +129,16 @@ impl App {
         self.page_picture_at(p)
     }
 
-    /// A new empty master, opened for editing.
+    /// A new empty master, opened for editing: one page (shown the same on
+    /// left and right pages); a left side can be added from its menu.
     pub fn add_master(&mut self) {
         self.end_master_edit();
+        self.add_master_with(true);
+    }
+
+    fn add_master_with(&mut self, one_page: bool) {
         let session = &mut self.session;
-        let (command, id) = editor::masters::new_master(&mut session.doc);
+        let (command, id) = editor::masters::new_master(&mut session.doc, one_page);
         if session.history.execute(&mut session.doc, command).is_ok() {
             self.changed();
             self.start_master_edit(id);
@@ -198,6 +220,22 @@ impl App {
                 }
             }
             MASTER_DELETE => self.ask_delete_master(master),
+            MASTER_SIDES | MASTER_KEEP_LEFT | MASTER_KEEP_RIGHT => {
+                use editor::masters::Sides;
+                let sides = match id {
+                    MASTER_KEEP_LEFT => Sides::KeepLeft,
+                    MASTER_KEEP_RIGHT => Sides::KeepRight,
+                    _ => Sides::Two,
+                };
+                let session = &mut self.session;
+                if let Some(c) = editor::masters::set_sides(&mut session.doc, master, sides) {
+                    if session.history.execute(&mut session.doc, c).is_ok() {
+                        let page = self.viewport.page.min(self.session.doc.pages.len().saturating_sub(1));
+                        self.viewport.set_page(&self.session.doc, page);
+                        self.changed();
+                    }
+                }
+            }
             _ => {}
         }
         self.update_overlay();

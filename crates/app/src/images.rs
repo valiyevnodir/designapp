@@ -65,10 +65,10 @@ impl App {
 
     /// Places an imported picture in the middle of the view.
     pub fn place_picture(&mut self, imported: document::image::Imported, name: Option<String>) {
-        self.page_in_view();
+        let visible = self.paste_area();
         let page = self.viewport.page;
         let Some(page_id) = self.session.doc.pages.get(page).map(|p| p.id) else { return };
-        let center = self.visible_area().map(|v| {
+        let center = visible.map(|v| {
             (Length::from_units((v.left.units() + v.right.units()) / 2), Length::from_units((v.top.units() + v.bottom.units()) / 2))
         });
         self.session.doc.remember_import(&imported, name.as_deref());
@@ -215,8 +215,7 @@ impl App {
                 (page, Some((Length::from_pt(x), Length::from_pt(y))))
             }
             None => {
-                self.page_in_view();
-                let center = self.visible_area().map(|v| {
+                let center = self.paste_area().map(|v| {
                     (Length::from_units((v.left.units() + v.right.units()) / 2), Length::from_units((v.top.units() + v.bottom.units()) / 2))
                 });
                 (self.viewport.page, center)

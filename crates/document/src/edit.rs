@@ -80,6 +80,11 @@ pub enum Command {
     RenameMaster { id: Id, name: String },
     /// The master page a page uses (None: none). The master must exist.
     SetPageMaster { page: Id, master: Option<Id> },
+    /// The master objects a page no longer shows (it has its own copies).
+    SetDetached { page: Id, ids: Vec<Id> },
+    /// A master becomes one page (showing its left or right side) or two
+    /// (Step 21b-3), with these sides; a side made unused stays in it.
+    SetMasterSides { id: Id, one_page: bool, shows_left: bool, left: Box<crate::model::Page>, right: Box<crate::model::Page> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,6 +404,14 @@ impl Command {
                 let master = doc.masters.remove(index);
                 Ok(Command::InsertMaster { index, master })
             }
+            Command::SetMasterSides { id, one_page, shows_left, left, right } => {
+                let m = doc.masters.iter_mut().find(|m| m.id == id).ok_or(EditError::NoSuchMaster(id))?;
+                let old_left = std::mem::replace(&mut m.left, *left);
+                let old_right = std::mem::replace(&mut m.right, *right);
+                let old = std::mem::replace(&mut m.one_page, one_page);
+                let old_shows = std::mem::replace(&mut m.shows_left, shows_left);
+                Ok(Command::SetMasterSides { id, one_page: old, shows_left: old_shows, left: Box::new(old_left), right: Box::new(old_right) })
+            }
             Command::RenameMaster { id, name } => {
                 let m = doc.masters.iter_mut().find(|m| m.id == id).ok_or(EditError::NoSuchMaster(id))?;
                 let old = std::mem::replace(&mut m.name, name);
@@ -413,6 +426,11 @@ impl Command {
                 }
                 let old = std::mem::replace(&mut doc.pages[index].master, master);
                 Ok(Command::SetPageMaster { page, master: old })
+            }
+            Command::SetDetached { page, ids } => {
+                let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
+                let old = std::mem::replace(&mut doc.pages[index].detached, ids);
+                Ok(Command::SetDetached { page, ids: old })
             }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.

@@ -74,7 +74,7 @@ pub(crate) struct FontSet {
     pub(crate) picture_packing: (crate::model::PicturePacking, u8),
     /// Master sides already written as a group (Step 21): (master, left
     /// side?, height of the page it is drawn on in length units) -> n of `/GrN`.
-    pub(crate) masters: HashMap<(crate::model::Id, bool, i64), usize>,
+    pub(crate) masters: HashMap<(crate::model::Id, bool, i64, Vec<crate::model::Id>), usize>,
 }
 
 impl FontSet {

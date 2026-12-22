@@ -466,11 +466,11 @@ pub fn render_page(doc: &Document, index: usize, scale: f64, see_through: bool) 
     let left_page = document::pages::side(doc, index) == document::pages::Side::Left;
     // Master objects first (Step 21), the spread's left page's below.
     if let (Some((other, dx)), false) = (partner, left_page) {
-        draw_objects(&mut ctx, doc, doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 });
+        draw_objects(&mut ctx, doc, &doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 });
     }
-    draw_objects(&mut ctx, doc, doc.master_objects(index), &own);
+    draw_objects(&mut ctx, doc, &doc.master_objects(index), &own);
     if let (Some((other, dx)), true) = (partner, left_page) {
-        draw_objects(&mut ctx, doc, doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 });
+        draw_objects(&mut ctx, doc, &doc.master_objects(other), &View { scale, left: dx.to_pt() * scale, top: 0.0 });
     }
     if let (Some((other, _)), false) = (partner, left_page) {
         let dx = partner.map_or(0.0, |p| p.1.to_pt());
@@ -1008,7 +1008,7 @@ fn draw_spread_masters(ctx: &mut RenderContext, doc: &Document, spread: &[usize]
     ctx.set_aliasing_threshold(None);
     for &i in spread {
         let page_view = view.shifted(positions[i].0.to_pt(), positions[i].1.to_pt());
-        draw_objects(ctx, doc, doc.master_objects(i), &page_view);
+        draw_objects(ctx, doc, &doc.master_objects(i), &page_view);
     }
     ctx.pop_layer();
 }

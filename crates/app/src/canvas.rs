@@ -73,7 +73,7 @@ pub struct CanvasState {
     pub measure_locked: bool,
     last_alt_tap: Option<Instant>,
     /// The last left press (time, place, how many in a row).
-    last_click: Option<(Instant, (f64, f64), u32)>,
+    pub(crate) last_click: Option<(Instant, (f64, f64), u32)>,
     /// The copies of the last Ctrl+D and how far they were moved since.
     duplicate_memory: Option<(Vec<Id>, Length, Length)>,
     /// The last paste (a repeated paste after a move repeats the move).
@@ -535,7 +535,7 @@ impl App {
     /// The page a press works on (as in the GTK app): the current one if the
     /// point is on its selection, else the nearest page or its spread partner
     /// with something there.
-    fn page_for_press(&self, wx: f64, wy: f64) -> Option<usize> {
+    pub(crate) fn page_for_press(&self, wx: f64, wy: f64) -> Option<usize> {
         let doc = &self.session.doc;
         let current = self.viewport.page;
         let (cx, cy) = self.viewport.canvas_view(doc)?.to_page(wx, wy);
@@ -565,17 +565,31 @@ impl App {
         Some(hit.unwrap_or(nearest))
     }
 
-    /// Before pasting or placing: the page in the middle of the view becomes
-    /// the current page, so new things land on the page being looked at.
-    /// (Pasting onto the last clicked page while another page was in view
-    /// put the copy under that other page, where it could not be clicked.)
-    pub fn page_in_view(&mut self) {
+    /// Before pasting or placing: where new things go. The current page (the
+    /// one last clicked or chosen) keeps them whenever any part of it is in
+    /// view; only when it is out of view does the page in the middle of the
+    /// view take its place (a copy on a page out of view would be hidden
+    /// under the pages in view). Returns the part of that page in view.
+    pub fn paste_area(&mut self) -> Option<editor::hit::Bounds> {
+        if let Some(area) = self.page_part_in_view() {
+            return Some(area);
+        }
         let doc = &self.session.doc;
-        let Some(view) = self.viewport.canvas_view(doc) else { return };
+        let view = self.viewport.canvas_view(doc)?;
         let (cx, cy) = view.to_page(self.viewport.width / 2.0, self.viewport.height / 2.0);
         if let Some(page) = document::pages::nearest_page(doc, cx, cy) {
             self.switch_page(page);
         }
+        self.page_part_in_view()
+    }
+
+    /// The part of the current page that is in view (page positions).
+    fn page_part_in_view(&self) -> Option<editor::hit::Bounds> {
+        let v = self.visible_area()?;
+        let page = self.session.doc.pages.get(self.viewport.page)?;
+        let zero = Length::default();
+        let b = editor::hit::Bounds { left: v.left.max(zero), top: v.top.max(zero), right: v.right.min(page.width), bottom: v.bottom.min(page.height) };
+        (b.left < b.right && b.top < b.bottom).then_some(b)
     }
 
     pub fn switch_page(&mut self, page: usize) {

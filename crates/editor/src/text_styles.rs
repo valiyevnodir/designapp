@@ -99,7 +99,7 @@ fn words_selected(doc: &Document, edit: Option<&TextEdit>) -> Option<std::ops::R
 /// `new` (paragraphs keep their own changes), as Replace commands.
 fn follow(doc: &Document, old: &[TextStyle], new: &[TextStyle]) -> Vec<Command> {
     let mut out = Vec::new();
-    for page in &doc.pages {
+    for page in doc.all_pages() {
         for_each_object(&page.objects, &mut |o: &Object| {
             let ObjectKind::Text(t) = &o.kind else { return };
             let story = styles::follow_story(&t.story, old, new);
@@ -427,7 +427,7 @@ pub fn delete(doc: &mut Document, history: &mut History, id: &str) -> bool {
     }
     // Paragraphs naming it name the parent (their look stays as it is).
     let mut renames = Vec::new();
-    for page in &doc.pages {
+    for page in doc.all_pages() {
         for_each_object(&page.objects, &mut |o: &Object| {
             let ObjectKind::Text(t) = &o.kind else { return };
             let named = |c: &document::text::CharStyle| c.style.as_deref() == Some(id);
@@ -578,5 +578,21 @@ mod tests {
         assert_eq!(styles::look(&doc, "heading-2"), look);
         assert!(!possible_parents(&doc, "heading-1").contains(&"heading-2".to_string()));
         assert!(!set_based_on(&mut doc, &mut h, "heading-1", "heading-2"));
+    }
+
+    #[test]
+    fn styles_reach_the_text_on_masters_too() {
+        let (mut doc, id) = doc_with("x");
+        let mut h = History::new();
+        // The frame moves into a master (Step 21b-2).
+        let (c, master) = crate::masters::make_from_page(&mut doc, 0, true).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        let on_master = doc.master(master).unwrap().right.objects[0].id;
+        assert!(doc.find_object(id).is_none());
+        assert!(apply(&mut doc, &mut h, &[on_master], None, "heading-1", false));
+        assert_eq!(story(&doc, on_master).paragraphs[0].style.as_deref(), Some("heading-1"));
+        // Deleting the style: the master's paragraph names Normal again.
+        assert!(delete(&mut doc, &mut h, "heading-1"));
+        assert_eq!(story(&doc, on_master).paragraphs[0].style, None);
     }
 }

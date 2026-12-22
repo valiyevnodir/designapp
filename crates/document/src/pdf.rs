@@ -1178,11 +1178,14 @@ fn masters_content(doc: &Document, index: usize, fonts: &mut FontSet) -> String 
     let form = |of: usize, fonts: &mut FontSet| -> Option<usize> {
         let master = doc.pages[of].master.and_then(|id| doc.master(id))?;
         let side = pages::side(doc, of);
-        let objects = master.side(side);
+        // Pages that detached some master objects (Step 21b-2) get their
+        // own drawing of the rest; all others share one.
+        let objects = doc.master_objects(of);
         if objects.is_empty() {
             return None;
         }
-        let key = (master.id, side == pages::Side::Left, page.height.units());
+        let gone: Vec<crate::model::Id> = master.side(side).iter().map(|o| o.id).filter(|id| doc.pages[of].detached.contains(id)).collect();
+        let key = (master.id, master.side_page(side).id == master.left.id, page.height.units(), gone);
         if let Some(&n) = fonts.masters.get(&key) {
             return Some(n);
         }
@@ -1957,6 +1960,7 @@ mod tests {
             guide_grid: None,
             export: None,
             master: None,
+            detached: Vec::new(),
             objects: Vec::new(),
         };
         for kind in kinds {
@@ -2053,6 +2057,8 @@ mod tests {
             name: "A-Master".into(),
             left: Page::blank(left, size, Vec::new()),
             right: Page::blank(right, size, vec![DocObject::new(shape, rect(0.0, RED))]),
+            one_page: false,
+            shows_left: false,
         });
         doc.pages[0].master = Some(id);
         doc.pages[2].master = Some(id);

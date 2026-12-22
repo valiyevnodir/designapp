@@ -353,6 +353,11 @@ pub struct Page {
     /// facing pages the page shows the master's side it sits on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master: Option<Id>,
+    /// Master objects (top level of its master side) this page no longer
+    /// shows, because it got its own copy of them (Step 21b-2: "Detach from
+    /// master" on one object). Emptied when the page is linked again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached: Vec<Id>,
     /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
 }
@@ -372,6 +377,15 @@ pub struct Master {
     pub left: Page,
     #[serde(deserialize_with = "side_page")]
     pub right: Page,
+    /// One page only (Step 21b-3): every page using it, left or right,
+    /// shows `right` (`left` stays empty and unused).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_page: bool,
+    /// A one-page master shows its LEFT side (kept when it was made one
+    /// page); otherwise its right side. The other side stays in the file,
+    /// unused, and comes back when the second side is added again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shows_left: bool,
 }
 
 /// A master side as saved: a page, or (Step 21a files) only its objects;
@@ -393,9 +407,27 @@ impl Master {
     /// The page of the side a page on `side` shows.
     pub fn side_page(&self, side: crate::pages::Side) -> &Page {
         match side {
+            _ if self.one_page => self.single(),
             crate::pages::Side::Left => &self.left,
             _ => &self.right,
         }
+    }
+
+    /// The sides shown (and edited): left and right with facing pages,
+    /// else (or for a one-page master) the right one alone.
+    pub fn shown_sides(&self, facing: bool) -> Vec<&Page> {
+        if self.one_page {
+            vec![self.single()]
+        } else if facing {
+            vec![&self.left, &self.right]
+        } else {
+            vec![&self.right]
+        }
+    }
+
+    /// The side a one-page master shows.
+    pub fn single(&self) -> &Page {
+        if self.shows_left { &self.left } else { &self.right }
     }
 
     /// The objects of the side a page on `side` shows.
@@ -442,6 +474,7 @@ impl Page {
             guide_grid: None,
             export: None,
             master: None,
+            detached: Vec::new(),
             objects,
         }
     }
@@ -1328,11 +1361,19 @@ impl Document {
 
     /// The master objects the page at `index` shows behind its own (its
     /// master's side for the page's place in its spread).
-    pub fn master_objects(&self, index: usize) -> &[Object] {
-        let Some(page) = self.pages.get(index) else { return &[] };
+    pub fn master_objects(&self, index: usize) -> std::borrow::Cow<'_, [Object]> {
+        use std::borrow::Cow;
+        let Some(page) = self.pages.get(index) else { return Cow::Borrowed(&[]) };
         match page.master.and_then(|id| self.master(id)) {
-            Some(m) => m.side(crate::pages::side(self, index)),
-            None => &[],
+            Some(m) => {
+                let all = m.side(crate::pages::side(self, index));
+                if page.detached.is_empty() || !all.iter().any(|o| page.detached.contains(&o.id)) {
+                    Cow::Borrowed(all)
+                } else {
+                    Cow::Owned(all.iter().filter(|o| !page.detached.contains(&o.id)).cloned().collect())
+                }
+            }
+            None => Cow::Borrowed(&[]),
         }
     }
 
@@ -1410,6 +1451,7 @@ impl Document {
             guide_grid: None,
             export: None,
             master: None,
+            detached: Vec::new(),
             objects: Vec::new(),
         });
         self.pages.last_mut().expect("a page was just added")
@@ -1461,7 +1503,8 @@ impl Document {
     /// Any page by its id (a page, a page waiting while a master is edited,
     /// or a master side) with the master objects it shows under its own:
     /// for the small pictures in the page list.
-    pub fn shown_page(&self, id: Id) -> Option<(&Page, &[Object])> {
+    pub fn shown_page(&self, id: Id) -> Option<(&Page, std::borrow::Cow<'_, [Object]>)> {
+        use std::borrow::Cow;
         if let Some(i) = self.pages.iter().position(|p| p.id == id) {
             return Some((&self.pages[i], self.master_objects(i)));
         }
@@ -1483,10 +1526,15 @@ impl Document {
                         _ => m.side(side),
                     }
                 });
+                let objects = if page.detached.is_empty() {
+                    Cow::Borrowed(objects)
+                } else {
+                    Cow::Owned(objects.iter().filter(|o| !page.detached.contains(&o.id)).cloned().collect())
+                };
                 return Some((page, objects));
             }
         }
-        self.masters.iter().flat_map(|m| [&m.left, &m.right]).find(|p| p.id == id).map(|p| (p, &[][..]))
+        self.masters.iter().flat_map(|m| [&m.left, &m.right]).find(|p| p.id == id).map(|p| (p, std::borrow::Cow::Borrowed(&[][..])))
     }
 
     /// The master side the page at `index` shows (None: no master).
@@ -1501,13 +1549,19 @@ impl Document {
         if self.editing.is_some() {
             return false;
         }
-        let facing = self.facing_pages;
         let Some(m) = self.masters.iter_mut().find(|m| m.id == id) else { return false };
+        let facing = self.facing_pages;
         let take = |side: &mut Page| {
             let placeholder = Page::blank(side.id, side.size(), Vec::new());
             std::mem::replace(side, placeholder)
         };
-        let shown = if facing { vec![take(&mut m.left), take(&mut m.right)] } else { vec![take(&mut m.right)] };
+        let shown = if m.one_page {
+            vec![if m.shows_left { take(&mut m.left) } else { take(&mut m.right) }]
+        } else if facing {
+            vec![take(&mut m.left), take(&mut m.right)]
+        } else {
+            vec![take(&mut m.right)]
+        };
         let waiting = std::mem::replace(&mut self.pages, shown);
         self.editing = Some(Editing { master: id, pages: waiting });
         true

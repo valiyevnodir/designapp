@@ -48,6 +48,13 @@ pub fn relayout(doc: &mut Document) {
 fn size_text_frames(doc: &mut Document) {
     use crate::text::TextSizing;
     let mut sizes = Vec::new();
+    // Room for every text's layout (a master's text with page numbers is
+    // laid out once for each page).
+    let mut texts = doc.pages.len();
+    for list in doc.object_lists() {
+        crate::model::for_each_object(list, &mut |o| texts += matches!(o.kind, ObjectKind::Text(_)) as usize);
+    }
+    crate::text::keep_layouts(texts);
     // A page's text is measured with its page's number (masters with "#").
     let pages = doc.pages.len();
     for (i, list) in doc.object_lists().enumerate() {

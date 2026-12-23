@@ -390,7 +390,8 @@ impl Session {
     /// is (it is complete either way).
     pub fn tidy_now(&mut self) {
         let Some(layout) = &self.layout else { return };
-        let unused = layout.images.keys().any(|k| !document::image::used_images(&self.doc).contains(k));
+        let used: std::collections::HashSet<String> = document::image::used_images(&self.doc).into_iter().collect();
+        let unused = layout.images.keys().any(|k| !used.contains(k));
         if self.state != SaveState::Saved || (layout.dead == 0 && !unused) {
             return;
         }

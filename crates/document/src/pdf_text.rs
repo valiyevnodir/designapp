@@ -65,6 +65,10 @@ pub(crate) type MasterKey = (crate::model::Id, bool, i64, Vec<crate::model::Id>,
 /// written, then added to the PDF once.
 #[derive(Default)]
 pub(crate) struct FontSet {
+    /// The document's pictures in order (`/Im1`, `/Im2` ...), worked out once
+    /// per file written: asking again for every page made saving 1,000 pages
+    /// with photos take seconds.
+    pub(crate) used_images: Option<std::sync::Arc<Vec<String>>>,
     fonts: Vec<PdfFont>,
     by_face: HashMap<FaceKey, usize>,
     /// The groups' drawings, collected the same way (`/Gr1`, `/Gr2` ...).

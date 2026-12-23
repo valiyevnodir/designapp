@@ -1421,6 +1421,8 @@ struct Engine {
     registered: HashMap<String, ()>,
     keys: HashMap<u64, String>,
     cache: HashMap<String, Arc<TextLayout>>,
+    /// How many layouts `cache` and `latest` hold before starting anew.
+    limit: usize,
     /// The latest layout per frame look (story, width, box), whatever the
     /// document's fonts: for questions asked without the document.
     latest: HashMap<String, Arc<TextLayout>>,
@@ -1434,8 +1436,15 @@ thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
 }
 
-/// The layouts kept for reuse (each one is small; text rarely changes).
+/// The layouts kept for reuse (each one is small; text rarely changes): at
+/// least this many, more in a document with more texts (`keep_layouts`).
 const CACHE_LIMIT: usize = 2000;
+
+/// Makes room for the layouts of `texts` text frames, twice over. With less
+/// room than the document needs, every change would lay out all its text again.
+pub(crate) fn keep_layouts(texts: usize) {
+    ENGINE.with(|cell| cell.borrow_mut().get_or_insert_with(Engine::new).limit = CACHE_LIMIT.max(texts * 2));
+}
 
 impl Engine {
     fn new() -> Engine {
@@ -1445,6 +1454,7 @@ impl Engine {
             registered: HashMap::new(),
             keys: HashMap::new(),
             cache: HashMap::new(),
+            limit: CACHE_LIMIT,
             latest: HashMap::new(),
             features: HashMap::new(),
             fields: (String::new(), String::new()),
@@ -1545,11 +1555,11 @@ pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
             }
         }
         let result = Arc::new(laid);
-        if engine.cache.len() >= CACHE_LIMIT {
+        if engine.cache.len() >= engine.limit {
             engine.cache.clear();
         }
         engine.cache.insert(key, result.clone());
-        if engine.latest.len() >= CACHE_LIMIT {
+        if engine.latest.len() >= engine.limit {
             engine.latest.clear();
         }
         engine.latest.insert(look_key(frame), result.clone());
@@ -2857,6 +2867,23 @@ mod tests {
         assert!(l.height > 30.0);
         assert!((text_area(&f).3 - (f.y.to_pt() + l.height as f64)).abs() < 0.01);
     }
+
+    #[test]
+    fn a_document_with_very_many_texts_keeps_all_their_layouts() {
+        let mut doc = Document::new();
+        doc.add_page(Length::from_mm(100.0), Length::from_mm(100.0));
+        for i in 0..CACHE_LIMIT + 50 {
+            let id = doc.new_id();
+            let f = frame(&i.to_string(), TextSizing::AutoWidth, 0.0);
+            doc.pages[0].objects.push(crate::model::Object::new(id, crate::model::ObjectKind::Text(f)));
+        }
+        let first = |doc: &Document| match &doc.pages[0].objects[0].kind {
+            crate::model::ObjectKind::Text(t) => layout(doc, t),
+            _ => unreachable!(),
+        };
+        crate::layout::relayout(&mut doc);
+        let before = first(&doc);
+        crate::layout::relayout(&mut doc);
+        assert!(Arc::ptr_eq(&before, &first(&doc)), "not laid out again");
+    }
 }
-
-

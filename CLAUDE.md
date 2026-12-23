@@ -73,6 +73,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 | `step-19.md` | Tabs, find and replace, named styles; the full file-format list |
 | `step-20.md` | Pixels and ppi, zoom, pictures in the print PDF |
 | `step-21.md` | Master pages, page numbers, sections |
+| `big-documents.md` | Speed and memory with hundreds of pages; what is still open |
 | `old-rules-and-layout.md` | The earlier rules and a longer code map |
 
 `docs/testing.md`: running the app on a hidden display, comparing screen and PDF. `TYPOGRAPHY.md`: type research.
@@ -90,6 +91,6 @@ Steps 1-21 are done and committed (last: 8aa78dd).
 4. Text gets shorter: A = automatically added pages are removed again when empty and nothing was added to them; B = they stay [A].
 5. Story editor: A = a panel over the canvas, the whole story in one readable size with bold/italic/style names, pages update while typing; B = a separate window [A].
 
-**Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters.
+**Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters; (c) proposed 23 Dec, not answered: memory and the tidy-up rule for big files before Step 22 (`big-documents.md`); version history; a check before printing; hyphenation and baseline grid after Step 22.
 
 **Before any public release:** third-party notices file, `ROADMAP.md` and `ARCHITECTURE.md` cleaned up, the ".pdf survives other programs" tests (Okular, Scribus, qpdf, pdftk).

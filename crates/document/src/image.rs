@@ -1355,19 +1355,19 @@ impl crate::model::Document {
 
 /// The images the document's shapes use (keys), in a stable order.
 pub fn used_images(doc: &crate::model::Document) -> Vec<String> {
-    fn walk(objects: &[crate::model::Object], out: &mut Vec<String>) {
+    fn walk<'a>(objects: &'a [crate::model::Object], seen: &mut std::collections::HashSet<&'a str>, out: &mut Vec<String>) {
         for o in objects {
             if let Some(fill) = crate::model::style_of(&o.kind).and_then(|s| s.image.as_ref()) {
-                if !out.contains(&fill.image) {
+                if seen.insert(&fill.image) {
                     out.push(fill.image.clone());
                 }
             }
-            walk(o.children(), out);
+            walk(o.children(), seen, out);
         }
     }
-    let mut out = Vec::new();
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
     for list in doc.object_lists() {
-        walk(list, &mut out);
+        walk(list, &mut seen, &mut out);
     }
     out
 }

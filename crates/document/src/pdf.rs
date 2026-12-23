@@ -605,7 +605,7 @@ struct PageWriter<'a> {
     /// next line is a step from it (`Td`), as importers expect for one text.
     line_start: Option<(Length, Length)>,
     /// The pictures the document uses, in order: picture n is `/Im<n+1>`.
-    images: Vec<String>,
+    images: std::sync::Arc<Vec<String>>,
     /// The object being drawn (its picture may have an exact place).
     drawing: Option<crate::model::Id>,
 }
@@ -1121,13 +1121,14 @@ impl PageWriter<'_> {
 /// The drawing instructions of one page's own objects.
 /// Objects are written back to front; groups are written as their children.
 fn objects_content(doc: &Document, page: &Page, fonts: &mut FontSet) -> String {
+    let images = fonts.used_images.get_or_insert_with(|| std::sync::Arc::new(crate::image::used_images(doc))).clone();
     let mut writer = PageWriter {
         doc,
         page,
         fonts,
         out: String::new(),
         line_start: None,
-        images: crate::image::used_images(doc),
+        images,
         drawing: None,
     };
     writer.objects(&page.objects);
@@ -2000,6 +2001,27 @@ mod tests {
         // the PDF's upward y).
         assert!(text.contains("q\n0 1 -1 0 200 190 cm\n"), "page content was: {text}");
         assert!(text.contains("\n0 190 10 10 re"), "page content was: {text}");
+    }
+
+    #[test]
+    fn the_list_of_pictures_is_worked_out_once_for_all_pages() {
+        let mut doc = Document::sample_pages(3);
+        for k in 0..3u8 {
+            let data = crate::image::ImageData::Pixels { width: 1, height: 1, look: crate::image::Look::plain(3), data: vec![k; 3], alpha: None };
+            let image = doc.add_image(data);
+            let style = Style { image: Some(crate::model::ImageFill { image, mode: crate::model::ImageMode::Fill, crop: None, tile_width: None }), fill: None, stroke: None };
+            let mm = Length::from_mm;
+            let shape = BoxShape { turn: Default::default(), x: mm(1.0), y: mm(1.0), width: mm(9.0), height: mm(9.0), corner: Default::default(), style };
+            let id = doc.new_id();
+            doc.pages[k as usize].objects = vec![DocObject::new(id, ObjectKind::Rect(shape))];
+        }
+        let mut fonts = FontSet::default();
+        assert!(page_content(&doc, 0, &mut fonts).contains("/Im1 Do"));
+        let first = fonts.used_images.clone().unwrap();
+        assert_eq!(*first, crate::image::used_images(&doc));
+        assert!(page_content(&doc, 1, &mut fonts).contains("/Im2 Do"));
+        assert!(page_content(&doc, 2, &mut fonts).contains("/Im3 Do"));
+        assert!(std::sync::Arc::ptr_eq(&first, fonts.used_images.as_ref().unwrap()), "the same list");
     }
 
     #[test]

@@ -255,11 +255,10 @@ impl App {
             if let Some(s) = state {
                 choice(AUTO_TEXT, number_words("3", "12").to_vec(), number_texts().iter().position(|t| *t == s.text), y, c);
                 y += ROW;
-                // Moved by hand: no place is marked.
-                choice(AUTO_BOTTOM, vec![tr!("side-top"), tr!("side-bottom")], s.across.map(|_| s.bottom as usize), y, c);
+                choice(AUTO_BOTTOM, vec![tr!("side-top"), tr!("side-bottom")], Some(s.bottom as usize), y, c);
                 y += ROW;
                 let (first, last) = if info.facing { (tr!("side-inside"), tr!("side-outside")) } else { (tr!("side-left"), tr!("side-right")) };
-                choice(AUTO_ACROSS, vec![first, tr!("side-center"), last], s.across.and_then(|a| Across::ALL.iter().position(|x| *x == a)), y, c);
+                choice(AUTO_ACROSS, vec![first, tr!("side-center"), last], Across::ALL.iter().position(|x| *x == s.across), y, c);
                 y += ROW;
                 let r = row(y);
                 let label_w = 86.0;

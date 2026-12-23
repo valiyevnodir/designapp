@@ -93,6 +93,16 @@ fn set_across(t: &mut TextFrame, (x, width, align): (Length, Length, TextAlign))
     }
 }
 
+/// Where the letters themselves lie in the frame, from its top: the first
+/// line's capital top and the last baseline. Distances count from these, not
+/// from the box (which has line spacing above and below), whatever the
+/// frame's vertical trim is.
+fn letters(doc: &Document, t: &TextFrame) -> (Length, Length) {
+    let l = crate::text::on_page(doc, None, || crate::text::layout(doc, t));
+    let trimmed = if t.trim == crate::text::VerticalTrim::CapToBaseline { l.cap_top } else { 0.0 };
+    (Length::from_pt((l.cap_top - trimmed) as f64), Length::from_pt((l.last_baseline - trimmed) as f64))
+}
+
 /// The automatic numbers of a master side, each where it belongs.
 fn placed_on(doc: &Document, side: &Page, left_page: bool) -> Vec<Object> {
     let m = side.margins.unwrap_or(doc.margins);
@@ -105,12 +115,13 @@ fn placed_on(doc: &Document, side: &Page, left_page: bool) -> Vec<Object> {
             t.sizing = TextSizing::AutoHeight;
             t.height = Length::from_pt(crate::text::on_page(doc, None, || crate::text::layout(doc, t)).height as f64);
         }
+        let (first, last) = letters(doc, t);
         let margin = if auto.bottom { m.bottom } else { m.top };
         let distance = auto.distance.unwrap_or_else(|| {
-            let room = margin - t.height;
+            let room = margin - (last - first);
             if room.units() > 0 { Length::from_units(room.units() / 2) } else { Length::from_mm(SMALL_MARGIN_MM) }
         });
-        t.y = if auto.bottom { side.height - distance - t.height } else { distance };
+        t.y = if auto.bottom { side.height - distance - last } else { distance - first };
         auto.placed = Some(Placed::of(t));
         out.push(o);
     }
@@ -151,10 +162,14 @@ pub fn mirrored(doc: &Document, side: &Page, o: &Object) -> Object {
     out
 }
 
-/// How far the number is from the page's edge now.
-pub fn distance_now(side: &Page, o: &Object) -> Option<Length> {
+/// Where the number (its letters) is now: at the bottom?, and how far from
+/// that edge. Moved by hand it counts from the edge it is closer to.
+pub fn place_now(doc: &Document, side: &Page, o: &Object) -> Option<(bool, Length)> {
     let (ObjectKind::Text(t), Some(auto)) = (&o.kind, o.auto_number) else { return None };
-    Some(if auto.bottom { side.height - t.y - t.height } else { t.y })
+    let (first, last) = letters(doc, t);
+    let (above, below) = (t.y + first, side.height - t.y - last);
+    let bottom = if is_automatic(o) { auto.bottom } else { below <= above };
+    Some((bottom, if bottom { below } else { above }))
 }
 
 /// Do the objects hold a number that left pages show elsewhere?

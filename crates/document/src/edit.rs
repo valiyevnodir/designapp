@@ -82,6 +82,9 @@ pub enum Command {
     SetPageMaster { page: Id, master: Option<Id> },
     /// The master objects a page no longer shows (it has its own copies).
     SetDetached { page: Id, ids: Vec<Id> },
+    /// Page numbering starts again at this page (Step 21c-2), or (None) goes
+    /// on from the page before.
+    SetSection { page: Id, section: Option<crate::model::Section> },
     /// A master becomes one page (showing its left or right side) or two
     /// (Step 21b-3), with these sides; a side made unused stays in it.
     SetMasterSides { id: Id, one_page: bool, shows_left: bool, left: Box<crate::model::Page>, right: Box<crate::model::Page> },
@@ -426,6 +429,12 @@ impl Command {
                 }
                 let old = std::mem::replace(&mut doc.pages[index].master, master);
                 Ok(Command::SetPageMaster { page, master: old })
+            }
+            Command::SetSection { page, section } => {
+                let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
+                let section = section.map(|s| crate::model::Section { start: s.start.clamp(1, crate::model::Section::MAX_START), ..s });
+                let old = std::mem::replace(&mut doc.pages[index].section, section);
+                Ok(Command::SetSection { page, section: old })
             }
             Command::SetDetached { page, ids } => {
                 let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;

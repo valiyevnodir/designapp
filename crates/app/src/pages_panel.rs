@@ -66,6 +66,10 @@ const DETACH_MASTER: u32 = 11;
 const MASTER_NONE: u32 = 12;
 const MAKE_MASTER_SPREAD: u32 = 13;
 const MASTER_FIRST: u32 = 100;
+/// Page numbering (Step 21c-2): start again at this page / go on from the
+/// page before.
+const SECTION_START: u32 = 14;
+const SECTION_CONTINUE: u32 = 15;
 
 /// A press on a page picture: maybe the start of a drag.
 struct PagePress {
@@ -304,7 +308,7 @@ impl App {
     /// edited which side it is.
     fn page_label(&self, i: usize) -> String {
         let doc = &self.session.doc;
-        let Some(e) = &doc.editing else { return (i + 1).to_string() };
+        let Some(e) = &doc.editing else { return place_and_number(&doc.pages, i) };
         if doc.master(e.master).is_some_and(|m| m.one_page) {
             return String::new();
         }
@@ -624,7 +628,13 @@ impl App {
                     MenuItem { id: DUPLICATE, label: tr!("menu-duplicate-page"), shortcut: "Ctrl+Shift+D".into(), enabled: true, picture: None },
                     MenuItem { id: DELETE, label: tr!("menu-delete-page"), shortcut: tr!("key-delete"), enabled: last, picture: None },
                 ];
-                let items = items.into_iter().chain(self.master_menu_items(page)).collect();
+                let numbered = self.session.doc.pages.get(page).is_some_and(|pg| pg.section.is_some());
+                let section = if numbered {
+                    MenuItem { id: SECTION_CONTINUE, label: tr!("menu-continue-numbering"), shortcut: String::new(), enabled: true, picture: None }
+                } else {
+                    MenuItem { id: SECTION_START, label: tr!("menu-start-numbering"), shortcut: String::new(), enabled: true, picture: None }
+                };
+                let items = items.into_iter().chain([section]).chain(self.master_menu_items(page)).collect();
                 self.pages.menu = Some(Menu::new(p, items, self.window_size()));
             }
             // A master's name or picture: its menu (right) or open/drag (left).
@@ -1201,6 +1211,20 @@ impl App {
         self.page_command(|doc| editor::masters::detach(doc, current).map(|c| (c, current)));
     }
 
+    /// Page numbering starts again at 1 at the current page (in the style
+    /// it had), or goes on from the page before.
+    pub fn start_numbering(&mut self, start: bool) {
+        let current = self.viewport.page;
+        self.page_command(|doc| {
+            let page = doc.pages.get(current)?;
+            let section = start.then(|| {
+                let style = doc.pages[..=current].iter().rev().find_map(|p| p.section).map(|s| s.style).unwrap_or_default();
+                document::model::Section { start: 1, style }
+            });
+            (page.section != section).then_some((Command::SetSection { page: page.id, section }, current))
+        });
+    }
+
     // --- The menu ----------------------------------------------------------------
 
     pub fn menu_open(&self) -> bool {
@@ -1257,10 +1281,12 @@ impl App {
             ADD => self.add_page(false),
             DUPLICATE => self.add_page(true),
             DELETE => self.delete_page(),
-            crate::masters_panel::MASTER_EDIT..=crate::masters_panel::MASTER_KEEP_RIGHT => self.master_menu_choose(id),
+            crate::masters_panel::MASTER_EDIT..=crate::masters_panel::MASTER_APPLY_ALL => self.master_menu_choose(id),
             MAKE_MASTER => self.make_master(false),
             MAKE_MASTER_SPREAD => self.make_master(true),
             DETACH_MASTER => self.detach_master(),
+            SECTION_START => self.start_numbering(true),
+            SECTION_CONTINUE => self.start_numbering(false),
             MASTER_NONE => self.choose_master(None),
             MASTER_FIRST..1000 => self.choose_master(Some((id - MASTER_FIRST) as usize)),
             _ if crate::page_panel::is_page_menu(id) => self.page_menu_choose(id),
@@ -1526,11 +1552,19 @@ impl App {
                     if let Some(m) = doc.editing.as_ref().and_then(|e| e.pages.get(*index)).and_then(|p| p.master) {
                         master_badge(out, theme, doc, m, *picture, top, bottom);
                     }
-                    under(out, *picture, (index + 1).to_string());
+                    under(out, *picture, doc.editing.as_ref().map_or_else(|| (index + 1).to_string(), |e| place_and_number(&e.pages, *index)));
                 }
             }
         }
     }
+}
+
+/// A page's label under its picture: its place, and its printed number
+/// when that differs ("5 · 1"; Step 21c-2).
+fn place_and_number(pages: &[document::model::Page], i: usize) -> String {
+    let place = (i + 1).to_string();
+    let printed = document::pages::printed_number(pages, i);
+    if printed == place { place } else { format!("{place} · {printed}") }
 }
 
 /// The letter of the master a page uses ("A" for "A-Master"), in a small box

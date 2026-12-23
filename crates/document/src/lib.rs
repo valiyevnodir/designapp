@@ -14,6 +14,7 @@ pub mod layers;
 pub mod layout;
 pub mod load;
 pub mod model;
+pub mod numbers;
 pub mod pages;
 pub mod pdf;
 pub mod scale;

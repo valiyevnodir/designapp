@@ -192,6 +192,12 @@ fn paragraph(p: &mut ParagraphStyle, r: Ratio) {
 }
 
 fn object(o: &mut Object, r: Ratio) {
+    if let Some(a) = &mut o.auto_number {
+        a.distance = a.distance.map(|d| r.of(d));
+        if let Some(p) = &mut a.placed {
+            (p.x, p.y, p.width) = (r.of(p.x), r.of(p.y), r.of(p.width));
+        }
+    }
     match &mut o.kind {
         ObjectKind::Group(g) => g.children.iter_mut().for_each(|c| object(c, r)),
         ObjectKind::Frame(f) => {

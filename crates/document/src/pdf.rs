@@ -1186,7 +1186,8 @@ fn masters_content(doc: &Document, index: usize, fonts: &mut FontSet) -> String 
         }
         let gone: Vec<crate::model::Id> = master.side(side).iter().map(|o| o.id).filter(|id| doc.pages[of].detached.contains(id)).collect();
         // A master holding page numbers (Step 21c) is drawn for each page.
-        let numbered = crate::text::any_fields(&objects).then_some(of);
+        // So is one whose automatic page numbers change sides.
+        let numbered = (crate::text::any_fields(&objects) || crate::numbers::any_mirrored(&objects)).then_some(of);
         let key = (master.id, master.side_page(side).id == master.left.id, page.height.units(), gone, numbered);
         if let Some(&n) = fonts.masters.get(&key) {
             return Some(n);
@@ -1963,6 +1964,7 @@ mod tests {
             export: None,
             master: None,
             detached: Vec::new(),
+            section: None,
             objects: Vec::new(),
         };
         for kind in kinds {

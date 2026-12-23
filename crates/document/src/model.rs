@@ -358,8 +358,64 @@ pub struct Page {
     /// master" on one object). Emptied when the page is linked again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detached: Vec<Id>,
+    /// Page numbering starts again here (Step 21c-2: "Start numbering
+    /// here"); None: the number goes on from the page before (the first
+    /// page: 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<Section>,
     /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
+}
+
+/// Where page numbering starts again (Step 21c-2): this page gets `start`
+/// and the pages after it count on from there, shown in `style`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Section {
+    pub start: u32,
+    #[serde(default, skip_serializing_if = "PageNumberStyle::is_decimal")]
+    pub style: PageNumberStyle,
+}
+
+impl Section {
+    /// The highest start number that can be typed.
+    pub const MAX_START: u32 = 9999;
+}
+
+/// How page numbers are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PageNumberStyle {
+    /// 1, 2, 3
+    #[default]
+    Decimal,
+    /// i, ii, iii
+    LowerRoman,
+    /// I, II, III
+    UpperRoman,
+    /// a, b, c
+    LowerAlpha,
+    /// A, B, C
+    UpperAlpha,
+}
+
+impl PageNumberStyle {
+    pub const ALL: [PageNumberStyle; 5] =
+        [PageNumberStyle::Decimal, PageNumberStyle::LowerRoman, PageNumberStyle::UpperRoman, PageNumberStyle::LowerAlpha, PageNumberStyle::UpperAlpha];
+
+    fn is_decimal(&self) -> bool {
+        *self == PageNumberStyle::Decimal
+    }
+
+    /// Number `n` (from 1) written in this style.
+    pub fn write(self, n: u32) -> String {
+        use crate::text::{alpha_number, roman_number};
+        match self {
+            PageNumberStyle::Decimal => n.to_string(),
+            PageNumberStyle::LowerRoman => roman_number(n),
+            PageNumberStyle::UpperRoman => roman_number(n).to_uppercase(),
+            PageNumberStyle::LowerAlpha => alpha_number(n),
+            PageNumberStyle::UpperAlpha => alpha_number(n).to_uppercase(),
+        }
+    }
 }
 
 /// A master page (Step 21): objects shown behind the own objects of every
@@ -475,6 +531,7 @@ impl Page {
             export: None,
             master: None,
             detached: Vec::new(),
+            section: None,
             objects,
         }
     }
@@ -520,6 +577,9 @@ pub struct Object {
     /// master again can take the copy away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_master: Option<Id>,
+    /// On a master: a page number the app places by itself (Step 21c-3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_number: Option<crate::numbers::AutoNumber>,
     #[serde(flatten)]
     pub kind: ObjectKind,
 }
@@ -1240,6 +1300,7 @@ impl Object {
             locked: false,
             export: None,
             from_master: None,
+            auto_number: None,
             kind,
         }
     }
@@ -1366,15 +1427,25 @@ impl Document {
         let Some(page) = self.pages.get(index) else { return Cow::Borrowed(&[]) };
         match page.master.and_then(|id| self.master(id)) {
             Some(m) => {
-                let all = m.side(crate::pages::side(self, index));
-                if page.detached.is_empty() || !all.iter().any(|o| page.detached.contains(&o.id)) {
-                    Cow::Borrowed(all)
-                } else {
-                    Cow::Owned(all.iter().filter(|o| !page.detached.contains(&o.id)).cloned().collect())
-                }
+                let side = crate::pages::side(self, index);
+                self.shown_from(m, m.side_page(side), side, &page.detached)
             }
             None => Cow::Borrowed(&[]),
         }
+    }
+
+    /// What a page on `side` shows of a master's side page: without the
+    /// objects it detached, and with a one-page master's automatic page
+    /// numbers on a left page's own edge.
+    fn shown_from<'a>(&self, m: &Master, from: &'a Page, side: crate::pages::Side, detached: &[Id]) -> std::borrow::Cow<'a, [Object]> {
+        use std::borrow::Cow;
+        let all = &from.objects;
+        let mirror = m.one_page && side == crate::pages::Side::Left && crate::numbers::any_mirrored(all);
+        if !mirror && !all.iter().any(|o| detached.contains(&o.id)) {
+            return Cow::Borrowed(all);
+        }
+        let kept = all.iter().filter(|o| !detached.contains(&o.id));
+        Cow::Owned(kept.map(|o| if mirror { crate::numbers::mirrored(self, from, o) } else { o.clone() }).collect())
     }
 
     /// Every object list of the document: each page's, then each master
@@ -1452,6 +1523,7 @@ impl Document {
             export: None,
             master: None,
             detached: Vec::new(),
+            section: None,
             objects: Vec::new(),
         });
         self.pages.last_mut().expect("a page was just added")
@@ -1520,26 +1592,13 @@ impl Document {
         if let Some(e) = &self.editing {
             if let Some(j) = e.pages.iter().position(|p| p.id == id) {
                 let page = &e.pages[j];
-                let side = if !self.facing_pages {
-                    crate::pages::Side::Single
-                } else if j.is_multiple_of(2) {
-                    crate::pages::Side::Right
-                } else {
-                    crate::pages::Side::Left
-                };
-                let objects = page.master.and_then(|m| self.master(m)).map_or(&[][..], |m| {
-                    let side_id = m.side_page(side).id;
+                let side = crate::pages::side_among(self.facing_pages, j);
+                let objects = page.master.and_then(|m| self.master(m)).map_or(Cow::Borrowed(&[][..]), |m| {
+                    let from = m.side_page(side);
                     // The master being edited lies in the pages for now.
-                    match self.pages.iter().find(|p| p.id == side_id) {
-                        Some(p) if e.master == m.id => &p.objects[..],
-                        _ => m.side(side),
-                    }
+                    let live = self.pages.iter().find(|p| e.master == m.id && p.id == from.id);
+                    self.shown_from(m, live.unwrap_or(from), side, &page.detached)
                 });
-                let objects = if page.detached.is_empty() {
-                    Cow::Borrowed(objects)
-                } else {
-                    Cow::Owned(objects.iter().filter(|o| !page.detached.contains(&o.id)).cloned().collect())
-                };
                 return Some((page, objects));
             }
         }

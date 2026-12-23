@@ -19,6 +19,7 @@ pub mod layers;
 pub mod library;
 pub mod masters;
 pub mod measure;
+pub mod page_numbers;
 pub mod pagesize;
 pub mod props;
 pub mod reorder;

@@ -207,6 +207,12 @@ pub fn ready_set() -> Vec<TextStyle> {
     ]
 }
 
+/// The style of the page numbers the app makes (Step 21c-3): Normal's font,
+/// 9 pt. Added to a document with its first automatic page number.
+pub fn page_number_style() -> TextStyle {
+    TextStyle { id: "page-number".into(), name: "Page number".into(), based_on: Some(NORMAL.into()), settings: vec![Setting::Size(Length::from_pt(9.0))] }
+}
+
 /// The style a paragraph names (None = Normal).
 pub fn style_id(p: &ParagraphStyle) -> &str {
     p.style.as_deref().unwrap_or(NORMAL)

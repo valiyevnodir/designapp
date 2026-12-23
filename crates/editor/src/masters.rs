@@ -140,6 +140,14 @@ pub fn set_sides(doc: &mut Document, id: Id, sides: Sides) -> Option<Command> {
                     hidden.guides = shown.guides.clone();
                 }
                 hidden.guide_grid = hidden.guide_grid.or(shown.guide_grid);
+            } else {
+                // Automatic page numbers belong to the whole master.
+                hidden.objects.retain(|o| o.auto_number.is_none());
+                for o in shown.objects.iter().filter(|o| o.auto_number.is_some()) {
+                    let mut o = o.clone();
+                    doc.renumber(&mut o);
+                    hidden.objects.push(o);
+                }
             }
             (false, false)
         }
@@ -217,6 +225,16 @@ pub fn set_master(doc: &Document, index: usize, master: Option<Id>) -> Option<Co
     (!commands.is_empty()).then_some(Command::Batch(commands))
 }
 
+/// Every page uses `master` ("Apply to all pages"), also pages that used
+/// another one. Pages already using it stay exactly as they are (with the
+/// objects they detached). Works while a master is edited too.
+pub fn apply_to_all(doc: &Document, master: Id) -> Option<Command> {
+    let saved = doc.saved_form();
+    let commands: Vec<Command> =
+        (0..saved.pages.len()).filter(|&i| saved.pages[i].master != Some(master)).filter_map(|i| set_master(&saved, i, Some(master))).collect();
+    (!commands.is_empty()).then_some(Command::Batch(commands))
+}
+
 /// Shows every master object on the page again (its list of detached ones
 /// emptied), when there is anything to empty.
 fn clear_detached(page: &Page) -> Option<Command> {
@@ -244,9 +262,11 @@ pub fn detach_object(doc: &mut Document, index: usize, id: Id) -> Option<(Comman
     }
     let below: Vec<Id> = side.objects[..at].iter().map(|o| o.id).collect();
     let place = page.objects.iter().rposition(|o| o.from_master.is_some_and(|m| below.contains(&m))).map_or(0, |i| i + 1);
-    let mut copy = side.objects[at].clone();
+    // As this page shows it (a page number may sit on the other edge).
+    let mut copy = doc.master_objects(index).iter().find(|o| o.id == id)?.clone();
     doc.renumber(&mut copy);
     copy.from_master = Some(id);
+    copy.auto_number = None;
     let new = copy.id;
     let mut ids = page.detached.clone();
     ids.push(id);
@@ -284,6 +304,7 @@ pub fn detach(doc: &mut Document, index: usize) -> Option<Command> {
         let mut copy = original.clone();
         doc.renumber(&mut copy);
         copy.from_master = Some(original.id);
+        copy.auto_number = None;
         commands.push(Command::Insert { parent: Parent::Page(page.id), index: at, object: copy });
     }
     if page.margins.is_none() && side.margins.is_some() {
@@ -378,6 +399,30 @@ mod tests {
         assert!(doc.masters.is_empty());
         assert_eq!(doc.pages[0].objects.len(), 1);
         assert_eq!(doc.pages[2].objects.len(), 1);
+    }
+
+    #[test]
+    fn a_master_is_applied_to_all_pages_in_one_step() {
+        let mut doc = three_pages();
+        let mut history = History::default();
+        let (c, a) = new_master(&mut doc, true);
+        history.execute(&mut doc, c).unwrap();
+        let (c, b) = new_master(&mut doc, true);
+        history.execute(&mut doc, c).unwrap();
+        for (i, m) in [(0, a), (1, b)] {
+            let c = set_master(&doc, i, Some(m)).unwrap();
+            history.execute(&mut doc, c).unwrap();
+        }
+        // While the master is being edited (its page is shown).
+        assert!(doc.start_editing(a));
+        let c = apply_to_all(&doc, a).unwrap();
+        history.execute(&mut doc, c).unwrap();
+        assert!(doc.editing.is_some());
+        assert_eq!(users(&doc, a), [0, 1, 2]);
+        assert!(apply_to_all(&doc, a).is_none());
+        // One undo step brings the other masters back.
+        history.undo(&mut doc).unwrap();
+        assert_eq!((users(&doc, a), users(&doc, b)), (vec![0], vec![1]));
     }
 
     #[test]

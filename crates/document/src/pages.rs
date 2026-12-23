@@ -118,6 +118,7 @@ pub fn blank_like(doc: &mut Document, index: usize) -> Page {
         export: None,
         master,
         detached: Vec::new(),
+        section: None,
         objects: Vec::new(),
     }
 }
@@ -126,6 +127,7 @@ pub fn blank_like(doc: &mut Document, index: usize) -> Page {
 pub fn duplicate(doc: &mut Document, index: usize) -> Page {
     let mut page = doc.pages[index].clone();
     page.id = doc.new_id();
+    page.section = None;
     for object in &mut page.objects {
         doc.renumber(object);
     }
@@ -141,13 +143,31 @@ pub enum Side {
     Right,
 }
 
-/// The side of the page at `index` (0 = first page).
-pub fn side(doc: &Document, index: usize) -> Side {
-    if doc.editing.is_some() && doc.facing_pages {
-        // A master being edited: its left and right side as one spread.
-        return if index == 0 { Side::Left } else { Side::Right };
+/// The number value of the page at `index` (looks back only as far as the
+/// section it is in).
+pub fn number_value(pages: &[Page], index: usize) -> u32 {
+    let mut count = 0u32;
+    for i in (0..=index).rev() {
+        if let Some(s) = pages[i].section {
+            return s.start.max(1).saturating_add(count);
+        }
+        count += 1;
     }
-    if !doc.facing_pages {
+    count
+}
+
+/// The page number printed on the page at `index`, in its section's style.
+pub fn printed_number(pages: &[Page], index: usize) -> String {
+    let style = pages[..=index].iter().rev().find_map(|p| p.section).map(|s| s.style).unwrap_or_default();
+    style.write(number_value(pages, index))
+}
+
+/// The side of the page at `index` among these pages, by its PLACE in the
+/// document, like the sheets of a book: the first page is a right page, the
+/// second a left page, and so on. Page number sections never change it
+/// (owner, 23 Dec 2026: a sheet has two sides, so a page can never be missing).
+pub fn side_among(facing: bool, index: usize) -> Side {
+    if !facing {
         Side::Single
     } else if index.is_multiple_of(2) {
         Side::Right
@@ -156,8 +176,19 @@ pub fn side(doc: &Document, index: usize) -> Side {
     }
 }
 
+/// The side of the page at `index` (0 = first page).
+pub fn side(doc: &Document, index: usize) -> Side {
+    if doc.editing.is_some() && doc.facing_pages {
+        // A master being edited: its left and right side as one spread; a
+        // one-page master as a right page (like the first page).
+        return if index == 0 && doc.pages.len() == 2 { Side::Left } else { Side::Right };
+    }
+    side_among(doc.facing_pages, index)
+}
+
 /// The spreads, top to bottom, each as its page indices from left to right
-/// (one page each when facing pages are off).
+/// (one page each when facing pages are off): the first page alone on the
+/// right, then pairs.
 pub fn spreads(doc: &Document) -> Vec<Vec<usize>> {
     let count = doc.pages.len();
     if !doc.facing_pages {
@@ -172,11 +203,7 @@ pub fn spreads(doc: &Document) -> Vec<Vec<usize>> {
     }
     let mut i = 1;
     while i < count {
-        if i + 1 < count {
-            result.push(vec![i, i + 1]);
-        } else {
-            result.push(vec![i]);
-        }
+        result.push((i..count.min(i + 2)).collect());
         i += 2;
     }
     result
@@ -190,11 +217,11 @@ pub fn partner(doc: &Document, index: usize) -> Option<(usize, Length)> {
         Side::Single => None,
         Side::Left => {
             let other = index + 1;
-            (other < doc.pages.len()).then(|| (other, doc.pages[index].width))
+            (other < doc.pages.len() && side(doc, other) == Side::Right).then(|| (other, doc.pages[index].width))
         }
         Side::Right => {
             let other = index.checked_sub(1)?;
-            Some((other, -doc.pages[other].width))
+            (side(doc, other) == Side::Left).then(|| (other, -doc.pages[other].width))
         }
     }
 }
@@ -216,6 +243,29 @@ mod tests {
         assert_eq!(spreads(&d), vec![vec![0], vec![1], vec![2]]);
         assert_eq!(side(&d, 1), Side::Single);
         assert_eq!(partner(&d, 1), None);
+    }
+
+    #[test]
+    fn a_section_restarts_the_numbers_and_no_page_goes_missing() {
+        use crate::model::{PageNumberStyle, Section};
+        let mut d = doc(6, true);
+        // i, ii, iii, then 1, 2, 3.
+        d.pages[0].section = Some(Section { start: 1, style: PageNumberStyle::LowerRoman });
+        let before = spreads(&d);
+        d.pages[3].section = Some(Section { start: 1, style: PageNumberStyle::Decimal });
+        let printed: Vec<String> = (0..6).map(|i| printed_number(&d.pages, i)).collect();
+        assert_eq!(printed, ["i", "ii", "iii", "1", "2", "3"]);
+        // The pages stay on their sheets: 1 is the left page beside 2.
+        assert_eq!(spreads(&d), before);
+        assert_eq!(before, vec![vec![0], vec![1, 2], vec![3, 4], vec![5]]);
+        assert_eq!(side(&d, 3), Side::Left);
+        assert_eq!(partner(&d, 3).map(|p| p.0), Some(4));
+        // Undo is exact.
+        let mut e = d.clone();
+        let back = Command::SetSection { page: e.pages[3].id, section: None }.apply(&mut e).unwrap();
+        assert_eq!(printed_number(&e.pages, 3), "iv");
+        back.apply(&mut e).unwrap();
+        assert_eq!(e, d);
     }
 
     #[test]

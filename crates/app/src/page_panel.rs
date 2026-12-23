@@ -6,6 +6,8 @@
 //! rows fitted to the margins or the page, remove the grid, clear the
 //! hand-made guides). Every change is one undo step.
 
+use document::numbers::Across;
+use editor::page_numbers::Change as NumberChange;
 use crate::App;
 use document::edit::Command;
 use document::model::{GridFit, GridPattern, GuideGrid};
@@ -59,6 +61,18 @@ const GUIDE_GRID: u32 = 280;
 const GUIDE_FIT: u32 = 284;
 const GUIDE_REMOVE: u32 = 285;
 const GUIDE_CLEAR: u32 = 286;
+/// Page numbering (Step 21c-2): start again here, the start number, its style.
+const NUMBER_START: u32 = 290;
+const NUMBER_AT: u32 = 291;
+const NUMBER_STYLE: u32 = 292;
+/// Automatic page numbers of the master being edited (Step 21c-3): the
+/// section, on/off, top/bottom, inside/center/outside, words, distance.
+const SEC_NUMBERS: u32 = 293;
+const AUTO_SHOW: u32 = 294;
+const AUTO_BOTTOM: u32 = 295;
+const AUTO_ACROSS: u32 = 296;
+const AUTO_TEXT: u32 = 297;
+const AUTO_DISTANCE: u32 = 298;
 /// Menu entries of the preset lists: document 1000 + i, this page 1100 + i.
 const MENU_DOC: u32 = 1000;
 const MENU_PAGE: u32 = 1100;
@@ -139,7 +153,27 @@ fn format_ppi(ppi: f64) -> String {
 
 /// The most a ppi count may be dragged to.
 pub fn page_count_max(id: u32) -> u32 {
-    if id == DOC_PPI { 10_000 } else { 1000 }
+    match id {
+        DOC_PPI => 10_000,
+        NUMBER_AT => document::model::Section::MAX_START,
+        _ => 1000,
+    }
+}
+
+/// The ready-made words of a page number, with `n` and `count` put in.
+fn number_words(n: &str, count: &str) -> [String; 4] {
+    [
+        n.to_string(),
+        tr!("page-number-words-page", n = n.to_string()),
+        tr!("page-number-words-of", n = n.to_string(), count = count.to_string()),
+        tr!("page-number-words-page-of", n = n.to_string(), count = count.to_string()),
+    ]
+}
+
+/// The same with the page number and page count characters.
+fn number_texts() -> [String; 4] {
+    use document::text::{PAGE_COUNT, PAGE_NUMBER};
+    number_words(&PAGE_NUMBER.to_string(), &PAGE_COUNT.to_string())
 }
 
 const ROW: f64 = 32.0;
@@ -209,6 +243,31 @@ impl App {
             c.push(Control::Choice { id, rect: r, options, selected: Some(pagesize::is_sideways(size) as usize) });
         };
 
+        // Page numbers of the master being edited.
+        if doc.editing.is_some() && section(SEC_NUMBERS, tr!("page-numbers"), "page-numbers", &mut y, c) {
+            let choice = |id: u32, texts: Vec<String>, selected: Option<usize>, y: f64, c: &mut Vec<Control>| {
+                let options = texts.into_iter().map(|t| ChoiceOption { icon: None, text: Some(t), tip: String::new() }).collect();
+                c.push(Control::Choice { id, rect: row(y), options, selected });
+            };
+            let state = editor::page_numbers::read(doc);
+            c.push(Control::Toggle { id: AUTO_SHOW, rect: row(y), label: tr!("page-numbers-show"), on: state.is_some() });
+            y += ROW;
+            if let Some(s) = state {
+                choice(AUTO_TEXT, number_words("3", "12").to_vec(), number_texts().iter().position(|t| *t == s.text), y, c);
+                y += ROW;
+                // Moved by hand: no place is marked.
+                choice(AUTO_BOTTOM, vec![tr!("side-top"), tr!("side-bottom")], s.across.map(|_| s.bottom as usize), y, c);
+                y += ROW;
+                let (first, last) = if info.facing { (tr!("side-inside"), tr!("side-outside")) } else { (tr!("side-left"), tr!("side-right")) };
+                choice(AUTO_ACROSS, vec![first, tr!("side-center"), last], s.across.and_then(|a| Across::ALL.iter().position(|x| *x == a)), y, c);
+                y += ROW;
+                let r = row(y);
+                let label_w = 86.0;
+                c.push(Control::Field { id: AUTO_DISTANCE, rect: [r[0] + label_w, r[1], r[2], r[3]], text: unit.format(s.distance), label: Some((tr!("page-numbers-distance"), [r[0], r[1], r[0] + label_w - 2.0, r[3]])), scrub: true });
+                y += ROW;
+            }
+            y += 4.0;
+        }
         // Document size.
         if section(SEC_SIZE, tr!("page-document-size"), "size", &mut y, c) {
             c.push(Control::Button { id: DOC_PRESET, rect: row(y), text: preset_text(info.document) });
@@ -268,7 +327,35 @@ impl App {
             link(y, c);
             y += ROW;
             turn(PAGE_TURN, info.page, y, c);
-            y += ROW + 4.0;
+            y += ROW;
+            // Page numbering (not on a master's sides).
+            if doc.editing.is_none() {
+                let section = doc.pages.get(page).and_then(|p| p.section);
+                c.push(Control::Toggle { id: NUMBER_START, rect: row(y), label: tr!("page-start-numbering"), on: section.is_some() });
+                y += ROW;
+                match section {
+                    Some(s) => {
+                        let r = row(y);
+                        let label_w = 54.0;
+                        let field_r = r[0] + label_w + 56.0;
+                        c.push(Control::Field { id: NUMBER_AT, rect: [r[0] + label_w, r[1], field_r, r[3]], text: s.start.to_string(), label: Some((tr!("page-start-at"), [r[0], r[1], r[0] + label_w - 2.0, r[3]])), scrub: true });
+                        let options = document::model::PageNumberStyle::ALL
+                            .iter()
+                            .map(|st| ChoiceOption { icon: None, text: Some(st.write(1)), tip: tr!("page-number-style", example = format!("{}, {}, {}", st.write(1), st.write(2), st.write(3))) })
+                            .collect();
+                        let selected = document::model::PageNumberStyle::ALL.iter().position(|st| *st == s.style);
+                        c.push(Control::Choice { id: NUMBER_STYLE, rect: [field_r + 8.0, r[1], r[2], r[3]], options, selected });
+                        y += ROW;
+                    }
+                    None => {
+                        let r = row(y);
+                        let text = tr!("page-printed-number", number = document::pages::printed_number(&doc.pages, page));
+                        c.push(Control::Note { rect: [r[0], y, r[2], y + ROW], text, dim: true });
+                        y += ROW;
+                    }
+                }
+            }
+            y += 4.0;
         }
         let r = row(y);
         c.push(Control::Toggle { id: FACING, rect: [r[0], r[1], r[2], r[3]], label: tr!("page-facing"), on: info.facing });
@@ -392,6 +479,7 @@ impl App {
             x if x == BLEED + 1 => info.bleed.bottom,
             x if x == BLEED + 2 => info.bleed.inside,
             x if x == BLEED + 3 => info.bleed.outside,
+            AUTO_DISTANCE => editor::page_numbers::read(doc)?.distance,
             x if x == GUIDE_GRID + 1 => cgap,
             x if x == GUIDE_GRID + 3 => rgap,
             _ => return None,
@@ -408,6 +496,7 @@ impl App {
             DOC_PPI => Some(doc.density().ppi().round().max(1.0) as u32),
             GRID => Some(g.columns),
             x if x == GRID + 2 => Some(g.rows),
+            NUMBER_AT => doc.pages.get(page).and_then(|p| p.section).map(|s| s.start),
             GUIDE_GRID => Some(cols),
             x if x == GUIDE_GRID + 2 => Some(rows),
             _ => None,
@@ -418,6 +507,12 @@ impl App {
     pub fn page_count_command(&self, id: u32, n: u32) -> Option<Command> {
         match id {
             DOC_PPI => self.ppi_command(n as f64),
+            NUMBER_AT => {
+                let page = self.session.doc.pages.get(self.current_page_index())?;
+                let s = page.section?;
+                let start = n.clamp(1, document::model::Section::MAX_START);
+                (start != s.start).then_some(Command::SetSection { page: page.id, section: Some(document::model::Section { start, ..s }) })
+            }
             x if x == GRID || x == GRID + 2 => pagesize::grid_command(&self.session.doc, self.aids_target(), (x - GRID) as u8, Some(n), None),
             x if x == GUIDE_GRID || x == GUIDE_GRID + 2 => {
                 let (mut c, cg, mut r, rg, fit) = self.guide_divide();
@@ -439,6 +534,7 @@ impl App {
         let page_size = doc.pages.get(page).map(|p| p.size()).unwrap_or(doc.page_size);
         match id {
             DOC_W | PAPER_W | DOC_H | PAPER_H => self.px_rules().size(id, v).ok().flatten(),
+            AUTO_DISTANCE => editor::page_numbers::change(doc, &NumberChange::Distance(Some(v))),
             PAGE_W => pagesize::command(doc, Some(page), sized(page_size, true), anchor),
             PAGE_H => pagesize::command(doc, Some(page), sized(page_size, false), anchor),
             x if (MARGIN..MARGIN + 4).contains(&x) => pagesize::margin_command(doc, self.aids_target(), (x - MARGIN) as u8, v, self.right.margins_linked),
@@ -537,6 +633,8 @@ impl App {
             return;
         }
         let command = match self.page_count(id) {
+            // Emptied: back to the middle of the margin.
+            None if id == AUTO_DISTANCE && text.trim().is_empty() => editor::page_numbers::change(&self.session.doc, &NumberChange::Distance(None)),
             Some(_) => count(text).and_then(|n| self.page_count_command(id, n)),
             // The size on paper: plain numbers in mm.
             None if id == PAPER_W || id == PAPER_H => parse_length_at(text, document::units::Unit::Mm, self.session.doc.density()).ok().and_then(|v| self.page_length_command(id, v)),
@@ -550,9 +648,10 @@ impl App {
         let page = self.current_page_index();
         let anchor = self.canvas.tool.reference;
         match id {
-            SEC_SIZE | SEC_PAGE | SEC_MARGINS | SEC_GRID | SEC_BLEED | SEC_GUIDES | SEC_PIXELS => {
+            SEC_NUMBERS | SEC_SIZE | SEC_PAGE | SEC_MARGINS | SEC_GRID | SEC_BLEED | SEC_GUIDES | SEC_PIXELS => {
                 let name = match id {
                     SEC_PIXELS => PIXELS_OPEN,
+                    SEC_NUMBERS => "page-numbers",
                     SEC_SIZE => "size",
                     SEC_PAGE => "page",
                     SEC_MARGINS => "margins",
@@ -592,6 +691,16 @@ impl App {
                 self.run_page_command(Some(Command::SetFacingPages { on }));
                 self.viewport.fit();
             }
+            AUTO_SHOW => {
+                let on = editor::page_numbers::read(&self.session.doc).is_none();
+                let command = editor::page_numbers::show(&mut self.session.doc, on, &number_texts()[0]);
+                self.run_page_command(command);
+            }
+            NUMBER_START => {
+                // The page list's menu does the same.
+                let on = self.session.doc.pages.get(page).is_some_and(|p| p.section.is_some());
+                self.start_numbering(!on);
+            }
             OWN_AIDS => {
                 let own = self.session.doc.pages.get(page).is_some_and(|p| p.margins.is_some() || p.grid.is_some());
                 let command = pagesize::own_aids(&self.session.doc, page, !own);
@@ -625,6 +734,16 @@ impl App {
                 }
                 rule => rule.and_then(|r| r.ok().flatten()),
             },
+            AUTO_BOTTOM => editor::page_numbers::change(&self.session.doc, &NumberChange::Bottom(i == 1)),
+            AUTO_ACROSS => Across::ALL.get(i).and_then(|a| editor::page_numbers::change(&self.session.doc, &NumberChange::Across(*a))),
+            AUTO_TEXT => number_texts().get(i).and_then(|t| editor::page_numbers::change(&self.session.doc, &NumberChange::Text(t.clone()))),
+            NUMBER_STYLE => {
+                let p = self.session.doc.pages.get(page);
+                match (p.map(|p| p.id), p.and_then(|p| p.section), document::model::PageNumberStyle::ALL.get(i)) {
+                    (Some(id), Some(s), Some(&style)) if s.style != style => Some(Command::SetSection { page: id, section: Some(document::model::Section { style, ..s }) }),
+                    _ => None,
+                }
+            }
             DOC_TURN => pagesize::command(&self.session.doc, None, SizeChange::Sideways(i == 1), anchor),
             PAGE_TURN => pagesize::command(&self.session.doc, Some(page), SizeChange::Sideways(i == 1), anchor),
             READY => {

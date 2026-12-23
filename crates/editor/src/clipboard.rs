@@ -91,6 +91,7 @@ pub fn paste(
         doc.renumber(o);
         // A pasted copy is the page's own, never taken away by linking.
         o.from_master = None;
+        o.auto_number = None;
     }
     // Their text styles come along (same name = this document's own).
     let (styles, map) = document::styles::merge(&doc.text_styles, &clip.text_styles);
@@ -144,6 +145,7 @@ pub fn duplicate(doc: &mut Document, ids: &[Id], offset: (Length, Length)) -> Op
         let Some(mut copy) = scratch.find_object(*id).cloned() else { continue };
         doc.renumber(&mut copy);
         copy.from_master = None;
+        copy.auto_number = None;
         scratch.next_id = doc.next_id;
         new_ids.push(copy.id);
         let insert = Command::Insert { parent, index: index + 1, object: copy };

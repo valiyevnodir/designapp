@@ -27,6 +27,7 @@ pub const MASTER_DELETE: u32 = 24;
 pub const MASTER_SIDES: u32 = 25;
 pub const MASTER_KEEP_LEFT: u32 = 26;
 pub const MASTER_KEEP_RIGHT: u32 = 27;
+pub const MASTER_APPLY_ALL: u32 = 28;
 
 /// The "+" of the Masters title.
 pub const MASTER_ADD_BUTTON: u32 = 4201;
@@ -78,6 +79,7 @@ impl App {
             }
         }
         items.extend([
+            item(MASTER_APPLY_ALL, tr!("master-apply-all"), editor::masters::apply_to_all(&self.session.doc, id).is_some()),
             item(MASTER_DETACH_ALL, tr!("master-detach-all"), users),
             item(MASTER_DELETE, tr!("master-delete"), true),
         ]);
@@ -207,6 +209,18 @@ impl App {
                 if let Some((c, _)) = editor::masters::duplicate(&mut session.doc, master) {
                     if session.history.execute(&mut session.doc, c).is_ok() {
                         self.changed();
+                    }
+                }
+            }
+            MASTER_APPLY_ALL => {
+                let session = &mut self.session;
+                if let Some(c) = editor::masters::apply_to_all(&session.doc, master) {
+                    if session.history.execute(&mut session.doc, c).is_ok() {
+                        let doc = &self.session.doc;
+                        let name = doc.master(master).map(|m| m.name.clone()).unwrap_or_default();
+                        let count = editor::masters::users(doc, master).len();
+                        self.changed();
+                        self.toast(&tr!("master-applied", name = name.as_str(), count = count as f64));
                     }
                 }
             }

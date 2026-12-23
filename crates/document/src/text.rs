@@ -40,8 +40,9 @@ thread_local! {
 /// The number a page shows, by its ID: its place among the document's
 /// pages (also while a master is edited); None for a master's side.
 pub fn page_number_text(doc: &Document, page: crate::model::Id) -> Option<String> {
-    let i = doc.real_pages().iter().position(|p| p.id == page)?;
-    Some((i + 1).to_string())
+    let pages = doc.real_pages();
+    let i = pages.iter().position(|p| p.id == page)?;
+    Some(crate::pages::printed_number(pages, i))
 }
 
 /// Run `f` with text showing the numbers of the page with this ID (a
@@ -449,28 +450,32 @@ impl ListStyle {
     }
 }
 
+/// n (from 1) as letters: a ... z, aa, ab ...
+pub fn alpha_number(mut n: u32) -> String {
+    let mut out = Vec::new();
+    while n > 0 {
+        n -= 1;
+        out.push((b'a' + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    out.iter().rev().collect()
+}
+
+/// n (from 1) as a small Roman numeral.
+pub fn roman_number(mut n: u32) -> String {
+    let table = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")];
+    let mut out = String::new();
+    for (v, t) in table {
+        while n >= v {
+            out.push_str(t);
+            n -= v;
+        }
+    }
+    out
+}
+
 /// The marker shown for list item number `n` (counted from 1).
 pub fn list_marker(list: ListStyle, n: u32) -> String {
-    fn alpha(mut n: u32) -> String {
-        let mut out = Vec::new();
-        while n > 0 {
-            n -= 1;
-            out.push((b'a' + (n % 26) as u8) as char);
-            n /= 26;
-        }
-        out.iter().rev().collect()
-    }
-    fn roman(mut n: u32) -> String {
-        let table = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")];
-        let mut out = String::new();
-        for (v, t) in table {
-            while n >= v {
-                out.push_str(t);
-                n -= v;
-            }
-        }
-        out
-    }
     let n = n.max(1);
     match list {
         ListStyle::None => String::new(),
@@ -480,10 +485,10 @@ pub fn list_marker(list: ListStyle, n: u32) -> String {
         ListStyle::Bullet(Bullet::Dash) => "\u{2013}".into(),
         ListStyle::Number(Numbering::Decimal) => format!("{n}."),
         ListStyle::Number(Numbering::DecimalParen) => format!("{n})"),
-        ListStyle::Number(Numbering::LowerAlpha) => format!("{}.", alpha(n)),
-        ListStyle::Number(Numbering::UpperAlpha) => format!("{}.", alpha(n).to_uppercase()),
-        ListStyle::Number(Numbering::LowerRoman) => format!("{}.", roman(n)),
-        ListStyle::Number(Numbering::UpperRoman) => format!("{}.", roman(n).to_uppercase()),
+        ListStyle::Number(Numbering::LowerAlpha) => format!("{}.", alpha_number(n)),
+        ListStyle::Number(Numbering::UpperAlpha) => format!("{}.", alpha_number(n).to_uppercase()),
+        ListStyle::Number(Numbering::LowerRoman) => format!("{}.", roman_number(n)),
+        ListStyle::Number(Numbering::UpperRoman) => format!("{}.", roman_number(n).to_uppercase()),
     }
 }
 

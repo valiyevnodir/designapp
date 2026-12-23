@@ -3,7 +3,7 @@
 //! been written, forced to disk, read back and found identical.
 
 use crate::library::{self, NameError};
-use document::file::{append_to_path, open_checked_from_path, read_from, replace_with, save_whole_with_layout, OpenError};
+use document::file::{append_and_check, open_checked_from_path, replace_with, save_whole_with_layout, OpenError};
 use document::image::OpenFile;
 use document::update::FileLayout;
 use std::sync::Arc;
@@ -281,14 +281,10 @@ impl Session {
     /// read back and checked at each tidy-up.)
     fn add_to_end(&self, target: &Path, layout: &FileLayout) -> Result<(FileLayout, std::collections::BTreeMap<document::update::ObjectId, document::image::Span>), SaveProblem> {
         let saved = self.doc.saved_form();
-        let update = document::update::update_bytes(&saved, layout).map_err(|e| SaveProblem::Disk(e.to_string()))?;
-        append_to_path(target, layout.len, &update.bytes).map_err(|e| SaveProblem::Disk(e.to_string()))?;
-        let back = read_from(target, layout.len).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
-        if back != update.bytes {
-            return Err(SaveProblem::NotConfirmed("the added part differs on disk".to_string()));
-        }
+        let update = document::update::Prepared::update(&saved, layout).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+        let written = append_and_check(target, layout.len, &update).map_err(|e| SaveProblem::Disk(e.to_string()))?;
         let envelope: serde_json::Value =
-            serde_json::from_slice(&update.json).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
+            serde_json::from_slice(update.json()).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
         let data: Document = envelope
             .get("document")
             .cloned()
@@ -297,7 +293,7 @@ impl Session {
         if data != without_bytes(&saved) {
             return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
         }
-        Ok((update.layout, update.streams))
+        Ok((written.layout, written.streams))
     }
 
     /// Pictures that were just added to the end of the file (and read back

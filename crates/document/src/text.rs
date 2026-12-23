@@ -70,14 +70,14 @@ pub fn any_fields(objects: &[crate::model::Object]) -> bool {
     found
 }
 
-/// The layout of the text frame with this object ID as its page shows it
+/// The layout, with cursor and selections, of the text frame with this object ID as its page shows it
 /// (its page's number; "#" on a master).
-pub fn layout_for(doc: &Document, id: crate::model::Id, frame: &TextFrame) -> Arc<TextLayout> {
+pub fn layout_for(doc: &Document, id: crate::model::Id, frame: &TextFrame) -> Arc<EditLayout> {
     if !has_fields(&frame.story.text) {
-        return layout(doc, frame);
+        return edit_layout(doc, frame);
     }
     let page = crate::pages::page_of_object(doc, id).map(|i| doc.pages[i].id);
-    on_page(doc, page, || layout(doc, frame))
+    on_page(doc, page, || edit_layout(doc, frame))
 }
 
 /// A story with its page numbers and counts written out as letters in
@@ -982,11 +982,52 @@ pub struct GlyphRun {
     pub glyphs: Vec<(u32, f32, f32)>,
     /// The characters each glyph stands for (for copying text out of the
     /// PDF): a ligature "fi" is one glyph with two characters.
-    pub texts: Vec<(u32, String)>,
+    pub texts: GlyphTexts,
 }
 
-/// A laid-out story: its glyphs and the size it needs (points), and each
-/// paragraph's parley layout (for the cursor and selections while editing).
+/// The characters each glyph stands for, in one string (a small string per
+/// letter would take several times the memory of everything else).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GlyphTexts {
+    /// (glyph number, where its characters end in `letters`).
+    ends: Vec<(u32, u32)>,
+    letters: String,
+}
+
+impl GlyphTexts {
+    pub fn push(&mut self, glyph: u32, chars: &str) {
+        self.letters.push_str(chars);
+        self.ends.push((glyph, self.letters.len() as u32));
+    }
+
+    /// More characters for the last glyph that has any (the rest of a ligature).
+    fn add_to_last(&mut self, chars: &str) {
+        let start = |k: usize| if k == 0 { 0 } else { self.ends[k - 1].1 };
+        // Glyphs after it have no characters, so the string's end is its end.
+        let Some(k) = (0..self.ends.len()).rev().find(|&k| self.ends[k].1 > start(k)) else { return };
+        self.letters.push_str(chars);
+        for e in &mut self.ends[k..] {
+            e.1 += chars.len() as u32;
+        }
+    }
+
+    /// Each glyph with its characters ("" for the further glyphs of one character).
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &str)> {
+        let mut from = 0;
+        self.ends.iter().map(move |&(glyph, end)| {
+            let chars = &self.letters[from as usize..end as usize];
+            from = end;
+            (glyph, chars)
+        })
+    }
+
+    fn compact(&mut self) {
+        self.ends.shrink_to_fit();
+        self.letters.shrink_to_fit();
+    }
+}
+
+/// A laid-out story: its glyphs and the size it needs (points).
 #[derive(Clone, Default)]
 pub struct TextLayout {
     pub width: f32,
@@ -1002,7 +1043,21 @@ pub struct TextLayout {
     /// (points from the top), for vertical trim.
     pub cap_top: f32,
     pub last_baseline: f32,
+}
+
+/// A laid-out story with each paragraph's parley layout, for the cursor and
+/// selections. It takes many times the memory of the glyphs, so it is kept
+/// only for the few texts being edited (`layout_for`).
+pub struct EditLayout {
+    laid: Arc<TextLayout>,
     paragraphs: Vec<ParagraphLayout>,
+}
+
+impl std::ops::Deref for EditLayout {
+    type Target = TextLayout;
+    fn deref(&self) -> &TextLayout {
+        &self.laid
+    }
 }
 
 impl std::fmt::Debug for TextLayout {
@@ -1067,15 +1122,27 @@ impl TextLayout {
                 g.2 += dy;
             }
         }
-        for p in &mut self.paragraphs {
-            p.top += dy;
-        }
         for (r, _) in &mut self.lines {
             r[1] += dy;
             r[3] += dy;
         }
     }
 
+    /// Gives back spare room, and about how many bytes it takes.
+    fn compact(&mut self) -> usize {
+        let mut bytes = std::mem::size_of::<TextLayout>();
+        for run in &mut self.runs {
+            run.glyphs.shrink_to_fit();
+            run.texts.compact();
+            bytes += std::mem::size_of::<GlyphRun>() + run.font_key.len() + run.coords.len() * 2 + run.variations.len() * 8;
+            bytes += run.glyphs.len() * 12 + run.texts.ends.len() * 8 + run.texts.letters.len();
+        }
+        self.runs.shrink_to_fit();
+        bytes + self.lines.len() * 20
+    }
+}
+
+impl EditLayout {
     /// The paragraph holding byte `index` (a paragraph break belongs to the
     /// paragraph before it).
     fn paragraph_of(&self, index: usize) -> Option<usize> {
@@ -1420,9 +1487,15 @@ struct Engine {
     /// Font key -> registered; blob id -> font key.
     registered: HashMap<String, ()>,
     keys: HashMap<u64, String>,
-    cache: HashMap<String, Arc<TextLayout>>,
-    /// How many layouts `cache` and `latest` hold before starting anew.
+    cache: HashMap<String, Kept>,
+    /// Bytes the layouts in `cache` take, and how many they may take before
+    /// the ones not used for longest are dropped.
+    bytes: usize,
     limit: usize,
+    /// Counts the uses of layouts (`Kept::used`).
+    clock: u64,
+    /// The texts being edited (the newest last).
+    editing: Vec<(String, Arc<EditLayout>)>,
     /// The latest layout per frame look (story, width, box), whatever the
     /// document's fonts: for questions asked without the document.
     latest: HashMap<String, Arc<TextLayout>>,
@@ -1436,14 +1509,26 @@ thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
 }
 
-/// The layouts kept for reuse (each one is small; text rarely changes): at
-/// least this many, more in a document with more texts (`keep_layouts`).
-const CACHE_LIMIT: usize = 2000;
+/// A layout kept for reuse: its place in `Engine::latest`, its bytes, and
+/// when it was last used.
+struct Kept {
+    laid: Arc<TextLayout>,
+    look: String,
+    bytes: usize,
+    used: u64,
+}
 
-/// Makes room for the layouts of `texts` text frames, twice over. With less
-/// room than the document needs, every change would lay out all its text again.
-pub(crate) fn keep_layouts(texts: usize) {
-    ENGINE.with(|cell| cell.borrow_mut().get_or_insert_with(Engine::new).limit = CACHE_LIMIT.max(texts * 2));
+/// The layouts kept for reuse take at most this many bytes, more in a
+/// document with much text (`keep_layouts`).
+const CACHE_BYTES: usize = 64 << 20;
+/// How many layouts with cursor data are kept.
+const EDITING: usize = 4;
+
+/// Makes room for the layouts of `letters` bytes of text in `texts` frames,
+/// about twice over. With less room than the document needs, every change
+/// would lay out all its text again.
+pub(crate) fn keep_layouts(texts: usize, letters: usize) {
+    ENGINE.with(|cell| cell.borrow_mut().get_or_insert_with(Engine::new).limit = CACHE_BYTES + 2 * (texts * 2000 + letters * 40));
 }
 
 impl Engine {
@@ -1454,7 +1539,10 @@ impl Engine {
             registered: HashMap::new(),
             keys: HashMap::new(),
             cache: HashMap::new(),
-            limit: CACHE_LIMIT,
+            bytes: 0,
+            limit: CACHE_BYTES,
+            clock: 0,
+            editing: Vec::new(),
             latest: HashMap::new(),
             features: HashMap::new(),
             fields: (String::new(), String::new()),
@@ -1473,6 +1561,43 @@ impl Engine {
         self.keys.insert(blob.id(), key.to_string());
         self.fonts.collection.register_fonts(blob, None);
         self.registered.insert(key.to_string(), ());
+    }
+
+    fn keep(&mut self, key: String, look: String, laid: Arc<TextLayout>, bytes: usize) {
+        let bytes = bytes + key.len() + 2 * look.len() + 200;
+        self.clock += 1;
+        self.latest.insert(look.clone(), laid.clone());
+        if let Some(old) = self.cache.insert(key, Kept { laid, look, bytes, used: self.clock }) {
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        if self.bytes <= self.limit {
+            return;
+        }
+        // Over the limit: the ones not used for longest go, down to 3/4 of it.
+        let mut by_age: Vec<(u64, usize)> = self.cache.values().map(|k| (k.used, k.bytes)).collect();
+        by_age.sort_unstable();
+        let mut over = self.bytes.saturating_sub(self.limit / 4 * 3);
+        let mut before = 0;
+        for (used, bytes) in by_age {
+            if over == 0 || used == self.clock {
+                break;
+            }
+            over = over.saturating_sub(bytes);
+            before = used;
+        }
+        let latest = &mut self.latest;
+        let gone = &mut self.bytes;
+        self.cache.retain(|_, k| {
+            if k.used > before {
+                return true;
+            }
+            *gone -= k.bytes;
+            if latest.get(&k.look).is_some_and(|l| Arc::ptr_eq(l, &k.laid)) {
+                latest.remove(&k.look);
+            }
+            false
+        });
     }
 }
 
@@ -1506,72 +1631,118 @@ pub fn text_area(frame: &TextFrame) -> (f64, f64, f64, f64) {
 /// Lay out a frame's story with the document's fonts. Cached: the same
 /// story at the same width is laid out once.
 pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
-    let width = match frame.sizing {
-        TextSizing::AutoWidth => None,
-        _ => Some(frame.width.to_pt() as f32),
-    };
-    // Text in a fixed box can sit lower (middle, bottom).
-    let lower = (frame.sizing == TextSizing::Fixed && frame.valign != VerticalAlign::Top)
-        .then(|| (frame.valign, frame.height.units()));
-    // Page numbers: the same text lays out differently on each page.
-    let fields = if has_fields(&frame.story.text) { field_texts(doc) } else { (String::new(), String::new()) };
-    let key = format!(
-        "{}|{:?}|{:?}|{:?}|{:?}|{}",
-        serde_json::to_string(&frame.story).unwrap_or_default(),
-        width,
-        lower,
-        frame.trim,
-        fields,
-        // The font files at hand (a font found later lays the text out again).
-        doc.font_data.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",")
-    );
+    let asked = Asked::of(doc, frame);
     ENGINE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let engine = slot.get_or_insert_with(Engine::new);
-        if let Some(done) = engine.cache.get(&key) {
-            return done.clone();
+        engine.clock += 1;
+        if let Some(done) = engine.cache.get_mut(&asked.key) {
+            done.used = engine.clock;
+            return done.laid.clone();
         }
-        for (k, bytes) in &doc.font_data {
-            engine.register(k, bytes.clone());
+        make(engine, doc, frame, asked).0
+    })
+}
+
+/// `layout` with what the cursor and selections need.
+fn edit_layout(doc: &Document, frame: &TextFrame) -> Arc<EditLayout> {
+    let asked = Asked::of(doc, frame);
+    ENGINE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let engine = slot.get_or_insert_with(Engine::new);
+        if let Some(i) = engine.editing.iter().position(|e| e.0 == asked.key) {
+            let found = engine.editing.remove(i);
+            engine.editing.push(found.clone());
+            return found.1;
         }
-        engine.fields = fields;
-        let mut laid = lay_out(engine, &frame.story, width);
-        // Vertical trim: from the first line's capitals to the last baseline.
-        if frame.trim == VerticalTrim::CapToBaseline {
-            let (top, bottom) = (laid.cap_top, laid.last_baseline);
-            laid.shift_down(-top);
-            laid.top = 0.0;
-            laid.height = (bottom - top).max(0.0);
+        let key = asked.key.clone();
+        let (laid, paragraphs) = make(engine, doc, frame, asked);
+        let result = Arc::new(EditLayout { laid, paragraphs });
+        if engine.editing.len() >= EDITING {
+            engine.editing.remove(0);
         }
-        if let Some((valign, _)) = lower {
-            let spare = frame.height.to_pt() as f32 - laid.height;
-            let shift = match valign {
-                VerticalAlign::Middle => spare / 2.0,
-                _ => spare,
-            };
-            // Text taller than the box stays at the top (it spills out below).
-            if shift > 0.0 {
-                laid.shift_down(shift);
-            }
-        }
-        let result = Arc::new(laid);
-        if engine.cache.len() >= engine.limit {
-            engine.cache.clear();
-        }
-        engine.cache.insert(key, result.clone());
-        if engine.latest.len() >= engine.limit {
-            engine.latest.clear();
-        }
-        engine.latest.insert(look_key(frame), result.clone());
+        engine.editing.push((key, result.clone()));
         result
     })
+}
+
+/// What a layout depends on, and its name in the cache.
+struct Asked {
+    key: String,
+    width: Option<f32>,
+    lower: Option<(VerticalAlign, i64)>,
+    fields: (String, String),
+}
+
+impl Asked {
+    fn of(doc: &Document, frame: &TextFrame) -> Asked {
+        let width = match frame.sizing {
+            TextSizing::AutoWidth => None,
+            _ => Some(frame.width.to_pt() as f32),
+        };
+        // Text in a fixed box can sit lower (middle, bottom).
+        let lower = (frame.sizing == TextSizing::Fixed && frame.valign != VerticalAlign::Top)
+            .then(|| (frame.valign, frame.height.units()));
+        // Page numbers: the same text lays out differently on each page.
+        let fields = if has_fields(&frame.story.text) { field_texts(doc) } else { (String::new(), String::new()) };
+        let key = format!(
+            "{}|{:?}|{:?}|{:?}|{:?}|{}",
+            serde_json::to_string(&frame.story).unwrap_or_default(),
+            width,
+            lower,
+            frame.trim,
+            fields,
+            // The font files at hand (a font found later lays the text out again).
+            doc.font_data.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",")
+        );
+        Asked { key, width, lower, fields }
+    }
+}
+
+/// Lays a frame out and keeps the result.
+fn make(engine: &mut Engine, doc: &Document, frame: &TextFrame, asked: Asked) -> (Arc<TextLayout>, Vec<ParagraphLayout>) {
+    let Asked { key, width, lower, fields } = asked;
+    for (k, bytes) in &doc.font_data {
+        engine.register(k, bytes.clone());
+    }
+    engine.fields = fields;
+    let (mut laid, mut paragraphs) = lay_out(engine, &frame.story, width);
+    let mut shift_down = |laid: &mut TextLayout, dy: f32| {
+        laid.shift_down(dy);
+        for p in &mut paragraphs {
+            p.top += dy;
+        }
+    };
+    // Vertical trim: from the first line's capitals to the last baseline.
+    if frame.trim == VerticalTrim::CapToBaseline {
+        let (top, bottom) = (laid.cap_top, laid.last_baseline);
+        shift_down(&mut laid, -top);
+        laid.top = 0.0;
+        laid.height = (bottom - top).max(0.0);
+    }
+    if let Some((valign, _)) = lower {
+        let spare = frame.height.to_pt() as f32 - laid.height;
+        let shift = match valign {
+            VerticalAlign::Middle => spare / 2.0,
+            _ => spare,
+        };
+        // Text taller than the box stays at the top (it spills out below).
+        if shift > 0.0 {
+            shift_down(&mut laid, shift);
+        }
+    }
+    let bytes = laid.compact();
+    let result = Arc::new(laid);
+    engine.keep(key, look_key(frame), result.clone(), bytes);
+    (result, paragraphs)
 }
 
 /// Each paragraph is laid out on its own (its own alignment and line
 /// spacing) and they are stacked; an empty paragraph keeps one line of the
 /// style around it.
-fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout {
+fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> (TextLayout, Vec<ParagraphLayout>) {
     let mut out = TextLayout::default();
+    let mut kept = Vec::new();
     let mut paragraphs = Vec::new();
     let mut start = 0;
     for (i, para_text) in story.text.split('\n').enumerate() {
@@ -1716,7 +1887,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                 // The first glyph of each cluster stands for the cluster's text.
                 // Tabs draw nothing (their glyph is left out); their gaps
                 // are remembered for leaders.
-                let mut texts = Vec::new();
+                let mut texts = GlyphTexts::default();
                 let mut skip: Vec<usize> = Vec::new();
                 let mut gi = 0;
                 let mut cx = glyph_run.offset();
@@ -1738,21 +1909,19 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
                     if piece == Some("\t") || field.is_some() {
                         continue;
                     }
-                    let chars = para_text.get(range).unwrap_or("").to_string();
+                    let chars = para_text.get(range).unwrap_or("");
                     // The rest of a ligature ("t" of "ft") has no glyph of its
                     // own: it belongs to the ligature glyph before it.
                     if cluster.is_ligature_continuation() {
-                        if let Some(last) = texts.iter_mut().rev().find(|(_, t): &&mut (u32, String)| !t.is_empty()) {
-                            last.1.push_str(&chars);
-                        }
+                        texts.add_to_last(chars);
                         continue;
                     }
                     let mut glyphs = cluster.glyphs();
                     if let Some(first) = glyphs.next() {
-                        texts.push((first.id, chars));
+                        texts.push(first.id, chars);
                     }
                     for other in glyphs {
-                        texts.push((other.id, String::new()));
+                        texts.push(other.id, "");
                     }
                 }
                 let font = run.font();
@@ -1834,14 +2003,14 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> TextLayout
             out.runs.extend(marker_runs(engine, marker, style.indent_left.to_pt() as f32, dy, None));
         }
         let height = layout.height();
-        out.paragraphs.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, left, layout });
+        kept.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, left, layout });
         y += height;
         if i + 1 < count {
             y += style.space_after.to_pt() as f32;
         }
     }
     out.height = y;
-    out
+    (out, kept)
 }
 
 /// A list marker's glyphs, moved to its place.
@@ -1863,15 +2032,15 @@ fn marker_runs(engine: &Engine, marker: &parley::Layout<Ink>, dx: f32, dy: f32, 
             }
             // The marker's characters (for copying out of the PDF).
             let glyphs: Vec<(u32, f32, f32)> = glyph_run.positioned_glyphs().map(|g| (g.id, g.x + dx, g.y + dy)).collect();
-            let mut texts = Vec::new();
+            let mut texts = GlyphTexts::default();
             for cluster in run.visual_clusters() {
                 let mut gs = cluster.glyphs();
                 if let Some(first) = gs.next() {
-                    let chars = copied.and_then(|t| t.get(cluster.text_range())).unwrap_or("").to_string();
-                    texts.push((first.id, chars));
+                    let chars = copied.and_then(|t| t.get(cluster.text_range())).unwrap_or("");
+                    texts.push(first.id, chars);
                 }
                 for other in gs {
-                    texts.push((other.id, String::new()));
+                    texts.push(other.id, "");
                 }
             }
             out.push(GlyphRun {
@@ -2059,11 +2228,13 @@ fn leader_runs(engine: &mut Engine, style: &CharStyle, leader: &str, x0: f32, x1
     for run in &mut out {
         let (glyphs, texts) = (run.glyphs.clone(), run.texts.clone());
         run.glyphs.clear();
-        run.texts.clear();
+        run.texts = GlyphTexts::default();
         for k in first..=last {
             let dx = k as f32 * unit;
             run.glyphs.extend(glyphs.iter().map(|g| (g.0, g.1 + dx, g.2)));
-            run.texts.extend(texts.iter().cloned());
+            for (glyph, chars) in texts.iter() {
+                run.texts.push(glyph, chars);
+            }
         }
     }
     out
@@ -2476,7 +2647,7 @@ mod tests {
         f.story.paragraphs[0].indent_left = Length::from_pt(10.0);
         f.story.paragraphs[0].indent_first = Length::from_pt(5.0);
         f.story.paragraphs[0].indent_right = Length::from_pt(3.0);
-        let l = layout(&doc, &f);
+        let l = edit_layout(&doc, &f);
         assert!((lines_x(&l)[0].1 - 15.0).abs() < 0.01, "{:?}", lines_x(&l));
         // The typing cursor and clicks follow the indents.
         assert!((l.caret_line(Caret::at(0)).unwrap().0 - 15.0).abs() < 0.01);
@@ -2589,12 +2760,12 @@ mod tests {
     #[test]
     fn a_page_number_shows_each_pages_own_number_and_keeps_its_place_in_the_text() {
         let mut doc = Document::sample_pages(12);
-        let plain = layout(&doc, &frame("Page 12 of 12", TextSizing::AutoWidth, 0.0));
+        let plain = edit_layout(&doc, &frame("Page 12 of 12", TextSizing::AutoWidth, 0.0));
         let f = frame(&format!("Page {PAGE_NUMBER} of {PAGE_COUNT}"), TextSizing::AutoWidth, 0.0);
         let last = doc.pages[11].id;
-        let numbered = on_page(&doc, Some(last), || layout(&doc, &f));
+        let numbered = on_page(&doc, Some(last), || edit_layout(&doc, &f));
         assert!((numbered.width - plain.width).abs() < 0.5, "{} vs {}", numbered.width, plain.width);
-        let copied: String = numbered.runs.iter().flat_map(|r| r.texts.iter().map(|t| t.1.clone())).collect();
+        let copied: String = numbered.runs.iter().flat_map(|r| r.texts.iter().map(|t| t.1)).collect();
         for part in ["Page", "12", "of"] {
             assert!(copied.contains(part), "{copied}");
         }
@@ -2766,7 +2937,7 @@ mod tests {
             valign: crate::text::VerticalAlign::Top, trim: Default::default(),
             story: Story::plain("first paragraph wraps onto lines\nsecond", CharStyle::standard(), ParagraphStyle::standard()),
         };
-        let l = layout(&doc, &frame);
+        let l = edit_layout(&doc, &frame);
         let len = frame.story.text.len();
         // Right at the end of the first paragraph goes into the second.
         let end_of_first = frame.story.text.find('\n').unwrap();
@@ -2872,7 +3043,7 @@ mod tests {
     fn a_document_with_very_many_texts_keeps_all_their_layouts() {
         let mut doc = Document::new();
         doc.add_page(Length::from_mm(100.0), Length::from_mm(100.0));
-        for i in 0..CACHE_LIMIT + 50 {
+        for i in 0..2050 {
             let id = doc.new_id();
             let f = frame(&i.to_string(), TextSizing::AutoWidth, 0.0);
             doc.pages[0].objects.push(crate::model::Object::new(id, crate::model::ObjectKind::Text(f)));
@@ -2885,5 +3056,37 @@ mod tests {
         let before = first(&doc);
         crate::layout::relayout(&mut doc);
         assert!(Arc::ptr_eq(&before, &first(&doc)), "not laid out again");
+    }
+
+    /// Typing makes a new layout for every letter: the oldest must go.
+    #[test]
+    fn layouts_not_used_any_more_leave_memory() {
+        let doc = Document::new();
+        let limit = 300_000;
+        ENGINE.with(|cell| cell.borrow_mut().get_or_insert_with(Engine::new).limit = limit);
+        let used = frame("always on screen", TextSizing::AutoWidth, 0.0);
+        let kept = layout(&doc, &used);
+        for i in 0..200 {
+            layout(&doc, &frame(&format!("{i} {}", "typed ".repeat(20)), TextSizing::AutoWidth, 0.0));
+            assert!(Arc::ptr_eq(&kept, &layout(&doc, &used)), "in use, so never dropped");
+        }
+        ENGINE.with(|cell| {
+            let cell = cell.borrow();
+            let e = cell.as_ref().unwrap();
+            assert!(e.bytes <= limit && e.cache.len() < 200, "{} bytes in {}", e.bytes, e.cache.len());
+            assert_eq!(e.bytes, e.cache.values().map(|k| k.bytes).sum::<usize>());
+            assert_eq!(e.latest.len(), e.cache.len());
+        });
+    }
+
+    #[test]
+    fn a_ligatures_letters_stay_together() {
+        let mut t = GlyphTexts::default();
+        t.push(1, "a");
+        t.push(2, "f");
+        t.push(3, "");
+        t.add_to_last("i");
+        t.push(4, "b");
+        assert_eq!(t.iter().collect::<Vec<_>>(), vec![(1, "a"), (2, "fi"), (3, ""), (4, "b")]);
     }
 }

@@ -1,5 +1,6 @@
 //! Loading a Document from a PDF made by this app (reads the embedded source data).
 
+use crate::light::Places;
 use crate::model::{Document, Page, FORMAT_VERSION};
 use crate::pdf::{fingerprint, EMBEDDED_NAME};
 use crate::units::LENGTH_UNIT;
@@ -234,17 +235,44 @@ fn content_unchanged(pdf: &PdfDoc, doc: &Document, stored: Option<&str>) -> bool
 /// Rebuild a Document from the bytes of a PDF saved by this app, and report
 /// whether another program changed its pages since.
 pub fn from_pdf_bytes_checked(bytes: &[u8]) -> Result<Loaded, LoadError> {
-    load(bytes, None)
+    load(bytes, None, None)
 }
 
 /// Like `from_pdf_bytes_checked` for the bytes of `file` (kept open): the
 /// pictures stay in the file and are read from it when needed.
 pub(crate) fn from_file_bytes(bytes: &[u8], file: std::sync::Arc<crate::image::OpenFile>) -> Result<Loaded, LoadError> {
-    load(bytes, Some(file))
+    load(bytes, Some(file), None)
 }
 
-fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>) -> Result<Loaded, LoadError> {
+/// The same for a file read without its pictures (`crate::light`).
+pub(crate) fn from_light_file(light: &crate::light::LightFile, file: std::sync::Arc<crate::image::OpenFile>) -> Result<Loaded, LoadError> {
+    load(&light.bytes, Some(file), Some(&light.places))
+}
+
+/// Where everything is, for a file read whole.
+fn places_of(pdf: &PdfDoc, bytes: &[u8]) -> Places {
+    let objects = pdf.reference_table.entries.iter().filter_map(|(&id, e)| match e {
+        lopdf::xref::XrefEntry::Normal { offset, .. } => Some((id, *offset as u64)),
+        _ => None,
+    });
+    Places {
+        len: bytes.len() as u64,
+        xref: crate::update::startxref(bytes).unwrap_or(u64::MAX),
+        objects: objects.collect(),
+        left_out: Default::default(),
+    }
+}
+
+fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, light: Option<&Places>) -> Result<Loaded, LoadError> {
     let pdf = PdfDoc::load_mem(bytes).map_err(|e| LoadError::NotAPdf(e.to_string()))?;
+    let whole;
+    let places = match light {
+        Some(p) => p,
+        None => {
+            whole = places_of(&pdf, bytes);
+            &whole
+        }
+    };
     let json = find_embedded(&pdf).ok_or(LoadError::NotAppFile)?;
 
     let mut envelope: serde_json::Value =
@@ -315,7 +343,7 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>) -> R
         // From disk: each picture stays in the file (checked against its
         // key whenever it is read).
         Some(f) => {
-            for (key, data) in pictures_in_file(&pdf, bytes, f) {
+            for (key, data) in pictures_in_file(&pdf, bytes, f, places) {
                 document.image_data.insert(key, std::sync::Arc::new(data));
             }
         }
@@ -338,7 +366,7 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>) -> R
         }
     }
     // The pictures' original files (Step 15e-2), checked against their keys.
-    for (key, original) in stored_originals(&pdf, bytes, file.as_ref()) {
+    for (key, original) in stored_originals(&pdf, bytes, file.as_ref(), places) {
         if document.image_data.contains_key(&key) {
             document.originals.insert(key, std::sync::Arc::new(original));
         }
@@ -348,7 +376,12 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>) -> R
     } else {
         ContentStatus::ChangedOutside
     };
-    let layout = crate::update::layout_of(&pdf, bytes, font_files);
+    let layout = {
+        // Only files ending in a classic table (files saved before Step 15d-1
+        // used the newer stream form): the first save writes those anew.
+        let classic = light.is_some() || bytes.get(places.xref as usize..).is_some_and(|b| b.starts_with(b"xref"));
+        classic.then(|| crate::update::layout_of(&pdf, places, font_files))
+    };
     Ok(Loaded { document, status, layout, recovered: false, file })
 }
 
@@ -484,7 +517,7 @@ fn stored_images(pdf: &PdfDoc) -> Vec<(String, crate::image::ImageData)> {
 
 /// Every picture DesignApp saved in the file, as places in the file (its
 /// keyed page pictures; nothing is unpacked).
-fn pictures_in_file(pdf: &PdfDoc, bytes: &[u8], file: &std::sync::Arc<crate::image::OpenFile>) -> Vec<(String, crate::image::ImageData)> {
+fn pictures_in_file(pdf: &PdfDoc, bytes: &[u8], file: &std::sync::Arc<crate::image::OpenFile>, places: &Places) -> Vec<(String, crate::image::ImageData)> {
     use crate::image::{ImageData, InFile, InFileForm};
     let mut out = Vec::new();
     for (&id, object) in &pdf.objects {
@@ -494,20 +527,20 @@ fn pictures_in_file(pdf: &PdfDoc, bytes: &[u8], file: &std::sync::Arc<crate::ima
         let key = String::from_utf8_lossy(key).to_string();
         let number = |name: &[u8]| d.get(name).ok().and_then(|v| v.as_i64().ok()).unwrap_or(0) as u32;
         let (width, height) = (number(b"Width"), number(b"Height"));
+        let Some(main) = stream_span(pdf, bytes, places, id, &stream.content) else { continue };
         let form = match stored_kind(pdf, d) {
             Some(StoredKind::Jpeg) => {
-                let Some(info) = crate::image::jpeg_info(&stream.content) else { continue };
+                let Some(info) = crate::image::jpeg_info_in_file(file, main) else { continue };
                 InFileForm::Jpeg { components: info.components, orientation: info.orientation }
             }
             Some(StoredKind::Pixels(look)) => InFileForm::Pixels { look },
             Some(StoredKind::Packed(look, packing)) => InFileForm::Packed { look, packing },
             None => continue,
         };
-        let Some(main) = stream_span(pdf, bytes, id, &stream.content) else { continue };
         let mask = match d.get(b"SMask").ok().and_then(|r| r.as_reference().ok()) {
             Some(mask_id) => {
                 let Some(m) = pdf.get_object(mask_id).ok().and_then(|o| o.as_stream().ok()) else { continue };
-                let Some(span) = stream_span(pdf, bytes, mask_id, &m.content) else { continue };
+                let Some(span) = stream_span(pdf, bytes, places, mask_id, &m.content) else { continue };
                 Some(span)
             }
             None => None,
@@ -519,7 +552,7 @@ fn pictures_in_file(pdf: &PdfDoc, bytes: &[u8], file: &std::sync::Arc<crate::ima
 
 /// The pictures' original files DesignApp saved (by picture key): places in
 /// the file when it was read from disk, else their bytes (checked).
-fn stored_originals(pdf: &PdfDoc, bytes: &[u8], file: Option<&std::sync::Arc<crate::image::OpenFile>>) -> Vec<(String, crate::image::Original)> {
+fn stored_originals(pdf: &PdfDoc, bytes: &[u8], file: Option<&std::sync::Arc<crate::image::OpenFile>>, places: &Places) -> Vec<(String, crate::image::Original)> {
     use crate::image::{Original, OriginalData};
     let mut out = Vec::new();
     for (&id, object) in &pdf.objects {
@@ -529,7 +562,7 @@ fn stored_originals(pdf: &PdfDoc, bytes: &[u8], file: Option<&std::sync::Arc<cra
         let (Some(key), Some(name), Some(bytes_key)) = (text(b"DesignAppOriginal"), text(b"DesignAppName"), text(b"DesignAppBytes")) else { continue };
         let data = match file {
             Some(f) => {
-                let Some(span) = stream_span(pdf, bytes, id, &stream.content) else { continue };
+                let Some(span) = stream_span(pdf, bytes, places, id, &stream.content) else { continue };
                 OriginalData::InFile { key: bytes_key, span, file: f.clone() }
             }
             None => {
@@ -545,28 +578,23 @@ fn stored_originals(pdf: &PdfDoc, bytes: &[u8], file: Option<&std::sync::Arc<cra
 
 /// Where a stream's (still packed) bytes start in the file: after "stream"
 /// and its line end, at the object's place in the cross-reference table.
-/// Checked: the bytes there are exactly the stream's.
-fn stream_span(pdf: &PdfDoc, bytes: &[u8], id: ObjectId, content: &[u8]) -> Option<crate::image::Span> {
+/// Checked: the bytes there are exactly the stream's (one that was not read
+/// is checked against its key whenever it is used).
+fn stream_span(pdf: &PdfDoc, bytes: &[u8], places: &Places, id: ObjectId, content: &[u8]) -> Option<crate::image::Span> {
     let lopdf::xref::XrefEntry::Normal { offset, .. } = pdf.reference_table.get(id.0)? else { return None };
     let from = *offset as usize;
-    let window = bytes.get(from..)?;
-    // The keyword "stream" ends a line ("application/octet-stream" in an
-    // embedded file's Subtype is not it: Step 15f-2).
-    let at = window.windows(7).position(|w| &w[..6] == b"stream" && matches!(w[6], b'\r' | b'\n'))?;
-    let mut start = from + at + 6;
-    if bytes.get(start) == Some(&b'\r') {
-        start += 1;
-    }
-    if bytes.get(start) == Some(&b'\n') {
-        start += 1;
-    }
     let packed = match pdf.get_object(id).ok()?.as_stream().ok()?.dict.get(b"Filter").ok().map(|f| f.as_name()) {
         None => false,
         Some(Ok(b"FlateDecode")) => true,
         Some(Ok(b"DCTDecode")) | Some(Ok(b"CCITTFaxDecode")) => false,
         _ => return None,
     };
-    (bytes.get(start..start + content.len())? == content).then_some(crate::image::Span { offset: start as u64, len: content.len() as u64, packed })
+    if let Some(&(offset, len)) = places.left_out.get(&id.0) {
+        return Some(crate::image::Span { offset, len, packed });
+    }
+    let inside = crate::light::stream_start(bytes.get(from..)?)?;
+    let start = from + inside;
+    (bytes.get(start..start + content.len())? == content).then_some(crate::image::Span { offset: places.objects.get(&id.0)? + inside as u64, len: content.len() as u64, packed })
 }
 
 /// Like `from_pdf_bytes_checked`, without the status.

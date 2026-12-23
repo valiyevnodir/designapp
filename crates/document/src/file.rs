@@ -5,8 +5,7 @@
 
 use crate::load::{from_pdf_bytes, LoadError, Loaded};
 use crate::model::Document;
-use crate::pdf::{to_pdf_bytes, to_pdf_with_layout};
-use crate::update::FileLayout;
+use crate::update::{FileLayout, Prepared, Written};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
@@ -71,38 +70,87 @@ fn write_and_flush(file: &mut File, bytes: &[u8]) -> io::Result<()> {
 
 /// Save a document to `path` as a PDF with the editable data embedded.
 pub fn save_to_path(doc: &Document, path: &Path) -> Result<(), SaveError> {
-    let bytes = to_pdf_bytes(doc).map_err(|e| SaveError::Build(e.to_string()))?;
-    write_whole(&bytes, path)
+    save_whole_with_layout(doc, path).map(|_| ())
 }
 
 /// Like `save_to_path`, also giving where the file's parts are (for adding
-/// later saves to its end).
+/// later saves to its end). Written safely: a hidden temporary file, forced
+/// to disk, then renamed over the target.
 pub fn save_whole_with_layout(doc: &Document, path: &Path) -> Result<FileLayout, SaveError> {
-    let (bytes, layout) = to_pdf_with_layout(doc).map_err(|e| SaveError::Build(e.to_string()))?;
-    write_whole(&bytes, path)?;
-    Ok(layout)
+    let prepared = Prepared::whole(doc).map_err(|e| SaveError::Build(e.to_string()))?;
+    let tmp = temp_path_for(path)?;
+    let done = File::create(&tmp).map_err(SaveError::Io).and_then(|f| write_prepared(&prepared, f)).and_then(|written| {
+        replace_with(&tmp, path)?;
+        Ok(written.layout)
+    });
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Writes a save into `file` and forces it to disk.
+fn write_prepared(prepared: &Prepared, file: File) -> Result<Written, SaveError> {
+    let mut out = io::BufWriter::with_capacity(1 << 20, file);
+    let written = prepared.write(&mut out).map_err(|e| match e.downcast::<io::Error>() {
+        Ok(e) => SaveError::Io(*e),
+        Err(e) => SaveError::Build(e.to_string()),
+    })?;
+    let file = out.into_inner().map_err(|e| SaveError::Io(e.into_error()))?;
+    file.sync_all().map_err(SaveError::Io)?;
+    Ok(written)
+}
+
+/// Adds a prepared save to the end of the file at `path`, which must still
+/// be `expected_len` bytes long, then reads it back from there and compares
+/// every byte. The bytes already there are never touched.
+pub fn append_and_check(path: &Path, expected_len: u64, prepared: &Prepared) -> Result<Written, SaveError> {
+    let written = write_prepared(prepared, open_to_append(path, expected_len)?)?;
+    let mut file = File::open(path).map_err(SaveError::Io)?;
+    if file.metadata().map_err(SaveError::Io)?.len() != written.layout.len {
+        return Err(SaveError::Io(io::Error::other("the added part differs on disk")));
+    }
+    io::Seek::seek(&mut file, io::SeekFrom::Start(expected_len)).map_err(SaveError::Io)?;
+    let mut compare = Compare { file: io::BufReader::with_capacity(1 << 20, file), part: Vec::new() };
+    prepared.write(&mut compare).map_err(|e| SaveError::Io(io::Error::other(e.to_string())))?;
+    Ok(written)
+}
+
+/// Compares what is written to it with a file's bytes.
+struct Compare {
+    file: io::BufReader<File>,
+    part: Vec<u8>,
+}
+
+impl Write for Compare {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.part.resize(bytes.len(), 0);
+        io::Read::read_exact(&mut self.file, &mut self.part)?;
+        if self.part != bytes {
+            return Err(io::Error::other("the added part differs on disk"));
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn open_to_append(path: &Path, expected_len: u64) -> Result<File, SaveError> {
+    let file = fs::OpenOptions::new().append(true).open(path).map_err(SaveError::Io)?;
+    let len = file.metadata().map_err(SaveError::Io)?.len();
+    if len != expected_len {
+        return Err(SaveError::Io(io::Error::other(format!("the file is {len} bytes, expected {expected_len}"))));
+    }
+    Ok(file)
 }
 
 /// Add `bytes` to the end of the file at `path`, which must still be
 /// `expected_len` bytes long (else nothing is written), and force them to
 /// disk. The bytes already there are never touched.
 pub fn append_to_path(path: &Path, expected_len: u64, bytes: &[u8]) -> Result<(), SaveError> {
-    let mut file = fs::OpenOptions::new().append(true).open(path).map_err(SaveError::Io)?;
-    let len = file.metadata().map_err(SaveError::Io)?.len();
-    if len != expected_len {
-        return Err(SaveError::Io(io::Error::other(format!("the file is {len} bytes, expected {expected_len}"))));
-    }
+    let mut file = open_to_append(path, expected_len)?;
     write_and_flush(&mut file, bytes).map_err(SaveError::Io)
-}
-
-/// The bytes of a file from `from` to its end.
-pub fn read_from(path: &Path, from: u64) -> io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(from))?;
-    let mut out = Vec::new();
-    file.read_to_end(&mut out)?;
-    Ok(out)
 }
 
 /// Put the finished file `ready` in the place of `target` (one all-or-nothing
@@ -116,34 +164,6 @@ pub fn replace_with(ready: &Path, target: &Path) -> Result<(), SaveError> {
     File::open(folder).and_then(|dir| dir.sync_all()).map_err(SaveError::Io)
 }
 
-/// Write a whole file safely: a hidden temporary file, forced to disk, then
-/// renamed over the target.
-fn write_whole(bytes: &[u8], path: &Path) -> Result<(), SaveError> {
-    let tmp = temp_path_for(path)?;
-
-    let mut file = File::create(&tmp).map_err(SaveError::Io)?;
-    let written = write_and_flush(&mut file, bytes);
-    drop(file);
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(SaveError::Io(e));
-    }
-
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(SaveError::Io(e));
-    }
-    // The rename is recorded in the folder; force the folder to disk too, so a
-    // power cut right after saving cannot bring back the old file.
-    let folder = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    File::open(folder)
-        .and_then(|dir| dir.sync_all())
-        .map_err(SaveError::Io)
-}
-
 /// Open a PDF made by this app.
 pub fn open_from_path(path: &Path) -> Result<Document, OpenError> {
     let bytes = fs::read(path).map_err(OpenError::Io)?;
@@ -155,8 +175,15 @@ pub fn open_from_path(path: &Path) -> Result<Document, OpenError> {
 /// save added to the end was cut off, by a power cut for example), the
 /// version before it is read (`Loaded::recovered`).
 pub fn open_checked_from_path(path: &Path) -> Result<Loaded, OpenError> {
-    let bytes = fs::read(path).map_err(OpenError::Io)?;
     let file = crate::image::OpenFile::open(path).map_err(OpenError::Io)?;
+    // Our own files: without reading the pictures into memory.
+    if let Ok(Some(light)) = crate::light::read(&file) {
+        if let Ok(loaded) = crate::load::from_light_file(&light, file.clone()) {
+            return Ok(loaded);
+        }
+    }
+    // Any other form, or damaged: the whole file.
+    let bytes = fs::read(path).map_err(OpenError::Io)?;
     match crate::load::from_file_bytes(&bytes, file.clone()) {
         Ok(mut loaded) => {
             // Bytes after the last complete version (an end cut off halfway,

@@ -73,11 +73,66 @@ fn compressed_font_stream(key: &str, bytes: &[u8]) -> Stream {
 /// A picture's PDF objects before they get their colour space: the picture
 /// itself, its see-through channel, and its look (colours, bits, profile),
 /// from which `color_space` and `icc_stream` make the rest.
-#[derive(Clone)]
+/// `later`: their bytes when they are not in the streams yet.
 struct PictureStreams {
     main: Stream,
+    main_later: Option<Later>,
     mask: Option<Stream>,
+    mask_later: Option<Later>,
     look: crate::image::Look,
+}
+
+impl PictureStreams {
+    fn new(main: Stream, mask: Option<Stream>, look: crate::image::Look) -> PictureStreams {
+        PictureStreams { main, main_later: None, mask, mask_later: None, look }
+    }
+}
+
+/// A stream's bytes that are copied only while the file is written, so the
+/// pictures of a big document are never all in memory.
+pub(crate) enum Later {
+    /// Packed bytes in the working file.
+    File(std::sync::Arc<crate::image::OpenFile>, crate::image::Span),
+    /// A JPEG, or data kept packed, not saved yet.
+    Picture(std::sync::Arc<crate::image::ImageData>),
+}
+
+/// By stream object (whose own content is empty).
+pub(crate) type LaterStreams = std::collections::BTreeMap<lopdf::ObjectId, Later>;
+
+impl Later {
+    fn held(data: &crate::image::ImageData) -> &[u8] {
+        use crate::image::ImageData;
+        match data {
+            ImageData::Jpeg { bytes, .. } | ImageData::Packed { bytes, .. } => bytes,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        match self {
+            Later::File(_, span) => span.len,
+            Later::Picture(data) => Later::held(data).len() as u64,
+        }
+    }
+
+    pub(crate) fn write(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        match self {
+            Later::File(file, span) => {
+                let mut part = vec![0u8; span.len.min(1 << 20) as usize];
+                let mut done = 0;
+                while done < span.len {
+                    let n = (span.len - done).min(part.len() as u64) as usize;
+                    file.read_into(span.offset + done, &mut part[..n])
+                        .map_err(|e| std::io::Error::new(e.kind(), format!("a picture could not be read from the working file (is its drive still there?): {e}")))?;
+                    out.write_all(&part[..n])?;
+                    done += n as u64;
+                }
+                Ok(())
+            }
+            Later::Picture(data) => out.write_all(Later::held(data)),
+        }
+    }
 }
 
 /// A picture as PDF image objects: a JPEG kept byte for byte, a PNG's own
@@ -88,7 +143,7 @@ struct PictureStreams {
 /// is copied packed).
 /// `image_streams` of several pictures, packed on several cores at once
 /// (Step 15f-2: a layered file brings dozens of big pictures).
-fn picture_streams_at_once(todo: &[(&String, &crate::image::ImageData)], packing: (PicturePacking, u8)) -> HashMap<String, Option<PictureStreams>> {
+fn picture_streams_at_once(todo: &[(&String, &std::sync::Arc<crate::image::ImageData>)], packing: (PicturePacking, u8)) -> HashMap<String, Option<PictureStreams>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4).min(todo.len().max(1));
     let next = AtomicUsize::new(0);
@@ -211,22 +266,22 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 /// Smaller or Jpeg). JPEG files stay byte for byte, fax data as it is, a
 /// PNG's own packed data as it is (Smaller); everything else is unpacked
 /// and packed again.
-fn print_streams(key: &str, data: &crate::image::ImageData, packing: (PicturePacking, u8)) -> Option<PictureStreams> {
+fn print_streams(key: &str, data: &std::sync::Arc<crate::image::ImageData>, packing: (PicturePacking, u8)) -> Option<PictureStreams> {
     use crate::image::{Colors, ImageData, Look, Packing};
     let owned;
-    let data = match data {
+    let data = match data.as_ref() {
         ImageData::InFile(f) => {
             if matches!(f.form, crate::image::InFileForm::Jpeg { .. } | crate::image::InFileForm::Packed { packing: Packing::Fax { .. }, .. }) {
                 return in_file_streams(f);
             }
-            owned = f.read()?;
+            owned = std::sync::Arc::new(f.read()?);
             &owned
         }
-        other => other,
+        _ => data,
     };
     let (width, height) = (data.raw_size().0, data.raw_size().1);
     let jpeg_wanted = packing.0 == PicturePacking::Jpeg;
-    match data {
+    match data.as_ref() {
         ImageData::Jpeg { .. } | ImageData::InFile(_) | ImageData::Packed { packing: Packing::Fax { .. }, .. } => image_streams(key, data),
         ImageData::Packed { look, .. } if !jpeg_wanted || look.colors == Colors::Cmyk => image_streams(key, data),
         ImageData::Pixels { look, data: pixels, alpha, .. } if !jpeg_wanted || look.colors == Colors::Cmyk => {
@@ -237,12 +292,12 @@ fn print_streams(key: &str, data: &crate::image::ImageData, packing: (PicturePac
                 pack_pixels_smaller(&mut m, width, height, 1, look.alpha_bits());
                 m
             });
-            Some(PictureStreams { main, mask, look: look.clone() })
+            Some(PictureStreams::new(main, mask, look.clone()))
         }
         _ => {
             // Lossy: 8-bit gray or RGB as a JPEG (palettes looked up, 16
             // bits brought to 8); see-through packed losslessly beside it.
-            let icc = match data {
+            let icc = match data.as_ref() {
                 ImageData::Pixels { look, .. } | ImageData::Packed { look, .. } => look.icc.clone(),
                 _ => None,
             };
@@ -260,28 +315,21 @@ fn print_streams(key: &str, data: &crate::image::ImageData, packing: (PicturePac
                 pack_pixels_smaller(&mut m, width, height, 1, 8);
                 m
             });
-            Some(PictureStreams { main, mask, look: Look { colors: if channels == 1 { Colors::Gray } else { Colors::Rgb }, bits: 8, icc } })
+            Some(PictureStreams::new(main, mask, Look { colors: if channels == 1 { Colors::Gray } else { Colors::Rgb }, bits: 8, icc }))
         }
     }
 }
 
-fn image_streams(key: &str, data: &crate::image::ImageData) -> Option<PictureStreams> {
+fn image_streams(key: &str, data: &std::sync::Arc<crate::image::ImageData>) -> Option<PictureStreams> {
     use crate::image::ImageData;
-    use std::sync::{Mutex, OnceLock};
-    // A picture already in the working file: its stored (packed) bytes are
-    // copied as they are; nothing is kept for later.
-    if let ImageData::InFile(f) = data {
-        return in_file_streams(f);
-    }
-    type Done = HashMap<String, PictureStreams>;
-    static DONE: OnceLock<Mutex<Done>> = OnceLock::new();
-    let done = DONE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(found) = done.lock().ok().and_then(|d| d.get(key).cloned()) {
-        return Some(found);
-    }
-    let result = match data {
-        ImageData::Jpeg { bytes, width, height, .. } => jpeg_streams(key, *width, *height, bytes.clone())?,
-        ImageData::InFile(_) => return None,
+    let later = || Some(Later::Picture(data.clone()));
+    Some(match data.as_ref() {
+        // A picture already in the working file: its stored (packed) bytes
+        // are copied as they are.
+        ImageData::InFile(f) => in_file_streams(f)?,
+        ImageData::Jpeg { bytes, width, height, .. } => {
+            PictureStreams { main_later: later(), ..jpeg_streams(key, *width, *height, crate::image::jpeg_info(bytes)?) }
+        }
         ImageData::Pixels { width, height, look, data, alpha } => {
             let mut main = Stream::new(picture_dict(key, *width, *height, look.bits), data.clone());
             pack_pixels(&mut main);
@@ -290,11 +338,12 @@ fn image_streams(key: &str, data: &crate::image::ImageData) -> Option<PictureStr
                 pack_pixels(&mut m);
                 m
             });
-            PictureStreams { main, mask, look: look.clone() }
+            PictureStreams::new(main, mask, look.clone())
         }
-        ImageData::Packed { width, height, look, packing, bytes } => packed_streams(key, *width, *height, look, *packing, bytes.clone()),
-    };
-    Some(result)
+        ImageData::Packed { width, height, look, packing, .. } => {
+            PictureStreams { main_later: later(), ..packed_streams(key, *width, *height, look, *packing) }
+        }
+    })
 }
 
 /// The dictionary every stored picture starts with (its colour space and
@@ -324,9 +373,8 @@ fn mask_dict(width: u32, height: u32, bits: u8) -> lopdf::Dictionary {
 
 /// A JPEG byte for byte: gray, color or CMYK (Adobe's CMYK is stored the
 /// other way round: a Decode array turns it back), its profile from inside it.
-fn jpeg_streams(key: &str, width: u32, height: u32, bytes: Vec<u8>) -> Option<PictureStreams> {
+fn jpeg_streams(key: &str, width: u32, height: u32, info: crate::image::JpegInfo) -> PictureStreams {
     use crate::image::{Colors, Look};
-    let info = crate::image::jpeg_info(&bytes)?;
     let colors = match info.components {
         1 => Colors::Gray,
         4 => Colors::Cmyk,
@@ -337,14 +385,14 @@ fn jpeg_streams(key: &str, width: u32, height: u32, bytes: Vec<u8>) -> Option<Pi
     if info.components == 4 && info.adobe {
         dict.set("Decode", (0..4).flat_map(|_| [Object::Integer(1), Object::Integer(0)]).collect::<Vec<_>>());
     }
-    let mut main = Stream::new(dict, bytes);
+    let mut main = Stream::new(dict, Vec::new());
     main.allows_compression = false;
-    Some(PictureStreams { main, mask: None, look: Look { colors, bits: 8, icc: info.icc.map(std::sync::Arc::new) } })
+    PictureStreams::new(main, None, Look { colors, bits: 8, icc: info.icc.map(std::sync::Arc::new) })
 }
 
 /// A picture kept packed as the file brought it: a PNG's own data (read
 /// with its PNG predictor) or fax data.
-fn packed_streams(key: &str, width: u32, height: u32, look: &crate::image::Look, packing: crate::image::Packing, bytes: Vec<u8>) -> PictureStreams {
+fn packed_streams(key: &str, width: u32, height: u32, look: &crate::image::Look, packing: crate::image::Packing) -> PictureStreams {
     use crate::image::Packing;
     let mut dict = picture_dict(key, width, height, look.bits);
     match packing {
@@ -373,9 +421,9 @@ fn packed_streams(key: &str, width: u32, height: u32, look: &crate::image::Look,
             );
         }
     }
-    let mut main = Stream::new(dict, bytes);
+    let mut main = Stream::new(dict, Vec::new());
     main.allows_compression = false;
-    PictureStreams { main, mask: None, look: look.clone() }
+    PictureStreams::new(main, None, look.clone())
 }
 
 /// A look's PDF colour space: the device space, or the picture's own
@@ -416,35 +464,29 @@ fn icc_stream(look: &crate::image::Look) -> Option<Stream> {
     Some(stream)
 }
 
-/// The streams of a picture kept in the working file, from its packed bytes
-/// there (the same dictionaries `image_streams` writes).
+/// The streams of a picture kept in the working file (the same dictionaries
+/// `image_streams` writes); its packed bytes there are copied later.
 fn in_file_streams(f: &crate::image::InFile) -> Option<PictureStreams> {
     use crate::image::InFileForm;
-    let main_bytes = f.file.read(f.main).ok()?;
-    let streams = match &f.form {
-        InFileForm::Jpeg { .. } => jpeg_streams(&f.key, f.width, f.height, main_bytes)?,
-        InFileForm::Packed { look, packing } => packed_streams(&f.key, f.width, f.height, look, *packing, main_bytes),
+    let mut streams = match &f.form {
+        InFileForm::Jpeg { .. } => jpeg_streams(&f.key, f.width, f.height, crate::image::jpeg_info_in_file(&f.file, f.main)?),
+        InFileForm::Packed { look, packing } => packed_streams(&f.key, f.width, f.height, look, *packing),
         InFileForm::Pixels { look } => {
-            let mut dict = picture_dict(&f.key, f.width, f.height, look.bits);
-            if f.main.packed {
-                dict.set("Filter", "FlateDecode");
-            }
-            let mut main = Stream::new(dict, main_bytes);
-            main.allows_compression = false;
-            let mask = match f.mask {
-                Some(span) => {
-                    let mut m = Stream::new(mask_dict(f.width, f.height, look.alpha_bits()), f.file.read(span).ok()?);
-                    if span.packed {
-                        m.dict.set("Filter", "FlateDecode");
-                    }
-                    m.allows_compression = false;
-                    Some(m)
+            let stream = |mut dict: lopdf::Dictionary, span: crate::image::Span| {
+                if span.packed {
+                    dict.set("Filter", "FlateDecode");
                 }
-                None => None,
+                let mut s = Stream::new(dict, Vec::new());
+                s.allows_compression = false;
+                s
             };
-            PictureStreams { main, mask, look: look.clone() }
+            let main = stream(picture_dict(&f.key, f.width, f.height, look.bits), f.main);
+            let mask = f.mask.map(|span| stream(mask_dict(f.width, f.height, look.alpha_bits()), span));
+            PictureStreams::new(main, mask, look.clone())
         }
     };
+    streams.main_later = Some(Later::File(f.file.clone(), f.main));
+    streams.mask_later = streams.mask.as_ref().and(f.mask).map(|span| Later::File(f.file.clone(), span));
     Some(streams)
 }
 
@@ -959,7 +1001,7 @@ impl PageWriter<'_> {
             if run.glyphs.is_empty() {
                 continue;
             }
-            let texts: HashMap<u32, &str> = run.texts.iter().map(|(g, t)| (*g, t.as_str())).collect();
+            let texts: HashMap<u32, &str> = run.texts.iter().collect();
             let at = |gx: f32, gy: f32| {
                 (frame.x + Length::from_pt(gx as f64), frame.y + Length::from_pt(gy as f64))
             };
@@ -1325,42 +1367,15 @@ pub(crate) fn fingerprint(page_contents: &[Vec<u8>]) -> String {
 
 /// Build the PDF file for a document and return its bytes.
 pub fn to_pdf_bytes(doc: &Document) -> Result<Vec<u8>> {
-    let built = build(doc, None)?;
-    let mut pdf = built.pdf;
-    let mut out = Vec::new();
-    classic_table(&mut pdf);
-    pdf.save_to(&mut out)?;
-    Ok(out)
-}
-
-/// Working files use the classic cross-reference table (every PDF reader
-/// knows it), so the parts later saves add to the end (`crate::update`,
-/// which writes classic tables too) match the file's own form.
-fn classic_table(pdf: &mut PdfDoc) {
-    pdf.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+    to_pdf_with_layout(doc).map(|(bytes, _)| bytes)
 }
 
 /// The whole file (as `to_pdf_bytes`) and where its big parts are, so later
 /// saves can add only the changes (`crate::update`).
 pub fn to_pdf_with_layout(doc: &Document) -> Result<(Vec<u8>, crate::update::FileLayout)> {
-    let built = build(doc, None)?;
-    let (images, fonts, originals, blob_bytes) = (built.images, built.fonts, built.originals, built.blob_bytes);
-    let mut pdf = built.pdf;
     let mut out = Vec::new();
-    classic_table(&mut pdf);
-    pdf.save_to(&mut out)?;
-    let len = out.len() as u64;
-    let layout = crate::update::FileLayout {
-        len,
-        prev_xref: crate::update::startxref(&out).ok_or("the written file has no startxref")?,
-        next_id: pdf.max_id + 1,
-        images,
-        fonts,
-        originals,
-        tail: len.saturating_sub(blob_bytes),
-        dead: 0,
-    };
-    Ok((out, layout))
+    let written = crate::update::Prepared::whole(doc)?.write(&mut out)?;
+    Ok((out, written.layout))
 }
 
 /// A document's PDF objects, before they are written out.
@@ -1376,6 +1391,8 @@ pub(crate) struct Built {
     pub originals: std::collections::BTreeMap<String, lopdf::ObjectId>,
     /// About how many bytes the pictures and font files written NOW take.
     pub blob_bytes: u64,
+    /// The streams whose bytes are copied while writing.
+    pub later: LaterStreams,
 }
 
 /// Builds the PDF objects. With `reuse` (a file already on disk), pictures
@@ -1396,7 +1413,8 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     let contents: Vec<Vec<u8>> =
         (0..doc.pages.len()).map(|index| page_content(doc, index, &mut fonts).into_bytes()).collect();
     let groups = fonts.groups.clone();
-    let (resources_id, more) = shared_resources(doc, &mut pdf, fonts, &mut images)?;
+    let mut later = LaterStreams::new();
+    let (resources_id, more) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later)?;
     blob_bytes += more;
 
     // One PDF page per document page, all sharing one resource list.
@@ -1496,9 +1514,13 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
         let stream_id = match original_files.get(&key) {
             Some(&id) => id,
             None => {
-                let stream = original_stream(&key, original).ok_or("a picture's original file could not be read from the working file (is its drive still there?)")?;
+                let (stream, copied) = original_stream(&key, original);
                 blob_bytes += stream.content.len() as u64;
                 let id = pdf.add_object(stream);
+                if let Some(l) = copied {
+                    blob_bytes += l.len();
+                    later.insert(id, l);
+                }
                 original_files.insert(key.clone(), id);
                 id
             }
@@ -1533,18 +1555,20 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
         },
     });
     pdf.trailer.set("Root", catalog_id);
-    Ok(Built { pdf, json, images, fonts: font_files, originals: original_files, blob_bytes })
+    Ok(Built { pdf, json, images, fonts: font_files, originals: original_files, blob_bytes, later })
 }
 
 /// The resources every page shares (fonts, opacities, pictures, the groups'
 /// drawings), written into `pdf`; `images` = pictures already in the file
 /// (reused), and gets the ones written now. Returns the resources' object
-/// and about how many bytes the new pictures take.
+/// and about how many bytes the new pictures take; `later` gets the
+/// pictures whose bytes are still to be copied.
 fn shared_resources(
     doc: &Document,
     pdf: &mut PdfDoc,
     mut fonts: FontSet,
     images: &mut std::collections::BTreeMap<String, (lopdf::ObjectId, Option<lopdf::ObjectId>)>,
+    later: &mut LaterStreams,
 ) -> Result<(lopdf::ObjectId, u64)> {
     let mut blob_bytes = 0u64;
     let groups = std::mem::take(&mut fonts.groups);
@@ -1571,8 +1595,8 @@ fn shared_resources(
     // The pictures: /Im1, /Im2 ... in the order `used_images` gives.
     let mut pictures = lopdf::Dictionary::new();
     let used = crate::image::used_images(doc);
-    let todo: Vec<(&String, &crate::image::ImageData)> =
-        used.iter().filter(|k| !images.contains_key(*k)).filter_map(|k| doc.image_data.get(k).map(|d| (k, d.as_ref()))).collect();
+    let todo: Vec<(&String, &std::sync::Arc<crate::image::ImageData>)> =
+        used.iter().filter(|k| !images.contains_key(*k)).filter_map(|k| doc.image_data.get(k).map(|d| (k, d))).collect();
     let mut made = picture_streams_at_once(&todo, packing);
     for (i, key) in used.iter().enumerate() {
         if let Some(&(id, _)) = images.get(key) {
@@ -1580,7 +1604,7 @@ fn shared_resources(
             continue;
         }
         let Some(made) = made.remove(key) else { continue };
-        let PictureStreams { main, mask: smask, look } = made.ok_or("a picture could not be read from the working file (is its drive still there?)")?;
+        let PictureStreams { main, main_later, mask: smask, mask_later, look } = made.ok_or("a picture could not be read from the working file (is its drive still there?)")?;
         let mut main = main;
         // Its colour space, with its own colour profile when it has one.
         let icc_id = icc_stream(&look).map(|icc| {
@@ -1595,11 +1619,19 @@ fn shared_resources(
         if let Some(mask) = smask {
             blob_bytes += mask.content.len() as u64;
             let id = pdf.add_object(mask);
+            if let Some(l) = mask_later {
+                blob_bytes += l.len();
+                later.insert(id, l);
+            }
             main.dict.set("SMask", id);
             mask_id = Some(id);
         }
         blob_bytes += main.content.len() as u64;
         let id = pdf.add_object(main);
+        if let Some(l) = main_later {
+            blob_bytes += l.len();
+            later.insert(id, l);
+        }
         images.insert(key.clone(), (id, mask_id));
         pictures.set(format!("Im{}", i + 1), id);
     }
@@ -1629,7 +1661,7 @@ fn shared_resources(
 /// A picture's original file as an embedded-file stream: packed when that
 /// makes it smaller; one already in the working file is copied as it lies
 /// there (never unpacked and packed again).
-fn original_stream(key: &str, original: &crate::image::Original) -> Option<Stream> {
+fn original_stream(key: &str, original: &crate::image::Original) -> (Stream, Option<Later>) {
     use crate::image::OriginalData;
     let name = original.name.as_str();
     let mime = match name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
@@ -1658,16 +1690,20 @@ fn original_stream(key: &str, original: &crate::image::Original) -> Option<Strea
                 stream = Stream::new(stream.dict.clone(), bytes.to_vec());
                 stream.dict.remove(b"Filter");
             }
-            Some(stream)
+            (stream, None)
         }
         OriginalData::InFile { span, file, .. } => {
-            let raw = file.read(*span).ok()?;
             if span.packed {
                 dict.set("Filter", "FlateDecode");
             }
-            Some(Stream::new(dict, raw).with_compression(false))
+            (Stream::new(dict, Vec::new()).with_compression(false), Some(Later::File(file.clone(), *span)))
         }
     }
+}
+
+/// The classic cross-reference table: every PDF reader knows it.
+fn classic_table(pdf: &mut PdfDoc) {
+    pdf.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
 }
 
 /// Export for print (Step 18b): how the pages are written.
@@ -1870,7 +1906,15 @@ pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Res
         }
     }
     let mut images = Default::default();
-    let (resources_id, _) = shared_resources(doc, &mut pdf, fonts, &mut images)?;
+    let mut later = LaterStreams::new();
+    let (resources_id, _) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later)?;
+    for (id, l) in later {
+        if let Some(Object::Stream(stream)) = pdf.objects.get_mut(&id) {
+            let mut bytes = Vec::with_capacity(l.len() as usize);
+            l.write(&mut bytes)?;
+            stream.set_content(bytes);
+        }
+    }
     let boxed = |v: &[f64]| -> Vec<Object> { v.iter().map(|&x| real(x)).collect() };
     let mut kids: Vec<Object> = Vec::new();
     for sheet in sheets {

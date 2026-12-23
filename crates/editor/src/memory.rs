@@ -4,7 +4,8 @@
 //! - Light: as little memory as possible (old computers, 512 MB and less):
 //!   one screen-size copy per picture on screen, the window drawn without
 //!   the graphics card, the font list in plain text.
-//! - Balanced: the usual (picture copies up to 1.5 GB).
+//! - Balanced: the usual (picture copies up to 512 MB; 1.5 GB until 23 Dec
+//!   2026: a photo comes back from the disk in a moment).
 //! - Fast: picture copies kept as long as the computer has memory free.
 //!
 //! Automatic (no choice made): Light under 2 GB of memory, else Balanced.
@@ -94,7 +95,7 @@ fn status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATU
 pub fn picture_budget(mode: MemoryMode, kept_now: u64) -> u64 {
     match mode {
         MemoryMode::Light => 48 << 20,
-        MemoryMode::Balanced => 1536 << 20,
+        MemoryMode::Balanced => 512 << 20,
         MemoryMode::Fast => {
             let free = available_memory().unwrap_or(0);
             (kept_now + free).saturating_sub(1 << 30).max(1536 << 20)

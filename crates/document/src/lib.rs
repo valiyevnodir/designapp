@@ -12,6 +12,7 @@ pub mod image;
 pub mod jpeg_cut;
 pub mod layers;
 pub mod layout;
+mod light;
 pub mod load;
 pub mod model;
 pub mod numbers;

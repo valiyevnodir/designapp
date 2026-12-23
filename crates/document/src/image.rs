@@ -217,26 +217,55 @@ impl OpenFile {
 
     /// The bytes of `span`.
     pub fn read(&self, span: Span) -> std::io::Result<Vec<u8>> {
+        self.read_at(span.offset, span.len)
+    }
+
+    /// The file's length.
+    pub(crate) fn len(&self) -> std::io::Result<u64> {
+        self.with_file(|f| Ok(f.metadata()?.len()))
+    }
+
+    pub(crate) fn read_at(&self, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let mut out = vec![0; len as usize];
+        self.read_into(offset, &mut out)?;
+        Ok(out)
+    }
+
+    /// Fills `out` with the bytes from `offset` on.
+    pub(crate) fn read_into(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        self.with_file(|f| {
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(out)
+        })
+    }
+
+    fn with_file<T>(&self, mut action: impl FnMut(&mut std::fs::File) -> std::io::Result<T>) -> std::io::Result<T> {
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let read = |f: &mut std::fs::File| -> std::io::Result<Vec<u8>> {
-            use std::io::{Read, Seek, SeekFrom};
-            f.seek(SeekFrom::Start(span.offset))?;
-            let mut out = vec![0; span.len as usize];
-            f.read_exact(&mut out)?;
-            Ok(out)
-        };
         if let Some(f) = guard.as_mut() {
-            if let Ok(bytes) = read(f) {
-                return Ok(bytes);
+            if let Ok(done) = action(f) {
+                return Ok(done);
             }
         }
         // Open it again (a drive that was unplugged may be back).
         *guard = None;
         let mut f = std::fs::File::open(self.path())?;
-        let bytes = read(&mut f)?;
+        let done = action(&mut f)?;
         *guard = Some(f);
-        Ok(bytes)
+        Ok(done)
     }
+}
+
+/// `jpeg_info` of a JPEG in the file: its start is enough (else all of it).
+pub(crate) fn jpeg_info_in_file(file: &OpenFile, span: Span) -> Option<JpegInfo> {
+    const START: u64 = 64 * 1024;
+    if span.len > START {
+        let head = file.read_at(span.offset, START).ok()?;
+        if let Some((info, true)) = jpeg_info_and_end(&head) {
+            return Some(info);
+        }
+    }
+    jpeg_info(&file.read(span).ok()?)
 }
 
 impl InFile {
@@ -1200,6 +1229,13 @@ pub struct JpegInfo {
 /// Walks a JPEG's markers up to the image data: size and color channels
 /// (SOF), pixels per inch (JFIF, or EXIF), orientation (EXIF).
 pub fn jpeg_info(bytes: &[u8]) -> Option<JpegInfo> {
+    jpeg_info_and_end(bytes).map(|(info, _)| info)
+}
+
+/// `jpeg_info`, and whether the picture data was reached (so nothing after
+/// these bytes can matter).
+fn jpeg_info_and_end(bytes: &[u8]) -> Option<(JpegInfo, bool)> {
+    let mut reached = false;
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
     }
@@ -1246,7 +1282,10 @@ pub fn jpeg_info(bytes: &[u8]) -> Option<JpegInfo> {
                 info.width = u16::from_be_bytes([seg[3], seg[4]]) as u32;
                 info.components = seg[5];
             }
-            0xDA => break,
+            0xDA => {
+                reached = true;
+                break;
+            }
             _ => {}
         }
         i += 2 + len;
@@ -1256,7 +1295,7 @@ pub fn jpeg_info(bytes: &[u8]) -> Option<JpegInfo> {
         icc_parts.sort_by_key(|p| p.0);
         info.icc = Some(icc_parts.into_iter().flat_map(|p| p.1).collect());
     }
-    (info.components > 0).then_some(info)
+    (info.components > 0).then_some((info, reached))
 }
 
 /// The few TIFF/EXIF fields we read.

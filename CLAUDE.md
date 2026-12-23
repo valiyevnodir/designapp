@@ -80,7 +80,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 
 ## Now
 
-Steps 1-21 are done and committed (last: 8aa78dd).
+Steps 1-21 are done and committed (last: 8aa78dd). Memory for big files (23 Dec): done, see `big-documents.md`.
 
 **Approved order for what is left of the DTP version:** linked text frames + story editor (Step 22, next), tables, masking, colour (CMYK + a global colour-mode switch), small books on larger paper (with vertical spreads), font installing (Google Fonts), then files in rounds: BMP + AVIF; SVG + Inkscape SVG; PDF import + AI + UserUnit; super compatible PDF; ORA, KRA, XCF; SLA, IDML; DXF, HTML; after legal checks DWG, CDR, AF, FIG, EPS.
 
@@ -91,6 +91,6 @@ Steps 1-21 are done and committed (last: 8aa78dd).
 4. Text gets shorter: A = automatically added pages are removed again when empty and nothing was added to them; B = they stay [A].
 5. Story editor: A = a panel over the canvas, the whole story in one readable size with bold/italic/style names, pages update while typing; B = a separate window [A].
 
-**Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters; (c) proposed 23 Dec, not answered: memory and the tidy-up rule for big files before Step 22 (`big-documents.md`); version history; a check before printing; hyphenation and baseline grid after Step 22.
+**Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters; (c) proposed 23 Dec, not answered: version history; a check before printing; hyphenation and baseline grid after Step 22.
 
 **Before any public release:** third-party notices file, `ROADMAP.md` and `ARCHITECTURE.md` cleaned up, the ".pdf survives other programs" tests (Okular, Scribus, qpdf, pdftk).

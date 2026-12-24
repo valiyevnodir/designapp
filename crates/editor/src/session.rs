@@ -379,15 +379,15 @@ impl Session {
         }
     }
 
-    /// When the document is closed: write the whole file anew if it carries
-    /// replaced parts or pictures no shape uses any more (kept until now for
-    /// undo). Only when everything is saved; a failure leaves the file as it
+    /// When the document is closed: write the whole file anew if a tenth of it
+    /// is replaced parts, or it carries pictures no shape uses any more (kept
+    /// until now for undo). Only when everything is saved; a failure leaves the file as it
     /// is (it is complete either way).
     pub fn tidy_now(&mut self) {
         let Some(layout) = &self.layout else { return };
         let used: std::collections::HashSet<String> = document::image::used_images(&self.doc).into_iter().collect();
         let unused = layout.images.keys().any(|k| !used.contains(k));
-        if self.state != SaveState::Saved || (layout.dead == 0 && !unused) {
+        if self.state != SaveState::Saved || (!layout.tidy_due_on_close() && !unused) {
             return;
         }
         let Some(target) = self.file.clone() else { return };
@@ -851,6 +851,34 @@ mod tests {
         // The newer save is what the file holds; no hidden file is left.
         assert_eq!(document::file::open_from_path(s.file().unwrap()).unwrap(), s.doc);
         assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn closing_leaves_the_file_alone_until_a_tenth_of_it_is_waste() {
+        let lib = test_dir::fresh("close-waste");
+        let mut s = Session::new(picture_doc(), Some(&lib));
+        s.mark_changed();
+        s.save_now(Some(&lib));
+        let file = s.file().unwrap().to_path_buf();
+        let len = || fs::metadata(&file).unwrap().len();
+        // Opened, changed once and closed, again and again: what earlier
+        // sessions left behind counts too.
+        let (mut kept, mut tidied) = (0, false);
+        for round in 0..60 {
+            let mut s = open(&file, Some(&lib)).unwrap().session;
+            move_first(&mut s, 10.0 + round as f64);
+            assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+            let (before, waste) = (len(), s.dead_bytes());
+            s.tidy_now();
+            tidied = len() < before;
+            assert_eq!(tidied, waste >= before / 10, "round {round}: {waste} of {before}");
+            assert_eq!(document::file::open_from_path(&file).unwrap(), s.doc);
+            if tidied {
+                break;
+            }
+            kept += 1;
+        }
+        assert!(kept > 0 && tidied, "left alone {kept} times, then written anew");
     }
 
     #[test]

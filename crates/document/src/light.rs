@@ -22,6 +22,9 @@ pub(crate) struct Places {
     pub len: u64,
     /// Where its newest cross-reference table starts.
     pub xref: u64,
+    /// Where the table before that starts (0: there is none). What the newest
+    /// save wrote lies after it.
+    pub before: u64,
     /// Where each object starts (by number).
     pub objects: BTreeMap<u32, u64>,
     /// The streams that were not read (by object number): offset and length.
@@ -58,6 +61,13 @@ pub(crate) fn ends(file: &OpenFile) -> io::Result<impl Iterator<Item = u64> + '_
         let part = file.read_at(from, (to - from + 4).min(file.len().ok()? - from)).ok()?;
         found = part.windows(5).enumerate().filter(|(_, w)| *w == b"%%EOF").map(|(at, _)| from + at as u64 + 5).collect();
     }))
+}
+
+/// The table that the classic table at the start of `table` points back to.
+pub(crate) fn table_before(table: &[u8]) -> Option<u64> {
+    let end = table.windows(9).position(|w| w == b"startxref")?;
+    let trailer = table[..end].windows(7).rposition(|w| w == b"trailer")?;
+    entry(std::str::from_utf8(&table[trailer..end]).ok()?, "/Prev")?.parse().ok()
 }
 
 /// Only white space from `at` to the file's end?
@@ -113,7 +123,7 @@ pub(crate) fn read_until(file: &OpenFile, len: u64) -> io::Result<Option<LightFi
     bytes.extend_from_slice(&table);
     bytes.extend_from_slice(&tables.trailer);
     write!(bytes, "\nstartxref\n{xref}\n%%EOF\n")?;
-    Ok(Some(LightFile { bytes, places: Places { len, xref: tables.newest, objects, left_out } }))
+    Ok(Some(LightFile { bytes, places: Places { len, xref: tables.newest, before: tables.before, objects, left_out } }))
 }
 
 /// The cross-reference tables of a file: the newest and those it points
@@ -121,6 +131,8 @@ pub(crate) fn read_until(file: &OpenFile, len: u64) -> io::Result<Option<LightFi
 #[derive(Default)]
 struct Tables {
     newest: u64,
+    /// The table the newest one points back to (0: none).
+    before: u64,
     /// Object number -> where its newest version starts (None: not in use).
     entries: BTreeMap<u32, Option<u64>>,
     /// Where any object or table starts.
@@ -144,6 +156,9 @@ impl Tables {
             if !file.read_at(at, 4.min(len - at))?.starts_with(b"xref") {
                 let Some((id, dict, data)) = stream_table(file, at, len)? else { return Ok(None) };
                 let Some(before) = all.add_stream(id, &dict, &data, len) else { return Ok(None) };
+                if at == newest {
+                    all.before = before.unwrap_or(0);
+                }
                 next = before;
                 continue;
             }
@@ -158,6 +173,9 @@ impl Tables {
                 }
             };
             let Some(before) = all.add(&text, len) else { return Ok(None) };
+            if at == newest {
+                all.before = before.unwrap_or(0);
+            }
             next = before;
         }
         Ok((!all.entries.is_empty()).then_some(all))

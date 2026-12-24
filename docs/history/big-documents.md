@@ -13,7 +13,7 @@ Check: `cargo run --release -p editor --example many_pages -- <empty folder> [pa
 - Placing (24 Dec): `editor::images::read_files` reads up to 4 files at a time and puts each picture into a `Spill` at once (JPEGs byte for byte); the next save copies them into the working file. The temporary file is in ~/.cache/designapp (exports: beside the exported file) and has no name on Linux, so it disappears by itself, also after a crash. A trap: `InFile` pictures are therefore not always in the WORKING file; the save's layout says which are.
 - After placing, exporting, saving and tidying, freed memory is handed back to the system (`render::give_back_memory`).
 - Balanced mode keeps up to 512 MB of screen copies of pictures (1.5 GB before).
-- Tidy-up while working (`tidy_due`): when the replaced parts reach 10 MB AND a quarter of the file (owner, 23 Dec 2026, answer A). On closing: always, as before.
+- Tidy-up while working (`tidy_due`): when the replaced parts reach 10 MB AND a quarter of the file (owner, 23 Dec 2026, answer A). On closing (`tidy_due_on_close`; owner, 24 Dec 2026): only when a photo was deleted or a tenth of the file is replaced parts. Opening works the waste out from the file (everything small before the newest save, `layout_of`), so it adds up over sessions.
 
 **Measured, 1,000 pages with 1,000 photos of 1.5 MB (release build):**
 
@@ -38,4 +38,4 @@ A text of 2,000 letters: 282 KB -> 71 KB. From the disk (the owner's SSD): 4 KB 
 - Pictures over 512 MB unpacked are accepted (that was the image library's own limit); one picture must still fit in memory. One TIFF export of many pages stops at 4 GB with a message (before: a broken file).
 - What stays: a page side of 5,080 mm (PDF; UserUnit is planned), exported pictures up to `MAX_EXPORT_SIDE` pixels a side, texts and shapes are in memory, a tidy-up needs free space as big as the file.
 
-**What saving writes to the disk (24 Dec 2026):** the owner's 12 pages (58 MB): 0.09 MB per auto-save; 1,000 pages: 6 MB. Tidy-ups while working add about 4 times that. Closing after any change writes the whole file once more: by far the most for big files. The owner's SSD: 15.8 TB written so far, 3% worn by its own count. Asked, not answered: on closing, write the file anew only when a photo was deleted or a tenth of it is waste.
+**What saving writes to the disk (24 Dec 2026):** the owner's 12 pages (58 MB): 0.09 MB per auto-save; 1,000 pages: 6 MB. Tidy-ups while working add about 4 times that. Closing used to write the whole file after any change, by far the most for big files; now see `tidy_due_on_close` above. The owner's SSD: 15.8 TB written so far, 3% worn by its own count.

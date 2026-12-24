@@ -278,8 +278,8 @@ impl App {
     }
 
     /// The document is being closed (quit, New, Open): a running tidy-up is
-    /// finished, then the file is written anew if it carries replaced parts
-    /// or pictures no shape uses (kept until now for undo).
+    /// finished, then the file is written anew if a tenth of it is replaced
+    /// parts, or it carries pictures no shape uses (kept until now for undo).
     pub fn tidy_on_close(&mut self) {
         if let Some(Ok(done)) = self.canvas.tidy.take().map(|t| t.join()) {
             self.session.finish_tidy(done);

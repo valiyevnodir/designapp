@@ -255,9 +255,12 @@ fn places_of(pdf: &PdfDoc, bytes: &[u8]) -> Places {
         lopdf::xref::XrefEntry::Normal { offset, .. } => Some((id, *offset as u64)),
         _ => None,
     });
+    let xref = crate::update::startxref(bytes).unwrap_or(u64::MAX);
+    let before = bytes.get(xref as usize..).and_then(crate::light::table_before).unwrap_or(0);
     Places {
+        before,
         len: bytes.len() as u64,
-        xref: crate::update::startxref(bytes).unwrap_or(u64::MAX),
+        xref,
         objects: objects.collect(),
         left_out: Default::default(),
     }

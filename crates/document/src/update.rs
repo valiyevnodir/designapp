@@ -53,6 +53,12 @@ impl FileLayout {
     pub fn tidy_due(&self) -> bool {
         self.dead >= TIDY_AFTER.max(self.len / 4)
     }
+
+    /// The same when the document is closed (owner, 24 Dec 2026: from a
+    /// tenth of the file on; writing a big file anew each time wears the disk).
+    pub fn tidy_due_on_close(&self) -> bool {
+        self.dead > 0 && self.dead >= self.len / 10
+    }
 }
 
 /// What a save adds to the end of the file.
@@ -364,16 +370,22 @@ pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTre
         let Ok(key) = stream.dict.get(b"DesignAppOriginal").and_then(|k| k.as_str()) else { continue };
         originals.insert(String::from_utf8_lossy(key).to_string(), *id);
     }
-    // Each object's size on disk: up to the next object (or the end).
-    let mut starts: Vec<(u64, u32)> = places.objects.iter().map(|(&id, &offset)| (offset, id)).collect();
-    starts.sort();
-    let mut size = BTreeMap::new();
-    for (k, &(offset, id)) in starts.iter().enumerate() {
-        let end = starts.get(k + 1).map_or(places.len, |n| n.0);
-        size.insert(id, end.saturating_sub(offset));
-    }
+    // Every save writes all the small parts anew: those before the newest
+    // save are replaced ones. (Pictures and whole fonts are written once.)
     let blob_ids = images.values().flat_map(|&(a, b)| [Some(a), b]).flatten().chain(fonts.values().copied()).chain(originals.values().copied());
-    let blob_bytes: u64 = blob_ids.map(|id: ObjectId| size.get(&id.0).copied().unwrap_or(0)).sum();
+    // The pictures' colour profiles are written once too.
+    let profiles = pdf.objects.iter().filter(|(_, o)| o.as_stream().is_ok_and(|s| s.dict.has(b"N") && !s.dict.has(b"Type"))).map(|(id, _)| *id);
+    let blob_ids = blob_ids.chain(profiles);
+    let (mut blob_bytes, mut older_blobs) = (0, 0);
+    for id in blob_ids {
+        let size = places.left_out.get(&id.0).map(|s| s.1);
+        let size = size.or_else(|| Some(pdf.get_object(id).ok()?.as_stream().ok()?.content.len() as u64)).unwrap_or(0);
+        blob_bytes += size;
+        if places.objects.get(&id.0).is_some_and(|&at| at < places.before) {
+            older_blobs += size;
+        }
+    }
+    let dead = places.before.saturating_sub(older_blobs);
     let max_id = pdf.max_id.max(pdf.trailer.get(b"Size").ok().and_then(|s| s.as_i64().ok()).unwrap_or(0).saturating_sub(1) as u32);
     FileLayout {
         len: places.len,
@@ -382,8 +394,8 @@ pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTre
         images,
         fonts,
         originals,
-        tail: places.len.saturating_sub(blob_bytes),
-        dead: 0,
+        tail: places.len.saturating_sub(blob_bytes + dead),
+        dead,
     }
 }
 
@@ -411,6 +423,8 @@ mod tests {
         let (_, layout) = crate::pdf::to_pdf_with_layout(&Document::sample()).unwrap();
         let due = |len: u64, dead: u64| FileLayout { len: len * MB, dead: dead * MB, ..layout.clone() }.tidy_due();
         assert!(!due(20, 9) && due(20, 10));
+        let on_close = |len: u64, dead: u64| FileLayout { len, dead, ..layout.clone() }.tidy_due_on_close();
+        assert!(!on_close(1000, 99) && on_close(1000, 100) && !on_close(5, 0));
         assert!(!due(1500, 374) && due(1500, 375));
     }
 

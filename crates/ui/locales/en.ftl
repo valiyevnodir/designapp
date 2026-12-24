@@ -599,6 +599,7 @@ print-desktop-failed = The print window reported a problem.
 export-done-one = Saved as { $file }
 export-done-many = { $count } pictures saved in { $folder }
 export-could-not-pack = The picture could not be packed.
+export-tiff-too-big = One TIFF file can hold at most 4 GB. Export fewer pages at once, a lower ppi, or separate files.
 export-one-tiff = One file with all pages
 export-done-tiff = { $count } pages saved in { $file }
 

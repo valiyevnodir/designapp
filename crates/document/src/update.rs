@@ -119,88 +119,154 @@ impl Prepared {
 
     /// Writes it; the same bytes every time.
     pub fn write(&self, out: &mut dyn Write) -> Result<Written> {
+        self.write_with(out, LAST_PLACE)
+    }
+
+    fn write_with(&self, out: &mut dyn Write, last_place: u64) -> Result<Written> {
         let built = &self.built;
         let base = self.before.as_ref().map_or(0, |l| l.len);
-        let mut out = Counted { out, at: base };
-        // A second line of four bytes above 127 marks a file with binary parts.
-        out.write_all(if self.before.is_some() { b"\n" } else { b"%PDF-1.7\n%\xBB\xAD\xC0\xDE\n" })?;
-        // Every object's place (None: a number not in use).
-        let mut offsets: Vec<(u32, Option<u64>)> = Vec::with_capacity(built.pdf.objects.len() + 1);
-        if self.before.is_none() {
-            offsets.push((0, None));
-        }
-        let mut streams = BTreeMap::new();
-        let mut small = Vec::new();
-        for (id, object) in &built.pdf.objects {
-            if self.before.is_none() {
-                // A whole file's table lists every number from 0 on.
-                while let Some(&(last, _)) = offsets.last().filter(|l| l.0 + 1 < id.0) {
-                    offsets.push((last + 1, None));
-                }
-            }
-            offsets.push((id.0, Some(out.at)));
-            small.clear();
-            writeln!(small, "{} {} obj", id.0, id.1)?;
-            let Object::Stream(stream) = object else {
-                write_object(&mut small, object)?;
-                small.extend_from_slice(b"\nendobj\n");
-                out.write_all(&small)?;
-                continue;
-            };
-            let later = built.later.get(id);
-            let len = later.map_or(stream.content.len() as u64, |l| l.len());
-            write_dictionary(&mut small, &stream.dict, Some(len))?;
-            small.extend_from_slice(b"\nstream\n");
-            out.write_all(&small)?;
-            let packed = stream.dict.get(b"Filter").ok().and_then(|f| f.as_name().ok()) == Some(b"FlateDecode".as_slice());
-            streams.insert(*id, crate::image::Span { offset: out.at, len, packed });
-            match later {
-                Some(l) => l.write(&mut out)?,
-                None => out.write_all(&stream.content)?,
-            }
-            out.write_all(b"\nendstream\nendobj\n")?;
-        }
-        let xref = out.at;
-        let mut end = b"xref\n".to_vec();
-        // Subsections of consecutive object numbers; each entry is exactly 20 bytes.
-        let mut i = 0;
-        while i < offsets.len() {
-            let mut j = i + 1;
-            while j < offsets.len() && offsets[j].0 == offsets[j - 1].0 + 1 {
-                j += 1;
-            }
-            writeln!(end, "{} {}", offsets[i].0, j - i)?;
-            for (_, offset) in &offsets[i..j] {
-                match offset {
-                    Some(offset) => writeln!(end, "{offset:010} 00000 n ")?,
-                    None => writeln!(end, "0000000000 65535 f ")?,
-                }
-            }
-            i = j;
-        }
-        let next_id = built.pdf.max_id + 1;
-        let mut trailer = lopdf::Dictionary::new();
-        trailer.set("Size", next_id as i64);
-        trailer.set("Root", built.pdf.trailer.get(b"Root")?.clone());
-        if let Some(before) = &self.before {
-            trailer.set("Prev", before.prev_xref as i64);
-        }
-        end.extend_from_slice(b"trailer\n");
-        write_object(&mut end, &Object::Dictionary(trailer))?;
-        write!(end, "\nstartxref\n{xref}\n%%EOF\n")?;
-        out.write_all(&end)?;
+        let Ended { len, table: xref, next_id, streams } = write_objects(&built.pdf, &built.later, self.before.as_ref().map(|l| (l.len, l.prev_xref)), out, last_place)?;
         let layout = FileLayout {
-            len: out.at,
+            len,
             prev_xref: xref,
             next_id,
             images: built.images.clone(),
             fonts: built.fonts.clone(),
             originals: built.originals.clone(),
-            tail: (out.at - base).saturating_sub(built.blob_bytes),
+            tail: (len - base).saturating_sub(built.blob_bytes),
             dead: self.before.as_ref().map_or(0, |l| l.dead + l.tail),
         };
         Ok(Written { layout, streams })
     }
+}
+
+/// The biggest place the classic table can name (10 digits, about 10 GB).
+/// With anything further on, the table is written in the newer form (a
+/// "cross-reference stream", PDF 1.5 of 2003), whose places take 6 bytes
+/// here: up to 281,000 GB, more than disks' file systems hold.
+pub(crate) const LAST_PLACE: u64 = 9_999_999_999;
+
+/// How a written file ends.
+pub(crate) struct Ended {
+    /// The file's length.
+    pub len: u64,
+    /// Where its newest table starts.
+    pub table: u64,
+    /// The first object number not used yet.
+    pub next_id: u32,
+    /// Where each stream's bytes are.
+    pub streams: BTreeMap<ObjectId, crate::image::Span>,
+}
+
+/// Writes a whole PDF file, or (`before`: the file's length and its newest
+/// table's place) what is added to the end of one, with the classic table
+/// every PDF reader knows, as long as every place is up to `last_place`.
+pub(crate) fn write_objects(
+    pdf: &PdfDoc,
+    later: &crate::pdf::LaterStreams,
+    before: Option<(u64, u64)>,
+    out: &mut dyn Write,
+    last_place: u64,
+) -> Result<Ended> {
+    let mut out = Counted { out, at: before.map_or(0, |b| b.0) };
+    // A second line of four bytes above 127 marks a file with binary parts.
+    out.write_all(if before.is_some() { b"\n" } else { b"%PDF-1.7\n%\xBB\xAD\xC0\xDE\n" })?;
+    // Every object's place (None: a number not in use).
+    let mut offsets: Vec<(u32, Option<u64>)> = Vec::with_capacity(pdf.objects.len() + 1);
+    if before.is_none() {
+        offsets.push((0, None));
+    }
+    let mut streams = BTreeMap::new();
+    let mut small = Vec::new();
+    for (id, object) in &pdf.objects {
+        if before.is_none() {
+            // A whole file's table lists every number from 0 on.
+            while let Some(&(last, _)) = offsets.last().filter(|l| l.0 + 1 < id.0) {
+                offsets.push((last + 1, None));
+            }
+        }
+        offsets.push((id.0, Some(out.at)));
+        small.clear();
+        writeln!(small, "{} {} obj", id.0, id.1)?;
+        let Object::Stream(stream) = object else {
+            write_object(&mut small, object)?;
+            small.extend_from_slice(b"\nendobj\n");
+            out.write_all(&small)?;
+            continue;
+        };
+        let later = later.get(id);
+        let len = later.map_or(stream.content.len() as u64, |l| l.len());
+        write_dictionary(&mut small, &stream.dict, Some(len))?;
+        small.extend_from_slice(b"\nstream\n");
+        out.write_all(&small)?;
+        let packed = stream.dict.get(b"Filter").ok().and_then(|f| f.as_name().ok()) == Some(b"FlateDecode".as_slice());
+        streams.insert(*id, crate::image::Span { offset: out.at, len, packed });
+        match later {
+            Some(l) => l.write(&mut out)?,
+            None => out.write_all(&stream.content)?,
+        }
+        out.write_all(b"\nendstream\nendobj\n")?;
+    }
+    let xref = out.at;
+    let next_id = pdf.max_id + 1;
+    let mut trailer = lopdf::Dictionary::new();
+    trailer.set("Size", next_id as i64);
+    trailer.set("Root", pdf.trailer.get(b"Root")?.clone());
+    if let Ok(info) = pdf.trailer.get(b"Info") {
+        trailer.set("Info", info.clone());
+    }
+    if let Some((_, table)) = before {
+        trailer.set("Prev", table as i64);
+    }
+    if xref > last_place {
+        // The table is an object of its own, listed in itself.
+        offsets.push((next_id, Some(xref)));
+        let mut index: Vec<Object> = Vec::new();
+        let mut places = Vec::with_capacity(offsets.len() * 9);
+        for (k, &(id, offset)) in offsets.iter().enumerate() {
+            if k == 0 || offsets[k - 1].0 + 1 != id {
+                let run = offsets[k..].iter().zip(id..).take_while(|(o, id)| o.0 == *id).count();
+                index.push((id as i64).into());
+                index.push((run as i64).into());
+            }
+            places.push(offset.is_some() as u8);
+            places.extend_from_slice(&offset.unwrap_or(0).to_be_bytes()[2..]);
+            places.extend_from_slice(&if offset.is_some() { 0u16 } else { u16::MAX }.to_be_bytes());
+        }
+        trailer.set("Type", Object::Name(b"XRef".to_vec()));
+        trailer.set("Size", next_id as i64 + 1);
+        trailer.set("Index", index);
+        trailer.set("W", vec![1.into(), 6.into(), 2.into()]);
+        let mut end = format!("{next_id} 0 obj\n").into_bytes();
+        write_dictionary(&mut end, &trailer, Some(places.len() as u64))?;
+        end.extend_from_slice(b"\nstream\n");
+        end.extend_from_slice(&places);
+        write!(end, "\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n")?;
+        out.write_all(&end)?;
+        return Ok(Ended { len: out.at, table: xref, next_id: next_id + 1, streams });
+    }
+    let mut end = b"xref\n".to_vec();
+    // Subsections of consecutive object numbers; each entry is exactly 20 bytes.
+    let mut i = 0;
+    while i < offsets.len() {
+        let mut j = i + 1;
+        while j < offsets.len() && offsets[j].0 == offsets[j - 1].0 + 1 {
+            j += 1;
+        }
+        writeln!(end, "{} {}", offsets[i].0, j - i)?;
+        for (_, offset) in &offsets[i..j] {
+            match offset {
+                Some(offset) => writeln!(end, "{offset:010} 00000 n ")?,
+                None => writeln!(end, "0000000000 65535 f ")?,
+            }
+        }
+        i = j;
+    }
+    end.extend_from_slice(b"trailer\n");
+    write_object(&mut end, &Object::Dictionary(trailer))?;
+    write!(end, "\nstartxref\n{xref}\n%%EOF\n")?;
+    out.write_all(&end)?;
+    Ok(Ended { len: out.at, table: xref, next_id, streams })
 }
 
 /// One PDF object in the file's own syntax (ISO 32000, 7.3). Strings are
@@ -387,5 +453,73 @@ mod tests {
         let (file, layout) = crate::pdf::to_pdf_with_layout(&doc).unwrap();
         assert_eq!(startxref(&file), Some(layout.prev_xref));
         assert!(file[layout.prev_xref as usize..].starts_with(b"xref"));
+    }
+
+    /// The table's newer form (used past 10 GB), in a whole file and on top
+    /// of a classic one: read the same by us and by the PDF library.
+    #[test]
+    fn the_newer_table_form_reads_back_the_same() {
+        let dir = std::env::temp_dir().join(format!("designapp-xref-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.pdf");
+        for first_limit in [0, LAST_PLACE] {
+            let mut doc = with_picture();
+            let mut bytes = Vec::new();
+            let mut written = Prepared::whole(&doc).unwrap().write_with(&mut bytes, first_limit).unwrap();
+            for save in 0..3 {
+                std::fs::write(&path, &bytes).unwrap();
+                assert_eq!(written.layout.len, bytes.len() as u64);
+                let light = crate::file::open_checked_from_path(&path).unwrap();
+                assert_eq!((light.status, light.recovered), (crate::load::ContentStatus::Unchanged, false), "save {save}");
+                let layout = light.layout.expect("saves can be added");
+                assert_eq!((layout.next_id, layout.prev_xref, &layout.images), (written.layout.next_id, written.layout.prev_xref, &written.layout.images));
+                let whole = crate::load::from_pdf_bytes(&bytes).unwrap();
+                assert!(light.document == doc && whole == doc, "save {save}");
+                doc.pages[0].objects[0] = {
+                    let mut o = doc.pages[0].objects[0].clone();
+                    o.name = Some(format!("save {save}"));
+                    o
+                };
+                written = Prepared::update(&doc, &written.layout).unwrap().write_with(&mut bytes, 0).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file of 11 GB (nearly all of it a gap that takes no room on the
+    /// disk): saved into, opened, and opened again after a save cut off
+    /// halfway, all without reading it whole.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn files_over_10_gb_are_saved_opened_and_recovered() {
+        use crate::file::{append_and_check, open_checked_from_path, save_whole_with_layout};
+        const GB: u64 = 1_000_000_000;
+        let dir = std::env::temp_dir().join(format!("designapp-11-gb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.pdf");
+        let mut doc = with_picture();
+        let mut layout = save_whole_with_layout(&doc, &path).unwrap();
+        layout.len = 11 * GB;
+        let resize = |len: u64| std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len).unwrap();
+        resize(layout.len);
+        let mut versions = Vec::new();
+        for save in 0..2 {
+            doc.pages[0].objects[0].name = Some(format!("save {save}"));
+            layout = append_and_check(&path, layout.len, &Prepared::update(&doc, &layout).unwrap()).unwrap().layout;
+            let back = open_checked_from_path(&path).unwrap();
+            assert!(back.document == doc && !back.recovered && layout.prev_xref > LAST_PLACE);
+            assert_eq!(back.layout.unwrap().next_id, layout.next_id);
+            for (key, data) in &back.document.image_data {
+                assert_eq!(data.in_memory().unwrap().key(), *key);
+            }
+            versions.push((doc.clone(), layout.len));
+        }
+        // The second save cut off: at its very end, and in its middle.
+        for cut in [layout.len - 3, (versions[0].1 + layout.len) / 2] {
+            resize(cut);
+            let back = open_checked_from_path(&path).unwrap();
+            assert!(back.recovered && back.layout.is_none() && back.document == versions[0].0);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

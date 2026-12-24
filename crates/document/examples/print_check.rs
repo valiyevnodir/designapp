@@ -6,13 +6,13 @@
 //! the chosen way, cropped JPEGs cut on their grid with CUT_PICTURES=1; prints
 //! how long it took).
 use document::model::Document;
-use document::pdf::{print_pdf, PrintOptions};
+use document::pdf::{write_print_pdf, PrintOptions};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("usage: print_check <out.pdf> [working.pdf [ppi]]");
     let doc = match args.next() {
-        Some(working) => document::load::from_pdf_bytes(&std::fs::read(&working).expect("read")).expect("a DesignApp file"),
+        Some(working) => document::file::open_checked_from_path(std::path::Path::new(&working)).expect("a DesignApp file").document,
         None => Document::sample(),
     };
     let picture_ppi = args.next().and_then(|v| v.parse::<f64>().ok());
@@ -34,7 +34,10 @@ fn main() {
     };
     let start = std::time::Instant::now();
     let all: Vec<usize> = (0..doc.pages.len()).collect();
-    let pdf = print_pdf(&doc, &all, &options).expect("print PDF");
-    println!("{path}: {} KB in {:.2} s", pdf.len() / 1024, start.elapsed().as_secs_f64());
-    std::fs::write(&path, pdf).expect("write");
+    let folder = std::path::Path::new(&path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let spill = document::spill::Spill::new(folder).expect("a temporary file");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&path).expect("write"));
+    write_print_pdf(&doc, &all, &options, &mut out, Some(&spill)).expect("print PDF");
+    drop(out);
+    println!("{path}: {} KB in {:.2} s", std::fs::metadata(&path).unwrap().len() / 1024, start.elapsed().as_secs_f64());
 }

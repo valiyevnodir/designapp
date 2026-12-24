@@ -177,10 +177,23 @@ pub fn open_from_path(path: &Path) -> Result<Document, OpenError> {
 pub fn open_checked_from_path(path: &Path) -> Result<Loaded, OpenError> {
     let file = crate::image::OpenFile::open(path).map_err(OpenError::Io)?;
     // Our own files: without reading the pictures into memory.
-    if let Ok(Some(light)) = crate::light::read(&file) {
+    let light = crate::light::read(&file);
+    let plain = matches!(light, Ok(Some(_)));
+    if let Ok(Some(light)) = light {
         if let Ok(loaded) = crate::load::from_light_file(&light, file.clone()) {
             return Ok(loaded);
         }
+    }
+    // A save cut off halfway: the version before it, also without the
+    // pictures. (Over 4 GB this is the only way: the PDF library counts
+    // places with 32 bits.) A big file another program wrote is not taken
+    // for a damaged one.
+    let too_big = file.len().map_err(OpenError::Io)? > u32::MAX as u64;
+    if let Some(loaded) = recover_light(&file, too_big && (plain || !crate::light::has_table(&file))) {
+        return Ok(loaded);
+    }
+    if too_big {
+        return Err(OpenError::Load(LoadError::NotAPdf("a file over 4 GB that another program changed, or damaged".into())));
     }
     // Any other form, or damaged: the whole file.
     let bytes = fs::read(path).map_err(OpenError::Io)?;
@@ -197,6 +210,23 @@ pub fn open_checked_from_path(path: &Path) -> Result<Loaded, OpenError> {
         }
         Err(e) => recover(&bytes, &file).ok_or(OpenError::Load(e)),
     }
+}
+
+/// The newest complete version when more follows it (a save cut off
+/// halfway); `any`: also when the newest end itself is damaged.
+fn recover_light(file: &std::sync::Arc<crate::image::OpenFile>, any: bool) -> Option<Loaded> {
+    for (k, end) in crate::light::ends(file).ok()?.take(100).enumerate() {
+        if k == 0 && !any && crate::light::nothing_after(file, end) {
+            return None;
+        }
+        let Ok(Some(light)) = crate::light::read_until(file, end) else { continue };
+        if let Ok(mut loaded) = crate::load::from_light_file(&light, file.clone()) {
+            loaded.recovered = true;
+            loaded.layout = None;
+            return Some(loaded);
+        }
+    }
+    None
 }
 
 /// Anything but white space after the last "%%EOF"?

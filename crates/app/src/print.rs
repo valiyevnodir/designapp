@@ -143,14 +143,21 @@ fn chosen_paper(chosen: &Chosen) -> Option<document::pdf::Paper> {
 /// packing with its JPEG quality, cropped JPEGs cut on their grid (Step 20d).
 type Pictures = (Option<f64>, (document::model::PicturePacking, u8), bool);
 
-fn print_bytes(doc: &document::model::Document, current: usize, title: &str, chosen: &Chosen, pictures: Pictures) -> Result<Vec<u8>, String> {
+fn write_print(doc: &document::model::Document, current: usize, title: &str, chosen: &Chosen, pictures: Pictures, path: &std::path::Path) -> Result<(), String> {
     let pages = chosen_pages(chosen, doc.pages.len(), current);
     // To a file: KDE's portal copies our PDF as it is, so the paper is ours
     // to apply; to a printer it gives the paper to the printing system.
     let to_file = chosen.contains_key("output-uri");
     let paper = if to_file { chosen_paper(chosen) } else { None };
     let options = document::pdf::PrintOptions { title: title.to_string(), page_only: true, paper, picture_ppi: pictures.0, picture_packing: pictures.1, cut_pictures: pictures.2, ..Default::default() };
-    document::pdf::print_pdf(doc, &pages, &options).map_err(|e| e.to_string())
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let spill = path.parent().and_then(|f| document::spill::Spill::new(f).ok());
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).map_err(failed)?);
+    document::pdf::write_print_pdf(doc, &pages, &options, &mut out, spill.as_ref()).map_err(|e| e.to_string())?;
+    std::io::Write::flush(&mut out).map_err(failed)?;
+    drop(spill);
+    render::give_back_memory();
+    Ok(())
 }
 
 /// ~/Documents (or the home folder).
@@ -204,13 +211,6 @@ fn print_file(title: &str) -> Option<PathBuf> {
     Some(folder.join(format!("{}.pdf", file_name(title))))
 }
 
-/// Writes the PDF where the portal can read it.
-fn write_print_file(bytes: &[u8], title: &str) -> Result<PathBuf, String> {
-    let path = print_file(title).ok_or_else(|| tr!("print-no-cache"))?;
-    std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(path)
-}
-
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
 fn portal_print(doc: &document::model::Document, current: usize, title: &str, start_file: Option<PathBuf>, pictures: Pictures) -> PrintAnswer {
     // No session bus at all: nothing to print with.
@@ -219,7 +219,12 @@ fn portal_print(doc: &document::model::Document, current: usize, title: &str, st
     };
     let page = &doc.pages[current];
     let size = (page.width.to_mm(), page.height.to_mm());
-    let make = |chosen: &Chosen| -> Result<PathBuf, String> { write_print_file(&print_bytes(doc, current, title, chosen, pictures)?, title) };
+    let make = |chosen: &Chosen| -> Result<PathBuf, String> {
+        // Where the portal can read it.
+        let path = print_file(title).ok_or_else(|| tr!("print-no-cache"))?;
+        write_print(doc, current, title, chosen, pictures, &path)?;
+        Ok(path)
+    };
     match portal_print_inner(&conn, size, title, start_file, make) {
         Ok(answer) => answer,
         Err(e) => {

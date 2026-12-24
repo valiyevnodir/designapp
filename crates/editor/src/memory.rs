@@ -103,6 +103,18 @@ pub fn picture_budget(mode: MemoryMode, kept_now: u64) -> u64 {
     }
 }
 
+/// The folder for the app's own short-lived files (~/.cache/designapp): on
+/// the disk, unlike /tmp on many computers.
+pub fn scratch_folder() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(cache.join("designapp"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

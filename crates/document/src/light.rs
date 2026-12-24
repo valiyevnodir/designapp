@@ -37,7 +37,48 @@ pub(crate) struct LightFile {
 /// None: not in the plain form DesignApp writes, or anything after its end
 /// (a save cut off halfway): it must be read whole.
 pub(crate) fn read(file: &OpenFile) -> io::Result<Option<LightFile>> {
-    let len = file.len()?;
+    read_until(file, file.len()?)
+}
+
+/// The ends of versions ("%%EOF") in a file, newest first: where each one
+/// ends. Read 1 MB at a time, so also a huge file is no problem.
+pub(crate) fn ends(file: &OpenFile) -> io::Result<impl Iterator<Item = u64> + '_> {
+    let mut from = file.len()?;
+    let mut found: Vec<u64> = Vec::new();
+    Ok(std::iter::from_fn(move || loop {
+        if let Some(end) = found.pop() {
+            return Some(end);
+        }
+        if from == 0 {
+            return None;
+        }
+        // 4 bytes more: a mark lying across two parts.
+        let to = from;
+        from = from.saturating_sub(1 << 20);
+        let part = file.read_at(from, (to - from + 4).min(file.len().ok()? - from)).ok()?;
+        found = part.windows(5).enumerate().filter(|(_, w)| *w == b"%%EOF").map(|(at, _)| from + at as u64 + 5).collect();
+    }))
+}
+
+/// Only white space from `at` to the file's end?
+pub(crate) fn nothing_after(file: &OpenFile, at: u64) -> bool {
+    let rest = file.len().unwrap_or(0).saturating_sub(at);
+    rest <= 1024 && file.read_at(at, rest).is_ok_and(|b| b.iter().all(u8::is_ascii_whitespace))
+}
+
+/// Does the file's newest table start like one (perhaps another program's)?
+pub(crate) fn has_table(file: &OpenFile) -> bool {
+    let start = || {
+        let len = file.len().ok()?;
+        let from = len.saturating_sub(1024);
+        let at = crate::update::startxref(&file.read_at(from, len - from).ok()?).filter(|&at| at < len)?;
+        file.read_at(at, 24.min(len - at)).ok()
+    };
+    start().is_some_and(|b| b.starts_with(b"xref") || b.windows(4).any(|w| w == b" obj"))
+}
+
+/// `read` of the file as it was when it was `len` bytes long.
+pub(crate) fn read_until(file: &OpenFile, len: u64) -> io::Result<Option<LightFile>> {
     let Some(tables) = Tables::read(file, len)? else { return Ok(None) };
     let mut objects = BTreeMap::new();
     let mut left_out = BTreeMap::new();
@@ -100,6 +141,12 @@ impl Tables {
             if at >= len || !all.edges.insert(at) {
                 return Ok(None);
             }
+            if !file.read_at(at, 4.min(len - at))?.starts_with(b"xref") {
+                let Some((id, dict, data)) = stream_table(file, at, len)? else { return Ok(None) };
+                let Some(before) = all.add_stream(id, &dict, &data, len) else { return Ok(None) };
+                next = before;
+                continue;
+            }
             // The table's length is not known before: read on until its end.
             let mut size = 64 * 1024;
             let text = loop {
@@ -114,6 +161,46 @@ impl Tables {
             next = before;
         }
         Ok((!all.entries.is_empty()).then_some(all))
+    }
+
+    /// `add` for a table in the newer form.
+    fn add_stream(&mut self, own: u32, dict: &[u8], data: &[u8], len: u64) -> Option<Option<u64>> {
+        let dict = std::str::from_utf8(dict).ok()?;
+        let numbers = |name: &str| -> Option<Vec<u64>> { entry(dict, name)?.trim_matches(['[', ']']).split_ascii_whitespace().map(|n| n.parse().ok()).collect() };
+        let size = *numbers("/Size")?.first()?;
+        let widths = numbers("/W")?;
+        let [kind, place, generation] = widths[..] else { return None };
+        if kind != 1 || place > 8 || generation > 8 {
+            return None;
+        }
+        let mut rows = data.chunks_exact((kind + place + generation) as usize);
+        let index = numbers("/Index").unwrap_or_else(|| vec![0, size]);
+        // The table itself is not a part of the document.
+        self.entries.entry(own).or_insert(None);
+        for run in index.as_chunks::<2>().0 {
+            for k in 0..run[1] {
+                let row = rows.next()?;
+                let number = |part: &[u8]| part.iter().fold(0u64, |v, &b| (v << 8) | b as u64);
+                let offset = number(&row[1..1 + place as usize]);
+                let place = match row[0] {
+                    1 if offset < len && number(&row[1 + place as usize..]) == 0 => {
+                        self.edges.insert(offset);
+                        Some(offset)
+                    }
+                    0 => None,
+                    _ => return None,
+                };
+                self.entries.entry(u32::try_from(run[0].checked_add(k)?).ok()?).or_insert(place);
+            }
+        }
+        if self.trailer.is_empty() {
+            let info = entry(dict, "/Info").map_or(String::new(), |i| format!("/Info {i}"));
+            self.trailer = format!("trailer\n<</Size {size}/Root {}{info}>>", entry(dict, "/Root")?).into_bytes();
+        }
+        Some(match entry(dict, "/Prev") {
+            Some(before) => Some(before.parse().ok()?),
+            None => None,
+        })
     }
 
     /// Adds one table (newer ones come first and win); gives the table
@@ -160,6 +247,39 @@ impl Tables {
         }
         Some(before)
     }
+}
+
+/// A table in the newer form (files over 10 GB): its object number, its
+/// dictionary and its bytes. None: not one, or not as DesignApp writes it.
+#[allow(clippy::type_complexity)]
+fn stream_table(file: &OpenFile, at: u64, len: u64) -> io::Result<Option<(u32, Vec<u8>, Vec<u8>)>> {
+    let mut size = 64 * 1024;
+    let (head, data_at) = loop {
+        let head = file.read_at(at, size.min(len - at))?;
+        match stream_start(&head) {
+            Some(data_at) => break (head, data_at),
+            None if size >= len - at || size > 64 << 20 => return Ok(None),
+            None => size *= 4,
+        }
+    };
+    let parts = || {
+        let text = std::str::from_utf8(&head[..data_at]).ok()?;
+        let (number, rest) = text.split_once(' ')?;
+        let dict = rest.strip_prefix("0 obj")?.trim_start();
+        let ours = entry(dict, "/Type")?.starts_with("/XRef") && ["/Filter", "/Encrypt", "/XRefStm"].iter().all(|n| !dict.contains(n));
+        let length: u64 = entry(dict, "/Length")?.parse().ok()?;
+        (ours && length <= len - at - data_at as u64).then(|| Some((number.parse().ok()?, dict.as_bytes().to_vec(), length)))?
+    };
+    let Some((id, dict, length)) = parts() else { return Ok(None) };
+    Ok(Some((id, dict, file.read_at(at + data_at as u64, length)?)))
+}
+
+/// A plain value (number, reference, list of numbers, name) in a dictionary.
+fn entry<'a>(dict: &'a str, name: &str) -> Option<&'a str> {
+    let at = dict.match_indices(name).map(|(i, _)| i + name.len()).find(|&i| !dict[i..].starts_with(|c: char| c.is_ascii_alphanumeric()))?;
+    let value = dict[at..].trim_start();
+    let end = value.char_indices().skip(1).find(|(_, c)| matches!(c, '/' | '>')).map_or(value.len(), |(i, _)| i);
+    Some(value[..end].trim_end())
 }
 
 /// Is this the start of a picture (or a picture's original file) with its

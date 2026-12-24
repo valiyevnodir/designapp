@@ -163,6 +163,57 @@ pub fn picture_document(pictures: Vec<(document::image::Imported, Option<String>
     doc
 }
 
+/// A picture file read.
+pub enum ReadFile {
+    Picture(Box<document::image::Imported>),
+    /// A file with several pages: its bytes (the user chooses the page).
+    SeveralPages(std::sync::Arc<Vec<u8>>),
+    Problem(String),
+}
+
+/// Reads picture files, up to 4 at a time (same order as `paths`). Each one
+/// read is put into `spill` at once, so many big photos never pile up in
+/// memory; the next save copies them from there into the working file.
+pub fn read_files(paths: &[std::path::PathBuf], spill: Option<&document::spill::Spill>) -> Vec<ReadFile> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let read = |path: &std::path::Path| -> ReadFile {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => return ReadFile::Problem(e.to_string()),
+        };
+        if document::image::page_count(&bytes) > 1 {
+            return ReadFile::SeveralPages(std::sync::Arc::new(bytes));
+        }
+        match document::image::import(&bytes) {
+            Ok(mut picture) => {
+                drop(bytes);
+                if let Some(spill) = spill {
+                    picture.data = spill.keep(picture.data, true);
+                    picture.original = picture.original.map(|o| spill.keep_original(o));
+                }
+                ReadFile::Picture(Box::new(picture))
+            }
+            Err(e) => ReadFile::Problem(e),
+        }
+    };
+    let next = AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::with_capacity(paths.len()));
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4).min(paths.len());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = paths.get(i) else { break };
+                let one = read(path);
+                done.lock().unwrap_or_else(|e| e.into_inner()).push((i, one));
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
 /// Several pictures side by side in a row (5 mm apart), the whole row
 /// centered on `center` (page coordinates; None = the middle of the
 /// margins), each its own size as in `placed`; tops lined up on the

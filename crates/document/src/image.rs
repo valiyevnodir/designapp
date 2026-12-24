@@ -316,7 +316,7 @@ pub struct Imported {
     pub ppi: Option<f64>,
     /// The file as it came in, when the PDF version does not hold all of it
     /// (Step 15e-2: kept beside the picture, given back on copy).
-    pub original: Option<Arc<Vec<u8>>>,
+    pub original: Option<OriginalData>,
     /// The usual ending of its kind of file ("jpg", "png", "tif", "webp", "gif").
     pub extension: &'static str,
     /// Photoshop layers (layered TIFF or .psd, Step 15f-2): placed as a
@@ -491,7 +491,7 @@ impl ImageData {
     }
 
     /// The same picture as kept in `file` at `main` (and `mask`), once it is
-    /// safely there (None when it already is, or the spans do not fit).
+    /// safely there (None when the spans do not fit).
     pub fn in_file(&self, file: &Arc<OpenFile>, main: Span, mask: Option<Span>) -> Option<ImageData> {
         let (width, height) = self.raw_size();
         let form = match self {
@@ -503,7 +503,12 @@ impl ImageData {
                 InFileForm::Pixels { look: look.clone() }
             }
             ImageData::Packed { look, packing, .. } => InFileForm::Packed { look: look.clone(), packing: *packing },
-            ImageData::InFile(_) => return None,
+            ImageData::InFile(f) => {
+                if f.mask.is_some() != mask.is_some() {
+                    return None;
+                }
+                f.form.clone()
+            }
         };
         Some(ImageData::InFile(InFile { key: self.key(), width, height, form, main, mask, file: file.clone() }))
     }
@@ -795,7 +800,7 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
         let (data, ppi) = crate::layers::psd_picture(bytes).ok_or_else(|| "this Photoshop file cannot be read".to_string())?;
         let layers = crate::layers::read(bytes).map(Arc::new);
         // A .psd always keeps its original: the PDF holds only its pixels.
-        return Ok(Imported { data, ppi: meaningful(ppi), original: Some(Arc::new(bytes.to_vec())), extension: "psd", layers });
+        return Ok(Imported { data, ppi: meaningful(ppi), original: Some(OriginalData::Memory(Arc::new(bytes.to_vec()))), extension: "psd", layers });
     }
     let mut imported = import_flat(bytes)?;
     if imported.extension == "tif" && imported.original.is_some() {
@@ -854,12 +859,18 @@ fn import_flat(bytes: &[u8]) -> Result<Imported, String> {
         image::ImageFormat::Tiff => kept.is_none() || tiff_has_more(bytes),
         _ => false,
     };
-    let original = needs_original.then(|| Arc::new(bytes.to_vec()));
+    let original = needs_original.then(|| OriginalData::Memory(Arc::new(bytes.to_vec())));
     if let Some(data) = kept {
         return Ok(Imported { data, ppi: meaningful(ppi), original, extension, layers: None });
     }
     use image::ImageDecoder;
-    let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    // As big as memory allows (the library's own limit is 512 MB). A number
+    // rather than none: then too little memory is a message, not a crash.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(isize::MAX as u64);
+    reader.limits(limits);
+    let mut decoder = reader
         .into_decoder()
         .map_err(|e| format!("the picture cannot be read: {e}"))?;
     let icc = decoder.icc_profile().ok().flatten().map(Arc::new);
@@ -1386,9 +1397,9 @@ impl crate::model::Document {
     pub fn remember_import(&mut self, imported: &Imported, name: Option<&str>) {
         let key = imported.data.key();
         self.picture_kinds.entry(key.clone()).or_insert_with(|| imported.extension.to_string());
-        let Some(bytes) = &imported.original else { return };
+        let Some(data) = &imported.original else { return };
         let name = name.filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| format!("Picture.{}", imported.extension));
-        self.originals.entry(key).or_insert_with(|| Arc::new(Original::new(name, bytes.clone())));
+        self.originals.entry(key).or_insert_with(|| Arc::new(Original { name, data: data.clone() }));
     }
 }
 

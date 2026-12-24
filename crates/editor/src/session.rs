@@ -297,7 +297,8 @@ impl Session {
     }
 
     /// Pictures that were just added to the end of the file (and read back
-    /// exactly) leave memory: they are read from the file from now on.
+    /// exactly) leave memory, or the file they waited in: they are read from
+    /// this file from now on.
     fn release_added(&mut self, before: &FileLayout, update_layout: &FileLayout, streams: &std::collections::BTreeMap<document::update::ObjectId, document::image::Span>) {
         let Some(file) = self.open_file.clone() else { return };
         for (key, (main_id, mask_id)) in &update_layout.images {
@@ -316,10 +317,8 @@ impl Session {
                 continue;
             }
             let (Some(original), Some(&span)) = (self.doc.originals.get(key), streams.get(id)) else { continue };
-            if !original.is_in_file() {
-                let in_file = original.in_file(&file, span);
-                self.doc.originals.insert(key.clone(), Arc::new(in_file));
-            }
+            let in_file = original.in_file(&file, span);
+            self.doc.originals.insert(key.clone(), Arc::new(in_file));
         }
     }
 
@@ -717,7 +716,7 @@ mod tests {
         let picture = |seed: u32| ImageData::Pixels { width: 8, height: 8, look: Look::plain(1), data: (0..64).map(|i| (i * seed) as u8).collect(), alpha: None };
         let mut x: u32 = 3;
         let noise: Vec<u8> = (0..5000).map(|_| { x = x.wrapping_mul(1103515245).wrapping_add(12345); (x >> 16) as u8 }).collect();
-        let first = Imported { data: picture(3), ppi: None, original: Some(Arc::new(noise.clone())), extension: "gif", layers: None };
+        let first = Imported { data: picture(3), ppi: None, original: Some(document::image::OriginalData::Memory(Arc::new(noise.clone()))), extension: "gif", layers: None };
         s.doc.remember_import(&first, Some("kätzchen.gif"));
         let o = crate::images::placed(&mut s.doc, 0, first.data.clone(), None, None, None);
         s.doc.pages[0].objects.push(o);
@@ -728,7 +727,7 @@ mod tests {
         assert!(kept.is_in_file(), "saved whole: read from the file from now on");
         assert_eq!(kept.bytes().unwrap().as_slice(), noise.as_slice());
         // A second one goes to the end of the file (packed: it is all zeros).
-        let second = Imported { data: picture(5), ppi: None, original: Some(Arc::new(vec![0; 9000])), extension: "webp", layers: None };
+        let second = Imported { data: picture(5), ppi: None, original: Some(document::image::OriginalData::Memory(Arc::new(vec![0; 9000]))), extension: "webp", layers: None };
         s.doc.remember_import(&second, None);
         let o = crate::images::placed(&mut s.doc, 0, second.data.clone(), None, None, None);
         s.doc.pages[0].objects.push(o);
@@ -770,7 +769,7 @@ mod tests {
         let imported = Imported {
             data: ImageData::Pixels { width: 8, height: 8, look: Look::plain(3), data: vec![9; 192], alpha: None },
             ppi: None,
-            original: Some(Arc::new(original.clone())),
+            original: Some(document::image::OriginalData::Memory(Arc::new(original.clone()))),
             extension: "psd",
             layers: Some(Arc::new(layers)),
         };
@@ -787,6 +786,56 @@ mod tests {
         let back = document::file::open_from_path(s.file().unwrap()).unwrap();
         let kept = back.originals.values().next().expect("the original came back");
         assert_eq!(kept.bytes().unwrap().as_slice(), original.as_slice());
+    }
+
+    #[test]
+    fn placed_photos_wait_on_the_disk_and_move_into_the_file() {
+        use crate::images::{placed, read_files, ReadFile};
+        let lib = test_dir::fresh("placed-photos");
+        let photos = test_dir::fresh("placed-photos-from");
+        // Two JPEGs of about 200 KB (a header, then bytes), and no picture.
+        let mut paths = Vec::new();
+        let mut files = Vec::new();
+        for k in 0..2u32 {
+            let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0, 40, 0, 40, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xFF, 0xDA, 0, 2];
+            bytes.extend((0..200_000u32).map(|i| ((i + k).wrapping_mul(2654435761) >> 24) as u8));
+            paths.push(photos.join(format!("{k}.jpg")));
+            fs::write(&paths[k as usize], &bytes).unwrap();
+            files.push(bytes);
+        }
+        paths.push(photos.join("notes.txt"));
+        fs::write(&paths[2], b"not a picture").unwrap();
+        let mut s = Session::new(blank(), Some(&lib));
+        s.mark_changed();
+        s.save_now(Some(&lib));
+        let spill = document::spill::Spill::new(&photos).unwrap();
+        let read = read_files(&paths, Some(&spill));
+        assert!(matches!(read[2], ReadFile::Problem(_)));
+        let mut keys = Vec::new();
+        for r in read {
+            let ReadFile::Picture(p) = r else { continue };
+            assert!(p.data.is_in_file(), "not in memory");
+            keys.push(p.data.key());
+            let object = placed(&mut s.doc, 0, p.data, None, None, None);
+            s.doc.pages[0].objects.push(object);
+        }
+        // The photos themselves may go away: they are not linked.
+        drop(spill);
+        fs::remove_dir_all(&photos).unwrap();
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let file = s.file().unwrap().to_path_buf();
+        let back = document::file::open_checked_from_path(&file).unwrap().document;
+        for (key, bytes) in keys.iter().zip(&files) {
+            let document::image::ImageData::InFile(f) = s.doc.image_data[key].as_ref() else { panic!("in the file") };
+            assert_eq!(f.file.path(), file, "read from the working file now");
+            for doc in [&s.doc, &back] {
+                match doc.image_data[key].in_memory().unwrap().as_ref() {
+                    document::image::ImageData::Jpeg { bytes: b, .. } => assert!(b == bytes, "byte for byte"),
+                    _ => panic!("a JPEG"),
+                }
+            }
+        }
     }
 
     #[test]

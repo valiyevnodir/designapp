@@ -86,6 +86,25 @@ impl PictureStreams {
     fn new(main: Stream, mask: Option<Stream>, look: crate::image::Look) -> PictureStreams {
         PictureStreams { main, main_later: None, mask, mask_later: None, look }
     }
+
+    /// Big ones wait on the disk until they are written.
+    fn on_disk(mut self, spill: &crate::spill::Spill) -> PictureStreams {
+        let put = |stream: &mut Stream| {
+            if stream.content.len() < 64 * 1024 {
+                return None;
+            }
+            let span = spill.add(&stream.content, false).ok()?;
+            stream.content = Vec::new();
+            Some(Later::File(spill.file(), span))
+        };
+        if self.main_later.is_none() {
+            self.main_later = put(&mut self.main);
+        }
+        if self.mask_later.is_none() {
+            self.mask_later = self.mask.as_mut().and_then(put);
+        }
+        self
+    }
 }
 
 /// A stream's bytes that are copied only while the file is written, so the
@@ -143,7 +162,7 @@ impl Later {
 /// is copied packed).
 /// `image_streams` of several pictures, packed on several cores at once
 /// (Step 15f-2: a layered file brings dozens of big pictures).
-fn picture_streams_at_once(todo: &[(&String, &std::sync::Arc<crate::image::ImageData>)], packing: (PicturePacking, u8)) -> HashMap<String, Option<PictureStreams>> {
+fn picture_streams_at_once(todo: &[(&String, &std::sync::Arc<crate::image::ImageData>)], packing: (PicturePacking, u8), spill: Option<&crate::spill::Spill>) -> HashMap<String, Option<PictureStreams>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4).min(todo.len().max(1));
     let next = AtomicUsize::new(0);
@@ -156,6 +175,10 @@ fn picture_streams_at_once(todo: &[(&String, &std::sync::Arc<crate::image::Image
                 let made = match packing.0 {
                     PicturePacking::Fast => image_streams(key, data),
                     _ => print_streams(key, data, packing),
+                };
+                let made = match spill {
+                    Some(spill) => made.map(|m| m.on_disk(spill)),
+                    None => made,
                 };
                 if let Ok(mut out) = out.lock() {
                     out.insert((*key).clone(), made);
@@ -181,6 +204,14 @@ fn pack_pixels(stream: &mut Stream) {
             stream.dict.set("Filter", "FlateDecode");
         }
     }
+}
+
+/// `pack_pixels` for plain bytes: the bytes to store, and whether they are packed.
+pub(crate) fn packed_pixels(bytes: &[u8]) -> (Vec<u8>, bool) {
+    let mut stream = Stream::new(lopdf::Dictionary::new(), bytes.to_vec());
+    pack_pixels(&mut stream);
+    let packed = stream.dict.has(b"Filter");
+    (stream.content, packed)
 }
 
 /// Packs a picture's pixels with Flate at its normal level after PNG row
@@ -1414,7 +1445,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
         (0..doc.pages.len()).map(|index| page_content(doc, index, &mut fonts).into_bytes()).collect();
     let groups = fonts.groups.clone();
     let mut later = LaterStreams::new();
-    let (resources_id, more) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later)?;
+    let (resources_id, more) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later, None)?;
     blob_bytes += more;
 
     // One PDF page per document page, all sharing one resource list.
@@ -1569,6 +1600,7 @@ fn shared_resources(
     mut fonts: FontSet,
     images: &mut std::collections::BTreeMap<String, (lopdf::ObjectId, Option<lopdf::ObjectId>)>,
     later: &mut LaterStreams,
+    spill: Option<&crate::spill::Spill>,
 ) -> Result<(lopdf::ObjectId, u64)> {
     let mut blob_bytes = 0u64;
     let groups = std::mem::take(&mut fonts.groups);
@@ -1597,7 +1629,7 @@ fn shared_resources(
     let used = crate::image::used_images(doc);
     let todo: Vec<(&String, &std::sync::Arc<crate::image::ImageData>)> =
         used.iter().filter(|k| !images.contains_key(*k)).filter_map(|k| doc.image_data.get(k).map(|d| (k, d))).collect();
-    let mut made = picture_streams_at_once(&todo, packing);
+    let mut made = picture_streams_at_once(&todo, packing, spill);
     for (i, key) in used.iter().enumerate() {
         if let Some(&(id, _)) = images.get(key) {
             pictures.set(format!("Im{}", i + 1), id);
@@ -1701,11 +1733,6 @@ fn original_stream(key: &str, original: &crate::image::Original) -> (Stream, Opt
     }
 }
 
-/// The classic cross-reference table: every PDF reader knows it.
-fn classic_table(pdf: &mut PdfDoc) {
-    pdf.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
-}
-
 /// Export for print (Step 18b): how the pages are written.
 #[derive(Debug, Clone, Default)]
 pub struct PrintOptions {
@@ -1789,12 +1816,21 @@ const INFO_SIZE_PT: f64 = 8.0;
 /// page, BleedBox = page + bleed. Fonts embedded (only the letters used),
 /// pictures at their full resolution, no editable data and nothing attached.
 pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_print_pdf(doc, pages, options, &mut out, None)?;
+    Ok(out)
+}
+
+/// `print_pdf` written straight into `out`: pictures are copied from the
+/// working file piece by piece; ones made anew (cropped, made smaller,
+/// packed again) wait in `spill`, not in memory.
+pub fn write_print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions, out: &mut dyn std::io::Write, spill: Option<&crate::spill::Spill>) -> Result<()> {
     // Cropped pictures cut to the part shown, sharper ones brought down to
     // the chosen resolution (Step 20d), on a copy.
     // Master objects become each page's own objects first (Step 21), so
     // their pictures are cut and brought down like any other.
     let flat = flatten_masters(doc);
-    let prepared = crate::print_pictures::prepare(&flat, pages, options.picture_ppi, options.cut_pictures, options.page_only);
+    let prepared = crate::print_pictures::prepare(&flat, pages, options.picture_ppi, options.cut_pictures, options.page_only, spill.map(|s| (s, options.picture_packing.0 == PicturePacking::Fast)));
     let doc = &prepared.doc;
     let mut pdf = PdfDoc::with_version("1.7");
     let pages_id = pdf.new_object_id();
@@ -1907,14 +1943,7 @@ pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Res
     }
     let mut images = Default::default();
     let mut later = LaterStreams::new();
-    let (resources_id, _) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later)?;
-    for (id, l) in later {
-        if let Some(Object::Stream(stream)) = pdf.objects.get_mut(&id) {
-            let mut bytes = Vec::with_capacity(l.len() as usize);
-            l.write(&mut bytes)?;
-            stream.set_content(bytes);
-        }
-    }
+    let (resources_id, _) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later, spill)?;
     let boxed = |v: &[f64]| -> Vec<Object> { v.iter().map(|&x| real(x)).collect() };
     let mut kids: Vec<Object> = Vec::new();
     for sheet in sheets {
@@ -1942,10 +1971,8 @@ pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Res
         "Producer" => Object::string_literal("DesignApp"),
     });
     pdf.trailer.set("Info", info_id);
-    let mut out = Vec::new();
-    classic_table(&mut pdf);
-    pdf.save_to(&mut out)?;
-    Ok(out)
+    crate::update::write_objects(&pdf, &later, None, out, crate::update::LAST_PLACE)?;
+    Ok(())
 }
 
 #[cfg(test)]

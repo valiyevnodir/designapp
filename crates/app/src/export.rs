@@ -638,8 +638,12 @@ fn page_info_line(file: &str, page: usize, count: usize, when: &str) -> String {
 
 /// The pages as a PDF for print, written safely; the message for the user.
 fn export_print_pdf(doc: &document::model::Document, pages: &[usize], options: &document::pdf::PrintOptions, path: &Path) -> Result<String, String> {
-    let bytes = document::pdf::print_pdf(doc, pages, options).map_err(|e| e.to_string())?;
-    write_safely(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Next to the file itself: a disk with room for it, and never in memory.
+    let spill = document::spill::Spill::new(path.parent().unwrap_or(Path::new("."))).ok();
+    write_streamed(path, |out| document::pdf::write_print_pdf(doc, pages, options, out, spill.as_ref()).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    drop(spill);
+    render::give_back_memory();
     Ok(tr!("export-done-one", file = path.display().to_string()))
 }
 
@@ -674,23 +678,33 @@ fn export_one_tiff(doc: &document::model::Document, items: &[Item], path: &Path,
         let (w, h, rgba) = drawn.ok_or_else(|| tr!("export-too-big", most = render::MAX_EXPORT_SIDE.to_string()))?;
         tiff.add(w, h, &rgba, ppi).ok_or_else(|| tr!("export-could-not-pack"))?;
     }
-    write_safely(path, &tiff.finish()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = tiff.finish().ok_or_else(|| tr!("export-tiff-too-big"))?;
+    write_safely(path, &file).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(tr!("export-done-tiff", count = items.len(), file = path.display().to_string()))
 }
 
 /// Written to a hidden file first, then renamed over the target (never a
 /// half-written picture).
-fn write_safely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+fn write_safely(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_streamed(path, |out| out.write_all(bytes).map_err(|e| e.to_string()))
+}
+
+/// `write_safely` for a file made while it is written.
+fn write_streamed(path: &Path, write: impl FnOnce(&mut dyn std::io::Write) -> Result<(), String>) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let temp = dir.join(format!(".{name}.part"));
-    {
-        let mut f = std::fs::File::create(&temp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    let text = |e: std::io::Error| e.to_string();
+    let done = std::fs::File::create(&temp).map_err(text).and_then(|file| {
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        write(&mut out)?;
+        out.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(text)?;
+        std::fs::rename(&temp, path).map_err(text)
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
-    std::fs::rename(&temp, path)
+    done
 }
 
 #[cfg(test)]

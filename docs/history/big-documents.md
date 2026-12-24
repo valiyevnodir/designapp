@@ -9,6 +9,9 @@ Check: `cargo run --release -p editor --example many_pages -- <empty folder> [pa
 - Opening (`light.rs`): a small copy of the PDF without the pictures' bytes is built in memory and read; `Places` holds where everything really is. A file in any other form, or damaged at the end, is read whole as before. A trap: a buffer of the file's full length with untouched gaps does NOT save memory (Linux fills it in 2 MB blocks).
 - Saving (`update::Prepared`): one writer for whole files and for saves added to the end. Pictures are `pdf::Later`: copied from file to file 1 MB at a time. An added save is read back and compared byte by byte (`file::append_and_check`); whole files are read back and every picture checked against its key.
 - Text: the cursor and selection data (parley's layout) is kept only for the last 4 texts edited (`text::EditLayout`, `layout_for`); the letters of a run share one string (`GlyphTexts`). The layouts have a limit in bytes (`keep_layouts`: 64 MB + twice what the document needs), the longest unused go first.
+- Export and printing (24 Dec): `pdf::write_print_pdf` writes straight into the file (`update::write_objects`, the same writer as saving); untouched photos are copied from the working file 1 MB at a time. Pictures made anew (cropped, made smaller, packed again) wait in a temporary file (`spill.rs`), not in memory.
+- Placing (24 Dec): `editor::images::read_files` reads up to 4 files at a time and puts each picture into a `Spill` at once (JPEGs byte for byte); the next save copies them into the working file. The temporary file is in ~/.cache/designapp (exports: beside the exported file) and has no name on Linux, so it disappears by itself, also after a crash. A trap: `InFile` pictures are therefore not always in the WORKING file; the save's layout says which are.
+- After placing, exporting, saving and tidying, freed memory is handed back to the system (`render::give_back_memory`).
 - Balanced mode keeps up to 512 MB of screen copies of pictures (1.5 GB before).
 - Tidy-up while working (`tidy_due`): when the replaced parts reach 10 MB AND a quarter of the file (owner, 23 Dec 2026, answer A). On closing: always, as before.
 
@@ -21,10 +24,18 @@ Check: `cargo run --release -p editor --example many_pages -- <empty folder> [pa
 | auto-save | 0.5 s | 0.4 s |
 | the window after 500 pages | not measured | 317 MB |
 
+24 Dec (release build): 100 photos of 5 MB placed: highest 45 MB (528 MB when they wait in memory). Print PDF of 300 pages with 1.5 MB photos: 0.46 s, 31 MB (before: 1.15 s, 1.3 GB, which includes the test program reading the whole file).
+
 A text of 2,000 letters: 282 KB -> 71 KB. From the disk (the owner's SSD): 4 KB in 0.08 ms, a 1.5 MB photo in 1.6 ms; an object from memory in 0.000006 ms. Shapes take 0.6 KB each, so they stay in memory.
 
 **Still open:**
 - Auto-save runs on the window's thread, so the window waits for it (0.4 s at 1,000 pages). Every save writes all pages and all editable data again.
-- Export and printing still build the whole PDF in memory.
-- Placing many photos at once keeps them in memory until the next auto-save; a file with a damaged end is read whole.
-- The PDF library counts places in a file with 32 bits: files over 4 GB cannot be opened again.
+- One picture placed with File > Place image, or a pasted picture without a file, still waits in memory until the next auto-save; a TIFF with several pages is held while its page is chosen.
+
+**No size limit (24 Dec 2026):**
+- Up to 10 GB a file ends in the classic table (10 digits per place). With anything further on, `write_objects` writes the newer form (a cross-reference stream, PDF 1.5; 6 bytes per place = 281,000 GB); it may follow classic tables. `light.rs` reads both. Checked with an 11 GB copy (mostly a gap) of a real document: opens in 49 ms, poppler and Ghostscript draw every page the same as from the small file.
+- A save cut off halfway is recovered without reading the file whole (`file::recover_light`). lopdf counts places with 32 bits, so a file over 4 GB is ONLY ever read this way; one that another program changed is refused, not treated as damaged.
+- Pictures over 512 MB unpacked are accepted (that was the image library's own limit); one picture must still fit in memory. One TIFF export of many pages stops at 4 GB with a message (before: a broken file).
+- What stays: a page side of 5,080 mm (PDF; UserUnit is planned), exported pictures up to `MAX_EXPORT_SIDE` pixels a side, texts and shapes are in memory, a tidy-up needs free space as big as the file.
+
+**What saving writes to the disk (24 Dec 2026):** the owner's 12 pages (58 MB): 0.09 MB per auto-save; 1,000 pages: 6 MB. Tidy-ups while working add about 4 times that. Closing after any change writes the whole file once more: by far the most for big files. The owner's SSD: 15.8 TB written so far, 3% worn by its own count. Asked, not answered: on closing, write the file anew only when a photo was deleted or a tenth of it is waste.

@@ -266,6 +266,7 @@ impl App {
         if self.canvas.tidy.as_ref().is_some_and(|t| t.is_finished()) {
             if let Some(Ok(done)) = self.canvas.tidy.take().map(|t| t.join()) {
                 self.session.finish_tidy(done);
+                render::give_back_memory();
             }
         }
         if self.canvas.tidy.is_none() && self.canvas.held.is_none() {
@@ -291,7 +292,11 @@ impl App {
     pub fn save_now(&mut self) {
         self.canvas.save_at = None;
         let library = self.settings.library.clone();
+        let waiting = self.session.pictures_in_memory();
         let state = self.session.save_now(library.as_deref()).clone();
+        if self.session.pictures_in_memory() < waiting {
+            render::give_back_memory();
+        }
         if let SaveState::Failed(problem) = &state {
             eprintln!("Not saved: {problem}");
             self.canvas.save_at = Some(Instant::now() + RETRY_DELAY);

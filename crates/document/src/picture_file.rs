@@ -462,9 +462,14 @@ impl TiffPages {
         Some(())
     }
 
-    pub fn finish(&self) -> Vec<u8> {
+    /// None: over 4 GB, more than a TIFF can hold (its places have 32 bits).
+    pub fn finish(&self) -> Option<Vec<u8>> {
+        let size: u64 = self.pages.iter().map(|(_, s)| s.len() as u64 + 4096).sum();
+        if size > u32::MAX as u64 {
+            return None;
+        }
         let refs: Vec<(&Tiff, &[u8])> = self.pages.iter().map(|(t, s)| (t, s.as_slice())).collect();
-        tiff_pages(&refs)
+        Some(tiff_pages(&refs))
     }
 }
 
@@ -474,7 +479,7 @@ pub fn export_tiff_pages(pages: &[(u32, u32, Vec<u8>)], ppi: f64) -> Option<Vec<
     for (w, h, rgba) in pages {
         out.add(*w, *h, rgba, ppi)?;
     }
-    Some(out.finish())
+    out.finish()
 }
 
 /// An 8-bit RGB TIFF (big-endian), all pixels mid gray, with one more
@@ -692,14 +697,14 @@ mod tests {
         assert!(still.original.is_none(), "one frame: held as its pixels");
         let moving = gif(vec![frame(200), frame(50)]);
         let imported = crate::image::import(&moving).unwrap();
-        assert_eq!(imported.original.as_deref(), Some(&moving), "frames kept in the original");
+        assert_eq!(imported.original.map(|o| crate::image::Original { name: String::new(), data: o }.bytes().unwrap().to_vec()), Some(moving.clone()), "frames kept in the original");
     }
 
     #[test]
     fn a_kept_original_is_given_back_as_it_came() {
         let bytes = vec![b'G', b'I', b'F', 1, 2, 3];
         let picture = ImageData::Pixels { width: 1, height: 1, look: Look { colors: Colors::Gray, bits: 8, icc: None }, data: vec![7], alpha: None };
-        let imported = crate::image::Imported { data: picture, ppi: None, original: Some(Arc::new(bytes.clone())), extension: "gif", layers: None };
+        let imported = crate::image::Imported { data: picture, ppi: None, original: Some(crate::image::OriginalData::Memory(Arc::new(bytes.clone()))), extension: "gif", layers: None };
         let (doc, key) = doc_with(imported, Some("cat.gif"));
         assert_eq!(own_file(&doc, &key, 300.0).unwrap(), (bytes, "gif".to_string()));
     }

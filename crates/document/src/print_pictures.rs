@@ -74,7 +74,9 @@ impl Use {
 /// What lies wholly outside every printed sheet (page + bleed) is left out,
 /// and a picture's part shown is also cut at the sheet's edge (owner, 19 Dec:
 /// other programs, Scribus too, show what the sheet's edge hides).
-pub(crate) fn prepare(doc: &Document, pages: &[usize], ppi: Option<f64>, cut_pictures: bool, page_only: bool) -> Prepared {
+///
+/// `spill`: where pictures made anew wait, and whether to pack them there.
+pub(crate) fn prepare(doc: &Document, pages: &[usize], ppi: Option<f64>, cut_pictures: bool, page_only: bool, spill: Option<(&crate::spill::Spill, bool)>) -> Prepared {
     let areas = printed_areas(doc, pages, page_only);
     let mut out = Prepared { doc: doc.clone(), exact: HashMap::new() };
     for (&i, area) in &areas {
@@ -106,7 +108,7 @@ pub(crate) fn prepare(doc: &Document, pages: &[usize], ppi: Option<f64>, cut_pic
             jobs.push(job);
         }
     }
-    let made = make_all(doc, &jobs);
+    let made = make_all(doc, &jobs, spill);
     for u in uses {
         let Some(Some((data, part))) = made.get(&(u.key.clone(), u.part, u.size, u.cut)) else { continue };
         let key = out.doc.add_image(data.clone());
@@ -274,7 +276,7 @@ fn rework(doc: &Document, object: &Object, area: [f64; 4], ppi: Option<f64>, cut
 type Job = (String, (u32, u32, u32, u32), (u32, u32), bool);
 
 /// Every piece made, on up to 4 cores.
-fn make_all(doc: &Document, jobs: &[Job]) -> HashMap<Job, Option<(ImageData, crate::jpeg_cut::Part)>> {
+fn make_all(doc: &Document, jobs: &[Job], spill: Option<(&crate::spill::Spill, bool)>) -> HashMap<Job, Option<(ImageData, crate::jpeg_cut::Part)>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4).min(jobs.len().max(1));
     let next = AtomicUsize::new(0);
@@ -285,6 +287,10 @@ fn make_all(doc: &Document, jobs: &[Job]) -> HashMap<Job, Option<(ImageData, cra
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(job) = jobs.get(i) else { break };
                 let made = doc.image_data.get(&job.0).and_then(|d| if job.3 { jpeg_part(d, job.1) } else { reworked(d, job.1, job.2).map(|r| (r, job.1)) });
+                let made = match spill {
+                    Some((spill, pack)) => made.map(|(data, part)| (spill.keep(data, pack), part)),
+                    None => made,
+                };
                 if let Ok(mut out) = out.lock() {
                     out.insert(job.clone(), made);
                 }
@@ -462,7 +468,7 @@ mod tests {
         let (doc, id) = with_picture(halves(), 50.8, 25.4, ImageMode::Fill);
         let key = crate::model::style_of(&doc.find_object(id).unwrap().kind).unwrap().image.clone().unwrap().image;
         // 150 ppi: 300 x 150 px, placed exactly where the picture was.
-        let p = prepare(&doc, &[0], Some(150.0), false, false);
+        let p = prepare(&doc, &[0], Some(150.0), false, false, None);
         assert_eq!(picture_of(&p, id), (300, 150));
         let place = p.exact[&id];
         let mm = |v: f64| v / 72.0 * 25.4;
@@ -475,7 +481,7 @@ mod tests {
         // 300 ppi or Original: softer than that, nothing changes (the very
         // same picture: a JPEG would stay byte for byte).
         for ppi in [Some(300.0), Some(200.0), None] {
-            let p = prepare(&doc, &[0], ppi, false, false);
+            let p = prepare(&doc, &[0], ppi, false, false, None);
             assert!(p.exact.is_empty(), "{ppi:?}");
             assert_eq!(crate::model::style_of(&p.doc.find_object(id).unwrap().kind).unwrap().image.as_ref().unwrap().image, key);
         }
@@ -486,19 +492,19 @@ mod tests {
         // A 400 x 200 picture filling a square: the box shows the middle 200 x 200,
         // kept with 2 mm (8 px) more on each side, under the box's edge.
         let (doc, id) = with_picture(halves(), 50.0, 50.0, ImageMode::Fill);
-        let p = prepare(&doc, &[0], None, true, false);
+        let p = prepare(&doc, &[0], None, true, false, None);
         assert_eq!(picture_of(&p, id), (216, 200), "Original: the part shown, own pixels");
-        assert!(prepare(&doc, &[0], None, false, false).exact.is_empty(), "not cutting: kept whole");
+        assert!(prepare(&doc, &[0], None, false, false, None).exact.is_empty(), "not cutting: kept whole");
         let place = p.exact[&id];
         let mm = |v: f64| v / 72.0 * 25.4;
         assert!((mm(place[0]) - 8.0).abs() < 1e-9 && (mm(place[2]) - 62.0).abs() < 1e-9, "{place:?}");
         // At 100 ppi too: 101.6 ppi -> 216 x 200 px x 100/101.6.
-        let p = prepare(&doc, &[0], Some(100.0), true, false);
+        let p = prepare(&doc, &[0], Some(100.0), true, false, None);
         assert_eq!(picture_of(&p, id), (213, 197));
         // Only the pages printed are touched.
         let mut two = doc.clone();
         two.add_page(Length::from_mm(100.0), Length::from_mm(100.0));
-        assert!(prepare(&two, &[1], Some(100.0), true, false).exact.is_empty());
+        assert!(prepare(&two, &[1], Some(100.0), true, false, None).exact.is_empty());
     }
 
     #[test]
@@ -516,13 +522,13 @@ mod tests {
         let gone = outside.id;
         doc.pages[0].objects.push(outside);
         // File > Print: the page only.
-        let p = prepare(&doc, &[0], None, true, true);
+        let p = prepare(&doc, &[0], None, true, true, None);
         assert!(p.doc.find_object(gone).is_none(), "wholly outside: left out");
         // 2 mm past it too: 50 + 2 mm = 208 px.
         assert_eq!(picture_of(&p, id), (208, 200), "cut at the page's edge");
         // Export for print: up to the bleed (3 mm = 12 px more).
         doc.bleed = crate::model::Margins::all(Length::from_mm(3.0));
-        let p = prepare(&doc, &[0], None, true, false);
+        let p = prepare(&doc, &[0], None, true, false, None);
         assert_eq!(picture_of(&p, id), (220, 200));
         assert!(p.doc.find_object(gone).is_none());
     }
@@ -578,7 +584,7 @@ mod tests {
         // Cut on its grid: shown 100..300 px, 2 mm (4 px) more each side,
         // a JPEG from x = 96 (on the 16-pixel grid) to 304, packed
         // again without loss; placed where that part lies.
-        let p = prepare(&doc, &[0], None, true, false);
+        let p = prepare(&doc, &[0], None, true, false, None);
         assert_eq!(picture_of(&p, id), (208, 200));
         let place = p.exact[&id];
         let mm = |v: f64| v / 72.0 * 25.4;
@@ -660,5 +666,31 @@ mod tests {
             let options = crate::pdf::PrintOptions { picture_packing: (packing, 50), ..Default::default() };
             assert!(has(&crate::pdf::print_pdf(&doc, &[0], &options).unwrap(), &jpeg), "{packing:?}");
         }
+    }
+
+    /// Pictures waiting on the disk or in memory: the same file, byte for byte.
+    #[test]
+    fn an_export_is_the_same_with_and_without_the_temporary_file() {
+        use crate::model::PicturePacking;
+        let dir = std::env::temp_dir().join(format!("designapp-print-spill-{}", std::process::id()));
+        let spill = crate::spill::Spill::new(&dir).unwrap();
+        let (w, h) = (600u32, 300u32);
+        let data: Vec<u8> = (0..w * h * 3).map(|i| (i.wrapping_mul(2654435761) >> 25) as u8 + (i / 9000) as u8).collect();
+        let alpha = Some((0..w * h).map(|i| (i % 251) as u8).collect());
+        let pixels = ImageData::Pixels { width: w, height: h, look: Look::plain(3), data, alpha };
+        let jpeg = crate::image::import(&crate::image::tests::jpeg(600, 300)).unwrap().data;
+        for data in [pixels, jpeg] {
+            let (doc, _) = with_picture(data, 100.0, 100.0, ImageMode::Fill);
+            for packing in [PicturePacking::Fast, PicturePacking::Smaller, PicturePacking::Jpeg] {
+                for (picture_ppi, cut_pictures) in [(None, false), (None, true), (Some(90.0), true)] {
+                    let options = crate::pdf::PrintOptions { picture_packing: (packing, 85), picture_ppi, cut_pictures, ..Default::default() };
+                    let plain = crate::pdf::print_pdf(&doc, &[0], &options).unwrap();
+                    let mut spilled = Vec::new();
+                    crate::pdf::write_print_pdf(&doc, &[0], &options, &mut spilled, Some(&spill)).unwrap();
+                    assert!(plain == spilled, "{packing:?} {picture_ppi:?} {cut_pictures}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1742,7 +1742,7 @@ fn picture_workers() -> &'static PictureQueue {
 /// Reading a picture needs big buffers for a moment; the C library of most
 /// Linux systems (glibc) keeps freed memory for the thread that used it
 /// instead of giving it back, so it is handed back explicitly.
-fn give_back_memory() {
+pub fn give_back_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only releases memory nobody uses.
     unsafe {

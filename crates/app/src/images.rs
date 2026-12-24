@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use document::edit::{Command, Parent};
 use document::model::Id;
 use document::units::Length;
+use editor::images::ReadFile;
 use ui::tr;
 
 use crate::App;
@@ -125,29 +126,21 @@ impl App {
         let mut several_pages = Vec::new();
         let mut problems = Vec::new();
         let mut used = false;
-        for path in paths {
+        let (pdfs, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")));
+        for path in pdfs {
+            self.new_window_with(Some(&path));
+            used = true;
+        }
+        let spill = editor::memory::scratch_folder().and_then(|f| document::spill::Spill::new(&f).ok());
+        for (path, read) in files.iter().zip(editor::images::read_files(&files, spill.as_ref())) {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string());
-            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
-                self.new_window_with(Some(&path));
-                used = true;
-                continue;
-            }
-            let bytes = match std::fs::read(&path) {
-                Ok(b) => b,
-                Err(e) => {
-                    problems.push(format!("{}: {e}", name.unwrap_or_default()));
-                    continue;
-                }
-            };
-            if document::image::page_count(&bytes) > 1 {
-                several_pages.push((std::sync::Arc::new(bytes), name));
-                continue;
-            }
-            match document::image::import(&bytes) {
-                Ok(imported) => pictures.push((imported, name)),
-                Err(e) => problems.push(format!("{}: {e}", name.unwrap_or_default())),
+            match read {
+                ReadFile::Picture(imported) => pictures.push((*imported, name)),
+                ReadFile::SeveralPages(bytes) => several_pages.push((bytes, name)),
+                ReadFile::Problem(e) => problems.push(format!("{}: {e}", name.unwrap_or_default())),
             }
         }
+        render::give_back_memory();
         used |= !pictures.is_empty() || !several_pages.is_empty();
         if used {
             self.choose_pages(several_pages, pictures, arrival, problems);

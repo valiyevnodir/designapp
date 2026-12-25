@@ -12,7 +12,7 @@
 //! the style it is based on, down to Normal, which sets everything.
 
 use crate::model::{Color, Document};
-use crate::text::{CharStyle, LineSpacing, ListStyle, ParagraphStyle, Story, TabStop, TextAlign, TextCase, TextPosition};
+use crate::text::{CharStyle, LineSpacing, ListStyle, ParagraphStyle, Run, Story, TabStop, TextAlign, TextCase, TextPosition};
 use crate::units::Length;
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +60,7 @@ pub enum Setting {
     IndentFirst(Length),
     List(ListStyle),
     Tabs(Vec<TabStop>),
+    KeepNext(bool),
 }
 
 /// How many of the settings are about letters (they come first in `all`).
@@ -94,6 +95,7 @@ impl Setting {
             Setting::IndentFirst(v) => p.indent_first = *v,
             Setting::List(v) => p.list = *v,
             Setting::Tabs(v) => p.tabs = v.clone(),
+            Setting::KeepNext(v) => p.keep_next = *v,
         }
     }
 
@@ -114,6 +116,7 @@ impl Setting {
                 | Setting::IndentFirst(_)
                 | Setting::List(_)
                 | Setting::Tabs(_)
+                | Setting::KeepNext(_)
         )
     }
 }
@@ -152,6 +155,7 @@ pub fn paragraph_settings(p: &ParagraphStyle) -> Vec<Setting> {
         Setting::IndentFirst(p.indent_first),
         Setting::List(p.list),
         Setting::Tabs(p.tabs.clone()),
+        Setting::KeepNext(p.keep_next),
     ]
 }
 
@@ -199,9 +203,9 @@ pub fn ready_set() -> Vec<TextStyle> {
     };
     vec![
         TextStyle { id: NORMAL.into(), name: "Normal".into(), based_on: None, settings: Look::standard().all() },
-        style("title", "Title", vec![Setting::Size(pt(36.0)), Setting::Weight(700), Setting::Spacing(LineSpacing::Percent(1100)), Setting::SpaceAfter(pt(12.0))]),
-        style("heading-1", "Heading 1", vec![Setting::Size(pt(24.0)), Setting::Weight(700), Setting::Spacing(LineSpacing::Percent(1150)), Setting::SpaceBefore(pt(12.0)), Setting::SpaceAfter(pt(6.0))]),
-        style("heading-2", "Heading 2", vec![Setting::Size(pt(18.0)), Setting::Weight(600), Setting::SpaceBefore(pt(10.0)), Setting::SpaceAfter(pt(4.0))]),
+        style("title", "Title", vec![Setting::Size(pt(36.0)), Setting::Weight(700), Setting::Spacing(LineSpacing::Percent(1100)), Setting::SpaceAfter(pt(12.0)), Setting::KeepNext(true)]),
+        style("heading-1", "Heading 1", vec![Setting::Size(pt(24.0)), Setting::Weight(700), Setting::Spacing(LineSpacing::Percent(1150)), Setting::SpaceBefore(pt(12.0)), Setting::SpaceAfter(pt(6.0)), Setting::KeepNext(true)]),
+        style("heading-2", "Heading 2", vec![Setting::Size(pt(18.0)), Setting::Weight(600), Setting::SpaceBefore(pt(10.0)), Setting::SpaceAfter(pt(4.0)), Setting::KeepNext(true)]),
         style("body", "Body", vec![Setting::Size(pt(11.0)), Setting::Spacing(LineSpacing::Percent(1400)), Setting::SpaceAfter(pt(6.0))]),
         style("caption", "Caption", vec![Setting::Size(pt(9.0)), Setting::Italic(true), Setting::Color(Color { r: 0x55, g: 0x55, b: 0x55 })]),
     ]
@@ -280,24 +284,154 @@ fn own_word_style(c: &CharStyle, p: &ParagraphStyle) -> bool {
     c.style.as_deref().is_some_and(|w| w != style_id(p))
 }
 
+/// Goes through some paragraphs once, from the first to the last: each one's
+/// number, its bytes (without its "\n"), its runs and where the first of them
+/// starts. (Looking every paragraph up from the start of the text takes
+/// minutes in a text with thousands of them.)
+#[allow(clippy::type_complexity)]
+fn each_paragraph<'a>(story: &'a Story, which: std::ops::RangeInclusive<usize>, f: &mut dyn FnMut(usize, std::ops::Range<usize>, &'a [Run], usize)) {
+    let (mut start, mut first, mut first_at) = (0, 0, 0);
+    for (i, line) in story.text.split('\n').enumerate() {
+        if i > *which.end() {
+            break;
+        }
+        let range = start..start + line.len();
+        start = range.end + 1;
+        // The run its first letter is in (an empty one: the run at its place).
+        while first + 1 < story.runs.len() && first_at + story.runs[first].len <= range.start {
+            first_at += story.runs[first].len;
+            first += 1;
+        }
+        if !which.contains(&i) {
+            continue;
+        }
+        let (mut last, mut end) = (first, first_at);
+        while last < story.runs.len() && (last == first || end < range.end) {
+            end += story.runs[last].len;
+            last += 1;
+        }
+        f(i, range, &story.runs[first.min(last)..last], first_at);
+    }
+}
+
+/// The story with some paragraphs changed: `change` gets each as a story of
+/// its own, and the byte it starts at, and gives it back with other styles
+/// (never other letters). The style of an empty paragraph's place stays.
+fn with_paragraphs(story: &Story, which: std::ops::RangeInclusive<usize>, change: &mut dyn FnMut(usize, &Story) -> Story) -> Story {
+    if story.text.is_empty() {
+        return change(0, story);
+    }
+    let mut paragraphs = story.paragraphs.clone();
+    // The changed places and their new runs.
+    let mut new: Vec<(std::ops::Range<usize>, Vec<Run>)> = Vec::new();
+    let mut any = false;
+    each_paragraph(story, which, &mut |i, range, runs, at| {
+        let Some(p) = story.paragraphs.get(i) else { return };
+        let mut own = Vec::with_capacity(runs.len());
+        let mut from = at;
+        for r in runs {
+            let len = (from + r.len).min(range.end).saturating_sub(from.max(range.start));
+            if len > 0 || range.is_empty() {
+                own.push(Run { len, style: r.style.clone() });
+            }
+            from += r.len;
+        }
+        let one = Story { text: story.text[range.clone()].to_string(), runs: own, paragraphs: vec![p.clone()] };
+        let mut made = change(range.start, &one);
+        if made == one {
+            return;
+        }
+        any = true;
+        if let Some(p) = made.paragraphs.pop() {
+            paragraphs[i] = p;
+        }
+        if !range.is_empty() {
+            new.push((range, made.runs));
+        }
+    });
+    if !any {
+        return story.clone();
+    }
+    // The old runs, with the changed ones in their place.
+    let mut runs: Vec<Run> = Vec::with_capacity(story.runs.len());
+    let mut put = |len: usize, style: &CharStyle| match runs.last_mut() {
+        _ if len == 0 => {}
+        Some(last) if last.style == *style => last.len += len,
+        _ => runs.push(Run { len, style: style.clone() }),
+    };
+    let (mut k, mut used) = (0, 0);
+    #[allow(clippy::type_complexity)]
+    let mut old = |mut bytes: usize, mut keep: Option<&mut dyn FnMut(usize, &CharStyle)>| {
+        while let (true, Some(r)) = (bytes > 0, story.runs.get(k)) {
+            let n = bytes.min(r.len - used);
+            if let Some(put) = keep.as_mut() {
+                put(n, &r.style);
+            }
+            bytes -= n;
+            used += n;
+            if used == r.len {
+                (k, used) = (k + 1, 0);
+            }
+        }
+    };
+    let mut at = 0;
+    for (range, made) in new {
+        old(range.start - at, Some(&mut put));
+        made.iter().for_each(|r| put(r.len, &r.style));
+        old(range.len(), None);
+        at = range.end;
+    }
+    old(story.text.len() - at, Some(&mut put));
+    Story { text: story.text.clone(), runs, paragraphs }
+}
+
+/// What some paragraphs have together: the ids of their styles (each once),
+/// and whether any differs from its style. Quick for the panel: a look that
+/// was seen before is not compared again.
+pub fn paragraphs_state(styles: &[TextStyle], story: &Story, which: std::ops::RangeInclusive<usize>) -> (Vec<String>, Changes) {
+    let mut names: Vec<String> = Vec::new();
+    let mut changes = Changes::default();
+    let mut seen: Vec<(&ParagraphStyle, Vec<&CharStyle>)> = Vec::new();
+    each_paragraph(story, which, &mut |i, _, runs, _| {
+        let Some(p) = story.paragraphs.get(i) else { return };
+        let same = |s: &(&ParagraphStyle, Vec<&CharStyle>)| s.0 == p && s.1.len() == runs.len() && s.1.iter().zip(runs).all(|(a, b)| **a == b.style);
+        if seen.iter().any(same) {
+            return;
+        }
+        let chars: Vec<&CharStyle> = runs.iter().map(|r| &r.style).collect();
+        let id = style_id(p);
+        if !names.iter().any(|n| n == id) {
+            names.push(id.to_string());
+        }
+        let c = look_of(p, &chars, &look_in(styles, id), styles).1;
+        changes.whole |= c.whole;
+        changes.words |= c.words;
+        if seen.len() < 64 {
+            seen.push((p, chars));
+        }
+    });
+    (names, changes)
+}
+
 /// The character styles of a paragraph's runs, with whether each has a
 /// style of its own (an empty paragraph: the style at its place, the one
 /// new typing there gets).
 fn paragraph_runs(story: &Story, index: usize) -> Vec<CharStyle> {
-    let range = paragraph_bytes(story, index);
     let mut out = Vec::new();
-    let mut at = 0;
-    for run in &story.runs {
-        let end = at + run.len;
-        if end > range.start && at < range.end {
-            out.push(run.style.clone());
-        }
-        at = end;
-    }
-    if out.is_empty() {
-        out.extend(story.style_at(range.start).cloned());
-    }
+    each_paragraph(story, index..=index, &mut |_, _, runs, _| out.extend(runs.iter().map(|r| r.style.clone())));
     out
+}
+
+/// The different ones among many values, in the order they come in (after 64
+/// different ones some may come twice).
+pub fn each_once<'a, T: PartialEq + Clone + 'a>(values: impl Iterator<Item = &'a T>) -> Vec<T> {
+    let mut out: Vec<&T> = Vec::new();
+    for v in values {
+        if !out.iter().rev().take(64).any(|o| *o == v) {
+            out.push(v);
+        }
+    }
+    out.into_iter().cloned().collect()
 }
 
 /// How text differs from its style.
@@ -314,20 +448,26 @@ pub struct Changes {
 /// setting, the value its text shares (words with a style of their own
 /// left out; words set differently do not count: the style's value).
 pub fn paragraph_look(story: &Story, index: usize, style: &Look, styles: &[TextStyle]) -> (Look, Changes) {
+    let Some(p) = story.paragraphs.get(index) else { return (style.clone(), Changes::default()) };
+    let all = paragraph_runs(story, index);
+    look_of(p, &all.iter().collect::<Vec<_>>(), style, styles)
+}
+
+/// `paragraph_look` from the paragraph's settings and the styles of its runs.
+fn look_of(p: &ParagraphStyle, all: &[&CharStyle], style: &Look, styles: &[TextStyle]) -> (Look, Changes) {
     let mut changes = Changes::default();
-    let Some(p) = story.paragraphs.get(index) else { return (style.clone(), changes) };
     let mut para = p.clone();
     para.style = style.para.style.clone();
     para.list_start = None;
+    para.starts = None;
     let mut own = Look { chars: style.chars.clone(), para };
-    let all = paragraph_runs(story, index);
     // Words with their own style: compared with that style.
     for c in all.iter().filter(|c| own_word_style(c, p)) {
         if char_settings(c) != char_settings(&look_in(styles, effective(c, p)).chars) {
             changes.words = true;
         }
     }
-    let runs: Vec<Vec<Setting>> = all.iter().filter(|c| !own_word_style(c, p)).map(char_settings).collect();
+    let runs: Vec<Vec<Setting>> = all.iter().filter(|c| !own_word_style(c, p)).map(|c| char_settings(c)).collect();
     let base = char_settings(&style.chars);
     for (k, b) in base.iter().enumerate() {
         let Some(first) = runs.first().map(|r| &r[k]) else { break };
@@ -358,21 +498,31 @@ pub fn covers_paragraphs(story: &Story, range: &std::ops::Range<usize>) -> bool 
     if range.is_empty() {
         return true;
     }
-    story.paragraphs_in(range.clone()).all(|i| {
-        let p = paragraph_bytes(story, i);
+    // (Those between the first and the last one are covered anyway.)
+    [range.start, range.end].into_iter().all(|at| {
+        let p = crate::text::paragraph_range(&story.text, at);
         p.is_empty() || (range.start <= p.start && range.end >= p.end)
     })
 }
 
-/// The selected letters (each with its paragraph) of a range.
+/// The looks of the selected letters (each with its paragraph's), in the
+/// order they come in, each once.
 fn selected_runs(story: &Story, range: &std::ops::Range<usize>) -> Vec<(CharStyle, ParagraphStyle)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(CharStyle, ParagraphStyle)> = Vec::new();
     let mut at = 0;
+    // The paragraph of the place `known`.
+    let (mut known, mut i) = (range.start, story.paragraph_index(range.start));
+    let standard = ParagraphStyle::standard();
     for run in &story.runs {
         let end = at + run.len;
         if end > range.start && at < range.end {
-            let p = story.paragraphs.get(story.paragraph_index(at.max(range.start))).cloned().unwrap_or_else(ParagraphStyle::standard);
-            out.push((run.style.clone(), p));
+            let from = at.max(range.start);
+            i += story.text.as_bytes()[known..from].iter().filter(|b| **b == b'\n').count();
+            known = from;
+            let p = story.paragraphs.get(i).unwrap_or(&standard);
+            if !out.iter().rev().take(64).any(|(c, q)| *c == run.style && q == p) {
+                out.push((run.style.clone(), p.clone()));
+            }
         }
         at = end;
     }
@@ -409,6 +559,7 @@ pub fn letters_look(styles: &[TextStyle], c: &CharStyle, p: &ParagraphStyle) -> 
         let mut para = p.clone();
         para.style = None;
         para.list_start = None;
+        para.starts = None;
         para
     };
     (id, Look { chars, para })
@@ -489,6 +640,7 @@ pub fn apply_to_paragraph(styles: &[TextStyle], story: &Story, index: usize, new
     let mut para = new_look.para.clone();
     para.style = (new != NORMAL).then(|| new.to_string());
     para.list_start = p.list_start;
+    para.starts = p.starts;
     if !clear && new_look.para.list == ListStyle::None && old_look.para.list == ListStyle::None {
         para.list = p.list;
     }
@@ -503,22 +655,34 @@ pub fn apply_to_paragraph(styles: &[TextStyle], story: &Story, index: usize, new
 /// (the paragraphs keep their own settings); words whose paragraph has that
 /// style simply become the paragraph's again.
 pub fn apply_to_words(styles: &[TextStyle], story: &Story, range: std::ops::Range<usize>, new: &str) -> Story {
-    let letters = char_settings(&look_in(styles, new).chars);
-    let all = vec![true; letters.len()];
-    let mut s = story.clone();
-    for i in story.paragraphs_in(range.clone()) {
-        let p = paragraph_bytes(story, i);
-        let part = range.start.max(p.start)..range.end.min(p.end);
-        if part.is_empty() {
-            continue;
+    restyle_words(story, range, &|_, _| new.to_string(), styles)
+}
+
+/// "Clear my changes" for the words in `range`: each back to exactly its
+/// own style.
+pub fn clear_words(styles: &[TextStyle], story: &Story, range: std::ops::Range<usize>) -> Story {
+    restyle_words(story, range, &|c, p| effective(c, p).to_string(), styles)
+}
+
+fn restyle_words(story: &Story, range: std::ops::Range<usize>, new: &dyn Fn(&CharStyle, &ParagraphStyle) -> String, styles: &[TextStyle]) -> Story {
+    with_paragraphs(story, story.paragraphs_in(range.clone()), &mut |start, one| {
+        let part = range.start.saturating_sub(start)..range.end.saturating_sub(start).min(one.text.len());
+        if part.start >= part.end {
+            return one.clone();
         }
-        let mine = (style_id(&story.paragraphs[i]) != new).then(|| new.to_string());
-        s = s.restyle(part, &|c: &mut CharStyle| {
-            put_letters(c, &letters, &all);
-            c.style = mine.clone();
-        });
-    }
-    s
+        let p = one.paragraphs[0].clone();
+        one.restyle(part, &|c: &mut CharStyle| {
+            let id = new(c, &p);
+            let letters = char_settings(&look_in(styles, &id).chars);
+            put_letters(c, &letters, &vec![true; letters.len()]);
+            c.style = (style_id(&p) != id).then_some(id);
+        })
+    })
+}
+
+/// `apply_to_paragraph` for several paragraphs (`new`: the style each gets).
+pub fn apply_to_paragraphs(styles: &[TextStyle], story: &Story, which: std::ops::RangeInclusive<usize>, new: &dyn Fn(&ParagraphStyle) -> String, clear: bool) -> Story {
+    with_paragraphs(story, which, &mut |_, one| apply_to_paragraph(styles, one, 0, &new(&one.paragraphs[0]), clear))
 }
 
 /// The styles changed from `old` to `new`: every setting of the text still
@@ -536,8 +700,8 @@ pub fn follow_story(story: &Story, old: &[TextStyle], new: &[TextStyle]) -> Stor
     if looks.is_empty() {
         return story.clone();
     }
-    let mut s = story.clone();
-    for i in 0..s.paragraphs.len() {
+    with_paragraphs(story, 0..=story.paragraphs.len().saturating_sub(1), &mut |_, one| {
+        let (mut s, i) = (one.clone(), 0);
         let pid = style_id(&s.paragraphs[i]).to_string();
         let touched = paragraph_runs(&s, i).iter().any(|c| looks.contains_key(c.style.as_deref().unwrap_or(&pid)));
         if touched {
@@ -559,8 +723,8 @@ pub fn follow_story(story: &Story, old: &[TextStyle], new: &[TextStyle]) -> Stor
                 }
             }
         }
-    }
-    s
+        s
+    })
 }
 
 /// Pasted words whose paragraph does not come along (the first paragraph
@@ -696,6 +860,44 @@ mod tests {
 
     fn story(text: &str) -> Story {
         Story::plain(text, CharStyle::standard(), ParagraphStyle::standard())
+    }
+
+    #[test]
+    fn many_paragraphs_at_once_change_like_one_by_one_and_quickly() {
+        let plain = CharStyle::standard();
+        let bold = CharStyle { weight: 700, ..plain.clone() };
+        let big = CharStyle { size: Length::from_pt(30.0), ..plain.clone() };
+        let pieces = [("Title\n", big.clone()), ("some ", plain.clone()), ("bold", bold.clone()), (" words\n\n", plain.clone()), ("two\nlines\n", bold), ("\nlast", big)];
+        let mut story = Story::from_pieces(&pieces, ParagraphStyle::standard());
+        story.paragraphs[4].align = TextAlign::Right;
+        let doc = Document::new();
+        let styles = &doc.text_styles;
+        let id = &styles.last().unwrap().id;
+        let last = story.paragraphs.len() - 1;
+        for clear in [false, true] {
+            for which in [0..=last, 1..=3, 2..=2, last..=last] {
+                let mut slow = story.clone();
+                for i in which.clone() {
+                    slow = apply_to_paragraph(styles, &slow, i, id, clear);
+                }
+                assert_eq!(apply_to_paragraphs(styles, &story, which.clone(), &|_| id.clone(), clear), slow, "{which:?} {clear}");
+                let (names, all) = paragraphs_state(styles, &slow, which.clone());
+                let one: Vec<Changes> = which.map(|i| paragraph_changes(styles, &slow, i)).collect();
+                assert_eq!((all.whole, all.words), (one.iter().any(|c| c.whole), one.iter().any(|c| c.words)));
+                assert_eq!(names, vec![id.clone()]);
+            }
+        }
+        // 20 000 paragraphs: looked up one by one this took minutes, and the
+        // window hung until the desktop closed it (25 Dec 2026).
+        let long = Story::from_pieces(&(0..10_000).flat_map(|_| [pieces[0].clone(), ("text\n", CharStyle::standard())]).collect::<Vec<_>>(), ParagraphStyle::standard());
+        let n = long.paragraphs.len() - 1;
+        let started = std::time::Instant::now();
+        assert!(covers_paragraphs(&long, &(0..long.text.len())));
+        paragraphs_state(styles, &long, 0..=n);
+        selection_changed(styles, &long, &(1..long.text.len()));
+        let made = apply_to_paragraphs(styles, &long, 0..=n, &|_| id.clone(), false);
+        clear_words(styles, &made, 1..made.text.len());
+        assert!(started.elapsed().as_secs() < 20, "took {:?}", started.elapsed());
     }
 
     #[test]

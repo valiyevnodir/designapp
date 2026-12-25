@@ -11,7 +11,7 @@ use document::model::{Color, Document, Object, ObjectKind, Page, Point, Segment,
 use document::units::Length;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{self, BezPath, Cap, Join, Rect};
-use vello_cpu::peniko::Fill;
+use vello_cpu::peniko::{BlendMode, Compose, Fill, Mix};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use vello_cpu::{Pixmap, RenderContext, RenderSettings, Resources};
@@ -50,9 +50,6 @@ pub struct Overlay {
     pub turned_selected: Vec<[(f64, f64); 4]>,
     /// The hover box of a turned object (instead of `hover`).
     pub turned_hover: Option<[(f64, f64); 4]>,
-    /// Typing in a turned text frame: its matrix (points), which turns the
-    /// text highlight, cursor and underlines with the text.
-    pub text_turn: Option<kurbo::Affine>,
     /// The selection box being dragged on empty space.
     pub selection_box: Option<[f64; 4]>,
     /// Snap lines: (vertical?, position, from, to), all in points. A vertical
@@ -101,14 +98,15 @@ pub struct Overlay {
     pub moving_guide: Option<(usize, usize)>,
     /// Diagonal snap lines (red), from point to point in the current page's points.
     pub slant_marks: Vec<((f64, f64), (f64, f64))>,
-    /// Typing in a text frame: the selected text's highlight boxes (left,
-    /// top, right, bottom) and the cursor (x, top, bottom), in the current
-    /// page's points.
-    pub text_selection: Vec<[f64; 4]>,
-    pub text_caret: Option<(f64, f64, f64)>,
-    /// Half-typed letters (input method): a line under them, (left, right,
-    /// baseline y) in the current page's points.
-    pub text_underlines: Vec<(f64, f64, f64)>,
+    /// Typing: the marks in each text frame showing the edited text.
+    pub text: Vec<TextMarks>,
+    /// Text frames' link marks (Step 22): the middle, in the current page's
+    /// points, and what it shows.
+    pub link_marks: Vec<(f64, f64, LinkSign)>,
+    /// Lines between linked frames (current page's points).
+    pub link_lines: Vec<((f64, f64), (f64, f64))>,
+    /// The space an object keeps free of text: a dashed line around it.
+    pub wrap_outlines: Vec<Vec<(f64, f64)>>,
     /// Spacing handles in the current page's points: the gap's area, whether
     /// the mouse is on it (it is then filled), and whether the gap is
     /// measured left-right (its mark is an upright bar).
@@ -116,6 +114,36 @@ pub struct Overlay {
     /// The window's own controls (toolbar, status line), drawn last, in
     /// window pixels.
     pub ui: Vec<ui::UiItem>,
+}
+
+/// What a text frame's link mark shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkSign {
+    /// Nothing: the text ends here.
+    Empty,
+    /// It goes on in another frame.
+    Arrow,
+    /// Red: there is more text than fits.
+    TooLong,
+}
+
+/// The side of a link mark, in window pixels.
+pub const LINK_MARK_PX: f64 = 13.0;
+
+/// The marks of typing in one text frame.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextMarks {
+    /// Where its page lies, from the current page (points).
+    pub offset: (f64, f64),
+    /// A turned frame: its matrix (points), which turns the marks with it.
+    pub turn: Option<kurbo::Affine>,
+    /// The selected text's highlight boxes (left, top, right, bottom) and the
+    /// cursor (x, top, bottom), in its page's points.
+    pub selection: Vec<[f64; 4]>,
+    pub caret: Option<(f64, f64, f64)>,
+    /// Half-typed letters (input method): a line under them, (left, right,
+    /// baseline y).
+    pub underlines: Vec<(f64, f64, f64)>,
 }
 
 /// How strong a 1-pixel screen line is drawn so it never looks heavier than
@@ -622,6 +650,18 @@ fn draw_pages(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: 
                 ]);
             }
         }
+        // Text too long for its frame hangs out below it, also when the page
+        // is out of view (only looked at for the page in use: asking every
+        // text of a big document would take too long).
+        if spread.contains(&current) && !overlaps(&window_rect(view, extent)) {
+            let y = positions[current].1.to_pt();
+            document::model::for_each_object(&doc.pages[current].objects, &mut |o| {
+                if let ObjectKind::Text(t) = &o.kind {
+                    let height = document::text::on_page_at(doc, current, || document::text::layout(doc, t)).height as f64;
+                    extent[3] = extent[3].max(y + t.y.to_pt() + height);
+                }
+            });
+        }
         if !overlaps(&window_rect(view, extent)) {
             continue;
         }
@@ -1062,32 +1102,9 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
     if let Some(corners) = &overlay.turned_hover {
         turned_box(ctx, corners);
     }
-    // Typing in a turned text frame: the marks turn with the text.
-    if let Some(m) = overlay.text_turn {
-        let w = kurbo::Affine::translate((view.left, view.top)) * kurbo::Affine::scale(view.scale);
-        ctx.set_transform(w * m * w.inverse());
+    for marks in &overlay.text {
+        draw_text_marks(ctx, marks, &view.shifted(marks.offset.0, marks.offset.1), width);
     }
-    // Selected text: light blue over the letters (not pixel-snapped: it
-    // follows the letters exactly).
-    ctx.set_paint(TEXT_SELECTION);
-    for b in &overlay.text_selection {
-        let (x0, y0) = (view.left + b[0] * view.scale, view.top + b[1] * view.scale);
-        let (x1, y1) = (view.left + b[2] * view.scale, view.top + b[3] * view.scale);
-        ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
-    }
-    // Half-typed letters: underlined, one window pixel thick.
-    ctx.set_paint(TEXT_CARET);
-    for &(left, right, y) in &overlay.text_underlines {
-        let y = (view.top + y * view.scale).round();
-        ctx.fill_rect(&Rect::new(view.left + left * view.scale, y, view.left + right * view.scale, y + width));
-    }
-    // The text cursor: a dark line of whole pixels.
-    if let Some((x, top, bottom)) = overlay.text_caret {
-        let x = (view.left + x * view.scale).round();
-        ctx.set_paint(TEXT_CARET);
-        ctx.fill_rect(&Rect::new(x - (width / 2.0).floor(), (view.top + top * view.scale).round(), x - (width / 2.0).floor() + width, (view.top + bottom * view.scale).round()));
-    }
-    ctx.reset_transform();
     // Spacing handles: a short pink bar in the middle of each gap; the gap
     // under the mouse is filled light pink.
     for &(r, hot, upright) in &overlay.spacing {
@@ -1146,6 +1163,7 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         ctx.set_paint(SELECTION_BLUE);
         ctx.stroke_rect(&square);
     }
+    draw_flow_marks(ctx, overlay, view, pixel_factor, width);
     if let Some(b) = &overlay.hover {
         ctx.set_paint(SELECTION_BLUE);
         ctx.stroke_rect(&to_window(b));
@@ -1163,6 +1181,93 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
     }
 }
 
+/// The marks of typing in one frame (`view`: its page's).
+fn draw_text_marks(ctx: &mut RenderContext, marks: &TextMarks, view: &View, width: f64) {
+    // A turned text frame: the marks turn with the text.
+    if let Some(m) = marks.turn {
+        let w = kurbo::Affine::translate((view.left, view.top)) * kurbo::Affine::scale(view.scale);
+        ctx.set_transform(w * m * w.inverse());
+    }
+    // Selected text: light blue over the letters (not pixel-snapped: it
+    // follows the letters exactly).
+    ctx.set_paint(TEXT_SELECTION);
+    for b in &marks.selection {
+        let (x0, y0) = (view.left + b[0] * view.scale, view.top + b[1] * view.scale);
+        let (x1, y1) = (view.left + b[2] * view.scale, view.top + b[3] * view.scale);
+        ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
+    }
+    // Half-typed letters: underlined, one window pixel thick.
+    ctx.set_paint(TEXT_CARET);
+    for &(left, right, y) in &marks.underlines {
+        let y = (view.top + y * view.scale).round();
+        ctx.fill_rect(&Rect::new(view.left + left * view.scale, y, view.left + right * view.scale, y + width));
+    }
+    // The text cursor: a dark line of whole pixels.
+    if let Some((x, top, bottom)) = marks.caret {
+        let x = (view.left + x * view.scale).round();
+        ctx.set_paint(TEXT_CARET);
+        ctx.fill_rect(&Rect::new(x - (width / 2.0).floor(), (view.top + top * view.scale).round(), x - (width / 2.0).floor() + width, (view.top + bottom * view.scale).round()));
+    }
+    ctx.reset_transform();
+}
+
+/// Linked text and text wrap (Step 22): the space round objects (dashed),
+/// lines between frames, and the frames' marks.
+fn draw_flow_marks(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_factor: f64, width: f64) {
+    let at = |p: (f64, f64)| kurbo::Point::new(view.left + p.0 * view.scale, view.top + p.1 * view.scale);
+    ctx.set_paint(SELECTION_BLUE);
+    let dash = 4.0 * pixel_factor;
+    ctx.set_stroke(kurbo::Stroke::new(width).with_dashes(0.0, [dash, dash]));
+    for outline in &overlay.wrap_outlines {
+        let mut path = BezPath::new();
+        for (i, p) in outline.iter().enumerate() {
+            if i == 0 { path.move_to(at(*p)) } else { path.line_to(at(*p)) }
+        }
+        if !path.elements().is_empty() {
+            path.close_path();
+            ctx.stroke_path(&path);
+        }
+    }
+    ctx.set_stroke(kurbo::Stroke::new(width));
+    for &(a, b) in &overlay.link_lines {
+        let mut path = BezPath::new();
+        path.move_to(at(a));
+        path.line_to(at(b));
+        ctx.stroke_path(&path);
+    }
+    let half = (LINK_MARK_PX * pixel_factor / 2.0).round();
+    let arm = half * 0.55;
+    for &(x, y, sign) in &overlay.link_marks {
+        let c = at((x, y));
+        let c = kurbo::Point::new(c.x.round() + 0.5, c.y.round() + 0.5);
+        let square = Rect::new(c.x - half, c.y - half, c.x + half, c.y + half);
+        ctx.set_paint(PAPER);
+        ctx.fill_rect(&square);
+        ctx.set_paint(if sign == LinkSign::TooLong { SNAP_RED } else { SELECTION_BLUE });
+        ctx.stroke_rect(&square);
+        let mut path = BezPath::new();
+        match sign {
+            LinkSign::Empty => {}
+            LinkSign::Arrow => {
+                path.move_to((c.x - arm, c.y - arm));
+                path.line_to((c.x + arm, c.y));
+                path.line_to((c.x - arm, c.y + arm));
+                path.close_path();
+                ctx.fill_path(&path);
+            }
+            LinkSign::TooLong => {
+                path.move_to((c.x - arm, c.y));
+                path.line_to((c.x + arm, c.y));
+                path.move_to((c.x, c.y - arm));
+                path.line_to((c.x, c.y + arm));
+                ctx.set_stroke(kurbo::Stroke::new(width * 2.0));
+                ctx.stroke_path(&path);
+                ctx.set_stroke(kurbo::Stroke::new(width));
+            }
+        }
+    }
+}
+
 fn shift_objects(objects: &mut [Object], slides: &[(document::model::Id, f64, f64)]) {
     for o in objects {
         if let Some((_, dx, dy)) = slides.iter().find(|(id, _, _)| *id == o.id) {
@@ -1177,8 +1282,10 @@ fn draw_objects(ctx: &mut RenderContext, doc: &Document, objects: &[Object], vie
     for object in objects.iter().filter(|o| !o.hidden) {
         // A see-through object fades as one piece (Step 17a): drawn into a
         // layer that is then laid on the picture at its opacity.
-        if object.faded() {
-            ctx.push_opacity_layer(object.alpha());
+        // So does a photo whose white lets the text below show (Step 22).
+        if object.faded() || object.white_clear() {
+            let blend = object.white_clear().then(|| BlendMode::new(Mix::Multiply, Compose::SrcOver));
+            ctx.push_layer(None, blend, Some(object.alpha()), None, None);
             draw_kind(ctx, doc, &object.kind, view);
             ctx.pop_layer();
         } else {
@@ -1250,7 +1357,18 @@ fn glyph_outline(bytes: &[u8], run: &document::text::GlyphRun, glyph: u32) -> Op
 fn draw_text(ctx: &mut RenderContext, doc: &Document, frame: &document::text::TextFrame, view: &View) {
     let layout = document::text::layout(doc, frame);
     let (fx, fy) = (frame.x.to_pt(), frame.y.to_pt());
+    // Lines above or below the picture are left out: a very long text can
+    // spill far out of its frame. (A turned one is drawn whole.)
+    let (upright, picture) = (*ctx.transform() == kurbo::Affine::IDENTITY, ctx.height() as f64);
     for run in &layout.runs {
+        let room = run.size as f64 * 4.0 * view.scale + 4.0;
+        let seen = |g: &(_, f32, f32)| {
+            let y = view.top + (fy + g.2 as f64) * view.scale;
+            y > -room && y < picture + room
+        };
+        if upright && !run.glyphs.iter().any(seen) {
+            continue;
+        }
         let Some(bytes) = font_bytes(doc, &run.font_key) else { continue };
         let mut path = BezPath::new();
         for &(glyph, gx, gy) in &run.glyphs {
@@ -1945,6 +2063,51 @@ mod tests {
     }
 
     #[test]
+    fn text_hanging_out_below_its_page_shows_when_the_page_is_out_of_view() {
+        use document::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing};
+        use document::units::Length;
+        let mm = Length::from_mm;
+        let mut doc = Document::new();
+        doc.add_page(mm(100.0), mm(100.0));
+        let id = doc.new_id();
+        let story = Story::plain(&"words here\n".repeat(300), CharStyle::standard(), ParagraphStyle::standard());
+        let frame = TextFrame { x: mm(10.0), y: mm(10.0), width: mm(60.0), height: mm(20.0), sizing: TextSizing::Fixed, valign: Default::default(), trim: Default::default(), story, flow: Default::default(), turn: Default::default() };
+        doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));
+        // Only what lies 1000 to 1300 points down the page.
+        let x = document::pages::canvas_positions(&doc)[0].0.to_pt();
+        let view = View { scale: 1.0, left: -x, top: -1000.0 };
+        let px = Renderer::new().render_document(&doc, 0, &Overlay::default(), view, 1.0, 200, 300).to_vec();
+        let dark = px.chunks(4).filter(|p| p[0] < 40).count();
+        assert!(dark > 500, "only {dark} dark pixels");
+    }
+
+    #[test]
+    fn a_photos_white_lets_the_text_below_show_when_it_is_skipped() {
+        use document::model::{ImageFill, ImageMode, Style};
+        use document::units::Length;
+        use document::wrap::{Wrap, WrapKind};
+        // A white 4 x 4 PNG over a blue box.
+        const WHITE: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0, 0, 38, 147, 9, 41, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 252, 255, 255, 63, 3, 12, 48, 49, 32, 1, 220, 28, 0, 150, 110, 3, 5, 242, 37, 190, 249, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+        let mm = Length::from_mm;
+        for skip_white in [false, true] {
+            let mut doc = Document::new();
+            doc.add_page(mm(100.0), mm(100.0));
+            let image = doc.add_image(document::image::import(WHITE).unwrap().data);
+            let shape = |style| ObjectKind::Rect(BoxShape { x: mm(10.0), y: mm(10.0), width: mm(50.0), height: mm(50.0), corner: Default::default(), style, turn: Default::default() });
+            let (below, above) = (doc.new_id(), doc.new_id());
+            doc.pages[0].objects.push(Object::new(below, shape(Style { fill: Some(BLUE), stroke: None, image: None })));
+            let mut photo = Object::new(above, shape(Style { fill: None, stroke: None, image: Some(ImageFill { image, mode: ImageMode::Fill, crop: None, tile_width: None }) }));
+            photo.wrap = Some(Wrap { skip_white, ..Wrap::new(WrapKind::Shape) });
+            doc.pages[0].objects.push(photo);
+            let (w, _, px) = render_page(&doc, 0, 1.0, false).unwrap();
+            let i = (100 * w as usize + 100) * 4;
+            assert_eq!(px[i..i + 3], if skip_white { [0, 0, 255] } else { [255, 255, 255] });
+            let pdf = document::pdf::to_pdf_bytes(&doc).unwrap();
+            assert_eq!(pdf.windows(8).any(|b| b == b"Multiply"), skip_white, "the PDF does the same");
+        }
+    }
+
+    #[test]
     fn a_master_page_number_shows_each_pages_own_number() {
         use document::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing};
         let mut doc = Document::new();
@@ -1955,7 +2118,7 @@ mod tests {
         let (id, text, left, right) = (doc.new_id(), doc.new_id(), doc.new_id(), doc.new_id());
         let style = CharStyle { size: document::units::Length::from_pt(48.0), ..CharStyle::standard() };
         let frame = TextFrame {
-            turn: Default::default(),
+            flow: Default::default(), turn: Default::default(),
             x: document::units::Length::from_mm(20.0),
             y: document::units::Length::from_mm(20.0),
             width: document::units::Length::from_mm(50.0),
@@ -2174,9 +2337,6 @@ mod tests {
             ruler_colors: None,
             spacing: Vec::new(),
             slant_marks: Vec::new(),
-            text_selection: Vec::new(),
-            text_caret: None,
-            text_underlines: Vec::new(),
             ui: Vec::new(),
             ..Overlay::default()
         };

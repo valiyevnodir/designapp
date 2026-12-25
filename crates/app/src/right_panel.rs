@@ -130,6 +130,12 @@ pub struct RightPanel {
     /// The last label or picker drag change is in the history; the next
     /// one replaces it (so a whole drag is one undo step).
     pub live_step: bool,
+    /// Step 22: "Columns and pages" is open; the wrap distances are set
+    /// one by one; a label drag's start, and the undo step of a wrap drag.
+    pub flow_open: bool,
+    pub wrap_apart: bool,
+    pub flow_scrub: Option<i64>,
+    pub wrap_step: Option<u64>,
     /// The named text style being renamed (its id), Step 19c.
     pub style_rename: Option<String>,
 }
@@ -170,7 +176,7 @@ impl App {
 
     /// The panel holds the mouse (its edge, a label drag, a picker drag).
     pub fn right_holding(&self) -> bool {
-        self.right.resizing.is_some() || self.right_controls().holding(&self.right.state)
+        self.right.resizing.is_some() || self.right.state.holding()
     }
 
     /// Width and height are linked in the panel (handles keep the proportion).
@@ -359,6 +365,7 @@ impl App {
         self.line_controls(&mut c);
         if !self.is_editing_text() {
             y = self.layout_controls(&mut c, y + 4.0, left, right);
+            y = self.wrap_controls(&mut c, y + 4.0, left, right);
         }
 
         // Fill, outline and corners (not while typing).
@@ -715,6 +722,14 @@ impl App {
                 PanelEvent::ScrubEnd(id) if crate::export::is_export_id(id) => self.export_scrub_end(),
                 PanelEvent::Click(id) if crate::export::is_export_id(id) => self.export_click(id),
                 PanelEvent::Choose(id, i) if crate::export::is_export_id(id) => self.export_choose(id, i),
+                PanelEvent::Commit(id, text) if crate::flow_panel::is_flow_id(id) => self.flow_commit(id, &text),
+                PanelEvent::ScrubStart(id) if crate::flow_panel::is_flow_id(id) => self.flow_scrub_start(id),
+                PanelEvent::Scrub(id, dx) if crate::flow_panel::is_flow_id(id) => self.flow_scrub(id, dx),
+                PanelEvent::ScrubEnd(id) if crate::flow_panel::is_flow_id(id) => self.flow_scrub_end(),
+                PanelEvent::Slide(id, v) if crate::flow_panel::is_flow_id(id) => self.flow_slide(v),
+                PanelEvent::SlideEnd(id) if crate::flow_panel::is_flow_id(id) => self.right.wrap_step = None,
+                PanelEvent::Click(id) if crate::flow_panel::is_flow_id(id) => self.flow_click(id),
+                PanelEvent::Choose(id, i) if crate::flow_panel::is_flow_id(id) => self.flow_choose(id, i),
                 PanelEvent::Commit(id, text) if crate::line_panel::is_line_id(id) => self.line_commit(id, &text),
                 PanelEvent::ScrubStart(id) if crate::line_panel::is_line_id(id) => self.line_scrub_start(id),
                 PanelEvent::Scrub(id, dx) if crate::line_panel::is_line_id(id) => self.line_scrub(id, dx),

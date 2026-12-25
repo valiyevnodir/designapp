@@ -68,6 +68,10 @@ pub struct TextProps {
     pub spacing: Value<LineSpacing>,
     pub valign: Value<VerticalAlign>,
     pub sizing: Value<TextSizing>,
+    pub columns: Value<u32>,
+    pub gap: Value<Length>,
+    pub ignore_wrap: Value<bool>,
+    pub keep_next: Value<bool>,
 }
 
 /// A change to the characters.
@@ -152,6 +156,8 @@ pub enum ParagraphChange {
     ListStart(Option<u32>),
     /// The paragraph's own tab stops (Step 19a).
     Tabs(Vec<TabStop>),
+    /// Stays in one column with the start of the next paragraph.
+    KeepNext(bool),
 }
 
 /// Which paragraph length `ParagraphChange::Length` sets.
@@ -174,6 +180,7 @@ impl ParagraphChange {
             ParagraphChange::List(l) => p.list = *l,
             ParagraphChange::ListStart(n) => p.list_start = *n,
             ParagraphChange::Tabs(t) => p.tabs = t.clone(),
+            ParagraphChange::KeepNext(on) => p.keep_next = *on,
             ParagraphChange::Length(i, l) => match *i {
                 PARA_BEFORE => p.space_before = *l,
                 PARA_AFTER => p.space_after = *l,
@@ -191,11 +198,29 @@ pub enum FrameChange {
     VAlign(VerticalAlign),
     Sizing(TextSizing),
     Trim(VerticalTrim),
+    /// Columns in the frame, the space between them, and whether objects
+    /// with text wrap leave its text alone (Step 22).
+    Columns(u32),
+    Gap(Length),
+    IgnoreWrap(bool),
 }
 
-/// The text frames among the selected objects (also inside selected groups
-/// and frames).
+/// The frames holding the text of the selected objects (also inside
+/// selected groups and frames). Of a linked text: its first frame, which
+/// has all of it.
 pub fn text_frames(doc: &Document, ids: &[Id]) -> Vec<Id> {
+    let mut out: Vec<Id> = Vec::new();
+    for id in selected_frames(doc, ids) {
+        let head = document::flow::head_of(doc, id);
+        if !out.contains(&head) {
+            out.push(head);
+        }
+    }
+    out
+}
+
+/// The text frames among the selected objects themselves.
+pub fn selected_frames(doc: &Document, ids: &[Id]) -> Vec<Id> {
     let mut out = Vec::new();
     for id in ids {
         if let Some(o) = doc.find_object(*id) {
@@ -227,13 +252,15 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
             } else {
                 f.story.styles_in(range.clone()).into_iter().cloned().collect()
             };
-            let paragraphs = f.story.paragraphs_in(range).filter_map(|i| f.story.paragraphs.get(i).cloned()).collect();
-            (chars, paragraphs, vec![f])
+            let which = f.story.paragraphs_in(range);
+            let paragraphs = document::styles::each_once(f.story.paragraphs.iter().skip(*which.start()).take(which.end() + 1 - which.start()));
+            (chars, paragraphs, vec![frame(doc, e.shown).unwrap_or(f)])
         }
         None => {
             let frames: Vec<&TextFrame> = text_frames(doc, ids).into_iter().filter_map(|id| frame(doc, id)).collect();
-            let chars = frames.iter().flat_map(|f| f.story.runs.iter().map(|r| r.style.clone())).collect();
-            let paragraphs = frames.iter().flat_map(|f| f.story.paragraphs.iter().cloned()).collect();
+            let chars = document::styles::each_once(frames.iter().flat_map(|f| f.story.runs.iter().map(|r| &r.style)));
+            let paragraphs = document::styles::each_once(frames.iter().flat_map(|f| f.story.paragraphs.iter()));
+            let frames = selected_frames(doc, ids).into_iter().filter_map(|id| frame(doc, id)).collect();
             (chars, paragraphs, frames)
         }
     };
@@ -261,6 +288,10 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<TextP
         trim: Value::of(frames.iter().map(|f| f.trim))?,
         valign: Value::of(frames.iter().map(|f| f.valign))?,
         sizing: Value::of(frames.iter().map(|f| f.sizing))?,
+        columns: Value::of(frames.iter().map(|f| f.flow.columns))?,
+        gap: Value::of(frames.iter().map(|f| f.flow.gap))?,
+        ignore_wrap: Value::of(frames.iter().map(|f| f.flow.ignore_wrap))?,
+        keep_next: Value::of(paragraphs.iter().map(|p| p.keep_next))?,
     })
 }
 
@@ -378,14 +409,27 @@ pub fn change_paragraphs(doc: &mut Document, history: &mut History, ids: &[Id], 
 /// Change the frames (sizing, vertical alignment).
 pub fn change_frames(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&TextEdit>, change: FrameChange) -> bool {
     let frames = match edit {
-        Some(e) => vec![e.id],
-        None => text_frames(doc, ids),
+        Some(e) => vec![e.shown],
+        None => selected_frames(doc, ids),
     };
-    let changed = changed_frames(doc, &frames, |t| match change {
+    let mut changed = changed_frames(doc, &frames, |t| match change {
         FrameChange::VAlign(v) => t.valign = v,
         FrameChange::Trim(v) => t.trim = v,
         FrameChange::Sizing(s) => t.sizing = s,
+        FrameChange::Columns(n) => {
+            t.flow.columns = n.clamp(1, document::flow::MAX_COLUMNS);
+            // Columns need a height to fill: the frame keeps the one it has.
+            if n > 1 {
+                t.sizing = TextSizing::Fixed;
+            }
+        }
+        FrameChange::Gap(g) => t.flow.gap = g.max(Length::ZERO),
+        FrameChange::IgnoreWrap(on) => t.flow.ignore_wrap = on,
     });
+    if matches!(change, FrameChange::Sizing(_)) {
+        // A linked frame and one with columns have a size of their own.
+        changed.retain(|o| !matches!(&o.kind, ObjectKind::Text(t) if t.flow.columns > 1) && !document::flow::is_linked(doc, o.id));
+    }
     replace_frames(doc, history, changed)
 }
 
@@ -446,7 +490,7 @@ mod tests {
     fn setup(text: &str) -> (Document, History, Id) {
         let mut doc = Document::sample_pages(1);
         let id = doc.new_id();
-        let frame = TextFrame { turn: Default::default(),
+        let frame = TextFrame { flow: Default::default(), turn: Default::default(),
             x: Length::from_mm(10.0),
             y: Length::from_mm(10.0),
             width: Length::from_mm(80.0),

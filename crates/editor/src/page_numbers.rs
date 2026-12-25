@@ -85,7 +85,7 @@ pub fn show(doc: &mut Document, on: bool, text: &str) -> Option<Command> {
     for (page, index) in places {
         let zero = Length::from_units(0);
         let frame = TextFrame {
-            x: zero,
+            flow: Default::default(), x: zero,
             y: zero,
             width: Length::from_mm(50.0),
             height: Length::from_mm(5.0),

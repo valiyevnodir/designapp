@@ -385,6 +385,8 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, ligh
         let classic = light.is_some() || bytes.get(places.xref as usize..).is_some_and(|b| b.starts_with(b"xref"));
         classic.then(|| crate::update::layout_of(&pdf, places, font_files))
     };
+    // What each frame of a flowing text shows is worked out, never saved.
+    crate::flow::place(&mut document);
     Ok(Loaded { document, status, layout, recovered: false, file })
 }
 

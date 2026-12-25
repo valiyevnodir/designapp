@@ -21,10 +21,12 @@ pub enum Area {
     MenuBar,
     Toolbar,
     Pages,
+    /// The story editor (when open): its text.
+    Story,
     Panel,
 }
 
-const AREAS: [Area; 5] = [Area::Canvas, Area::MenuBar, Area::Toolbar, Area::Pages, Area::Panel];
+const AREAS: [Area; 6] = [Area::Canvas, Area::MenuBar, Area::Toolbar, Area::Pages, Area::Story, Area::Panel];
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Focus {
@@ -42,12 +44,14 @@ pub enum Target {
     Layer(usize, Id, usize, [f64; 4]),
     /// A right panel control (its number in the panel's list).
     Control(usize, [f64; 4]),
+    /// The story editor's text (Enter: type in it).
+    Story([f64; 4]),
 }
 
 impl Target {
     pub fn rect(&self) -> [f64; 4] {
         match self {
-            Target::Button(_, r) | Target::Page(_, r) | Target::Layer(_, _, _, r) | Target::Control(_, r) => *r,
+            Target::Button(_, r) | Target::Page(_, r) | Target::Layer(_, _, _, r) | Target::Control(_, r) | Target::Story(r) => *r,
         }
     }
 }
@@ -84,6 +88,7 @@ impl App {
                 }
                 out
             }
+            Area::Story => self.story_rect().map(Target::Story).into_iter().collect(),
             Area::Panel => self
                 .right_controls()
                 .controls
@@ -221,6 +226,10 @@ impl App {
             Some(Target::Button(id, _)) => self.button_clicked(id),
             Some(Target::Page(i, _)) => self.access_go_to_page(i),
             Some(Target::Layer(page, id, _, _)) => self.access_select_layer(page, id),
+            Some(Target::Story(_)) => {
+                self.focus = Focus::default();
+                self.story_take_keys();
+            }
             Some(Target::Control(_, r)) => {
                 // Like a click in its middle: a field starts typing, a switch
                 // flips, a button runs, a section folds.

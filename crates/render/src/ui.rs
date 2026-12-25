@@ -58,6 +58,22 @@ pub fn thumbnail(data: &document::image::ImageData, max: u32) -> Option<Thumb> {
     Some(Thumb(std::sync::Arc::new(vello_cpu::Pixmap::from_parts(px, w as u16, h as u16, meta))))
 }
 
+/// Text laid out for the window (a paragraph of the story editor).
+#[derive(Clone)]
+pub struct Laid(pub std::sync::Arc<document::text::EditLayout>);
+
+impl PartialEq for Laid {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for Laid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Laid({} runs)", self.0.runs.len())
+    }
+}
+
 /// One piece of the window's controls, in window pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiItem {
@@ -85,6 +101,9 @@ pub enum UiItem {
     /// top of the line. Falls back to the interface font when the font lacks
     /// a letter.
     FontText { x: f64, y: f64, size: f64, max_width: f64, color: Rgba, text: String, font: std::sync::Arc<Vec<u8>>, index: u32 },
+    /// Laid-out text (1 point = 1 window pixel) from its top-left corner, in
+    /// one color, cut to `clip`.
+    Laid { x: f64, y: f64, clip: [f64; 4], color: Rgba, layout: Laid },
     /// A filled shape (window pixels; nonzero), e.g. a line with an
     /// arrowhead in a list.
     Shape { path: BezPath, color: Rgba },
@@ -116,7 +135,7 @@ fn ui_frame(text: &str, size: f64, weight: u16) -> TextFrame {
     // The interface font first, the built-in font for what it lacks (▾, ✓, …).
     let family = family.map_or(standard.family.clone(), |f| format!("\"{f}\", \"{}\"", standard.family));
     let style = CharStyle { size: Length::from_pt(size), weight, family, ..standard };
-    TextFrame { turn: Default::default(),
+    TextFrame { flow: Default::default(), turn: Default::default(),
         x: Length::default(),
         y: Length::default(),
         width: Length::default(),
@@ -241,31 +260,24 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                     let doc = &*doc.borrow();
                     let frame = ui_frame(text, *size, *weight);
                     let layout = document::text::layout(doc, &frame);
-                    for run in &layout.runs {
-                        let Some(bytes) = document::text::font_bytes(doc, &run.font_key) else { continue };
-                        let mut path = BezPath::new();
-                        // Hinted at the real pixel size, the baseline on a
-                        // whole pixel: sharp like the desktop's own text.
-                        let ppem = run.size * factor as f32;
-                        for &(glyph, gx, gy) in &run.glyphs {
-                            let base = ((y + gy as f64) * factor).round();
-                            // Each letter starts on a whole pixel, so its
-                            // upright strokes land on whole pixels too.
-                            let left = ((x + gx as f64) * factor).round();
-                            if let Some(outline) = document::text::hinted_glyph_outline(&bytes, run, glyph, ppem) {
-                                path.extend(Affine::translate((left, base)) * outline);
-                            }
-                        }
-                        ctx.set_fill_rule(Fill::NonZero);
-                        ctx.set_paint(color.paint());
-                        ctx.fill_path(&path);
-                        // Stem darkening (as desktop text does): a hair of
-                        // outline thickens small letters so they keep their
-                        // weight, most of all light letters on dark.
-                        ctx.set_stroke(kurbo::Stroke::new(UI_TEXT_BOLDEN * factor));
-                        ctx.stroke_path(&path);
-                    }
+                    draw_runs(ctx, doc, &layout.runs, (*x, *y), *color, factor);
                 });
+            }
+            UiItem::Laid { x, y, clip, color, layout } => {
+                let cut = *y < clip[1] || y + layout.0.height as f64 > clip[3];
+                if cut {
+                    let r = kurbo::Rect::new(clip[0] * factor, clip[1] * factor, clip[2] * factor, clip[3] * factor);
+                    ctx.push_clip_layer(&r.to_path(0.1));
+                }
+                // (Only the lines in view of a long paragraph.)
+                let seen = |r: &&document::text::GlyphRun| r.glyphs.first().is_some_and(|g| {
+                    let at = y + g.2 as f64;
+                    at > clip[1] - 40.0 && at < clip[3] + 40.0
+                });
+                draw_runs(ctx, doc, layout.0.runs.iter().filter(seen), (*x, *y), *color, factor);
+                if cut {
+                    ctx.pop_layer();
+                }
             }
             UiItem::FontText { x, y, size, max_width, color, text, font, index } => {
                 // Fonts without drawable outlines (bitmap only) fall back too.
@@ -289,6 +301,34 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                 ctx.fill_path(&(Affine::scale(factor) * Affine::translate((cx, cy)) * outline));
             }
         }
+    }
+}
+
+/// Runs of letters from a top-left corner (window pixels), in one color.
+fn draw_runs<'a>(ctx: &mut RenderContext, doc: &Document, runs: impl IntoIterator<Item = &'a document::text::GlyphRun>, at: (f64, f64), color: Rgba, factor: f64) {
+    for run in runs {
+        let Some(bytes) = document::text::font_bytes(doc, &run.font_key) else { continue };
+        let mut path = BezPath::new();
+        // Hinted at the real pixel size, the baseline on a
+        // whole pixel: sharp like the desktop's own text.
+        let ppem = run.size * factor as f32;
+        for &(glyph, gx, gy) in &run.glyphs {
+            let base = ((at.1 + gy as f64) * factor).round();
+            // Each letter starts on a whole pixel, so its
+            // upright strokes land on whole pixels too.
+            let left = ((at.0 + gx as f64) * factor).round();
+            if let Some(outline) = document::text::hinted_glyph_outline(&bytes, run, glyph, ppem) {
+                path.extend(Affine::translate((left, base)) * outline);
+            }
+        }
+        ctx.set_fill_rule(Fill::NonZero);
+        ctx.set_paint(color.paint());
+        ctx.fill_path(&path);
+        // Stem darkening (as desktop text does): a hair of
+        // outline thickens small letters so they keep their
+        // weight, most of all light letters on dark.
+        ctx.set_stroke(kurbo::Stroke::new(UI_TEXT_BOLDEN * factor));
+        ctx.stroke_path(&path);
     }
 }
 

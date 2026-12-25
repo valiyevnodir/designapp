@@ -363,6 +363,11 @@ pub struct Page {
     /// page: 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<Section>,
+    /// The app added this page for text that did not fit (Step 22): the
+    /// text frame it made here. Such a page goes away again when the text no
+    /// longer reaches it and nothing else was put on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_for: Option<Id>,
     /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
 }
@@ -532,6 +537,7 @@ impl Page {
             master: None,
             detached: Vec::new(),
             section: None,
+            added_for: None,
             objects,
         }
     }
@@ -580,6 +586,9 @@ pub struct Object {
     /// On a master: a page number the app places by itself (Step 21c-3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_number: Option<crate::numbers::AutoNumber>,
+    /// Text moves out of this object's way (Step 22; None: it does not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<crate::wrap::Wrap>,
     #[serde(flatten)]
     pub kind: ObjectKind,
 }
@@ -1301,6 +1310,7 @@ impl Object {
             export: None,
             from_master: None,
             auto_number: None,
+            wrap: None,
             kind,
         }
     }
@@ -1308,6 +1318,13 @@ impl Object {
     /// Partly see-through (opacity below 100%)?
     pub fn faded(&self) -> bool {
         self.opacity < FULL_OPACITY
+    }
+
+    /// Its white lets what lies below show through (Step 22, "Skip white
+    /// background"): the text pushed to the photo's edge would else be
+    /// covered by the photo's white. Drawn with the blend mode Multiply.
+    pub fn white_clear(&self) -> bool {
+        self.wrap.as_ref().is_some_and(|w| w.kind == crate::wrap::WrapKind::Shape && w.skip_white) && crate::wrap::has_picture(self)
     }
 
     /// The opacity as a fraction (0.0 to 1.0).
@@ -1524,6 +1541,7 @@ impl Document {
             master: None,
             detached: Vec::new(),
             section: None,
+            added_for: None,
             objects: Vec::new(),
         });
         self.pages.last_mut().expect("a page was just added")

@@ -119,6 +119,7 @@ pub fn blank_like(doc: &mut Document, index: usize) -> Page {
         master,
         detached: Vec::new(),
         section: None,
+        added_for: None,
         objects: Vec::new(),
     }
 }
@@ -128,7 +129,9 @@ pub fn duplicate(doc: &mut Document, index: usize) -> Page {
     let mut page = doc.pages[index].clone();
     page.id = doc.new_id();
     page.section = None;
+    page.added_for = None;
     for object in &mut page.objects {
+        crate::flow::separate(doc, object);
         doc.renumber(object);
     }
     page

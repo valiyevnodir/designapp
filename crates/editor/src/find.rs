@@ -106,8 +106,30 @@ pub fn find_all(doc: &Document, search: &Search) -> Vec<Found> {
     let mut out = Vec::new();
     for (page, id) in frames_in_order(doc) {
         let Some(ObjectKind::Text(t)) = doc.find_object(id).map(|o| &o.kind) else { continue };
-        out.extend(search.matches(&t.story.text).into_iter().map(|range| Found { page, id, range }));
+        let linked = document::flow::is_linked(doc, id);
+        // A linked text: each match is on the page of the frame showing it.
+        let places = if linked { pages_of(doc, id) } else { Vec::new() };
+        out.extend(search.matches(&t.story.text).into_iter().map(|range| {
+            let page = places.iter().rev().find(|p| p.0 <= range.start).map_or(page, |p| p.1);
+            Found { page, id, range }
+        }));
     }
+    out
+}
+
+/// For a linked text: from which byte on it stands on which page.
+fn pages_of(doc: &Document, head: Id) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (page, p) in doc.pages.iter().enumerate() {
+        document::model::for_each_object(&p.objects, &mut |o| {
+            if let ObjectKind::Text(t) = &o.kind {
+                if let Some(piece) = t.flow.placed().filter(|p| p.head == head && !p.is_empty()) {
+                    out.push((piece.shown.start, page));
+                }
+            }
+        });
+    }
+    out.sort();
     out
 }
 
@@ -173,7 +195,7 @@ mod tests {
 
     fn text_frame(doc: &mut Document, text: &str, y_mm: f64) -> Object {
         Object::new(doc.new_id(), ObjectKind::Text(TextFrame {
-            turn: Default::default(),
+            flow: Default::default(), turn: Default::default(),
             x: Length::from_mm(10.0),
             y: Length::from_mm(y_mm),
             width: Length::from_mm(100.0),

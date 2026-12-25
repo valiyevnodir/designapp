@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) mod flow;
+
 /// The page number (Step 21c): one character in the text that shows the
 /// number of the page the text is on ("#" on a master, which many pages
 /// share). One character, so every place in the text stays the same; it is
@@ -102,7 +104,7 @@ pub fn on_page_at<R>(doc: &Document, index: usize, f: impl FnOnce() -> R) -> R {
 }
 
 /// The letters a page number and a page count show now.
-fn field_texts(doc: &Document) -> (String, String) {
+pub(crate) fn field_texts(doc: &Document) -> (String, String) {
     let number = PAGE_SHOWN.with(|c| c.borrow().clone()).unwrap_or_else(|| "#".to_string());
     (number, doc.real_pages().len().to_string())
 }
@@ -134,6 +136,9 @@ pub struct TextFrame {
     #[serde(default, skip_serializing_if = "VerticalTrim::is_standard")]
     pub trim: VerticalTrim,
     pub story: Story,
+    /// Columns, linked frames, text wrap (Step 22).
+    #[serde(default, skip_serializing_if = "crate::flow::TextFlow::is_plain")]
+    pub flow: crate::flow::TextFlow,
     /// Turned and/or mirrored around the box's middle (Step 16).
     #[serde(default, skip_serializing_if = "crate::turn::Turn::is_none")]
     pub turn: crate::turn::Turn,
@@ -365,6 +370,14 @@ pub struct ParagraphStyle {
     /// above, or 1 after other paragraphs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_start: Option<u32>,
+    /// Stays on the same page or column as the paragraph after it (for
+    /// headings; Step 22).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_next: bool,
+    /// Starts in the next column, frame or page (Step 22). About this one
+    /// paragraph, like `list_start`: never part of a style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts: Option<crate::flow::StartsIn>,
     /// Tab stops, left to right (Step 19a): where the Tab key jumps to.
     /// After the last one, default stops every 12.7 mm (`DEFAULT_TAB`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -571,6 +584,8 @@ impl ParagraphStyle {
             indent_first: Length::ZERO,
             list: ListStyle::None,
             list_start: None,
+            keep_next: false,
+            starts: None,
             tabs: Vec::new(),
         }
     }
@@ -708,7 +723,7 @@ pub fn sample_document() -> crate::model::Document {
             story.paragraphs[1].align = TextAlign::Center;
             story.paragraphs[2].align = TextAlign::Right;
         }
-        let frame = TextFrame { turn: Default::default(), x, y, width, height: mm(15.0), sizing, valign: VerticalAlign::Top, trim: Default::default(), story };
+        let frame = TextFrame { flow: Default::default(), turn: Default::default(), x, y, width, height: mm(15.0), sizing, valign: VerticalAlign::Top, trim: Default::default(), story };
         let id = doc.new_id();
         doc.pages[page].objects.push(Object::new(id, ObjectKind::Text(frame)));
     }
@@ -772,10 +787,15 @@ pub fn sync_fonts(doc: &mut Document) {
     for list in doc.object_lists() {
         crate::model::for_each_object(list, &mut |o| {
             if let crate::model::ObjectKind::Text(t) = &o.kind {
-                for run in &layout(doc, t).runs {
-                    if !used.contains(&run.font_key) {
-                        used.push(run.font_key.clone());
+                let mut add = |key: &String| {
+                    if !used.contains(key) {
+                        used.push(key.clone());
                     }
+                };
+                match t.flow.placed() {
+                    // (Never lays out all pages of a long text.)
+                    Some(piece) => flow::for_fonts_of(doc, piece, &mut add),
+                    None => layout(doc, t).runs.iter().for_each(|r| add(&r.font_key)),
                 }
             }
         });
@@ -1076,6 +1096,9 @@ struct ParagraphLayout {
     /// Where its lines start (the left indent; less for a hanging first line).
     left: f32,
     layout: parley::Layout<Ink>,
+    /// In a flowing text (`flow`): where each line really is (None: its
+    /// lines are stacked, as parley put them).
+    lines: Option<Vec<flow::Shown>>,
 }
 
 // --- Editing: cursor, moving, selecting (built on parley's editing tools) ---
@@ -1164,7 +1187,11 @@ impl EditLayout {
     }
 
     /// The cursor's line: (x, top, bottom) in points from the frame's top-left.
+    /// In a flowing text None when another frame shows it.
     pub fn caret_line(&self, caret: Caret) -> Option<(f32, f32, f32)> {
+        if self.flows() {
+            return self.flow_caret_line(caret);
+        }
         let p = &self.paragraphs[self.paragraph_of(caret.index)?];
         let b = self.cursor_in(p, caret).geometry(&p.layout, 1.0);
         Some((b.x0 as f32 + p.left, b.y0 as f32 + p.top, b.y1 as f32 + p.top))
@@ -1172,6 +1199,9 @@ impl EditLayout {
 
     /// The cursor position nearest to a point (points from the frame's top-left).
     pub fn caret_at(&self, x: f32, y: f32) -> Caret {
+        if self.flows() {
+            return self.flow_caret_at(x, y);
+        }
         let Some(p) = self
             .paragraphs
             .iter()
@@ -1194,11 +1224,10 @@ impl EditLayout {
             let next = self.caret_from(p, moved.focus());
             let stuck = p.len == 0 || next.index == caret.index;
             match (stuck, forward) {
-                (true, true) if i + 1 < self.paragraphs.len() => Caret::at(self.paragraphs[i + 1].start),
-                (true, false) if i > 0 => {
-                    let before = &self.paragraphs[i - 1];
-                    Caret { index: before.start + before.len, upstream: false }
-                }
+                // (A line feed lies between them; the paragraph itself may be
+                // shown in another linked frame.)
+                (true, true) if p.start + p.len < text_len => Caret::at(p.start + p.len + 1),
+                (true, false) if p.start > 0 => Caret::at(p.start - 1),
                 _ => next,
             }
         };
@@ -1211,6 +1240,10 @@ impl EditLayout {
             CaretMove::LineEnd => (self.caret_from(p, selection.line_end(&p.layout, false).focus()), None),
             CaretMove::TextStart => (Caret::at(0), None),
             CaretMove::TextEnd => (Caret::at(text_len), None),
+            CaretMove::Up | CaretMove::Down if self.flows() => {
+                let (moved, goal) = self.flow_up_down(caret, how == CaretMove::Up, goal_x);
+                (moved.unwrap_or(caret), Some(goal))
+            }
             CaretMove::Up | CaretMove::Down => {
                 let Some((x, top, bottom)) = self.caret_line(caret) else { return (caret, goal_x) };
                 let x = goal_x.unwrap_or(x);
@@ -1231,8 +1264,20 @@ impl EditLayout {
 
     /// The highlight rectangles of a selection (byte range).
     pub fn selection_rects(&self, range: std::ops::Range<usize>) -> Vec<TextRect> {
+        self.selection_rects_between(range, f32::NEG_INFINITY, f32::INFINITY)
+    }
+
+    /// The same, but only of the paragraphs reaching between two heights
+    /// (what is in view of a very long text).
+    pub fn selection_rects_between(&self, range: std::ops::Range<usize>, from: f32, to: f32) -> Vec<TextRect> {
+        if self.flows() {
+            return self.flow_selection_rects(range);
+        }
         let mut out = Vec::new();
         for p in &self.paragraphs {
+            if p.top > to || p.top + p.layout.height() < from {
+                continue;
+            }
             let (a, b) = (range.start.max(p.start), range.end.min(p.start + p.len));
             let reaches_break = range.end > p.start + p.len && range.start <= p.start + p.len;
             if a < b {
@@ -1396,7 +1441,7 @@ impl Story {
             runs: if text.is_empty() { Vec::new() } else { vec![Run { len: text.len(), style: style.clone() }] },
             paragraphs: {
                 // New paragraphs keep the list but never its restart.
-                let next = ParagraphStyle { list_start: None, ..paragraph.clone() };
+                let next = ParagraphStyle { list_start: None, starts: None, ..paragraph.clone() };
                 let mut v = vec![next; text.split('\n').count()];
                 v[0] = paragraph;
                 v
@@ -1522,7 +1567,7 @@ struct Kept {
 /// document with much text (`keep_layouts`).
 const CACHE_BYTES: usize = 64 << 20;
 /// How many layouts with cursor data are kept.
-const EDITING: usize = 4;
+const EDITING: usize = 16;
 
 /// Makes room for the layouts of `letters` bytes of text in `texts` frames,
 /// about twice over. With less room than the document needs, every change
@@ -1602,6 +1647,9 @@ impl Engine {
 }
 
 fn look_key(frame: &TextFrame) -> String {
+    if let Some(piece) = frame.flow.placed() {
+        return format!("flow {:x}", piece.stamp);
+    }
     format!(
         "{}|{:?}|{:?}|{:?}|{:?}|{}",
         serde_json::to_string(&frame.story).unwrap_or_default(),
@@ -1644,6 +1692,16 @@ pub fn layout(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
     })
 }
 
+/// `layout` as if nothing stood in the text's way (one column, not linked).
+pub(crate) fn layout_plain(doc: &Document, frame: &TextFrame) -> Arc<TextLayout> {
+    if frame.flow.placed().is_none() {
+        return layout(doc, frame);
+    }
+    let mut plain = frame.clone();
+    plain.flow = Default::default();
+    layout(doc, &plain)
+}
+
 /// `layout` with what the cursor and selections need.
 fn edit_layout(doc: &Document, frame: &TextFrame) -> Arc<EditLayout> {
     let asked = Asked::of(doc, frame);
@@ -1676,6 +1734,17 @@ struct Asked {
 
 impl Asked {
     fn of(doc: &Document, frame: &TextFrame) -> Asked {
+        if frame.flow.placed().is_some() {
+            let fonts = doc.font_data.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",");
+            let mut key = format!("{}|{fonts}", look_key(frame));
+            // A master's text shows another number on each page.
+            let mut fields = (String::new(), String::new());
+            if frame.flow.placed().is_some_and(|p| p.master) && has_fields(&frame.story.text) {
+                fields = field_texts(doc);
+                key = format!("{key}|{fields:?}");
+            }
+            return Asked { key, width: None, lower: None, fields };
+        }
         let width = match frame.sizing {
             TextSizing::AutoWidth => None,
             _ => Some(frame.width.to_pt() as f32),
@@ -1704,6 +1773,13 @@ fn make(engine: &mut Engine, doc: &Document, frame: &TextFrame, asked: Asked) ->
     let Asked { key, width, lower, fields } = asked;
     for (k, bytes) in &doc.font_data {
         engine.register(k, bytes.clone());
+    }
+    if let Some(piece) = frame.flow.placed() {
+        let (mut laid, paragraphs) = flow::lay_out_piece(engine, piece, &fields);
+        let bytes = laid.compact();
+        let result = Arc::new(laid);
+        engine.keep(key, look_key(frame), result.clone(), bytes);
+        return (result, paragraphs);
     }
     engine.fields = fields;
     let (mut laid, mut paragraphs) = lay_out(engine, &frame.story, width);
@@ -1769,46 +1845,15 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> (TextLayou
             markers.push(None);
             continue;
         }
-        let text = list_marker(style.list, numbers[i]);
-        let mut st = story.style_at(*start).cloned().unwrap_or_else(CharStyle::standard);
-        st.underline = false;
-        st.strike = false;
-        st.position = TextPosition::Normal;
-        st.case = TextCase::AsTyped;
-        if engine.fonts.collection.family_id(&st.family).is_none() {
-            st.family = BUILTIN_FILE_FAMILY.to_string();
-        }
-        // A font without the bullet's shape: the built-in font draws it.
-        let has_all = face_of(engine, &st).is_some_and(|(blob, index)| text.chars().all(|c| fonts::glyph_for(blob.data(), index, c) != 0));
-        if !has_all {
-            st.family = BUILTIN_FILE_FAMILY.to_string();
-            st.axes.clear();
-        }
-        let size = st.size.to_pt() as f32;
-        let mut builder = engine.layout.ranged_builder(&mut engine.fonts, &text, 1.0, false);
-        push_style(&mut builder, &st, None);
-        let mut layout = builder.build(&text);
-        layout.break_all_lines(None);
-        let hang = (1.5 * size).max(layout.width() + 0.5 * size);
-        markers.push(Some((layout, hang)));
+        markers.push(Some(marker_of(engine, story, *start, &list_marker(style.list, numbers[i]))));
     }
-    // Indents in points: where the lines start (a hanging first line starts
-    // further left), the first line's extra indent, and the right indent.
-    // A list item's lines all start beside its marker.
-    let indents = |style: &ParagraphStyle, hang: Option<f32>| {
-        let (l, r, f) = (style.indent_left.to_pt() as f32, style.indent_right.to_pt() as f32, style.indent_first.to_pt() as f32);
-        match hang {
-            Some(h) => (l + h, 0.0, r),
-            None => (l + f.min(0.0), f.abs(), r),
-        }
-    };
     let hang_of = |i: usize| markers[i].as_ref().map(|m| m.1);
     // Auto width with tabs: measured with the tabs reaching their stops.
     if width.is_none() {
         for (i, (start, para_text, style)) in paragraphs.iter().enumerate() {
             if para_text.contains('\t') {
                 let left = indents(style, hang_of(i)).0;
-                laid[i] = tabbed(engine, story, *start, para_text, style, left, &|l| l.break_all_lines(None)).0;
+                laid[i] = tabbed(engine, story, *start, para_text, style, &|_| left, &|l| l.break_all_lines(None)).0;
             }
         }
     }
@@ -1831,179 +1876,30 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> (TextLayou
             y += style.space_before.to_pt() as f32;
         }
         let (left, first, right) = indents(&style, hang_of(i));
-        let alignment = match style.align {
-            TextAlign::Left => Alignment::Left,
-            TextAlign::Center => Alignment::Center,
-            TextAlign::Right => Alignment::Right,
-            TextAlign::Justify | TextAlign::JustifyAll => Alignment::Justify,
-        };
-        let options = AlignmentOptions {
-            last_line_alignment: (style.align == TextAlign::JustifyAll).then_some(Alignment::Justify),
-            ..AlignmentOptions::default()
-        };
-        let hanging = style.indent_first.units() < 0;
         let setup = |layout: &mut parley::Layout<Ink>| {
-            if first > 0.0 {
-                layout.set_text_indent(first, parley::IndentOptions { each_line: false, hanging });
-            }
-            layout.set_alignment(alignment, options);
+            set_up(layout, &style, first);
             layout.break_all_lines(Some((container - left - right).max(1.0)));
         };
         let mut fits = Vec::new();
         if para_text.contains('\t') {
-            (layout, fits) = tabbed(engine, story, para_start, para_text, &style, left, &setup);
+            (layout, fits) = tabbed(engine, story, para_start, para_text, &style, &|_| left, &setup);
         } else {
             setup(&mut layout);
         }
-        let mut tabs_seen: Vec<(usize, f32, f32, f32)> = Vec::new();
-        let mut fields_seen: Vec<(usize, char, f32, f32)> = Vec::new();
         // Vertical trim's edges: the capitals of the first line (the
         // tallest capitals on it), the baseline of the last.
         if i == 0 {
             if let Some(line) = layout.lines().next() {
-                let mut cap = 0.0f32;
-                for item in line.items() {
-                    if let PositionedLayoutItem::GlyphRun(g) = item {
-                        let m = g.run().font_metrics();
-                        // The real top of the font's "H" at this weight (the
-                        // cap height a font states is often a little off).
-                        let run = g.run();
-                        let bits: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
-                        let real = real_cap_height(run.font().data.data(), run.font().index, &bits, run.font_size());
-                        cap = cap.max(real.or(m.cap_height).unwrap_or(m.ascent * 0.7));
-                    }
-                }
-                out.cap_top = y + line.metrics().baseline - cap;
+                out.cap_top = y + line.metrics().baseline - line_caps(&line);
             }
         }
         if let Some(line) = layout.lines().last() {
             out.last_baseline = y + line.metrics().baseline;
         }
         out.width = out.width.max(if width.is_none() { auto_width } else { left + layout.width() + right });
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
-                let run = glyph_run.run();
-                // The first glyph of each cluster stands for the cluster's text.
-                // Tabs draw nothing (their glyph is left out); their gaps
-                // are remembered for leaders.
-                let mut texts = GlyphTexts::default();
-                let mut skip: Vec<usize> = Vec::new();
-                let mut gi = 0;
-                let mut cx = glyph_run.offset();
-                for cluster in run.visual_clusters() {
-                    let range = cluster.text_range();
-                    let n = cluster.glyphs().count();
-                    let piece = para_text.get(range.clone());
-                    if piece == Some("\t") {
-                        skip.extend(gi..gi + n);
-                        tabs_seen.push((range.start, cx + left, cx + cluster.advance() + left, glyph_run.baseline() + y));
-                    }
-                    let field = piece.and_then(|t| t.chars().next()).filter(|c| *c == PAGE_NUMBER || *c == PAGE_COUNT);
-                    if let Some(c) = field {
-                        skip.extend(gi..gi + n);
-                        fields_seen.push((range.start, c, cx + left, glyph_run.baseline() + y));
-                    }
-                    gi += n;
-                    cx += cluster.advance();
-                    if piece == Some("\t") || field.is_some() {
-                        continue;
-                    }
-                    let chars = para_text.get(range).unwrap_or("");
-                    // The rest of a ligature ("t" of "ft") has no glyph of its
-                    // own: it belongs to the ligature glyph before it.
-                    if cluster.is_ligature_continuation() {
-                        texts.add_to_last(chars);
-                        continue;
-                    }
-                    let mut glyphs = cluster.glyphs();
-                    if let Some(first) = glyphs.next() {
-                        texts.push(first.id, chars);
-                    }
-                    for other in glyphs {
-                        texts.push(other.id, "");
-                    }
-                }
-                let font = run.font();
-                let Some(font_key) = engine.keys.get(&font.data.id()).cloned() else { continue };
-                let Ink { color: (r, g, b), axes, shift, underline, strike, full, sized, lines } = glyph_run.style().brush.clone();
-                // Underline and strike-through: the font's own place and
-                // thickness for them, under the whole run, measured at the
-                // style's full size (small caps keep the same line). The
-                // underline stays on the normal baseline under superscript
-                // and subscript; the strike goes through the moved letters.
-                let metrics = run.font_metrics();
-                let per = 1.0 / run.font_size().max(0.01);
-                // (Fonts give the line's TOP edge, as OpenType says;
-                // own settings come from the Typography list.)
-                let thick = |own: Option<f32>, font: f32| own.map_or((font * full * per).max(full * 0.02), |t| (t * full).max(0.0));
-                let base = glyph_run.baseline() + y;
-                let (x0, x1) = (glyph_run.offset() + left, glyph_run.offset() + glyph_run.advance() + left);
-                if underline {
-                    let size = thick(lines[1], metrics.underline_size);
-                    let top = base + lines[0].map_or(-metrics.underline_offset * full * per, |o| o * full);
-                    out.lines.push(([x0, top, x1, top + size], Color { r, g, b }));
-                }
-                if strike {
-                    let size = thick(lines[3], metrics.strikethrough_size);
-                    let top = base + shift - lines[2].map_or(metrics.strikethrough_offset * sized * per, |o| o * sized);
-                    out.lines.push(([x0, top, x1, top + size], Color { r, g, b }));
-                }
-                // The settings used: parley's own (weight, slant), then ours.
-                let mut variations: Vec<([u8; 4], f32)> = run.synthesis().variation_settings().iter().map(|(t, v)| (t.to_be_bytes(), *v)).collect();
-                for (tag, value) in axes {
-                    match variations.iter_mut().find(|(t, _)| *t == tag) {
-                        Some(v) => v.1 = value,
-                        None => variations.push((tag, value)),
-                    }
-                }
-                let glyphs: Vec<(u32, f32, f32)> = glyph_run
-                    .positioned_glyphs()
-                    .enumerate()
-                    .filter(|(k, _)| !skip.contains(k))
-                    .map(|(_, g)| (g.id, g.x + left, g.y + y + shift))
-                    .collect();
-                if glyphs.is_empty() {
-                    continue;
-                }
-                out.runs.push(GlyphRun {
-                    font_key,
-                    font_index: font.index,
-                    coords: run.normalized_coords().iter().map(|c| c.to_bits()).collect(),
-                    variations,
-                    size: run.font_size(),
-                    color: Color { r, g, b },
-                    glyphs,
-                    texts,
-                });
-            }
-        }
-        // Leaders across the tabs' gaps.
-        for (at, x0, x1, base) in tabs_seen {
-            let Some(fit) = fits.iter().find(|f: &&TabFit| f.at == at) else { continue };
-            if fit.leader.is_empty() {
-                continue;
-            }
-            let st = story.style_at(para_start + at).cloned().unwrap_or_else(CharStyle::standard);
-            out.runs.extend(leader_runs(engine, &st, &fit.leader, x0, x1, base));
-        }
-        // Page numbers and counts: their letters where their characters are.
-        for (at, c, x, base) in fields_seen {
-            let st = field_style(engine, story, para_start + at);
-            let shown = if c == PAGE_NUMBER { engine.fields.0.clone() } else { engine.fields.1.clone() };
-            let laid = field_layout(engine, &st, &shown);
-            let top = laid.lines().next().map_or(0.0, |l| l.metrics().baseline);
-            let shift = ink(&st, false).shift;
-            out.runs.extend(marker_runs(engine, &laid, x, base - top + shift, Some(&shown)));
-        }
-        // The marker on the first line's baseline, at the left indent.
-        if let Some((marker, _)) = &markers[i] {
-            let base = |l: &parley::Layout<Ink>| l.lines().next().map_or(0.0, |line| line.metrics().baseline);
-            let dy = y + base(&layout) - base(marker);
-            out.runs.extend(marker_runs(engine, marker, style.indent_left.to_pt() as f32, dy, None));
-        }
+        emit(engine, &mut out, story, para_start, para_text, &layout, &fits, markers[i].as_ref().map(|m| (&m.0, style.indent_left.to_pt() as f32)), &|_| Some((left, y)));
         let height = layout.height();
-        kept.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, left, layout });
+        kept.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, left, layout, lines: None });
         y += height;
         if i + 1 < count {
             y += style.space_after.to_pt() as f32;
@@ -2011,6 +1907,221 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> (TextLayou
     }
     out.height = y;
     (out, kept)
+}
+
+/// A list marker laid out in the style at the paragraph's start, and how far
+/// the text hangs beside it (1.5 em, or the marker and half an em).
+fn marker_of(engine: &mut Engine, story: &Story, start: usize, text: &str) -> (parley::Layout<Ink>, f32) {
+    let mut st = story.style_at(start).cloned().unwrap_or_else(CharStyle::standard);
+    st.underline = false;
+    st.strike = false;
+    st.position = TextPosition::Normal;
+    st.case = TextCase::AsTyped;
+    if engine.fonts.collection.family_id(&st.family).is_none() {
+        st.family = BUILTIN_FILE_FAMILY.to_string();
+    }
+    // A font without the bullet's shape: the built-in font draws it.
+    let has_all = face_of(engine, &st).is_some_and(|(blob, index)| text.chars().all(|c| fonts::glyph_for(blob.data(), index, c) != 0));
+    if !has_all {
+        st.family = BUILTIN_FILE_FAMILY.to_string();
+        st.axes.clear();
+    }
+    let size = st.size.to_pt() as f32;
+    let mut builder = engine.layout.ranged_builder(&mut engine.fonts, text, 1.0, false);
+    push_style(&mut builder, &st, None);
+    let mut layout = builder.build(text);
+    layout.break_all_lines(None);
+    let hang = (1.5 * size).max(layout.width() + 0.5 * size);
+    (layout, hang)
+}
+
+/// Indents in points: where the lines start (a hanging first line starts
+/// further left), the first line's extra indent, and the right indent. A
+/// list item's lines all start beside its marker.
+fn indents(style: &ParagraphStyle, hang: Option<f32>) -> (f32, f32, f32) {
+    let (l, r, f) = (style.indent_left.to_pt() as f32, style.indent_right.to_pt() as f32, style.indent_first.to_pt() as f32);
+    match hang {
+        Some(h) => (l + h, 0.0, r),
+        None => (l + f.min(0.0), f.abs(), r),
+    }
+}
+
+/// The first line's indent and the alignment (before the lines are broken).
+fn set_up(layout: &mut parley::Layout<Ink>, style: &ParagraphStyle, first: f32) {
+    let alignment = match style.align {
+        TextAlign::Left => Alignment::Left,
+        TextAlign::Center => Alignment::Center,
+        TextAlign::Right => Alignment::Right,
+        TextAlign::Justify | TextAlign::JustifyAll => Alignment::Justify,
+    };
+    let options = AlignmentOptions {
+        last_line_alignment: (style.align == TextAlign::JustifyAll).then_some(Alignment::Justify),
+        ..AlignmentOptions::default()
+    };
+    if first > 0.0 {
+        layout.set_text_indent(first, parley::IndentOptions { each_line: false, hanging: style.indent_first.units() < 0 });
+    }
+    layout.set_alignment(alignment, options);
+}
+
+/// The height of the tallest capitals on a line.
+fn line_caps(line: &parley::Line<'_, Ink>) -> f32 {
+    let mut cap = 0.0f32;
+    for item in line.items() {
+        if let PositionedLayoutItem::GlyphRun(g) = item {
+            let m = g.run().font_metrics();
+            // The real top of the font's "H" at this weight (the
+            // cap height a font states is often a little off).
+            let run = g.run();
+            let bits: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
+            let real = real_cap_height(run.font().data.data(), run.font().index, &bits, run.font_size());
+            cap = cap.max(real.or(m.cap_height).unwrap_or(m.ascent * 0.7));
+        }
+    }
+    cap
+}
+
+/// Adds a paragraph's letters and lines to a layout. `place` says how far
+/// each of its lines moves right and down from where parley put it (None: the
+/// line is shown elsewhere, in another linked frame); `marker`: its list
+/// marker and where that starts.
+#[allow(clippy::too_many_arguments)]
+fn emit(
+    engine: &mut Engine,
+    out: &mut TextLayout,
+    story: &Story,
+    para_start: usize,
+    para_text: &str,
+    layout: &parley::Layout<Ink>,
+    fits: &[TabFit],
+    marker: Option<(&parley::Layout<Ink>, f32)>,
+    place: &dyn Fn(usize) -> Option<(f32, f32)>,
+) {
+    let mut tabs_seen: Vec<(usize, f32, f32, f32)> = Vec::new();
+    let mut fields_seen: Vec<(usize, char, f32, f32)> = Vec::new();
+    for (number, line) in layout.lines().enumerate() {
+        let Some((left, y)) = place(number) else { continue };
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let run = glyph_run.run();
+            // The first glyph of each cluster stands for the cluster's text.
+            // Tabs draw nothing (their glyph is left out); their gaps
+            // are remembered for leaders.
+            let mut texts = GlyphTexts::default();
+            let mut skip: Vec<usize> = Vec::new();
+            let mut gi = 0;
+            let mut cx = glyph_run.offset();
+            for cluster in run.visual_clusters() {
+                let range = cluster.text_range();
+                let n = cluster.glyphs().count();
+                let piece = para_text.get(range.clone());
+                if piece == Some("\t") {
+                    skip.extend(gi..gi + n);
+                    tabs_seen.push((range.start, cx + left, cx + cluster.advance() + left, glyph_run.baseline() + y));
+                }
+                let field = piece.and_then(|t| t.chars().next()).filter(|c| *c == PAGE_NUMBER || *c == PAGE_COUNT);
+                if let Some(c) = field {
+                    skip.extend(gi..gi + n);
+                    fields_seen.push((range.start, c, cx + left, glyph_run.baseline() + y));
+                }
+                gi += n;
+                cx += cluster.advance();
+                if piece == Some("\t") || field.is_some() {
+                    continue;
+                }
+                let chars = para_text.get(range).unwrap_or("");
+                // The rest of a ligature ("t" of "ft") has no glyph of its
+                // own: it belongs to the ligature glyph before it.
+                if cluster.is_ligature_continuation() {
+                    texts.add_to_last(chars);
+                    continue;
+                }
+                let mut glyphs = cluster.glyphs();
+                if let Some(first) = glyphs.next() {
+                    texts.push(first.id, chars);
+                }
+                for other in glyphs {
+                    texts.push(other.id, "");
+                }
+            }
+            let font = run.font();
+            let Some(font_key) = engine.keys.get(&font.data.id()).cloned() else { continue };
+            let Ink { color: (r, g, b), axes, shift, underline, strike, full, sized, lines } = glyph_run.style().brush.clone();
+            // Underline and strike-through: the font's own place and
+            // thickness for them, under the whole run, measured at the
+            // style's full size (small caps keep the same line). The
+            // underline stays on the normal baseline under superscript
+            // and subscript; the strike goes through the moved letters.
+            let metrics = run.font_metrics();
+            let per = 1.0 / run.font_size().max(0.01);
+            // (Fonts give the line's TOP edge, as OpenType says;
+            // own settings come from the Typography list.)
+            let thick = |own: Option<f32>, font: f32| own.map_or((font * full * per).max(full * 0.02), |t| (t * full).max(0.0));
+            let base = glyph_run.baseline() + y;
+            let (x0, x1) = (glyph_run.offset() + left, glyph_run.offset() + glyph_run.advance() + left);
+            if underline {
+                let size = thick(lines[1], metrics.underline_size);
+                let top = base + lines[0].map_or(-metrics.underline_offset * full * per, |o| o * full);
+                out.lines.push(([x0, top, x1, top + size], Color { r, g, b }));
+            }
+            if strike {
+                let size = thick(lines[3], metrics.strikethrough_size);
+                let top = base + shift - lines[2].map_or(metrics.strikethrough_offset * sized * per, |o| o * sized);
+                out.lines.push(([x0, top, x1, top + size], Color { r, g, b }));
+            }
+            // The settings used: parley's own (weight, slant), then ours.
+            let mut variations: Vec<([u8; 4], f32)> = run.synthesis().variation_settings().iter().map(|(t, v)| (t.to_be_bytes(), *v)).collect();
+            for (tag, value) in axes {
+                match variations.iter_mut().find(|(t, _)| *t == tag) {
+                    Some(v) => v.1 = value,
+                    None => variations.push((tag, value)),
+                }
+            }
+            let glyphs: Vec<(u32, f32, f32)> = glyph_run
+                .positioned_glyphs()
+                .enumerate()
+                .filter(|(k, _)| !skip.contains(k))
+                .map(|(_, g)| (g.id, g.x + left, g.y + y + shift))
+                .collect();
+            if glyphs.is_empty() {
+                continue;
+            }
+            out.runs.push(GlyphRun {
+                font_key,
+                font_index: font.index,
+                coords: run.normalized_coords().iter().map(|c| c.to_bits()).collect(),
+                variations,
+                size: run.font_size(),
+                color: Color { r, g, b },
+                glyphs,
+                texts,
+            });
+        }
+    }
+    // Leaders across the tabs' gaps.
+    for (at, x0, x1, base) in tabs_seen {
+        let Some(fit) = fits.iter().find(|f: &&TabFit| f.at == at) else { continue };
+        if fit.leader.is_empty() {
+            continue;
+        }
+        let st = story.style_at(para_start + at).cloned().unwrap_or_else(CharStyle::standard);
+        out.runs.extend(leader_runs(engine, &st, &fit.leader, x0, x1, base));
+    }
+    // Page numbers and counts: their letters where their characters are.
+    for (at, c, x, base) in fields_seen {
+        let st = field_style(engine, story, para_start + at);
+        let shown = if c == PAGE_NUMBER { engine.fields.0.clone() } else { engine.fields.1.clone() };
+        let laid = field_layout(engine, &st, &shown);
+        let top = laid.lines().next().map_or(0.0, |l| l.metrics().baseline);
+        let shift = ink(&st, false).shift;
+        out.runs.extend(marker_runs(engine, &laid, x, base - top + shift, Some(&shown)));
+    }
+    // The marker on the first line's baseline, at the left indent.
+    if let (Some((marker, at)), Some((_, y))) = (marker, place(0)) {
+        let base = |l: &parley::Layout<Ink>| l.lines().next().map_or(0.0, |line| line.metrics().baseline);
+        let dy = y + base(layout) - base(marker);
+        out.runs.extend(marker_runs(engine, marker, at, dy, None));
+    }
 }
 
 /// A list marker's glyphs, moved to its place.
@@ -2095,15 +2206,15 @@ struct TabFit {
 
 /// A paragraph with tabs: laid out, then the tabs widened to their stops
 /// and laid out again (a few rounds, since wider tabs can move line breaks).
-/// `left`: where its lines start in the frame (stops count from the frame's
-/// left edge); `setup` sets indents and alignment and breaks the lines.
+/// `left`: what to add to a line's positions to count them from the frame's
+/// left edge, where stops count from (its column's, by line); `setup` sets indents and alignment and breaks the lines.
 fn tabbed(
     engine: &mut Engine,
     story: &Story,
     start: usize,
     text: &str,
     style: &ParagraphStyle,
-    left: f32,
+    left: &dyn Fn(usize) -> f32,
     setup: &dyn Fn(&mut parley::Layout<Ink>),
 ) -> (parley::Layout<Ink>, Vec<TabFit>) {
     let mut fits: Vec<TabFit> = Vec::new();
@@ -2141,9 +2252,10 @@ fn next_stop(style: &ParagraphStyle, x: f32) -> TabStop {
 }
 
 /// How wide each tab of a laid-out paragraph must be to reach its stop.
-fn fit_tabs(layout: &parley::Layout<Ink>, text: &str, style: &ParagraphStyle, left: f32, old: &[TabFit]) -> Vec<TabFit> {
+fn fit_tabs(layout: &parley::Layout<Ink>, text: &str, style: &ParagraphStyle, left: &dyn Fn(usize) -> f32, old: &[TabFit]) -> Vec<TabFit> {
     let mut out = Vec::new();
-    for line in layout.lines() {
+    for (number, line) in layout.lines().enumerate() {
+        let left = left(number);
         // The line's characters in order: (range, x, advance).
         let mut items: Vec<(std::ops::Range<usize>, f32, f32)> = Vec::new();
         // Tabs are placed as in left-aligned text; a centred or
@@ -2787,7 +2899,7 @@ mod tests {
     }
 
     fn frame(text: &str, sizing: TextSizing, width_mm: f64) -> TextFrame {
-        TextFrame { turn: Default::default(),
+        TextFrame { flow: Default::default(), turn: Default::default(),
             x: Length::from_mm(10.0),
             y: Length::from_mm(10.0),
             width: Length::from_mm(width_mm),
@@ -2928,7 +3040,7 @@ mod tests {
     #[test]
     fn the_cursor_moves_through_lines_and_paragraphs() {
         let doc = Document::new();
-        let frame = TextFrame { turn: Default::default(),
+        let frame = TextFrame { flow: Default::default(), turn: Default::default(),
             x: Length::from_mm(0.0),
             y: Length::from_mm(0.0),
             width: Length::from_mm(30.0),
@@ -2963,7 +3075,7 @@ mod tests {
     #[test]
     fn a_line_separator_breaks_the_line_inside_a_paragraph() {
         let doc = Document::new();
-        let frame = |text: &str| TextFrame { turn: Default::default(),
+        let frame = |text: &str| TextFrame { flow: Default::default(), turn: Default::default(),
             x: Length::from_mm(0.0),
             y: Length::from_mm(0.0),
             width: Length::from_mm(100.0),

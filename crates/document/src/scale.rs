@@ -198,6 +198,9 @@ fn object(o: &mut Object, r: Ratio) {
             (p.x, p.y, p.width) = (r.of(p.x), r.of(p.y), r.of(p.width));
         }
     }
+    if let Some(w) = &mut o.wrap {
+        w.distance = w.distance.map(|d| r.of(d));
+    }
     match &mut o.kind {
         ObjectKind::Group(g) => g.children.iter_mut().for_each(|c| object(c, r)),
         ObjectKind::Frame(f) => {
@@ -233,6 +236,7 @@ fn object(o: &mut Object, r: Ratio) {
         }
         ObjectKind::Text(t) => {
             (t.x, t.y, t.width, t.height) = (r.of(t.x), r.of(t.y), r.of(t.width), r.of(t.height));
+            t.flow.gap = r.of(t.flow.gap);
             t.story.runs.iter_mut().for_each(|run| chars(&mut run.style, r));
             t.story.paragraphs.iter_mut().for_each(|p| paragraph(p, r));
         }

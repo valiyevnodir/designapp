@@ -24,14 +24,14 @@ pub struct StyleState {
 }
 
 /// The paragraphs a change applies to: frame and paragraph numbers.
-fn targets(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Vec<(Id, Vec<usize>)> {
+fn targets(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Vec<(Id, std::ops::RangeInclusive<usize>)> {
     let frame = |id: Id| match doc.find_object(id).map(|o| &o.kind) {
         Some(ObjectKind::Text(t)) => Some(t),
         _ => None,
     };
     match edit {
-        Some(e) => frame(e.id).map(|t| vec![(e.id, t.story.paragraphs_in(e.selection()).collect())]).unwrap_or_default(),
-        None => text_frames(doc, ids).into_iter().filter_map(|id| Some((id, (0..frame(id)?.story.paragraphs.len()).collect()))).collect(),
+        Some(e) => frame(e.id).map(|t| vec![(e.id, t.story.paragraphs_in(e.selection()))]).unwrap_or_default(),
+        None => text_frames(doc, ids).into_iter().filter_map(|id| Some((id, 0..=frame(id)?.story.paragraphs.len().saturating_sub(1)))).collect(),
     }
 }
 
@@ -57,13 +57,10 @@ pub fn read(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<Style
     let (mut changed, mut any) = (false, false);
     for (id, which) in targets(doc, ids, edit) {
         let Some(ObjectKind::Text(t)) = doc.find_object(id).map(|o| &o.kind) else { continue };
-        for i in which {
-            let Some(p) = t.story.paragraphs.get(i) else { continue };
-            names.push(styles::style_id(p).to_string());
-            let c = styles::paragraph_changes(&doc.text_styles, &t.story, i);
-            changed |= c.whole;
-            any |= c.whole || c.words;
-        }
+        let (ids, c) = styles::paragraphs_state(&doc.text_styles, &t.story, which);
+        names.extend(ids);
+        changed |= c.whole;
+        any |= c.whole || c.words;
     }
     let first = names.first()?.clone();
     let style = if names.iter().all(|n| *n == first) { Value::Same(first) } else { Value::Mixed };
@@ -133,8 +130,8 @@ fn set_styles(doc: &mut Document, history: &mut History, new: Vec<TextStyle>, mu
     history.execute(doc, Command::Batch(before)).is_ok()
 }
 
-/// Change the targeted paragraphs' stories with `change` (one step).
-fn change_paragraphs(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&mut TextEdit>, extra: Vec<Command>, change: &dyn Fn(&[TextStyle], &document::text::Story, usize) -> document::text::Story) -> bool {
+/// Give each targeted paragraph the style `style` says (one step).
+fn change_paragraphs(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&mut TextEdit>, extra: Vec<Command>, style: &dyn Fn(&document::text::ParagraphStyle) -> String, clear: bool) -> bool {
     let mut commands = Vec::new();
     // Styles changing in the same step: the text uses the new ones.
     let mut styles_now = doc.text_styles.clone();
@@ -147,10 +144,7 @@ fn change_paragraphs(doc: &mut Document, history: &mut History, ids: &[Id], edit
         let Some(o) = doc.find_object(id) else { continue };
         let mut o = o.clone();
         let ObjectKind::Text(t) = &mut o.kind else { continue };
-        let mut story = t.story.clone();
-        for i in which {
-            story = change(&styles_now, &story, i);
-        }
+        let story = styles::apply_to_paragraphs(&styles_now, &t.story, which, style, clear);
         if story != t.story {
             t.story = story;
             commands.push(Command::Replace { object: o });
@@ -229,7 +223,7 @@ pub fn apply(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option
     if let Some(range) = words_selected(doc, edit.as_deref()) {
         return change_words(doc, history, edit, Vec::new(), range, id);
     }
-    change_paragraphs(doc, history, ids, edit, Vec::new(), &|s, story, i| styles::apply_to_paragraph(s, story, i, id, clear))
+    change_paragraphs(doc, history, ids, edit, Vec::new(), &|_| id.to_string(), clear)
 }
 
 /// "Clear my changes": the paragraphs get exactly their style's look.
@@ -243,10 +237,7 @@ pub fn clear_changes(doc: &mut Document, history: &mut History, ids: &[Id], edit
         let Some(e) = edit else { return false };
         let Some(mut o) = doc.find_object(e.id).cloned() else { return false };
         let ObjectKind::Text(t) = &mut o.kind else { return false };
-        let mut story = t.story.clone();
-        for (name, piece) in pieces(&story, &range) {
-            story = styles::apply_to_words(&doc.text_styles, &story, piece, &name);
-        }
+        let story = styles::clear_words(&doc.text_styles, &t.story, range);
         if story == t.story {
             return false;
         }
@@ -258,37 +249,7 @@ pub fn clear_changes(doc: &mut Document, history: &mut History, ids: &[Id], edit
         e.break_burst();
         return done;
     }
-    change_paragraphs(doc, history, ids, edit, Vec::new(), &|s, story, i| {
-        let id = styles::style_id(&story.paragraphs[i]).to_string();
-        styles::apply_to_paragraph(s, story, i, &id, true)
-    })
-}
-
-/// The selected range cut where the style name changes: (style, range).
-fn pieces(story: &document::text::Story, range: &std::ops::Range<usize>) -> Vec<(String, std::ops::Range<usize>)> {
-    let mut out: Vec<(String, std::ops::Range<usize>)> = Vec::new();
-    let mut at = 0;
-    for run in &story.runs {
-        let end = at + run.len;
-        let (a, b) = (at.max(range.start), end.min(range.end));
-        if a < b {
-            // A run may cross paragraphs: each part named by its own paragraph.
-            for i in story.paragraphs_in(a..b) {
-                let p = styles::paragraph_bytes(story, i);
-                let part = a.max(p.start)..b.min(p.end);
-                if part.is_empty() {
-                    continue;
-                }
-                let name = styles::effective(&run.style, &story.paragraphs[i]).to_string();
-                match out.last_mut() {
-                    Some((n, r)) if *n == name && r.end == part.start => r.end = part.end,
-                    _ => out.push((name, part)),
-                }
-            }
-        }
-        at = end;
-    }
-    out
+    change_paragraphs(doc, history, ids, edit, Vec::new(), &|p| styles::style_id(p).to_string(), true)
 }
 
 /// The look of the first targeted paragraph (its own whole-paragraph
@@ -301,7 +262,7 @@ fn first_look(doc: &Document, ids: &[Id], edit: Option<&TextEdit>) -> Option<(St
         return styles::selection_look(&doc.text_styles, &edit?.frame(doc)?.story, &range);
     }
     let (id, which) = targets(doc, ids, edit).into_iter().next()?;
-    let i = *which.first()?;
+    let i = *which.start();
     let Some(ObjectKind::Text(t)) = doc.find_object(id).map(|o| &o.kind) else { return None };
     let style = styles::style_id(t.story.paragraphs.get(i)?).to_string();
     let (look, _) = styles::paragraph_look(&t.story, i, &styles::look(doc, &style), &doc.text_styles);
@@ -361,7 +322,7 @@ pub fn create_from_text(doc: &mut Document, history: &mut History, ids: &[Id], e
     if let Some(range) = words_selected(doc, edit.as_deref()) {
         return change_words(doc, history, edit, extra, range, &target).then_some(id);
     }
-    change_paragraphs(doc, history, ids, edit, extra, &|s, story, i| styles::apply_to_paragraph(s, story, i, &target, false)).then_some(id)
+    change_paragraphs(doc, history, ids, edit, extra, &|_| target.clone(), false).then_some(id)
 }
 
 /// Why a name was refused.
@@ -441,9 +402,10 @@ pub fn delete(doc: &mut Document, history: &mut History, id: &str) -> bool {
                 }
                 // Words with it: the parent (or simply their paragraph's when that is it).
                 let story = t.story.clone();
-                let mut at = 0;
+                let (mut at, mut i) = (0, 0);
                 for r in t.story.runs.iter_mut() {
-                    let p = story.paragraphs.get(story.paragraph_index(at)).map(styles::style_id).unwrap_or(NORMAL).to_string();
+                    let p = story.paragraphs.get(i).map(styles::style_id).unwrap_or(NORMAL).to_string();
+                    i += story.text.as_bytes()[at..at + r.len].iter().filter(|b| **b == b'\n').count();
                     at += r.len;
                     if named(&r.style) {
                         r.style.style = (p != parent).then(|| parent.clone());
@@ -470,7 +432,7 @@ mod tests {
         doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
         let id = doc.new_id();
         let frame = TextFrame {
-            x: Length::ZERO,
+            flow: Default::default(), x: Length::ZERO,
             y: Length::ZERO,
             width: Length::from_mm(100.0),
             height: Length::from_mm(20.0),

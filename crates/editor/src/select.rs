@@ -1585,7 +1585,12 @@ impl SelectTool {
             self.last_move = None;
             return r.finish(doc, history, self.step);
         }
-        self.release(history)
+        let changed = self.release(history);
+        if changed {
+            // (Pages for a text whose frame got smaller, ...)
+            history.settle(doc);
+        }
+        changed
     }
 
     /// If the point is inside the blue box around the selection (widened by

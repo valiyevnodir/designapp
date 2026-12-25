@@ -91,6 +91,9 @@ pub struct CanvasState {
     /// A gap being dragged, and the gap under the mouse.
     pub gap: Option<crate::spacing::GapDrag>,
     hot_gap: Option<usize>,
+    /// A text frame whose mark was clicked: the next press says where its
+    /// text goes on (Step 22).
+    pub linking: Option<Id>,
 }
 
 /// The letter a key stands for in shortcuts: the Latin letter it types, or,
@@ -214,6 +217,12 @@ impl App {
     pub fn changed(&mut self) {
         self.canvas.duplicate_memory = None;
         self.session.mark_changed();
+        // Pages a shorter text no longer needs are gone.
+        let pages = self.session.doc.pages.len();
+        if self.viewport.page >= pages && pages > 0 {
+            self.viewport.page = pages - 1;
+            self.canvas.tool.forget_missing(&self.session.doc);
+        }
         self.canvas.save_at = Some(Instant::now() + SAVE_DELAY);
         self.update_overlay();
     }
@@ -438,6 +447,7 @@ impl App {
         }
         self.spacing_overlay(&mut overlay);
         self.typing_overlay(&mut overlay);
+        self.link_overlay(&mut overlay);
         if self.canvas.adjust.is_some() {
             self.adjust_overlay(&mut overlay);
         }
@@ -619,6 +629,17 @@ impl App {
 
     // --- The mouse -------------------------------------------------------------
 
+    /// How many clicks in a row this press is.
+    pub fn count_click(&mut self, (wx, wy): (f64, f64)) -> u32 {
+        let now = Instant::now();
+        let count = match self.canvas.last_click {
+            Some((t, (x, y), n)) if now.duration_since(t) < DOUBLE_CLICK_TIME && (x - wx).hypot(y - wy) < DOUBLE_CLICK_PX => n + 1,
+            _ => 1,
+        };
+        self.canvas.last_click = Some((now, (wx, wy), count));
+        count
+    }
+
     /// The left button went down (or the middle one: `pan`).
     pub fn press(&mut self, pan: bool) {
         self.pages.focused = false;
@@ -631,12 +652,11 @@ impl App {
             return;
         }
         // Double-clicks: two presses close in time and place.
-        let now = Instant::now();
-        let count = match self.canvas.last_click {
-            Some((t, (x, y), n)) if now.duration_since(t) < DOUBLE_CLICK_TIME && (x - wx).hypot(y - wy) < DOUBLE_CLICK_PX => n + 1,
-            _ => 1,
-        };
-        self.canvas.last_click = Some((now, (wx, wy), count));
+        let count = self.count_click((wx, wy));
+        // A text frame's link mark, or where its text goes on.
+        if self.canvas.draw.is_none() && self.canvas.adjust.is_none() && self.link_press() {
+            return;
+        }
         // Typing: a press in the frame works on its text; elsewhere typing ends.
         if self.is_editing_text() {
             let tol = self.tolerance();
@@ -832,6 +852,14 @@ impl App {
             self.settle_on_page();
             self.changed();
             let text = matches!(self.session.doc.find_object(id).map(|o| &o.kind), Some(ObjectKind::Text(_)));
+            let from = self.canvas.linking;
+            self.stop_linking();
+            if let (Some(from), true) = (from, text) {
+                self.set_tool(None);
+                self.link_drawn(from, id);
+                self.update_overlay();
+                return;
+            }
             if text {
                 // A new text frame: back to Select and type right away.
                 self.set_tool(None);
@@ -875,6 +903,9 @@ impl App {
         if self.canvas.adjust.is_some() {
             let cursor = self.page_point(wx, wy).and_then(|at| self.adjust_cursor(at));
             self.set_cursor(cursor.unwrap_or(CursorIcon::Default));
+            return;
+        }
+        if self.canvas.draw.is_none() && self.link_hover(wx, wy) {
             return;
         }
         if self.is_editing_text() {
@@ -1000,6 +1031,7 @@ impl App {
             return;
         }
         self.finish_text_edit();
+        self.stop_linking();
         self.canvas.draw = shape.map(DrawTool::new);
         self.apply_aid_settings();
         self.set_cursor(match shape {
@@ -1108,6 +1140,7 @@ impl App {
             match letter {
                 Some('g') => self.group(shift),
                 Some('d') if !shift => self.duplicate(),
+                Some('e') if !shift => self.toggle_story_editor(),
                 Some('z') => self.undo(shift),
                 Some('s') if !shift => self.save_or_explain(),
                 Some('s') if shift => self.save_copy(),
@@ -1133,7 +1166,7 @@ impl App {
                 Some('-') => self.zoom_step(false),
                 _ => {}
             }
-            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v' | 'q' | '=' | '+' | '-' | 'n' | 'o')) || (shift && matches!(letter, Some('n' | 'k'))) {
+            if matches!(letter, Some('g' | 'd' | 'e' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v' | 'q' | '=' | '+' | '-' | 'n' | 'o')) || (shift && matches!(letter, Some('n' | 'k'))) {
                 return true;
             }
         }
@@ -1227,6 +1260,14 @@ impl App {
     }
 
     fn escape(&mut self) {
+        if self.canvas.linking.is_some() {
+            self.stop_linking();
+            self.canvas.draw = None;
+            self.canvas.held = None;
+            self.canvas.hovered = None;
+            self.set_cursor(CursorIcon::Default);
+            return;
+        }
         if self.gap_cancel() {
             return;
         }
@@ -1349,6 +1390,10 @@ impl App {
                     self.typing.preedit = None;
                 }
                 self.canvas.tool.forget_missing(&self.session.doc);
+                self.stop_linking();
+                if let Some(e) = &self.typing.edit {
+                    self.canvas.tool.selection.ids = vec![e.shown];
+                }
                 // The selection may now be on another page (an undone move).
                 let doc = &self.session.doc;
                 let page = self.canvas.tool.selection.ids.first().and_then(|id| document::pages::page_of_object(doc, *id));
@@ -1358,6 +1403,9 @@ impl App {
                     None => {}
                 }
                 self.changed();
+                if self.is_editing_text() {
+                    self.show_caret();
+                }
             }
             Ok(false) => {}
             Err(e) => eprintln!("Could not undo: {e}"),
@@ -1395,5 +1443,6 @@ impl CanvasState {
         self.hovered = None;
         self.gap = None;
         self.hot_gap = None;
+        self.linking = None;
     }
 }

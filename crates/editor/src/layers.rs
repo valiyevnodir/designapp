@@ -46,12 +46,16 @@ pub fn shown_name(object: &Object) -> String {
         return name.clone();
     }
     if let ObjectKind::Text(t) = &object.kind {
+        // The text of a frame before it goes on here (Step 22).
+        if t.flow.placed().is_some_and(|p| p.linked && p.head != object.id) {
+            return "Text (continued)".to_string();
+        }
         // Page numbers and counts read as "#" (the same text shows other
         // numbers on other pages).
-        let text = t.story.text.replace([document::text::PAGE_NUMBER, document::text::PAGE_COUNT], "#");
-        let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let line = t.story.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
         if !line.is_empty() {
-            let mut short: String = line.chars().take(40).collect();
+            let short: String = line.chars().take(40).collect();
+            let mut short = short.replace([document::text::PAGE_NUMBER, document::text::PAGE_COUNT], "#");
             if line.chars().count() > 40 {
                 short.push('\u{2026}');
             }

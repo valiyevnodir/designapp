@@ -51,6 +51,9 @@ pub struct Settings {
     /// The new window's right panel width (window pixels; it can be dragged).
     #[serde(default = "right_panel_width")]
     pub right_panel_width: f64,
+    /// The story editor's width (Step 22; it can be dragged).
+    #[serde(default = "story_width")]
+    pub story_width: f64,
     /// Sections of the new window's panels that are folded away (by name).
     #[serde(default)]
     pub folded_sections: Vec<String>,
@@ -93,6 +96,13 @@ fn right_panel_width() -> f64 {
     RIGHT_PANEL_WIDTH
 }
 
+/// The story editor's width at first.
+pub const STORY_WIDTH: f64 = 400.0;
+
+fn story_width() -> f64 {
+    STORY_WIDTH
+}
+
 fn yes() -> bool {
     true
 }
@@ -114,6 +124,7 @@ impl Default for Settings {
             recent_fonts: Vec::new(),
             left_panel_width: LEFT_PANEL_WIDTH,
             right_panel_width: RIGHT_PANEL_WIDTH,
+            story_width: STORY_WIDTH,
             folded_sections: Vec::new(),
             panels_hidden: false,
             last_export: Default::default(),
@@ -197,6 +208,7 @@ mod tests {
             recent_fonts: vec!["Noto Sans".into()],
             left_panel_width: 260.0,
             right_panel_width: 300.0,
+            story_width: 420.0,
             folded_sections: vec!["bleed".into()],
             panels_hidden: true,
             last_export: document::model::ExportSettings {

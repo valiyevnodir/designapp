@@ -49,7 +49,7 @@ impl App {
         let Some(edit) = TextEdit::new(&self.session.doc, id, index, select_all) else { return };
         self.typing.edit = Some(edit);
         self.canvas.tool.clear();
-        self.canvas.tool.selection.ids = vec![id];
+        self.canvas.tool.selection.ids = vec![self.typing.edit.as_ref().map_or(id, |e| e.shown)];
         if let Some(w) = self.window() {
             #[allow(deprecated)] // the simple form of `request_ime_update`
             w.set_ime_allowed(true);
@@ -65,6 +65,7 @@ impl App {
         let Some(edit) = self.typing.edit.take() else { return };
         self.typing.preedit = None;
         self.typing.blink_at = None;
+        self.story.focused = false;
         if let Some(w) = self.window() {
             #[allow(deprecated)]
             w.set_ime_allowed(false);
@@ -90,16 +91,78 @@ impl App {
         if f(edit, &mut session.doc, &mut session.history) {
             self.changed();
         }
+        self.show_caret();
+    }
+
+    /// The cursor went somewhere: its frame and page become the current
+    /// ones, and it is scrolled into view (here and in the story editor).
+    pub fn show_caret(&mut self) {
+        if let Some(shown) = self.typing.edit.as_ref().map(|e| e.shown) {
+            self.canvas.tool.selection.ids = vec![shown];
+            if let Some((page, r)) = self.caret_box() {
+                self.viewport.set_page(&self.session.doc, page);
+                let doc = &self.session.doc;
+                if let Some(v) = self.viewport.view(doc) {
+                    let ruler = if self.settings.show_rulers { render::RULER_PX } else { 0.0 };
+                    // How far to move so that a..b lies between min and max.
+                    let need = |a: f64, b: f64, min: f64, max: f64| if a < min { min - a } else if b > max { (max - b).max(min - a) } else { 0.0 };
+                    let dx = need(v.left + r[0] * v.scale, v.left + r[2] * v.scale, ruler + 12.0, self.viewport.width - 12.0);
+                    let dy = need(v.top + r[1] * v.scale, v.top + r[3] * v.scale, ruler + 24.0, self.viewport.height - 24.0);
+                    if (dx, dy) != (0.0, 0.0) {
+                        self.viewport.scroll_by(doc, dx, dy);
+                    }
+                }
+            }
+        }
+        self.story_show_caret();
         self.wake_caret();
         self.update_overlay();
     }
 
-    fn text_move(&mut self, how: CaretMove, extend: bool) {
-        if let Some(edit) = self.typing.edit.as_mut() {
-            edit.move_caret(&self.session.doc, how, extend);
+    /// Where the cursor is: the page, and a box round it there (points).
+    fn caret_box(&self) -> Option<(usize, [f64; 4])> {
+        let doc = &self.session.doc;
+        let edit = self.typing.edit.as_ref()?;
+        let object = doc.find_object(edit.shown)?;
+        let ObjectKind::Text(t) = &object.kind else { return None };
+        let page = document::pages::page_of_object(doc, edit.shown)?;
+        let (x, top, bottom) = document::text::layout_for(doc, edit.shown, t).caret_line(edit.caret)?;
+        let (x, y) = (t.x.to_pt() + x as f64, t.y.to_pt());
+        let mut ends = [(x, y + top as f64), (x, y + bottom as f64)];
+        if let Some([a, b, c, d, e, f]) = document::turn::matrix_pt(&object.kind).map(|m| m.as_coeffs()) {
+            ends = ends.map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
         }
-        self.wake_caret();
-        self.update_overlay();
+        let [p, q] = ends;
+        Some((page, [p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1)]))
+    }
+
+    /// The pages in view (at most 60).
+    pub fn pages_in_view(&self) -> Vec<usize> {
+        let doc = &self.session.doc;
+        let Some(v) = self.viewport.canvas_view(doc) else { return Vec::new() };
+        let (w, h) = (self.viewport.width, self.viewport.height);
+        let seen = |(i, (x, y)): (usize, (document::units::Length, document::units::Length))| {
+            let p = &doc.pages[i];
+            let (x0, y0) = (v.left + x.to_pt() * v.scale, v.top + y.to_pt() * v.scale);
+            let (x1, y1) = (x0 + p.width.to_pt() * v.scale, y0 + p.height.to_pt() * v.scale);
+            (x0 < w && x1 > 0.0 && y0 < h && y1 > 0.0).then_some(i)
+        };
+        document::pages::canvas_positions(doc).into_iter().enumerate().filter_map(seen).take(60).collect()
+    }
+
+    /// Text > Insert: the text after the cursor starts in the next column,
+    /// frame or page.
+    pub fn start_next(&mut self, starts: document::flow::StartsIn) {
+        self.text_change(|e, d, h| e.start_next(d, h, starts));
+    }
+
+    fn text_move(&mut self, how: CaretMove, extend: bool) {
+        if !self.story_move(how, extend) {
+            if let Some(edit) = self.typing.edit.as_mut() {
+                edit.move_caret(&self.session.doc, how, extend);
+            }
+        }
+        self.show_caret();
     }
 
     /// Typed text (from a key or the input method).
@@ -132,22 +195,26 @@ impl App {
 
     /// Is a page point inside (or near) the frame being edited?
     pub fn in_edited_text(&self, at: (f64, f64), tolerance: f64) -> bool {
-        self.typing.edit.as_ref().is_some_and(|e| e.contains(&self.session.doc, at, tolerance))
+        self.typing.edit.as_ref().is_some_and(|e| e.frame_at(&self.session.doc, self.viewport.page, at, tolerance).is_some())
     }
 
     /// A press in the frame being edited: 1 click places the cursor (Shift:
     /// extends), 2 the word, 3 the paragraph, 4 all the text.
     pub fn text_click(&mut self, at: (f64, f64), count: u32, extend: bool) {
+        let page = self.viewport.page;
+        self.story.focused = false;
         if let Some(edit) = self.typing.edit.as_mut() {
             let doc = &self.session.doc;
             match count {
-                1 => edit.click(doc, at, extend),
-                2 => edit.select_around(doc, at, false),
-                3 => edit.select_around(doc, at, true),
+                1 => edit.click(doc, page, at, extend),
+                2 => edit.select_around(doc, page, at, false),
+                3 => edit.select_around(doc, page, at, true),
                 _ => edit.select_all(doc),
             }
         }
         self.typing.dragging = true;
+        self.follow_shown_frame();
+        self.story_show_caret();
         self.wake_caret();
         self.update_overlay();
     }
@@ -155,10 +222,22 @@ impl App {
     /// Dragging in the frame being edited extends the selection.
     pub fn text_drag(&mut self, at: (f64, f64)) {
         if let Some(edit) = self.typing.edit.as_mut() {
-            edit.click(&self.session.doc, at, true);
+            edit.click(&self.session.doc, self.viewport.page, at, true);
         }
+        self.follow_shown_frame();
+        self.story_show_caret();
         self.wake_caret();
         self.update_overlay();
+    }
+
+    /// The frame the cursor is in now is the selected one, its page the
+    /// current one (nothing scrolls).
+    fn follow_shown_frame(&mut self) {
+        let Some(shown) = self.typing.edit.as_ref().map(|e| e.shown) else { return };
+        self.canvas.tool.selection.ids = vec![shown];
+        if let Some(page) = document::pages::page_of_object(&self.session.doc, shown) {
+            self.viewport.set_page(&self.session.doc, page);
+        }
     }
 
     /// A double-click (or the click after one that went into a group) on a
@@ -171,8 +250,10 @@ impl App {
         }
         self.begin_text_edit(id, 0, false);
         if let Some(edit) = self.typing.edit.as_mut() {
-            edit.click(&self.session.doc, at, false);
+            edit.click(&self.session.doc, self.viewport.page, at, false);
         }
+        self.follow_shown_frame();
+        self.story_show_caret();
         self.update_overlay();
         true
     }
@@ -233,6 +314,7 @@ impl App {
                     self.update_overlay();
                 }
                 (Some('z'), _) => self.undo(shift),
+                (Some('e'), _) if !shift => self.toggle_story_editor(),
                 (Some('c'), _) if !shift => {
                     self.copy_selection();
                 }
@@ -242,6 +324,8 @@ impl App {
                 (_, Key::Named(NamedKey::ArrowRight)) => self.text_move(CaretMove::WordRight, shift),
                 (_, Key::Named(NamedKey::Home)) => self.text_move(CaretMove::TextStart, shift),
                 (_, Key::Named(NamedKey::End)) => self.text_move(CaretMove::TextEnd, shift),
+                // The rest starts on the next page; with Shift: in the next column (Word).
+                (_, Key::Named(NamedKey::Enter)) => self.start_next(if shift { document::flow::StartsIn::Column } else { document::flow::StartsIn::Page }),
                 (_, Key::Named(NamedKey::Backspace)) => self.text_change(|e, d, h| e.backspace(d, h, true)),
                 (_, Key::Named(NamedKey::Delete)) => self.text_change(|e, d, h| e.delete(d, h, true)),
                 _ => return false,
@@ -304,33 +388,61 @@ impl App {
         overlay.handles.clear();
         overlay.hover = None;
         overlay.turned_hover = None;
-        // A turned frame: the marks turn with its text.
-        overlay.text_turn = self.session.doc.find_object(edit.id).and_then(|o| document::turn::matrix_pt(&o.kind));
         let caret_on = self.typing.caret_on;
         if let (Some((text, cursor)), Some(doc)) = (&self.typing.preedit, self.preedit_document()) {
             // Half-typed letters: underlined; the cursor inside them.
-            let Some(ObjectKind::Text(t)) = doc.find_object(edit.id).map(|o| &o.kind) else { return };
-            let layout = document::text::layout_for(&doc, edit.id, t);
             let start = edit.selection().start;
-            let (fx, fy) = (t.x.to_pt(), t.y.to_pt());
-            for (l, _, r, b) in layout.selection_rects(start..start + text.len()) {
-                overlay.text_underlines.push((fx + l as f64, fx + r as f64, fy + b as f64 - 1.0));
-            }
-            if let (Some((c, _)), true) = (cursor, caret_on) {
-                let caret = document::text::Caret::at(start + c);
-                if let Some((x, top, bottom)) = layout.caret_line(caret) {
-                    overlay.text_caret = Some((fx + x as f64, fy + top as f64, fy + bottom as f64));
-                }
+            let whole = start..start + text.len();
+            let caret = cursor.map(|(c, _)| document::text::Caret::at(start + c)).filter(|_| caret_on);
+            for id in document::flow::frames_showing(&doc, edit.id, start) {
+                let Some(object) = doc.find_object(id) else { continue };
+                let ObjectKind::Text(t) = &object.kind else { continue };
+                let Some(page) = document::pages::page_of_object(&doc, id) else { continue };
+                let layout = document::text::layout_for(&doc, id, t);
+                let (fx, fy) = (t.x.to_pt(), t.y.to_pt());
+                let lines = layout.selection_rects(whole.clone());
+                overlay.text.push(render::TextMarks {
+                    offset: self.offset_of(&doc, page),
+                    turn: document::turn::matrix_pt(&object.kind),
+                    underlines: lines.into_iter().map(|(l, _, r, b)| (fx + l as f64, fx + r as f64, fy + b as f64 - 1.0)).collect(),
+                    caret: caret.and_then(|c| layout.caret_line(c)).map(|(x, top, bottom)| (fx + x as f64, fy + top as f64, fy + bottom as f64)),
+                    ..Default::default()
+                });
             }
             return;
         }
-        if let Some(view) = edit.view(&self.session.doc) {
-            overlay.text_caret = view.caret.filter(|_| caret_on);
-            overlay.text_selection = view.selection.iter().map(|&(l, t, r, b)| [l, t, r, b]).collect();
+        let doc = &self.session.doc;
+        let mut pages = self.pages_in_view();
+        if !pages.contains(&self.viewport.page) && self.viewport.page < doc.pages.len() {
+            pages.push(self.viewport.page);
+        }
+        // The heights of a page the window shows (and as much again above and
+        // below).
+        let place = self.viewport.view(doc);
+        let height = self.viewport.height;
+        let seen = |page: usize| match place {
+            Some(v) => {
+                let y = |window: f64| (window - v.top) / v.scale - self.offset_of(doc, page).1;
+                (y(-height), y(2.0 * height))
+            }
+            None => (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        for view in edit.view_between(doc, &pages, &seen) {
+            let offset = self.offset_of(doc, view.page);
+            overlay.text.push(render::TextMarks {
+                offset,
+                turn: view.turn,
+                caret: view.caret.filter(|_| caret_on),
+                selection: view.selection.iter().map(|&(l, t, r, b)| [l, t, r, b]).collect(),
+                underlines: Vec::new(),
+            });
             // The input method's word list opens next to the cursor.
-            if let (Some((x, top, bottom)), Some(v), Some(w)) = (view.caret, self.viewport.view(&self.session.doc), self.window()) {
+            if self.story.focused {
+                continue;
+            }
+            if let (Some((x, top, bottom)), Some(v), Some(w)) = (view.caret, self.viewport.view(doc), self.window()) {
                 let (ox, oy) = self.canvas_origin();
-                let (wx, wy) = (ox + v.left + x * v.scale, oy + v.top + top * v.scale);
+                let (wx, wy) = (ox + v.left + (offset.0 + x) * v.scale, oy + v.top + (offset.1 + top) * v.scale);
                 #[allow(deprecated)]
                 w.set_ime_cursor_area(
                     winit::dpi::LogicalPosition::new(wx, wy).into(),
@@ -338,5 +450,12 @@ impl App {
                 );
             }
         }
+    }
+
+    /// Where a page lies, from the current page (points).
+    pub fn offset_of(&self, doc: &Document, page: usize) -> (f64, f64) {
+        // (`offset_between` takes a point of the first page onto the second.)
+        let (dx, dy) = document::pages::offset_between(doc, page, self.viewport.page.min(doc.pages.len().saturating_sub(1)));
+        (dx.to_pt(), dy.to_pt())
     }
 }

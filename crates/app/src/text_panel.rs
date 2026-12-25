@@ -86,6 +86,8 @@ const TAB_KIND: u32 = 830;
 const TAB_LEADER: u32 = 850;
 const TAB_REMOVE: u32 = 870;
 const MAX_TABS: usize = 20;
+/// Stays with the next paragraph (Step 22).
+const KEEP_NEXT: u32 = 803;
 /// The leaders offered: none, dots, a line, dashes, middle dots.
 const LEADERS: [&str; 5] = ["", ". ", "_", "- ", "\u{B7} "];
 /// Space before, after, indent left, right, first line: 610 + `PARA_*`.
@@ -300,15 +302,18 @@ impl App {
         c.push(Control::Choice { id: ALIGN, rect: row(y), options, selected: p.align.same().and_then(|a| ALIGNS.iter().position(|x| x == a)) });
         y += ROW;
         let text_options = |names: &[String]| names.iter().map(|t| ChoiceOption { icon: None, text: Some(t.clone()), tip: String::new() }).collect::<Vec<_>>();
+        if !self.own_size_frame() {
         c.push(Control::Choice { id: SIZING, rect: row(y), options: text_options(&[tr!("text-auto-w"), tr!("text-auto-h"), tr!("text-fixed")]), selected: p.sizing.same().and_then(|s| SIZINGS.iter().position(|x| x == s)) });
         y += ROW;
-        if p.sizing == Value::Same(TextSizing::Fixed) {
+        }
+        if p.sizing == Value::Same(TextSizing::Fixed) && !self.own_size_frame() {
             c.push(Control::Choice { id: VALIGN, rect: row(y), options: text_options(&[tr!("text-top"), tr!("text-middle"), tr!("text-bottom")]), selected: p.valign.same().and_then(|v| VALIGNS.iter().position(|x| x == v)) });
             y += ROW;
         }
         c.push(Control::Button { id: TYPOGRAPHY, rect: row(y), text: tr!("text-typography") });
         self.right.typography_y.set(row(y)[1]);
         y += ROW;
+        y = self.text_flow_controls(c, y, left, right, &p);
         // Notes about the font.
         let note = p.family.same().and_then(|f| text_fonts::note(&self.session.doc, f));
         let (text, switch) = match &note {
@@ -350,7 +355,13 @@ impl App {
                 }
                 text_style::change_paragraphs(doc, history, &ids, self.typing.edit.as_ref(), change.clone())
             }
-            TextWhat::Frames(change) => text_style::change_frames(doc, history, &ids, self.typing.edit.as_ref(), *change),
+            TextWhat::Frames(change) => {
+                if ours {
+                    let _ = history.undo(doc);
+                    self.right.text_step = None;
+                }
+                text_style::change_frames(doc, history, &ids, self.typing.edit.as_ref(), *change)
+            }
         };
         self.right.text_step = match (live, done) {
             // A new (or joined) step of this drag.
@@ -599,6 +610,10 @@ impl App {
                         self.style_text(TextWhat::Paragraphs(ParagraphChange::Tabs(stops)), false);
                     }
                 }
+            }
+            KEEP_NEXT => {
+                let Some(p) = self.text_props() else { return };
+                self.style_text(TextWhat::Paragraphs(ParagraphChange::KeepNext(p.keep_next != Value::Same(true))), false);
             }
             UNDERLINE | STRIKE => {
                 let Some(p) = self.text_props() else { return };
@@ -924,7 +939,7 @@ impl App {
             return None;
         }
         let p = self.text_props()?;
-        let x1 = self.window_size().0 - self.right_width() - 8.0;
+        let x1 = self.window_size().0 - self.right_width() - self.story_width() - 8.0;
         let (_, h) = self.window_size();
         let height = self.typography_full_height(&p).min(h - 16.0 - crate::bars::TOOLBAR_H).max(ROW * 2.0);
         let lowest = (h - 8.0 - height).max(crate::bars::TOOLBAR_H + 8.0);
@@ -1097,7 +1112,8 @@ impl App {
                 }
                 _ => {}
             }
-            y += 4.0;
+            c.push(Control::Toggle { id: KEEP_NEXT, rect: row(y), label: tr!("para-keep-next"), on: p.keep_next == Value::Same(true) });
+            y += ROW + 4.0;
             let open = self.right.indents_open || para.is_none_or(|l| [PARA_LEFT, PARA_RIGHT, PARA_FIRST].iter().any(|i| !l[*i].is_zero()));
             c.push(Control::Section { id: INDENTS, rect: [left - 4.0, y + 2.0, right, y + ROW - 2.0], text: tr!("para-indents"), open });
             y += ROW;
@@ -1349,7 +1365,7 @@ impl App {
     /// Where the list is (window pixels): left of the panel, full height.
     fn font_list_rect(&self) -> [f64; 4] {
         let (_, h) = self.window_size();
-        let x1 = self.window_size().0 - self.right_width() - 8.0;
+        let x1 = self.window_size().0 - self.right_width() - self.story_width() - 8.0;
         [x1 - LIST_W, crate::bars::TOOLBAR_H + 8.0, x1, h - 8.0]
     }
 

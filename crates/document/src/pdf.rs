@@ -933,9 +933,9 @@ impl PageWriter<'_> {
             // A see-through object (Step 17a): its opacity as a graphics
             // state, and the object as one transparency group, so it fades
             // as one piece (an outline does not show the fill through it).
-            let faded = object.faded();
+            let faded = object.faded() || object.white_clear();
             if faded {
-                let n = self.fonts.alpha(object.opacity);
+                let n = self.fonts.alpha(object.opacity, object.white_clear());
                 self.out.push_str(&format!("q\n/GS{n} gs\n"));
             }
             // A turned or mirrored shape: drawn upright inside a matrix that
@@ -1615,12 +1615,13 @@ fn shared_resources(
     // Opacities (Step 17a): /GS1, /GS2 ... set the fill and outline alpha.
     if !alphas.is_empty() {
         let mut states = lopdf::Dictionary::new();
-        for (i, a) in alphas.iter().enumerate() {
+        for (i, (a, multiply)) in alphas.iter().enumerate() {
             let v = real(*a as f64 / crate::model::FULL_OPACITY as f64);
-            states.set(
-                format!("GS{}", i + 1),
-                dictionary! { "Type" => "ExtGState", "ca" => v.clone(), "CA" => v },
-            );
+            let mut state = dictionary! { "Type" => "ExtGState", "ca" => v.clone(), "CA" => v };
+            if *multiply {
+                state.set("BM", "Multiply");
+            }
+            states.set(format!("GS{}", i + 1), state);
         }
         resources.set("ExtGState", states);
     }
@@ -1903,7 +1904,7 @@ pub fn write_print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions, 
             let mut style = crate::text::CharStyle::standard();
             style.size = Length::from_pt(INFO_SIZE_PT);
             let frame = crate::text::TextFrame {
-                x: mm(3.0),
+                flow: Default::default(), x: mm(3.0),
                 y: page.height + off[3] + mm(1.0),
                 width: page.width,
                 height: Length::from_pt(INFO_SIZE_PT * 1.5),
@@ -2036,6 +2037,7 @@ mod tests {
             export: None,
             master: None,
             detached: Vec::new(),
+            added_for: None,
             section: None,
             objects: Vec::new(),
         };
@@ -2188,7 +2190,7 @@ mod tests {
         let text = doc.new_id();
         let (left, right) = (doc.new_id(), doc.new_id());
         let frame = TextFrame {
-            turn: Default::default(),
+            flow: Default::default(), turn: Default::default(),
             x: Length::from_mm(10.0),
             y: Length::from_mm(10.0),
             width: Length::from_mm(50.0),
@@ -2368,7 +2370,7 @@ mod tests {
         let page = doc.pages[0].clone();
         let text = objects_content(&doc, &page, &mut fonts);
         assert!(text.starts_with("q\n/GS1 gs\n/Gr1 Do\nQ\n"), "page content was: {text}");
-        assert_eq!(fonts.alphas, vec![500]);
+        assert_eq!(fonts.alphas, vec![(500, false)]);
         let bytes = to_pdf_bytes(&doc).unwrap();
         let pdf = PdfDoc::load_mem(&bytes).unwrap();
         let page_id = *pdf.get_pages().values().next().unwrap();

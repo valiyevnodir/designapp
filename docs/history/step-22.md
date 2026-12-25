@@ -1,0 +1,34 @@
+# Step 22: linked text frames, columns, text wrap, story editor
+
+Answers (24 Dec 2026): all as recommended, except question 8 (A, and also the space round the object shown as an outline) and 11 (B).
+
+## Behaviour
+- **Linking:** a selected text frame has a mark at the bottom right (empty square, arrow = goes on, red plus = text does not fit). Click it, then click another text frame or draw a new one; Esc stops. Linking to a frame with text adds that text to the end. Thin lines show the frames before and after.
+- **Add pages when the text is too long:** a switch in Text > "Columns and pages"; on for "Fill pages with text" (Text menu), otherwise off: the text spills out as before. Added pages use the same master and go away when empty and nothing was put on them.
+- **Deleting a linked frame or its page never deletes text.** A copied frame gets its own copy of what it showed. "Unlink this frame" is in the panel.
+- **Columns:** count and gap. "Fill pages with text" follows the page's columns.
+- **Breaks:** Text > Insert: next column (Ctrl+Shift+Enter), next frame, next page (Ctrl+Enter). No single line alone at the top or bottom; headings stay with the text below ("Keep with the next paragraph" in Typography > Paragraph; heading styles of NEW documents have it on).
+- **Text wrap** (right panel, any object): Off / Box / Shape / Jump over; Both / Left / Right / Wider side; distance from the visible edge, outline width included (3 mm; Box: four sides, Jump: top and bottom). The dashed line shows it when selected. Only text BELOW the object moves; master objects push text on every page; a frame can ignore it. Hidden objects push nothing; auto-width text never wraps; wrapped text starts at the top.
+- **Photos:** Shape follows the solid part; "Empty below n %" (50). "Skip white background" also makes the white see-through (blend mode Multiply on screen, in the PDF, in SVG): the photo lies above the text and its white would cover the letters. On a coloured background the photo takes on some of that colour. Decided while building, told to the owner in the step report.
+- **Story editor** (Ctrl+E, Text menu, button in the panel): between canvas and right panel, its edge can be dragged. Whole text in one size, bold and italic, style names at the left, breaks as "Next page" lines, a red bar beside text that does not fit. Same cursor as on the page.
+
+## How it is built
+- `document/flow.rs`: the first frame ("head") holds the whole story, the others an empty one; `TextFlow` (columns, gap, ignore_wrap, links) is saved, the `Piece` each frame shows is worked out in `relayout` and never saved. Frames without links, columns or wrap have no piece and are laid out as before.
+- `document/text/flow.rs`: places every line first, then lays out each frame from its piece. `document/wrap.rs`: outlines and photo edges.
+- Automatic pages and handing the text on when the head is deleted happen in `History` (part of the same undo step).
+- `editor/flow.rs`: linking, filling pages, wrap changes. `editor/story_view.rs`: the story editor's lines, paragraph by paragraph.
+- `app`: `links.rs` (marks), `flow_panel.rs` (panel sections, ids 1600-1649), `story_panel.rs`.
+
+## Traps
+- `TextEdit.id` is the head, `TextEdit.shown` the frame with the cursor. Use `shown` for places, `id` for the text.
+- Never lay out all frames after a letter: `sync_fonts` did and took 1 second in a 254-page text. Fonts are now remembered per paragraph.
+- Never look up paragraph after paragraph from the start of a text (`paragraph_bytes`, `paragraph_index` in a loop): with thousands of paragraphs selected the window hung and KDE killed it (25 Dec). `styles::each_paragraph` goes through them once; `with_paragraphs` changes them.
+- Nothing asked at every mouse movement may build `right_controls()` (it reads all selected text).
+- Never go along a height by adding rounded steps: it can stay on one spot for ever (choosing Text wrap froze the window, 26 Dec). Count whole rows; `wrap.rs` tests thousands of random shapes.
+- "Killed" in the terminal with SIGABRT in `coredumpctl` = KDE closed a window that did not answer; the crash report shows where it hung.
+- `window_size()`, `page_point_of_mouse` and the pop-ups count with `story_width()`.
+- Linked frames show nothing of their own: use `flow::shown_story` for their text.
+
+## Checks
+- `cargo run -p render --example wrap_check -- out.ppm out.pdf cut-out.png on-white.png`: screen against PDF.
+- `cargo run --release -p editor --example long_story`: 16 ms a letter in 254 pages (24 Dec 2026).

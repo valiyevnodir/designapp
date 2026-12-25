@@ -82,6 +82,8 @@ pub enum Command {
     SetPageMaster { page: Id, master: Option<Id> },
     /// The master objects a page no longer shows (it has its own copies).
     SetDetached { page: Id, ids: Vec<Id> },
+    /// The frames a text runs on into (Step 22), on its first frame.
+    SetLinks { id: Id, links: Option<crate::flow::Links> },
     /// Page numbering starts again at this page (Step 21c-2), or (None) goes
     /// on from the page before.
     SetSection { page: Id, section: Option<crate::model::Section> },
@@ -435,6 +437,13 @@ impl Command {
                 let section = section.map(|s| crate::model::Section { start: s.start.clamp(1, crate::model::Section::MAX_START), ..s });
                 let old = std::mem::replace(&mut doc.pages[index].section, section);
                 Ok(Command::SetSection { page, section: old })
+            }
+            Command::SetLinks { id, links } => {
+                let Some(Object { kind: ObjectKind::Text(t), .. }) = doc.find_object_mut(id) else {
+                    return Err(EditError::NoSuchObject(id));
+                };
+                let old = std::mem::replace(&mut t.flow.links, links);
+                Ok(Command::SetLinks { id, links: old })
             }
             Command::SetDetached { page, ids } => {
                 let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;

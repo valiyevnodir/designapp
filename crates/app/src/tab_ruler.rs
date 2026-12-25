@@ -73,7 +73,8 @@ impl App {
         }
         let edit = self.typing.edit.as_ref()?;
         let doc = &self.session.doc;
-        let frame = edit.frame(doc)?;
+        // (Of a linked text: above the frame with the cursor.)
+        let frame = document::flow::text_frame(doc, edit.shown)?;
         // A turned frame gets no ruler (its stops are still set in the panel).
         if !frame.turn.is_none() {
             return None;
@@ -82,7 +83,7 @@ impl App {
         let (ox, oy) = self.canvas_origin();
         let (x0, y0) = view.to_window(frame.x, frame.y);
         let (x0, y0) = (x0 + ox, y0 + oy);
-        let laid = document::text::layout_for(doc, edit.id, frame);
+        let laid = document::text::layout_for(doc, edit.shown, frame);
         let width = frame.width.to_pt().max(laid.width as f64) * view.scale;
         // Kept inside the canvas (never over the panels).
         let (min, max) = (ox + 4.0, ox + self.viewport.width - 4.0);

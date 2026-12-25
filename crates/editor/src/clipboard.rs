@@ -46,6 +46,11 @@ pub fn copy(doc: &Document, ids: &[Id]) -> Option<(String, String)> {
     let objects: Vec<Object> = ids
         .iter()
         .filter_map(|id| doc.find_object(*id).cloned())
+        // (Linked text: each copy has the text its frame shows.)
+        .map(|mut o| {
+            document::flow::separate(doc, &mut o);
+            o
+        })
         .collect();
     if objects.is_empty() {
         return None;
@@ -143,6 +148,7 @@ pub fn duplicate(doc: &mut Document, ids: &[Id], offset: (Length, Length)) -> Op
     for id in ids {
         let Some((parent, index)) = locate(&scratch, *id) else { continue };
         let Some(mut copy) = scratch.find_object(*id).cloned() else { continue };
+        document::flow::separate(&scratch, &mut copy);
         doc.renumber(&mut copy);
         copy.from_master = None;
         copy.auto_number = None;
@@ -392,6 +398,7 @@ fn svg_object(o: &Object, origin: &Bounds, out: &mut String, ids: &mut usize) {
         format!(" transform=\"matrix({})\"", c.join(" "))
     });
     let opacity = if o.faded() { format!(" opacity=\"{}\"", fmt(o.alpha() as f64)) } else { String::new() };
+    let opacity = if o.white_clear() { format!("{opacity} style=\"mix-blend-mode:multiply\"") } else { opacity };
     let wrap = transform.is_some() || !opacity.is_empty();
     if wrap {
         out.push_str(&format!("<g{}{}>\n", transform.as_deref().unwrap_or(""), opacity));

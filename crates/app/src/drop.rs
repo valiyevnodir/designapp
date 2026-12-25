@@ -109,7 +109,7 @@ impl App {
         let nowhere = Arrival { at: None, fill: None };
         let (mx, my) = self.mouse;
         let (w, h) = self.window_size();
-        if my < TOOLBAR_H || my >= h || mx < self.left_width() || mx >= w - self.right_width() {
+        if my < TOOLBAR_H || my >= h || mx < self.left_width() || mx >= w - self.right_width() - self.story_width() {
             return nowhere;
         }
         let doc = &self.session.doc;

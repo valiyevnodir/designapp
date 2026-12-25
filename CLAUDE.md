@@ -16,16 +16,15 @@ Hard rules:
 ## Working with the owner
 
 - **The owner is not a developer** and wants to understand everything except writing the code. Simple words; explain a technical term the first time. Short replies.
-- **The owner does ALL git commits.** Never run `git commit`, `push`, `reset`, `checkout`, `rebase` or anything that changes history or branches. Reading is fine.
+- **Git (owner's decision, 26 Dec 2026): no work exists only on the laptop.** Claude commits and pushes to a branch, never straight to `main`: `feature/...` for a step, `fix/...` for a bug, `docs/...` for notes only; one topic per branch, started from `main`. Commit after every finished, tested piece (it builds, the tests of the touched crates pass) with a clear one-line title; push right away. **A pull request is opened only when the owner says so (after testing), and merged only after the owner confirms that merge.** Never force-push, rewrite pushed history, or delete unmerged work. The repository is PUBLIC: look for private data before every commit.
 - **Design questions come before code.** Ask all questions of a step at once, each with options (A, B, C), short pros and cons, and a recommendation. Ask only what changes how the app looks, behaves, or what is saved in files. Decide the rest yourself (follow Figma, then InDesign) and name those choices in one line.
 - **After the answers, build the whole step in one go,** and report when it can be tried. Stop halfway only for a real decision, or when the owner must judge the feel before the rest can be built.
 - **Verify before reporting:** `cargo test --workspace`, `cargo clippy --workspace --all-targets`, and `cargo deny check licenses` when dependencies change. While working, use `cargo check` and the tests of the crate you touch. Every fixed bug gets a test. Report honestly what failed or was not checked.
 - **Look at it running** before handing it over when the change is visible: `docs/testing.md`. Only the owner can judge touchpad, speed and looks, so say exactly what to try.
 - **Check facts that can change** (library versions, licenses, what other programs do) and mark anything unverified. If you were wrong, say so briefly and fix it.
 - **Step reports contain ONLY what to check:** no restating the plan or the build. Add problems, deviations and new questions when there are some.
-- **Reply habits:** "Run once:" above every command block, "Answer in chat:" above every question. A step report ends with the window command, what to try, and the commit command:
+- **Reply habits:** "Run once:" above every command block, "Answer in chat:" above every question. A step report ends with the window command and what to try, and names the branch the work is on:
   - `cargo run -p designapp -- ~/Documents/something/"pages4 102.pdf"` (no file = a new document)
-  - `git add -A && git commit -m "..."`
 - Old command blocks may be run again by accident: check `git status` / `git log` when outputs look odd.
 
 ## Keeping these notes
@@ -73,6 +72,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 | `step-19.md` | Tabs, find and replace, named styles; the full file-format list |
 | `step-20.md` | Pixels and ppi, zoom, pictures in the print PDF |
 | `step-21.md` | Master pages, page numbers, sections |
+| `step-22.md` | Linked frames, columns, automatic pages, text wrap, story editor |
 | `big-documents.md` | Speed and memory with hundreds of pages; what is still open |
 | `old-rules-and-layout.md` | The earlier rules and a longer code map |
 
@@ -80,17 +80,10 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 
 ## Now
 
-Steps 1-21 are done and committed (last: 8aa78dd). Memory for big files (23 Dec): done, see `big-documents.md`.
+Steps 1-21 are done and committed (Step 21: 8aa78dd). Memory for big files (23 Dec): done, see `big-documents.md`. Step 22 (linked text, columns, text wrap, story editor): built 24 Dec, on the branch `feature/step-22-linked-text`; the owner is testing it, see `step-22.md`.
 
-**Approved order for what is left of the DTP version:** linked text frames + story editor (Step 22, next), tables, masking, colour (CMYK + a global colour-mode switch), small books on larger paper (with vertical spreads), font installing (Google Fonts), then files in rounds: BMP + AVIF; SVG + Inkscape SVG; PDF import + AI + UserUnit; super compatible PDF; ORA, KRA, XCF; SLA, IDML; DXF, HTML; after legal checks DWG, CDR, AF, FIG, EPS.
+**Approved order for what is left of the DTP version:** hyphenation (next, its own step; ask its questions first, among them the languages), tables, masking, colour (CMYK + a global colour-mode switch), small books on larger paper (with vertical spreads), font installing (Google Fonts), then files in rounds: BMP + AVIF; SVG + Inkscape SVG; PDF import + AI + UserUnit; super compatible PDF; ORA, KRA, XCF; SLA, IDML; DXF, HTML; after legal checks DWG, CDR, AF, FIG, EPS.
 
-**Step 22, linked text frames + story editor.** Decided in 12b: a story flows through frames, book text adds pages by itself, posters spill out, the story editor shows the whole story. Questions NOT ANSWERED yet; ask them first (recommendation in brackets):
-1. Linking: A = a small mark at the bottom right of a selected text frame; click it, then click an empty text frame or draw a new one (InDesign); B = select two frames and choose Link in a menu [A].
-2. Text that does not fit: A = a switch on the story "Add pages when the text is too long", on for text made with question 3's command, off otherwise (then a red mark on the last frame and the text spills out as now); B = always add pages [A].
-3. Starting a book: A = a command "Fill pages with text" (a frame inside the current page's margins, the switch on, new pages use the same master); B = a text frame drawn on a master gives each page its own linked frame [A].
-4. Text gets shorter: A = automatically added pages are removed again when empty and nothing was added to them; B = they stay [A].
-5. Story editor: A = a panel over the canvas, the whole story in one readable size with bold/italic/style names, pages update while typing; B = a separate window [A].
-
-**Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters; (c) proposed 23 Dec, not answered: version history; a check before printing; hyphenation and baseline grid after Step 22.
+**Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters; (c) proposed 23 Dec, not answered: version history; a check before printing; a baseline grid.
 
 **Before any public release:** third-party notices file, `ROADMAP.md` and `ARCHITECTURE.md` cleaned up, the ".pdf survives other programs" tests (Okular, Scribus, qpdf, pdftk).

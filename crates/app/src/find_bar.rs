@@ -331,7 +331,10 @@ impl App {
             e.anchor = f.range.start;
             e.caret = Caret::at(f.range.end);
             e.break_burst();
+            e.find_shown(&self.session.doc);
+            self.canvas.tool.selection.ids = vec![e.shown];
         }
+        self.story_show_caret();
         self.find.current = Some(f.clone());
         self.scroll_to_match(f);
         self.update_overlay();
@@ -340,7 +343,7 @@ impl App {
     /// The match is moved into the middle of the view when it is not
     /// fully in view (or lies under the bar).
     fn scroll_to_match(&mut self, f: &Found) {
-        let rects = self.match_rects(&self.session.doc, f.id, f.page, std::slice::from_ref(&f.range));
+        let rects = self.match_rects(&self.session.doc, f.id, &f.range);
         let Some(b) = rects.into_iter().reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]) else { return };
         let (ox, oy) = self.canvas_origin();
         let area = [ox + 24.0, oy + 30.0, ox + self.viewport.width - 24.0, oy + self.viewport.height - 24.0];
@@ -400,35 +403,48 @@ impl App {
         self.toast(&note);
     }
 
-    /// The window rectangles of some byte ranges of a frame (turned
-    /// frames: the box around each turned rectangle).
-    fn match_rects(&self, doc: &Document, id: Id, page: usize, ranges: &[std::ops::Range<usize>]) -> Vec<[f64; 4]> {
-        let Some(object) = doc.find_object(id) else { return Vec::new() };
-        let ObjectKind::Text(t) = &object.kind else { return Vec::new() };
-        let Some(&(px, py)) = document::pages::canvas_positions(doc).get(page) else { return Vec::new() };
-        let Some(v) = self.viewport.canvas_view(doc) else { return Vec::new() };
-        let v = v.shifted(px.to_pt(), py.to_pt());
-        let (ox, oy) = self.canvas_origin();
-        let turn = document::turn::matrix_pt(&object.kind);
-        let layout = document::text::layout_for(doc, id, t);
-        let (fx, fy) = (t.x.to_pt(), t.y.to_pt());
+    /// The window rectangles of a match: of a linked text, in the frames
+    /// that show it.
+    fn match_rects(&self, doc: &Document, id: Id, range: &std::ops::Range<usize>) -> Vec<[f64; 4]> {
+        let mut frames = document::flow::frames_showing(doc, id, range.start);
+        for f in document::flow::frames_showing(doc, id, range.end) {
+            if !frames.contains(&f) {
+                frames.push(f);
+            }
+        }
         let mut out = Vec::new();
-        for range in ranges {
-            for (l, top, r, b) in layout.selection_rects(range.clone()) {
-                let corners = [(l, top), (r, top), (r, b), (l, b)].map(|(x, y)| {
-                    let (x, y) = (fx + x as f64, fy + y as f64);
-                    let (x, y) = match turn.map(|m| m.as_coeffs()) {
-                        Some([a, b, c, d, e, f]) => (a * x + c * y + e, b * x + d * y + f),
-                        None => (x, y),
-                    };
-                    (ox + v.left + x * v.scale, oy + v.top + y * v.scale)
-                });
-                let xs = corners.map(|c| c.0);
-                let ys = corners.map(|c| c.1);
-                out.push([xs.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max), ys.iter().copied().fold(f64::MIN, f64::max)]);
+        for f in frames {
+            if let (Some(object), Some(page)) = (doc.find_object(f), document::pages::page_of_object(doc, f)) {
+                self.frame_rects(doc, object, page, range, &mut out);
             }
         }
         out
+    }
+
+    /// The window rectangles of a byte range in one frame (turned frames:
+    /// the box around each turned rectangle).
+    fn frame_rects(&self, doc: &Document, object: &document::model::Object, page: usize, range: &std::ops::Range<usize>, out: &mut Vec<[f64; 4]>) {
+        let ObjectKind::Text(t) = &object.kind else { return };
+        let Some(&(px, py)) = document::pages::canvas_positions(doc).get(page) else { return };
+        let Some(v) = self.viewport.canvas_view(doc) else { return };
+        let v = v.shifted(px.to_pt(), py.to_pt());
+        let (ox, oy) = self.canvas_origin();
+        let turn = document::turn::matrix_pt(&object.kind);
+        let layout = document::text::layout_for(doc, object.id, t);
+        let (fx, fy) = (t.x.to_pt(), t.y.to_pt());
+        for (l, top, r, b) in layout.selection_rects(range.clone()) {
+            let corners = [(l, top), (r, top), (r, b), (l, b)].map(|(x, y)| {
+                let (x, y) = (fx + x as f64, fy + y as f64);
+                let (x, y) = match turn.map(|m| m.as_coeffs()) {
+                    Some([a, b, c, d, e, f]) => (a * x + c * y + e, b * x + d * y + f),
+                    None => (x, y),
+                };
+                (ox + v.left + x * v.scale, oy + v.top + y * v.scale)
+            });
+            let xs = corners.map(|c| c.0);
+            let ys = corners.map(|c| c.1);
+            out.push([xs.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max), ys.iter().copied().fold(f64::MIN, f64::max)]);
+        }
     }
 
     /// The bar and the marks over every match in view.
@@ -441,20 +457,31 @@ impl App {
         let ruler = if self.settings.show_rulers { render::RULER_PX } else { 0.0 };
         let clip = [ox + ruler, oy + ruler, ox + self.viewport.width, oy + self.viewport.height];
         let current = self.find.current.as_ref().filter(|c| list.contains(c));
-        let mut i = 0;
-        while i < list.len() {
-            let (id, page) = (list[i].id, list[i].page);
-            let j = list[i..].iter().position(|f| f.id != id).map_or(list.len(), |k| i + k);
-            for f in &list[i..j] {
-                let color = if Some(f) == current { CURRENT } else { MARK };
-                for r in self.match_rects(doc, id, page, std::slice::from_ref(&f.range)) {
-                    let r = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
-                    if r[0] < r[2] && r[1] < r[3] {
-                        out.rects.push((r, color));
-                    }
+        // (Only the frames on pages in view: a long book has many matches.)
+        let mut places: std::collections::HashMap<Id, std::ops::Range<usize>> = Default::default();
+        for (i, f) in list.iter().enumerate() {
+            places.entry(f.id).or_insert(i..i).end = i + 1;
+        }
+        let mut boxes = Vec::new();
+        for page in self.pages_in_view() {
+            document::model::for_each_object(&doc.pages[page].objects, &mut |o| {
+                let ObjectKind::Text(t) = &o.kind else { return };
+                let piece = t.flow.placed();
+                let head = piece.filter(|p| p.linked).map_or(o.id, |p| p.head);
+                let Some(own) = places.get(&head) else { return };
+                for f in list[own.clone()].iter().filter(|f| piece.is_none_or(|p| f.range.start < p.shown.end && f.range.end > p.shown.start)) {
+                    let color = if Some(f) == current { CURRENT } else { MARK };
+                    let mut rects = Vec::new();
+                    self.frame_rects(doc, o, page, &f.range, &mut rects);
+                    boxes.extend(rects.into_iter().map(|r| (r, color)));
                 }
+            });
+        }
+        for (r, color) in boxes {
+            let r = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
+            if r[0] < r[2] && r[1] < r[3] {
+                out.rects.push((r, color));
             }
-            i = j;
         }
         // The bar.
         out.popups.push(g.bar);

@@ -406,12 +406,23 @@ pub fn change_paragraphs(doc: &mut Document, history: &mut History, ids: &[Id], 
     replace_frames(doc, history, changed)
 }
 
-/// Change the frames (sizing, vertical alignment).
-pub fn change_frames(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&TextEdit>, change: FrameChange) -> bool {
-    let frames = match edit {
+/// Change the frames (sizing, vertical alignment, columns). `all`: also the
+/// other frames of their linked texts (a book: every page).
+pub fn change_frames(doc: &mut Document, history: &mut History, ids: &[Id], edit: Option<&TextEdit>, change: FrameChange, all: bool) -> bool {
+    let mut frames = match edit {
         Some(e) => vec![e.shown],
         None => selected_frames(doc, ids),
     };
+    if all {
+        let mut heads: Vec<Id> = Vec::new();
+        for id in &frames {
+            let head = document::flow::head_of(doc, *id);
+            if !heads.contains(&head) {
+                heads.push(head);
+            }
+        }
+        frames = heads.into_iter().flat_map(|h| document::flow::chain_of(doc, h)).collect();
+    }
     let mut changed = changed_frames(doc, &frames, |t| match change {
         FrameChange::VAlign(v) => t.valign = v,
         FrameChange::Trim(v) => t.trim = v,
@@ -554,6 +565,32 @@ mod tests {
     }
 
     #[test]
+    fn columns_change_on_every_page_of_a_book_in_one_step() {
+        let mut doc = Document::sample_pages(1);
+        let mut h = History::new();
+        let (command, id) = crate::flow::fill_pages(&mut doc, 0).unwrap();
+        h.execute(&mut doc, command).unwrap();
+        let mut e = TextEdit::new(&doc, id, 0, false).unwrap();
+        e.paste_text(&mut doc, &mut h, &"some words in a line of text\n".repeat(400));
+        let pages = doc.pages.len();
+        assert!(pages > 3);
+        let columns = |doc: &Document| -> Vec<u32> {
+            document::flow::chain_of(doc, id).iter().map(|f| document::flow::text_frame(doc, *f).unwrap().flow.columns).collect()
+        };
+        // From any page (here the one with the cursor, the last one).
+        assert!(change_frames(&mut doc, &mut h, &[], Some(&e), FrameChange::Columns(3), true));
+        assert!(columns(&doc).iter().all(|c| *c == 3), "{:?}", columns(&doc));
+        assert!(doc.pages.len() < pages, "pages no longer needed are gone");
+        h.undo(&mut doc).unwrap();
+        assert!(columns(&doc).iter().all(|c| *c == 1));
+        assert_eq!(doc.pages.len(), pages);
+        // One page only.
+        let second = document::flow::chain_of(&doc, id)[1];
+        assert!(change_frames(&mut doc, &mut h, &[second], None, FrameChange::Columns(2), false));
+        assert_eq!(columns(&doc)[..3], [1, 2, 1]);
+    }
+
+    #[test]
     fn paragraph_and_frame_settings() {
         let (mut doc, mut h, id) = setup("one\ntwo");
         let mut e = TextEdit::new(&doc, id, 5, false).unwrap();
@@ -562,7 +599,7 @@ mod tests {
         assert_eq!((story.paragraphs[0].align, story.paragraphs[1].align), (TextAlign::Left, TextAlign::JustifyAll));
         e.select_all(&doc);
         assert_eq!(read(&doc, &[id], Some(&e)).unwrap().align, Value::Mixed);
-        change_frames(&mut doc, &mut h, &[id], None, FrameChange::VAlign(VerticalAlign::Bottom));
+        change_frames(&mut doc, &mut h, &[id], None, FrameChange::VAlign(VerticalAlign::Bottom), false);
         assert_eq!(read(&doc, &[id], None).unwrap().valign, Value::Same(VerticalAlign::Bottom));
     }
 }

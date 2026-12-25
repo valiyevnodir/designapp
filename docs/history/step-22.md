@@ -6,7 +6,7 @@ Answers (24 Dec 2026): all as recommended, except question 8 (A, and also the sp
 - **Linking:** a selected text frame has a mark at the bottom right (empty square, arrow = goes on, red plus = text does not fit). Click it, then click another text frame or draw a new one; Esc stops. Linking to a frame with text adds that text to the end. Thin lines show the frames before and after.
 - **Add pages when the text is too long:** a switch in Text > "Columns and pages"; on for "Fill pages with text" (Text menu), otherwise off: the text spills out as before. Added pages use the same master and go away when empty and nothing was put on them.
 - **Deleting a linked frame or its page never deletes text.** A copied frame gets its own copy of what it showed. "Unlink this frame" is in the panel.
-- **Columns:** count and gap. "Fill pages with text" follows the page's columns.
+- **Columns:** count and gap. "Change all pages of this text" (shown for linked texts; on in a book, off for frames linked by hand): columns, gap and "Ignore text wrap" change in all its frames (owner, 26 Dec). "Fill pages with text" follows the page's columns.
 - **Breaks:** Text > Insert: next column (Ctrl+Shift+Enter), next frame, next page (Ctrl+Enter). No single line alone at the top or bottom; headings stay with the text below ("Keep with the next paragraph" in Typography > Paragraph; heading styles of NEW documents have it on).
 - **Text wrap** (right panel, any object): Off / Box / Shape / Jump over; Both / Left / Right / Wider side; distance from the visible edge, outline width included (3 mm; Box: four sides, Jump: top and bottom). The dashed line shows it when selected. Only text BELOW the object moves; master objects push text on every page; a frame can ignore it. Hidden objects push nothing; auto-width text never wraps; wrapped text starts at the top.
 - **Photos:** Shape follows the solid part; "Empty below n %" (50). "Skip white background" also makes the white see-through (blend mode Multiply on screen, in the PDF, in SVG): the photo lies above the text and its white would cover the letters. On a coloured background the photo takes on some of that colour. Decided while building, told to the owner in the step report.
@@ -18,6 +18,12 @@ Answers (24 Dec 2026): all as recommended, except question 8 (A, and also the sp
 - Automatic pages and handing the text on when the head is deleted happen in `History` (part of the same undo step).
 - `editor/flow.rs`: linking, filling pages, wrap changes. `editor/story_view.rs`: the story editor's lines, paragraph by paragraph.
 - `app`: `links.rs` (marks), `flow_panel.rs` (panel sections, ids 1600-1649), `story_panel.rs`.
+
+## Speed (26 Dec, after the owner's test)
+- `document/text/done.rs`: finished paragraphs are remembered by look and room (the longest recent text whole, else some 200,000 letters); many new ones are worked out on up to 8 cores. A test compares remembered with fresh results.
+- The auto-save runs in the background (`Session::save_in_background`), read back and checked as before; the state stays Pending until then, and everything else that touches the file waits for it. The first save, a new name and saves after a problem are still made in the foreground.
+- A drag follows the mouse once per picture (`moved_since`, `catch_up`): a mouse reports its place far more often, and the window fell 10 s behind.
+- 1 million letters, 213 pages: paste 0.15 s (was 1.4), bold and italic 0.1 s (was 1.3), a letter 16 ms, a step of dragging a shape 5 ms (was 18). In one unlinked frame: a letter 50 ms (was 800).
 
 ## Traps
 - `TextEdit.id` is the head, `TextEdit.shown` the frame with the cursor. Use `shown` for places, `id` for the text.
@@ -31,4 +37,5 @@ Answers (24 Dec 2026): all as recommended, except question 8 (A, and also the sp
 
 ## Checks
 - `cargo run -p render --example wrap_check -- out.ppm out.pdf cut-out.png on-white.png`: screen against PDF.
-- `cargo run --release -p editor --example long_story`: 16 ms a letter in 254 pages (24 Dec 2026).
+- `cargo run -p editor --example long_story [-- pages [frame]]`: pasting, bold, typing, saving, dragging in a long text (every paragraph different: repeated ones look faster than they are).
+- A time in the past handed to the event loop wakes it without a pause (a whole core busy during drags).

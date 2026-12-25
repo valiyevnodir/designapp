@@ -341,6 +341,7 @@ impl App {
     /// change of the same drag).
     pub(crate) fn style_text(&mut self, what: TextWhat, live: bool) {
         let ids = self.canvas.tool.selection.ids.clone();
+        let all = matches!(what, TextWhat::Frames(FrameChange::Columns(_) | FrameChange::Gap(_) | FrameChange::IgnoreWrap(_))) && self.all_frames();
         let session = &mut self.session;
         let (doc, history) = (&mut session.doc, &mut session.history);
         // "Ours" = the latest undo step is this drag's own (never a change
@@ -360,7 +361,7 @@ impl App {
                     let _ = history.undo(doc);
                     self.right.text_step = None;
                 }
-                text_style::change_frames(doc, history, &ids, self.typing.edit.as_ref(), *change)
+                text_style::change_frames(doc, history, &ids, self.typing.edit.as_ref(), *change, all)
             }
         };
         self.right.text_step = match (live, done) {

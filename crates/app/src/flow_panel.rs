@@ -35,6 +35,8 @@ const SCRUB_PX: f64 = 4.0;
 const KINDS: [Option<WrapKind>; 4] = [None, Some(WrapKind::Box), Some(WrapKind::Shape), Some(WrapKind::Jump)];
 const SIDES: [WrapSide; 4] = [WrapSide::Both, WrapSide::Left, WrapSide::Right, WrapSide::Wider];
 
+const ALL_FRAMES: u32 = 1607;
+
 pub fn is_flow_id(id: u32) -> bool {
     (1600..1650).contains(&id)
 }
@@ -73,6 +75,13 @@ impl App {
         frames.iter().any(|id| document::flow::is_linked(doc, *id) || document::flow::text_frame(doc, *id).is_some_and(|t| t.flow.columns > 1))
     }
 
+    /// Do columns and the like change on all pages of the text?
+    pub fn all_frames(&self) -> bool {
+        let doc = &self.session.doc;
+        let Some(id) = self.one_story() else { return false };
+        self.right.all_frames.filter(|c| c.0 == id).map_or_else(|| flow::adds_pages(doc, id), |c| c.1)
+    }
+
     /// "Columns and pages" of the Text section, from `y` down.
     pub fn text_flow_controls(&self, c: &mut Vec<Control>, mut y: f64, left: f64, right: f64, p: &TextProps) -> f64 {
         let doc = &self.session.doc;
@@ -83,6 +92,10 @@ impl App {
         y += ROW;
         if !open {
             return y;
+        }
+        if story.is_some_and(|id| document::flow::chain_of(doc, id).len() > 1) {
+            c.push(Control::Toggle { id: ALL_FRAMES, rect: row(left, right, y), label: tr!("flow-all-frames"), on: self.all_frames() });
+            y += ROW;
         }
         let unit = doc.unit();
         let r = row(left, right, y);
@@ -332,6 +345,10 @@ impl App {
                 if let Some(p) = props {
                     self.change_frames(FrameChange::IgnoreWrap(p.ignore_wrap != Value::Same(true)), false);
                 }
+                None
+            }
+            ALL_FRAMES => {
+                self.right.all_frames = self.one_story().map(|id| (id, !self.all_frames()));
                 None
             }
             ADD_PAGES => self.one_story().and_then(|s| flow::set_adds_pages(doc, s, !flow::adds_pages(doc, s))),

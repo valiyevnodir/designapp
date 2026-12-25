@@ -133,6 +133,9 @@ pub struct RightPanel {
     /// Step 22: "Columns and pages" is open; the wrap distances are set
     /// one by one; a label drag's start, and the undo step of a wrap drag.
     pub flow_open: bool,
+    /// Chosen for this text (its first frame): do frame settings change all
+    /// its frames? (Not chosen: in a book yes, for frames linked by hand no.)
+    pub all_frames: Option<(document::model::Id, bool)>,
     pub wrap_apart: bool,
     pub flow_scrub: Option<i64>,
     pub wrap_step: Option<u64>,

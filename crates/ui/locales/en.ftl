@@ -661,6 +661,7 @@ link-taken = That frame already belongs to another text
 link-locked = This frame is locked
 fill-pages-not = Text cannot fill the pages here
 flow-section = Columns and pages
+flow-all-frames = Change all pages of this text
 flow-gap = Gap
 flow-add-pages = Add pages when the text is too long
 flow-ignore-wrap = Ignore text wrap

@@ -36,8 +36,20 @@ pub(crate) struct Slot {
 #[derive(Debug, Clone)]
 pub(crate) struct Block {
     pub area: Area,
+    /// The area's box (asked for every line of a text: not measured anew).
+    bounds: [f64; 4],
     pub side: WrapSide,
     pub jump: bool,
+}
+
+impl Block {
+    pub fn new(area: Area, side: WrapSide, jump: bool) -> Block {
+        Block { bounds: area.bounds(), area, side, jump }
+    }
+
+    pub fn bounds(&self) -> [f64; 4] {
+        self.bounds
+    }
 }
 
 /// A line's place shown in one frame: how far it moves from where parley put
@@ -59,6 +71,9 @@ impl Slot {
     fn free(&self, y0: f32, y1: f32, left: f32, right: f32, least: f32) -> Vec<(f32, f32)> {
         let mut free = vec![(left as f64, right as f64)];
         for block in self.blocks.iter() {
+            if block.bounds[1] >= y1 as f64 || block.bounds[3] <= y0 as f64 {
+                continue;
+            }
             let Some((a, b)) = block.area.across(y0 as f64, y1 as f64) else { continue };
             if b <= left as f64 || a >= right as f64 {
                 continue;
@@ -71,7 +86,7 @@ impl Slot {
                 WrapSide::Left => (a, f64::MAX),
                 WrapSide::Right => (f64::MIN, b),
                 WrapSide::Wider => {
-                    let whole = block.area.bounds();
+                    let whole = block.bounds;
                     if whole[0] - left as f64 >= right as f64 - whole[2] { (a, f64::MAX) } else { (f64::MIN, b) }
                 }
             };
@@ -88,7 +103,7 @@ impl Slot {
     /// Does anything push text between two heights of this column?
     fn pushed(&self, y0: f32, y1: f32) -> bool {
         self.blocks.iter().any(|b| {
-            let r = b.area.bounds();
+            let r = b.bounds;
             r[1] < y1 as f64 && r[3] > y0 as f64 && r[2] > self.x as f64 && r[0] < (self.x + self.width) as f64
         })
     }
@@ -103,11 +118,11 @@ struct Place {
     top: bool,
 }
 
-/// One paragraph of a flowing text, on its own.
-struct Para {
-    start: usize,
-    story: Arc<Story>,
-    marker: Option<String>,
+/// One paragraph of a text, on its own.
+pub(super) struct Para {
+    pub start: usize,
+    pub story: Arc<Story>,
+    pub marker: Option<String>,
     has_fields: bool,
     look: u64,
 }
@@ -161,7 +176,7 @@ thread_local! {
 const MEASURED_KEPT: usize = 60_000;
 
 /// The paragraphs of a story, each as a story of its own.
-fn paragraphs(story: &Story, fonts: &str) -> Vec<Para> {
+pub(super) fn paragraphs(story: &Story, fonts: &str) -> Vec<Para> {
     let mut out: Vec<Para> = Vec::new();
     let numbers = list_numbers(&story.paragraphs);
     let looks: Vec<u64> = story.runs.iter().map(|r| hash_of(&format!("{:?}", r.style))).collect();
@@ -208,6 +223,16 @@ thread_local! {
     static FONTS: RefCell<HashMap<u64, Arc<Vec<String>>>> = RefCell::new(HashMap::new());
 }
 
+fn remember_fonts(look: u64, keys: Arc<Vec<String>>) {
+    FONTS.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.len() >= MEASURED_KEPT {
+            f.clear();
+        }
+        f.insert(look, keys);
+    });
+}
+
 /// The font files a piece's letters come from (some more than once).
 /// Remembered paragraph by paragraph: after a typed letter only one is new.
 pub(super) fn for_fonts_of(doc: &Document, piece: &Piece, add: &mut dyn FnMut(&String)) {
@@ -230,13 +255,7 @@ pub(super) fn for_fonts_of(doc: &Document, piece: &Piece, add: &mut dyn FnMut(&S
                 }
             }
             let keys = Arc::new(keys);
-            FONTS.with(|f| {
-                let mut f = f.borrow_mut();
-                if f.len() >= MEASURED_KEPT {
-                    f.clear();
-                }
-                f.insert(p.look, keys.clone());
-            });
+            remember_fonts(p.look, keys.clone());
             keys
         });
         keys.iter().for_each(&mut *add);
@@ -261,6 +280,11 @@ struct Setting<'a> {
 }
 
 impl Para {
+    /// Its look with what page numbers show in it.
+    pub(super) fn look_with(&self, fields: &(String, String)) -> u64 {
+        if self.has_fields { hash_of(&(self.look, fields)) } else { self.look }
+    }
+
     fn style(&self) -> &ParagraphStyle {
         &self.story.paragraphs[0]
     }
@@ -273,7 +297,7 @@ impl Para {
     }
 
     /// Its layout with the lines broken by `breaker`.
-    fn broken(&self, engine: &mut Engine, first: f32, column: &dyn Fn(usize) -> f32, breaker: &dyn Fn(&mut parley::Layout<Ink>)) -> (parley::Layout<Ink>, Vec<TabFit>) {
+    pub(super) fn broken(&self, engine: &mut Engine, first: f32, column: &dyn Fn(usize) -> f32, breaker: &dyn Fn(&mut parley::Layout<Ink>)) -> (parley::Layout<Ink>, Vec<TabFit>) {
         let style = self.style().clone();
         let text = &self.story.text;
         let setup = |layout: &mut parley::Layout<Ink>| {
@@ -289,19 +313,34 @@ impl Para {
     }
 
     fn measured(&self, engine: &mut Engine, s: &Setting, width: f32, fields: &(String, String)) -> Arc<Measured> {
-        let look = if self.has_fields { hash_of(&(self.look, fields)) } else { self.look };
-        let key = (look, width.to_bits());
+        let key = (self.look_with(fields), width.to_bits());
         if let Some(found) = MEASURED.with(|m| m.borrow().get(&key).cloned()) {
             return found;
         }
+        let (made, fonts) = self.measure(engine, s, width);
+        self.remember(key, Arc::new(made), fonts)
+    }
+
+    /// Its lines at a width, and the font files of its letters.
+    fn measure(&self, engine: &mut Engine, s: &Setting, width: f32) -> (Measured, Vec<String>) {
         let room = (width - s.left - s.right).max(1.0);
         let (layout, _) = self.broken(engine, s.first, &|_| -s.left, &|l| l.break_all_lines(Some(room)));
-        let made = Arc::new(Measured {
+        let mut fonts: Vec<String> = Vec::new();
+        for run in layout.lines().flat_map(|l| l.runs().map(|r| r.font().data.id()).collect::<Vec<_>>()) {
+            if let Some(key) = engine.keys.get(&run).filter(|k| !fonts.contains(k)) {
+                fonts.push(key.clone());
+            }
+        }
+        let measured = Measured {
             width,
             lines: layout.lines().map(|l| (l.metrics().line_height, l.text_range().end as u32)).collect(),
             caps: layout.lines().next().map_or(0.0, |l| l.metrics().baseline - line_caps(&l)),
             last_baseline: layout.lines().last().map_or(0.0, |l| l.metrics().block_max_coord - l.metrics().baseline),
-        });
+        };
+        (measured, fonts)
+    }
+
+    fn remember(&self, key: (u64, u32), made: Arc<Measured>, fonts: Vec<String>) -> Arc<Measured> {
         MEASURED.with(|m| {
             let mut m = m.borrow_mut();
             if m.len() >= MEASURED_KEPT {
@@ -309,7 +348,32 @@ impl Para {
             }
             m.insert(key, made.clone());
         });
+        // (Markers, numbers and tab leaders can have other fonts: those are
+        // looked up in `for_fonts_of`.)
+        if self.marker.is_none() && !self.has_fields && !self.story.text.contains('\t') {
+            remember_fonts(self.look, Arc::new(fonts));
+        }
         made
+    }
+}
+
+/// Many new paragraphs (a pasted text, another font): all measured at once.
+fn measure_new(engine: &mut Engine, paras: &[Para], width: f32) {
+    let new: Vec<&Para> = MEASURED.with(|m| {
+        let m = m.borrow();
+        paras.iter().filter(|p| !p.has_fields && !m.contains_key(&(p.look, width.to_bits()))).collect()
+    });
+    // (All of them must fit into what is remembered.)
+    if new.len() < 16 || paras.len() > MEASURED_KEPT / 2 {
+        return;
+    }
+    let letters = new.iter().map(|p| p.story.text.len()).sum();
+    let made = done::on_all_cores(engine, &new, letters, |engine, p| {
+        let s = p.setting(engine);
+        p.measure(engine, &s, width)
+    });
+    for (p, (m, fonts)) in new.into_iter().zip(made) {
+        p.remember((p.look, width.to_bits()), Arc::new(m), fonts);
     }
 }
 
@@ -492,6 +556,9 @@ fn place_in(engine: &mut Engine, paras: &[Para], slots: &mut Slots, trim: bool) 
     let mut sent = vec![false; paras.len()];
     let mut at = Place { slot: 0, y: 0.0, top: true };
     slots.has(0);
+    if let Some(first) = slots.ready.first() {
+        measure_new(engine, paras, first.width);
+    }
     let mut i = 0;
     while i < paras.len() {
         let para = &paras[i];
@@ -608,25 +675,40 @@ pub(crate) fn below_last_baseline(doc: &Document, story: &Story, width: f32) -> 
 pub(super) fn lay_out_piece(engine: &mut Engine, piece: &Piece, master_fields: &(String, String)) -> (TextLayout, Vec<ParagraphLayout>) {
     let mut out = TextLayout::default();
     let mut kept = Vec::with_capacity(piece.paragraphs.len());
+    engine.done.next(piece.paragraphs.iter().map(|p| p.story.text.len()).sum());
     for p in &piece.paragraphs {
         engine.fields = if piece.master { master_fields.clone() } else { p.fields.clone() };
-        let (para, layout, fits, lines) = again(engine, piece, p);
-        let marker = para.marker.as_ref().map(|m| marker_of(engine, &para.story, 0, m).0);
-        let marker_at = p.spots.first().map_or(0.0, |s| piece.column(s.slot).map_or(0.0, |c| c.0)) + para.style().indent_left.to_pt() as f32;
-        let place = |i: usize| lines.get(i).filter(|l| l.here).map(|l| (0.0, l.down));
-        emit(engine, &mut out, &p.story, 0, &p.story.text, &layout, &fits, marker.as_ref().map(|m| (m, marker_at)), &place);
+        let para = Para { start: p.start, story: p.story.clone(), marker: p.marker.clone(), has_fields: has_fields(&p.story.text), look: p.look };
+        // Its lines' places, counted from its first line (a paragraph that
+        // only moves up or down stays as it is).
+        let top = p.spots.first().map_or(0.0, |s| s.y);
+        let slot = p.spots.first().map_or(0, |s| s.slot);
+        let marker_at = piece.column(slot).map_or(0.0, |c| c.0) + para.style().indent_left.to_pt() as f32;
+        let downs = downs(&p.spots);
+        let places: Vec<_> = p.spots.iter().zip(&downs).map(|(s, d)| (s.slot - slot, d.to_bits(), s.x.to_bits(), s.width.to_bits(), s.column_x.to_bits(), piece.column(s.slot).is_some())).collect();
+        let look = para.look_with(&engine.fields);
+        let done = done::placed(engine, look, &(places, marker_at.to_bits()), p.story.text.len(), |engine| {
+            let (layout, fits) = again(engine, &para, p);
+            let marker = para.marker.as_ref().map(|m| marker_of(engine, &para.story, 0, m).0);
+            let lines = shown(piece, p, &layout);
+            let place = |i: usize| lines.get(i).zip(downs.get(i)).filter(|l| l.0.here).map(|(l, d)| (0.0, l.down - l.top + d));
+            let mut own = TextLayout::default();
+            emit(engine, &mut own, &p.story, 0, &p.story.text, &layout, &fits, marker.as_ref().map(|m| (m, marker_at)), &place);
+            (layout, own)
+        });
+        done.add_to(&mut out, top);
+        let lines = shown(piece, p, &done.layout);
         for line in lines.iter().filter(|l| l.here) {
             out.height = out.height.max(line.top + line.height);
         }
-        kept.push(ParagraphLayout { start: p.start, len: p.story.text.len(), top: 0.0, left: 0.0, layout, lines: Some(lines) });
+        kept.push(ParagraphLayout { start: p.start, len: p.story.text.len(), top: 0.0, left: 0.0, layout: done.layout.clone(), lines: Some(lines) });
     }
     out.width = piece.width;
     (out, kept)
 }
 
 /// The paragraph broken into the lines it was placed with.
-fn again(engine: &mut Engine, piece: &Piece, p: &PieceParagraph) -> (Para, parley::Layout<Ink>, Vec<TabFit>, Vec<Shown>) {
-    let para = Para { start: p.start, story: p.story.clone(), marker: p.marker.clone(), has_fields: false, look: 0 };
+fn again(engine: &mut Engine, para: &Para, p: &PieceParagraph) -> (parley::Layout<Ink>, Vec<TabFit>) {
     let first = para.setting(engine).first;
     let breaker = |layout: &mut parley::Layout<Ink>| {
         let mut lines = layout.break_lines();
@@ -645,8 +727,40 @@ fn again(engine: &mut Engine, piece: &Piece, p: &PieceParagraph) -> (Para, parle
         }
     };
     let column = |i: usize| p.spots.get(i).map_or(0.0, |s| s.column_x);
-    let (layout, fits) = para.broken(engine, first, &column, &breaker);
-    let shown = layout
+    para.broken(engine, first, &column, &breaker)
+}
+
+/// How far each line is below the first one. Lines right under each other are
+/// counted by their heights: far down a long text the places themselves are
+/// rounded a little differently at every height.
+fn downs(spots: &[Spot]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(spots.len());
+    let mut row = 0.0f32;
+    for (i, s) in spots.iter().enumerate() {
+        let Some(before) = i.checked_sub(1).map(|k| spots[k]) else {
+            out.push(0.0);
+            row = s.height;
+            continue;
+        };
+        let last = out[i - 1];
+        let down = if s.slot != before.slot {
+            s.y - spots[0].y
+        } else if (s.y - before.y).abs() < 0.05 {
+            last
+        } else if (s.y - before.y - row).abs() < 0.05 {
+            last + row
+        } else {
+            s.y - spots[0].y
+        };
+        row = if down == last { row.max(s.height) } else { s.height };
+        out.push(down);
+    }
+    out
+}
+
+/// Where the frame shows each of its lines.
+fn shown(piece: &Piece, p: &PieceParagraph, layout: &parley::Layout<Ink>) -> Vec<Shown> {
+    layout
         .lines()
         .enumerate()
         .map(|(i, line)| {
@@ -655,8 +769,7 @@ fn again(engine: &mut Engine, piece: &Piece, p: &PieceParagraph) -> (Para, parle
             let (left, right) = column.unwrap_or((0.0, 0.0));
             Shown { here: column.is_some(), down: s.y - line.metrics().block_min_coord, top: s.y, height: s.height, left, right, column: s.slot }
         })
-        .collect();
-    (para, layout, fits, shown)
+        .collect()
 }
 
 impl EditLayout {

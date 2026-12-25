@@ -231,7 +231,7 @@ fn blocks_for(t: &TextFrame, order: usize, obstacles: &[Obstacle]) -> Vec<Block>
         if b[2] <= x || b[0] >= x + t.width.to_pt() || b[3] <= y || (b[1] >= y + t.height.to_pt() && t.sizing == TextSizing::Fixed && t.flow.links.is_some()) {
             continue;
         }
-        out.push(Block { area: area.moved(-x, -y), side: o.side, jump: o.jump });
+        out.push(Block::new(area.moved(-x, -y), o.side, o.jump));
     }
     out
 }
@@ -375,7 +375,7 @@ pub fn place(doc: &mut Document) -> bool {
             if flows && !is_linked && t.flow.columns <= 1 {
                 // An object below a text that does not reach it changes nothing.
                 let height = crate::text::on_page_at(doc, frames.seats[&id].page, || crate::text::layout_plain(doc, t)).height as f64;
-                let top = slots[0].blocks.iter().map(|b| b.area.bounds()[1]).fold(f64::MAX, f64::min);
+                let top = slots[0].blocks.iter().map(|b| b.bounds()[1]).fold(f64::MAX, f64::min);
                 flows = top < height.max(if grows(t) { 0.0 } else { t.height.to_pt() });
             }
             if !flows {
@@ -876,6 +876,58 @@ mod tests {
         ];
         Command::SetLinks { id: ids[0], links: Some(Links { frames: ids[1..].to_vec(), add_pages: false }) }.apply(&mut doc).unwrap();
         (doc, ids)
+    }
+
+    #[test]
+    fn remembered_paragraphs_are_the_same_as_new_ones() {
+        // Edited step by step here; laid out from nothing on another thread
+        // (which has an engine of its own and remembers nothing).
+        let mut seed = 3u64;
+        let mut random = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for linked_text in [false, true] {
+            let long: String = (0..400).map(|i| format!("{}\n", words(5 + i * 7 % 90))).collect();
+            let (mut doc, ids) = if linked_text {
+                linked(&long)
+            } else {
+                let mut doc = one_page();
+                let id = add(&mut doc, 0, ObjectKind::Text(frame(10.0, 10.0, 90.0, 200.0, &long)));
+                (doc, vec![id])
+            };
+            let o = block(&mut doc, 40.0, 40.0, 30.0, 30.0, Wrap::new(WrapKind::Shape), true);
+            for step in 0..12 {
+                match step % 3 {
+                    0 => crate::edit::translate_object(doc.find_object_mut(o).unwrap(), mm(random(9) as f64 + 0.37), mm(random(30) as f64 + 0.41)),
+                    _ => {
+                        let ObjectKind::Text(t) = &mut doc.find_object_mut(ids[0]).unwrap().kind else { unreachable!() };
+                        let at = random(t.story.text.len());
+                        let style = t.story.runs[0].style.clone();
+                        t.story = t.story.replace(at..at, if step % 2 == 0 { "\n" } else { "word " }, &style);
+                    }
+                }
+                crate::layout::relayout(&mut doc);
+                for id in &ids {
+                    let here = layout(&doc, text(&doc, *id));
+                    let mut other = doc.clone();
+                    let id = *id;
+                    let fresh = std::thread::spawn(move || {
+                        crate::layout::relayout(&mut other);
+                        layout(&other, text(&other, id))
+                    });
+                    let fresh = fresh.join().unwrap();
+                    assert_eq!(here.runs.len(), fresh.runs.len());
+                    assert!((here.height - fresh.height).abs() < 0.01);
+                    for (a, b) in here.runs.iter().zip(&fresh.runs) {
+                        assert_eq!((&a.font_key, &a.texts, a.glyphs.len()), (&b.font_key, &b.texts, b.glyphs.len()));
+                        for (g, h) in a.glyphs.iter().zip(&b.glyphs) {
+                            assert!(g.0 == h.0 && (g.1 - h.1).abs() < 0.002 && (g.2 - h.2).abs() < 0.02, "{g:?} {h:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

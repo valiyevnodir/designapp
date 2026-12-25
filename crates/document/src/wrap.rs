@@ -368,8 +368,16 @@ fn rows_of(doc: &Document, object: &Object, wrap: &Wrap) -> Option<Rows> {
     let place = crate::image::placement(fill, data.shown_size(), own);
     let turn = crate::turn::matrix_pt(&kind).unwrap_or(Affine::IDENTITY);
     let to_own = Affine::new(crate::image::raw_matrix(data.orientation(), place));
-    match photo_rows(&fill.image, data, to_own, own, turn, wrap) {
-        Some(seen) => Some(seen.cut_to(&rows)),
+    // Worked out as if it stood at the page's corner: a photo being dragged
+    // keeps its outline.
+    let (x, y) = (own[0], own[1]);
+    let (there, back) = (Affine::translate((x, y)), Affine::translate((-x, -y)));
+    match photo_rows(&fill.image, data, back * to_own, [0.0, 0.0, own[2] - x, own[3] - y], back * turn * there, wrap) {
+        Some(mut seen) => {
+            seen.top += y;
+            seen.rows.iter_mut().flatten().for_each(|r| *r = (r.0 + x, r.1 + x));
+            Some(seen.cut_to(&rows))
+        }
         None => Some(rows),
     }
 }
@@ -438,7 +446,9 @@ fn small(key: &str, data: &crate::image::ImageData) -> Option<Arc<Small>> {
 /// `to_own` puts the stored picture (0..1) into the shape's upright space,
 /// `turn` puts that on the page. None: the photo cannot be read.
 fn photo_rows(key: &str, data: &crate::image::ImageData, to_own: Affine, own: [f64; 4], turn: Affine, wrap: &Wrap) -> Option<Rows> {
-    let name = format!("{key}|{to_own:?}|{own:?}|{turn:?}|{}|{}", wrap.solid, wrap.skip_white);
+    // (Rounded far below what can be seen: every position differs a hair.)
+    let near = |a: Affine| a.as_coeffs().map(|v| (v * 1e6).round() as i64);
+    let name = format!("{key}|{:?}|{:?}|{:?}|{}|{}", near(to_own), own.map(|v| (v * 1e6).round() as i64), near(turn), wrap.solid, wrap.skip_white);
     if let Some(found) = PHOTO_ROWS.with(|r| r.borrow().get(&name).cloned()) {
         return Some(found);
     }

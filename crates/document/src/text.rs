@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod done;
 pub(crate) mod flow;
 
 /// The page number (Step 21c): one character in the text that shows the
@@ -75,7 +76,11 @@ pub fn any_fields(objects: &[crate::model::Object]) -> bool {
 /// The layout, with cursor and selections, of the text frame with this object ID as its page shows it
 /// (its page's number; "#" on a master).
 pub fn layout_for(doc: &Document, id: crate::model::Id, frame: &TextFrame) -> Arc<EditLayout> {
-    if !has_fields(&frame.story.text) {
+    // (A flowing text knows its pages' numbers already; only a master's text
+    // is asked. Never search all of a long text here: this runs at every
+    // mouse movement while typing.)
+    let own_numbers = frame.flow.placed().is_some_and(|p| !p.master);
+    if own_numbers || !has_fields(&frame.story.text) {
         return edit_layout(doc, frame);
     }
     let page = crate::pages::page_of_object(doc, id).map(|i| doc.pages[i].id);
@@ -1095,7 +1100,7 @@ struct ParagraphLayout {
     top: f32,
     /// Where its lines start (the left indent; less for a hanging first line).
     left: f32,
-    layout: parley::Layout<Ink>,
+    layout: Arc<parley::Layout<Ink>>,
     /// In a flowing text (`flow`): where each line really is (None: its
     /// lines are stacked, as parley put them).
     lines: Option<Vec<flow::Shown>>,
@@ -1548,6 +1553,8 @@ struct Engine {
     features: HashMap<(u64, u32, [u8; 4]), Arc<std::collections::HashSet<u32>>>,
     /// What page numbers and page counts show in the layout being made.
     fields: (String, String),
+    /// Finished paragraphs (`done`).
+    done: done::Kept,
 }
 
 thread_local! {
@@ -1591,11 +1598,31 @@ impl Engine {
             latest: HashMap::new(),
             features: HashMap::new(),
             fields: (String::new(), String::new()),
+            done: Default::default(),
         };
         for (_, bytes) in fonts::builtin_fonts() {
             e.register(&fonts::font_key(bytes), Arc::new(bytes.to_vec()));
         }
         e
+    }
+
+    /// Another engine with the same fonts, for a thread of its own.
+    fn helper(&self) -> Engine {
+        Engine {
+            fonts: self.fonts.clone(),
+            layout: LayoutContext::new(),
+            registered: self.registered.clone(),
+            keys: self.keys.clone(),
+            cache: HashMap::new(),
+            bytes: 0,
+            limit: 0,
+            clock: 0,
+            editing: Vec::new(),
+            latest: HashMap::new(),
+            features: self.features.clone(),
+            fields: self.fields.clone(),
+            done: Default::default(),
+        }
     }
 
     fn register(&mut self, key: &str, bytes: FontBytes) {
@@ -1817,6 +1844,14 @@ fn make(engine: &mut Engine, doc: &Document, frame: &TextFrame, asked: Asked) ->
 /// spacing) and they are stacked; an empty paragraph keeps one line of the
 /// style around it.
 fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> (TextLayout, Vec<ParagraphLayout>) {
+    match width {
+        Some(w) => done::lay_out_wide(engine, story, w),
+        None => lay_out_auto(engine, story),
+    }
+}
+
+/// Auto width: as wide as the longest line.
+fn lay_out_auto(engine: &mut Engine, story: &Story) -> (TextLayout, Vec<ParagraphLayout>) {
     let mut out = TextLayout::default();
     let mut kept = Vec::new();
     let mut paragraphs = Vec::new();
@@ -1830,10 +1865,8 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> (TextLayou
     let mut laid = Vec::new();
     for (start, para_text, style) in &paragraphs {
         let mut layout = lay_out_paragraph(engine, story, *start, para_text, style.clone(), &[]);
-        if width.is_none() {
-            // Measure the unbroken line first.
-            layout.break_all_lines(None);
-        }
+        // Measure the unbroken line first.
+        layout.break_all_lines(None);
         laid.push(layout);
     }
     // List markers: laid out on their own in the style at the paragraph's
@@ -1849,12 +1882,10 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> (TextLayou
     }
     let hang_of = |i: usize| markers[i].as_ref().map(|m| m.1);
     // Auto width with tabs: measured with the tabs reaching their stops.
-    if width.is_none() {
-        for (i, (start, para_text, style)) in paragraphs.iter().enumerate() {
-            if para_text.contains('\t') {
-                let left = indents(style, hang_of(i)).0;
-                laid[i] = tabbed(engine, story, *start, para_text, style, &|_| left, &|l| l.break_all_lines(None)).0;
-            }
+    for (i, (start, para_text, style)) in paragraphs.iter().enumerate() {
+        if para_text.contains('\t') {
+            let left = indents(style, hang_of(i)).0;
+            laid[i] = tabbed(engine, story, *start, para_text, style, &|_| left, &|l| l.break_all_lines(None)).0;
         }
     }
     // Auto width: a hair wider than the widest line (with its indents), so
@@ -1868,7 +1899,7 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> (TextLayou
             left + l.width() + if style.indent_first.units() > 0 && hang_of(i).is_none() { first } else { 0.0 } + right
         })
         .fold(0.0, f32::max);
-    let container = width.unwrap_or(auto_width + 0.001);
+    let container = auto_width + 0.001;
     let count = paragraphs.len();
     let mut y = 0.0f32;
     for (i, (mut layout, (para_start, para_text, style))) in laid.into_iter().zip(paragraphs).enumerate() {
@@ -1896,10 +1927,10 @@ fn lay_out(engine: &mut Engine, story: &Story, width: Option<f32>) -> (TextLayou
         if let Some(line) = layout.lines().last() {
             out.last_baseline = y + line.metrics().baseline;
         }
-        out.width = out.width.max(if width.is_none() { auto_width } else { left + layout.width() + right });
+        out.width = out.width.max(auto_width);
         emit(engine, &mut out, story, para_start, para_text, &layout, &fits, markers[i].as_ref().map(|m| (&m.0, style.indent_left.to_pt() as f32)), &|_| Some((left, y)));
         let height = layout.height();
-        kept.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, left, layout, lines: None });
+        kept.push(ParagraphLayout { start: para_start, len: para_text.len(), top: y, left, layout: Arc::new(layout), lines: None });
         y += height;
         if i + 1 < count {
             y += style.space_after.to_pt() as f32;

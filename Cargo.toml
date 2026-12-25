@@ -22,3 +22,10 @@ opt-level = 3
 # The window converts every pixel each frame: optimized too, or it lags.
 [profile.dev.package.designapp]
 opt-level = 3
+
+# Long texts go through these two at every letter and mouse movement.
+[profile.dev.package.editor]
+opt-level = 3
+
+[profile.dev.package.ui]
+opt-level = 3

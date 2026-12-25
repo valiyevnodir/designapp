@@ -84,6 +84,24 @@ pub struct Session {
     /// The library file, kept open: pictures safely in it are read from it
     /// instead of being kept in memory (Step 15d-2).
     open_file: Option<Arc<OpenFile>>,
+    /// Counts the changes: a save made in the background holds the document
+    /// only if none came after it started.
+    changes: u64,
+    /// The save running in the background (the only writer of the file:
+    /// everything else that touches the file waits for it).
+    saving: Option<std::thread::JoinHandle<SaveDone>>,
+}
+
+type Streams = std::collections::BTreeMap<document::update::ObjectId, document::image::Span>;
+
+/// A save made in the background: the changes added to the end of the file
+/// and read back, like a save in the foreground.
+struct SaveDone {
+    target: PathBuf,
+    changes: u64,
+    before: FileLayout,
+    result: Result<(FileLayout, Streams), SaveProblem>,
+    stamp: Option<Stamp>,
 }
 
 /// A file just written and read back in full: its pictures (as places in
@@ -157,6 +175,8 @@ impl Session {
             stamp: None,
             layout: None,
             saves: 0,
+            changes: 0,
+            saving: None,
             open_file: None,
         }
     }
@@ -176,6 +196,7 @@ impl Session {
 
     /// Something in the document changed: it must be saved again.
     pub fn mark_changed(&mut self) {
+        self.changes += 1;
         self.state = SaveState::Pending;
     }
 
@@ -186,6 +207,7 @@ impl Session {
 
     /// Give the document a new name. The library file is renamed with the next save.
     pub fn rename(&mut self, new_name: &str, library: Option<&Path>) -> Result<(), NameError> {
+        self.finish_saving();
         let name = library::check_name(new_name)?;
         if name == self.name {
             return Ok(());
@@ -204,6 +226,7 @@ impl Session {
 
     /// The library folder changed: the next save goes into the new folder.
     pub fn moved_to_library(&mut self, library: &Path) {
+        self.finish_saving();
         self.file = None;
         self.stamp = None;
         self.layout = None;
@@ -215,6 +238,7 @@ impl Session {
 
     /// Save now if anything needs saving. Returns the new state.
     pub fn save_now(&mut self, library: Option<&Path>) -> &SaveState {
+        self.finish_saving();
         if matches!(
             self.state,
             SaveState::Untouched | SaveState::Saved | SaveState::Failed(SaveProblem::ChangedOnDisk(_))
@@ -226,6 +250,68 @@ impl Session {
             Err(problem) => SaveState::Failed(problem),
         };
         &self.state
+    }
+
+    /// Starts saving in the background (the auto-save: in a long book it
+    /// takes a second or two, and the window must not stand still for it).
+    /// Until it is finished the state stays Pending. False: this save has to
+    /// be made with `save_now` (the first one, after a new name, after a
+    /// problem), or there is nothing to save.
+    pub fn save_in_background(&mut self, library: Option<&Path>) -> bool {
+        if self.saving.is_some() {
+            return true;
+        }
+        let (Some(lib), SaveState::Pending) = (library, &self.state) else { return false };
+        let target = library::file_for(lib, &self.name);
+        let own = self.file.as_deref().is_some_and(|f| same_file(f, &target));
+        let Some(before) = self.layout.clone().filter(|_| own && self.stamp.is_some() && Stamp::of(&target) == self.stamp) else { return false };
+        let (saved, changes) = (self.doc.saved_form().into_owned(), self.changes);
+        let job = move || {
+            let result = add_to_end(&saved, &target, &before);
+            SaveDone { stamp: Stamp::of(&target), target, changes, before, result }
+        };
+        self.saving = std::thread::Builder::new().name("save".into()).spawn(job).ok();
+        self.saving.is_some()
+    }
+
+    /// Is a save running in the background?
+    pub fn is_saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    /// Takes over a background save if it has ended. True when it had.
+    pub fn take_saved(&mut self) -> bool {
+        let ended = self.saving.as_ref().is_some_and(|s| s.is_finished());
+        if ended {
+            self.finish_saving();
+        }
+        ended
+    }
+
+    /// Waits for a background save and takes it over.
+    fn finish_saving(&mut self) {
+        let Some(running) = self.saving.take() else { return };
+        let Ok(done) = running.join() else {
+            // It ended in the middle: the next save writes the whole file.
+            self.layout = None;
+            return;
+        };
+        if self.file.as_deref() != Some(done.target.as_path()) {
+            return;
+        }
+        match done.result {
+            Ok((layout, streams)) => {
+                self.release_added(&done.before, &layout, &streams);
+                self.layout = Some(layout);
+                self.stamp = done.stamp;
+                self.saves += 1;
+                if self.changes == done.changes && self.state == SaveState::Pending {
+                    self.state = SaveState::Saved;
+                }
+            }
+            // (As in the foreground: the whole file is written instead.)
+            Err(_) => self.layout = None,
+        }
     }
 
     fn try_save(&mut self, library: Option<&Path>) -> Result<(), SaveProblem> {
@@ -247,7 +333,7 @@ impl Session {
         // to its end (if that fails, the whole file is written instead).
         let same = renaming.is_none() && self.file.is_some() && self.stamp.is_some() && Stamp::of(&target) == self.stamp;
         if let Some(layout) = self.layout.clone().filter(|_| same) {
-            if let Ok((new_layout, streams)) = self.add_to_end(&target, &layout) {
+            if let Ok((new_layout, streams)) = add_to_end(&self.doc.saved_form(), &target, &layout) {
                 self.release_added(&layout, &new_layout, &streams);
                 self.layout = Some(new_layout);
                 self.stamp = Stamp::of(&target);
@@ -275,31 +361,10 @@ impl Session {
         Ok(())
     }
 
-    /// Adds the changes to the end of the library file and checks them: the
-    /// added bytes read back from the disk are exactly the ones written, and
-    /// the editable data in them is exactly this document. (The whole file is
-    /// read back and checked at each tidy-up.)
-    fn add_to_end(&self, target: &Path, layout: &FileLayout) -> Result<(FileLayout, std::collections::BTreeMap<document::update::ObjectId, document::image::Span>), SaveProblem> {
-        let saved = self.doc.saved_form();
-        let update = document::update::Prepared::update(&saved, layout).map_err(|e| SaveProblem::Disk(e.to_string()))?;
-        let written = append_and_check(target, layout.len, &update).map_err(|e| SaveProblem::Disk(e.to_string()))?;
-        let envelope: serde_json::Value =
-            serde_json::from_slice(update.json()).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
-        let data: Document = envelope
-            .get("document")
-            .cloned()
-            .ok_or_else(|| SaveProblem::NotConfirmed("no document data".to_string()))
-            .and_then(|v| serde_json::from_value(v).map_err(|e| SaveProblem::NotConfirmed(e.to_string())))?;
-        if data != without_bytes(&saved) {
-            return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
-        }
-        Ok((written.layout, written.streams))
-    }
-
     /// Pictures that were just added to the end of the file (and read back
     /// exactly) leave memory, or the file they waited in: they are read from
     /// this file from now on.
-    fn release_added(&mut self, before: &FileLayout, update_layout: &FileLayout, streams: &std::collections::BTreeMap<document::update::ObjectId, document::image::Span>) {
+    fn release_added(&mut self, before: &FileLayout, update_layout: &FileLayout, streams: &Streams) {
         let Some(file) = self.open_file.clone() else { return };
         for (key, (main_id, mask_id)) in &update_layout.images {
             if before.images.contains_key(key) {
@@ -435,6 +500,26 @@ impl Session {
     }
 }
 
+/// Adds the changes to the end of the library file and checks them: the
+/// added bytes read back from the disk are exactly the ones written, and
+/// the editable data in them is exactly this document. (The whole file is
+/// read back and checked at each tidy-up.)
+fn add_to_end(saved: &Document, target: &Path, layout: &FileLayout) -> Result<(FileLayout, Streams), SaveProblem> {
+    let update = document::update::Prepared::update(saved, layout).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+    let written = append_and_check(target, layout.len, &update).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+    let envelope: serde_json::Value =
+        serde_json::from_slice(update.json()).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
+    let data: Document = envelope
+        .get("document")
+        .cloned()
+        .ok_or_else(|| SaveProblem::NotConfirmed("no document data".to_string()))
+        .and_then(|v| serde_json::from_value(v).map_err(|e| SaveProblem::NotConfirmed(e.to_string())))?;
+    if data != without_bytes(saved) {
+        return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
+    }
+    Ok((written.layout, written.streams))
+}
+
 /// Read the file back and check that it holds exactly this document.
 fn confirm(path: &Path, doc: &Document) -> Result<Checked, SaveProblem> {
     let loaded =
@@ -534,6 +619,8 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
             },
             layout: if changed_outside { None } else { layout },
             saves: 0,
+            changes: 0,
+            saving: None,
             open_file,
         };
         return Ok(Opened {
@@ -563,6 +650,8 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
                     state: SaveState::Saved,
                     layout: copy.layout,
                     saves: 0,
+                    changes: 0,
+                    saving: None,
                     open_file: copy.file,
                 };
                 return Ok(Opened {
@@ -583,6 +672,8 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
         stamp: None,
         layout: None,
         saves: 0,
+        changes: 0,
+        saving: None,
         open_file: None,
     };
     Ok(Opened {
@@ -617,6 +708,63 @@ mod tests {
         s.doc.pages[0].objects.pop();
         s.mark_changed();
         assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+    }
+
+    fn wait_saved(s: &mut Session) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !s.take_saved() {
+            assert!(std::time::Instant::now() < until, "the save never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_save_in_the_background_holds_what_was_there_when_it_started() {
+        let lib = test_dir::fresh("background-save");
+        let mut s = Session::new(document::text::sample_document(), Some(&lib));
+        assert!(!s.save_in_background(Some(&lib)), "nothing to save");
+        s.mark_changed();
+        assert!(!s.save_in_background(Some(&lib)), "the first save writes the whole file");
+        s.save_now(Some(&lib));
+        let on_disk = |s: &Session| open_checked_from_path(s.file().unwrap()).unwrap();
+        // One change, saved in the background.
+        s.doc.pages[0].objects.pop();
+        s.mark_changed();
+        assert!(s.save_in_background(Some(&lib)));
+        assert!(s.has_unsaved_changes(), "not saved before it is confirmed");
+        wait_saved(&mut s);
+        assert_eq!(s.state(), &SaveState::Saved);
+        assert!(!s.check_disk(Some(&lib)), "our own save is no change by another program");
+        assert_eq!(on_disk(&s).document.pages, s.doc.pages);
+        // A change while it runs: that one is still to be saved.
+        s.doc.add_page(Length::from_mm(50.0), Length::from_mm(50.0));
+        s.mark_changed();
+        assert!(s.save_in_background(Some(&lib)));
+        s.doc.add_page(Length::from_mm(60.0), Length::from_mm(60.0));
+        s.mark_changed();
+        wait_saved(&mut s);
+        assert_eq!(s.state(), &SaveState::Pending);
+        assert_eq!(on_disk(&s).document.pages.len() + 1, s.doc.pages.len());
+        // Closing or Ctrl+S in the middle of one: waits, then saves the rest.
+        assert!(s.save_in_background(Some(&lib)));
+        s.doc.pages.pop();
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        assert_eq!(on_disk(&s).document.pages, s.doc.pages);
+        // A new name in the middle of one.
+        s.mark_changed();
+        assert!(s.save_in_background(Some(&lib)));
+        s.rename("another name", Some(&lib)).unwrap();
+        assert!(!s.save_in_background(Some(&lib)));
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        assert_eq!(on_disk(&s).document.pages, s.doc.pages);
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+        // Another program wrote into the file: not in the background.
+        let mut bytes = fs::read(s.file().unwrap()).unwrap();
+        bytes.push(b'\n');
+        fs::write(s.file().unwrap(), bytes).unwrap();
+        s.mark_changed();
+        assert!(!s.save_in_background(Some(&lib)));
     }
 
     /// Bytes that do not compress (a simple pseudo-random sequence).

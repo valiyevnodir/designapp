@@ -310,6 +310,7 @@ impl App {
     }
 
     fn draw(&mut self) {
+        self.catch_up();
         self.forget_typography();
         self.forget_line_style();
         // Things that move by themselves: edge scrolling, sliding items,
@@ -537,6 +538,10 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let factor = self.scale_factor();
+        // A key or the button released: the drag goes to its last place first.
+        if !matches!(event, WindowEvent::PointerMoved { .. } | WindowEvent::RedrawRequested) {
+            self.catch_up();
+        }
         match event {
             // Files or pictures dragged in from other programs.
             WindowEvent::DragEntered { id, position } => self.drag_entered(event_loop, id, position.map(|p| (p.x / factor, p.y / factor))),
@@ -645,7 +650,16 @@ impl ApplicationHandler for App {
                     }
                 } else {
                     self.widgets.hover(&mut self.widget_state, None);
-                    self.moved();
+                    // A mouse tells its place far more often than a picture
+                    // is drawn, and every step of a drag can move the text
+                    // of a book: only the latest place counts, with the
+                    // next picture (`draw`) or before anything else.
+                    if self.canvas.held.is_some() || self.typing.dragging {
+                        self.canvas.moved_since = true;
+                        self.redraw();
+                    } else {
+                        self.moved();
+                    }
                     if !holding {
                         // The mouse position in the status line.
                         self.update_overlay();

@@ -175,6 +175,32 @@ thread_local! {
 }
 const MEASURED_KEPT: usize = 60_000;
 
+thread_local! {
+    /// The long texts split last, and what they were split into.
+    #[allow(clippy::type_complexity)]
+    static SPLIT: RefCell<Vec<(Story, String, Arc<Vec<Para>>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `paragraphs`, remembered for long texts: while an object is dragged over
+/// a book the text itself stays the same.
+fn paragraphs_again(story: &Story, fonts: &str) -> Arc<Vec<Para>> {
+    if story.text.len() < 20_000 {
+        return Arc::new(paragraphs(story, fonts));
+    }
+    SPLIT.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(found) = s.iter().find(|e| e.0 == *story && e.1 == fonts) {
+            return found.2.clone();
+        }
+        let made = Arc::new(paragraphs(story, fonts));
+        if s.len() >= 2 {
+            s.remove(0);
+        }
+        s.push((story.clone(), fonts.to_string(), made.clone()));
+        made
+    })
+}
+
 /// The paragraphs of a story, each as a story of its own.
 pub(super) fn paragraphs(story: &Story, fonts: &str) -> Vec<Para> {
     let mut out: Vec<Para> = Vec::new();
@@ -545,7 +571,7 @@ pub(crate) fn place_story(doc: &Document, story: &Story, slots: &mut Slots, trim
             engine.register(k, bytes.clone());
         }
         let fonts = doc.font_data.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",");
-        place_in(engine, &paragraphs(story, &fonts), slots, trim)
+        place_in(engine, &paragraphs_again(story, &fonts), slots, trim)
     })
 }
 

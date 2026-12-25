@@ -28,6 +28,8 @@ const EDGE_SPEED_MIN: f64 = 60.0;
 const EDGE_SPEED_MAX: f64 = 1800.0;
 /// Auto-save waits this long after the last change; a failed save retries.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// How often a save in the background is looked at.
+const SAVE_LOOK: Duration = Duration::from_millis(100);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// How often the saved file is checked (still there, unchanged).
 pub const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -94,6 +96,8 @@ pub struct CanvasState {
     /// A text frame whose mark was clicked: the next press says where its
     /// text goes on (Step 22).
     pub linking: Option<Id>,
+    /// The mouse moved during a drag and nothing followed it yet.
+    pub moved_since: bool,
 }
 
 /// The letter a key stands for in shortcuts: the Latin letter it types, or,
@@ -232,12 +236,35 @@ impl App {
         let now = Instant::now();
         // A document that arrived with changes to save (a picture opened as
         // a document, a recovered file) is saved like a changed one.
-        if self.canvas.save_at.is_none() && matches!(self.session.state(), SaveState::Pending) {
+        if self.canvas.save_at.is_none() && !self.session.is_saving() && matches!(self.session.state(), SaveState::Pending) {
             self.canvas.save_at = Some(now + SAVE_DELAY);
         }
-        if self.canvas.save_at.is_some_and(|t| t <= now) && self.canvas.held.is_none() {
-            self.save_now();
+        // A save made in the background has ended.
+        if self.session.is_saving() && self.session.take_saved() {
+            render::give_back_memory();
+            // Not taken over: written whole now (it says so if it fails).
+            if self.canvas.save_at.is_none() && self.session.has_unsaved_changes() {
+                self.save_now();
+            }
+            self.update_title();
+            self.redraw();
         }
+        // Never in the middle of a drag: asked again shortly. (Left in the past,
+        // the time would wake the program without a pause.)
+        if self.canvas.held.is_some() && self.canvas.save_at.is_some_and(|t| t <= now) {
+            self.canvas.save_at = Some(now + SAVE_LOOK);
+        }
+        if self.canvas.save_at.is_some_and(|t| t <= now) && self.canvas.held.is_none() {
+            let library = self.settings.library.clone();
+            if self.session.is_saving() {
+                self.canvas.save_at = Some(now + SAVE_LOOK);
+            } else if self.session.save_in_background(library.as_deref()) {
+                self.canvas.save_at = None;
+            } else {
+                self.save_now();
+            }
+        }
+        let saving = self.session.is_saving().then_some(now + SAVE_LOOK);
         if self.canvas.next_disk_check.is_none_or(|t| t <= now) {
             let library = self.settings.library.clone();
             if self.session.check_disk(library.as_deref()) {
@@ -264,7 +291,7 @@ impl App {
         let spring = self.panel_timers();
         let tidy = self.tidy_timer(now);
         let toast = self.toast_timer(now);
-        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring, tidy, toast].into_iter().flatten().min()
+        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring, tidy, toast, saving].into_iter().flatten().min()
     }
 
     /// Tidying up the library file (the whole file written anew without the
@@ -744,6 +771,13 @@ impl App {
     }
 
     /// The mouse moved (with or without a button held).
+    /// The last movement of a drag, when it still waits (see `moved_since`).
+    pub fn catch_up(&mut self) {
+        if std::mem::take(&mut self.canvas.moved_since) {
+            self.moved();
+        }
+    }
+
     pub fn moved(&mut self) {
         let (wx, wy) = self.pointer;
         if self.typing.dragging {

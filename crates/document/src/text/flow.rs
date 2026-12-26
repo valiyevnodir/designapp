@@ -294,6 +294,32 @@ fn hash_of(v: &impl Hash) -> u64 {
     h.finish()
 }
 
+/// The paragraphs' letters before the lines are broken, kept while a width is
+/// being dragged (`keep_shaped`): only the lines are broken anew then. (Not
+/// kept otherwise: some 100 bytes a letter.)
+#[allow(clippy::type_complexity)]
+static SHAPED: std::sync::Mutex<Option<HashMap<u64, Arc<parley::Layout<Ink>>>>> = std::sync::Mutex::new(None);
+
+pub fn keep_shaped(on: bool) {
+    let mut kept = SHAPED.lock().unwrap_or_else(|e| e.into_inner());
+    if on != kept.is_some() {
+        *kept = on.then(HashMap::new);
+    }
+}
+
+fn shaped(para: &Para) -> Option<Arc<parley::Layout<Ink>>> {
+    SHAPED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&para.look).cloned()
+}
+
+fn remember_shaped(para: &Para, layout: &parley::Layout<Ink>) {
+    if para.has_fields || para.look == 0 {
+        return;
+    }
+    if let Some(kept) = SHAPED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        kept.insert(para.look, Arc::new(layout.clone()));
+    }
+}
+
 /// What a paragraph's lines depend on besides the free room.
 struct Setting<'a> {
     para: &'a Para,
@@ -333,7 +359,14 @@ impl Para {
         if text.contains('\t') {
             return tabbed(engine, &self.story, 0, text, &style, &|i| -column(i), &setup);
         }
-        let mut layout = lay_out_paragraph(engine, &self.story, 0, text, style.clone(), &[]);
+        let mut layout = match shaped(self) {
+            Some(known) => (*known).clone(),
+            None => {
+                let made = lay_out_paragraph(engine, &self.story, 0, text, style.clone(), &[]);
+                remember_shaped(self, &made);
+                made
+            }
+        };
         setup(&mut layout);
         (layout, Vec::new())
     }

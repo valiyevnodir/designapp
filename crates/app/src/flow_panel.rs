@@ -82,6 +82,20 @@ impl App {
         self.right.all_frames.filter(|c| c.0 == id).map_or_else(|| flow::adds_pages(doc, id), |c| c.1)
     }
 
+    /// The selected linked frame as it is now, when a change of its place or
+    /// size is to be made on all pages of its text.
+    pub fn frame_before(&self) -> Option<flow::FrameBefore> {
+        flow::frame_before(&self.session.doc, &self.canvas.tool.selection.ids).filter(|_| self.all_frames())
+    }
+
+    /// The other frames of the text follow a change of one (part of its undo step).
+    pub fn follow_frame(&mut self, before: &flow::FrameBefore) {
+        let session = &mut self.session;
+        if flow::follow_frame(&mut session.doc, &mut session.history, before) {
+            self.changed();
+        }
+    }
+
     /// "Columns and pages" of the Text section, from `y` down.
     pub fn text_flow_controls(&self, c: &mut Vec<Control>, mut y: f64, left: f64, right: f64, p: &TextProps) -> f64 {
         let doc = &self.session.doc;
@@ -251,6 +265,7 @@ impl App {
         self.right.flow_scrub = Some(start);
         self.right.text_step = None;
         self.right.wrap_step = None;
+        document::text::keep_shaped(true);
         self.begin_endless_drag();
     }
 
@@ -273,6 +288,7 @@ impl App {
 
     pub fn flow_scrub_end(&mut self) {
         self.right.flow_scrub = None;
+        document::text::keep_shaped(false);
         self.right.text_step = None;
         self.right.wrap_step = None;
         self.end_endless_drag();

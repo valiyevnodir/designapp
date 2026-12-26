@@ -59,6 +59,14 @@ const OUTLINE_WIDTH: u32 = 43;
 const CORNERS: u32 = 50;
 const CORNER_SIZE: u32 = 51;
 
+/// A movement of a panel drag that waits for the next picture.
+pub enum Late {
+    /// A label: its id, and how far it was dragged.
+    Scrub(u32, f64),
+    /// A slider or the colour picker: where the mouse is.
+    Held((f64, f64)),
+}
+
 #[derive(Default)]
 pub struct RightPanel {
     pub state: PanelState,
@@ -133,6 +141,10 @@ pub struct RightPanel {
     /// Step 22: "Columns and pages" is open; the wrap distances are set
     /// one by one; a label drag's start, and the undo step of a wrap drag.
     pub flow_open: bool,
+    /// A drag's latest movement, not carried out yet.
+    pub late: Option<Late>,
+    /// A linked frame as it was before a label drag of its place or size.
+    pub frame_before: Option<editor::flow::FrameBefore>,
     /// Chosen for this text (its first frame): do frame settings change all
     /// its frames? (Not chosen: in a book yes, for frames linked by hand no.)
     pub all_frames: Option<(document::model::Id, bool)>,
@@ -493,10 +505,30 @@ impl App {
                 }
             }
             let dx = self.right.scrub_dx;
-            self.right_events(vec![PanelEvent::Scrub(id, dx)]);
+            self.right.late = Some(Late::Scrub(id, dx));
             self.redraw();
             return;
         }
+        // A slider or the colour picker held: with the next picture too.
+        if self.right.state.holding() {
+            self.right.late = Some(Late::Held(p));
+            self.redraw();
+            return;
+        }
+        self.right_moved_now(p);
+    }
+
+    /// The last movement of a panel drag, once per picture (`catch_up`): a
+    /// mouse reports far more often than anything can be laid out.
+    pub fn right_catch_up(&mut self) {
+        match self.right.late.take() {
+            Some(Late::Scrub(id, dx)) => self.right_events(vec![PanelEvent::Scrub(id, dx)]),
+            Some(Late::Held(p)) => self.right_moved_now(p),
+            None => {}
+        }
+    }
+
+    fn right_moved_now(&mut self, p: (f64, f64)) {
         let panel = self.right_controls();
         let events = panel.moved(&mut self.right.state, p);
         let had = !events.is_empty();
@@ -557,7 +589,7 @@ impl App {
             f.0 = (f.0 + dx).rem_euclid(w.max(1.0));
         }
         let total = self.right.scrub_dx;
-        self.right_events(vec![PanelEvent::Scrub(id, total)]);
+        self.right.late = Some(Late::Scrub(id, total));
         self.redraw();
     }
 
@@ -886,6 +918,7 @@ impl App {
                     } else {
                         self.field_value(id)
                     };
+                    self.right.frame_before = self.frame_before();
                     self.begin_endless_drag();
                 }
                 PanelEvent::Scrub(id, dx) => {
@@ -911,6 +944,9 @@ impl App {
                 PanelEvent::ScrubEnd(_) => {
                     self.right.scrub_start = None;
                     self.right.scrub_count = None;
+                    if let Some(before) = self.right.frame_before.take().filter(|_| self.right.live_step) {
+                        self.follow_frame(&before);
+                    }
                     self.right.live_step = false;
                     self.end_endless_drag();
                 }
@@ -1055,9 +1091,15 @@ impl App {
     fn apply_change(&mut self, change: Change) {
         let ids: Vec<Id> = self.canvas.tool.selection.ids.clone();
         let reference = self.canvas.tool.reference;
+        let before = self.frame_before();
         let session = &mut self.session;
         match props::apply(&mut session.doc, &mut session.history, &ids, reference, change) {
-            Ok(true) => self.changed(),
+            Ok(true) => {
+                if let Some(before) = before {
+                    self.follow_frame(&before);
+                }
+                self.changed();
+            }
             Ok(false) => {}
             Err(e) => eprintln!("Not changed: {e}"),
         }

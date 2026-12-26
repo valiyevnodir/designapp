@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod done;
+pub use flow::keep_shaped;
 pub(crate) mod flow;
 
 /// The page number (Step 21c): one character in the text that shows the

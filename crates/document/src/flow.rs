@@ -699,6 +699,7 @@ fn pages_needed(doc: &mut Document, head: Id, chain: &[Id]) -> Option<Command> {
     // Pages tried on a copy: the text says how many it takes.
     let blank = crate::pages::blank_like(doc, from);
     let like = text_frame(doc, last)?.flow.clone_settings();
+    let beside = beside_margins(doc, last, from);
     let empty = no_text(&text_frame(doc, head)?.story);
     let count = {
         let frames = Frames::of(doc);
@@ -713,7 +714,7 @@ fn pages_needed(doc: &mut Document, head: Id, chain: &[Id]) -> Option<Command> {
         let room: Vec<Vec<Slot>> = (0..2)
             .map(|i| {
                 let page = from + 1 + i;
-                let object = frame_in_margins(&trial, page, last, &like, empty.clone());
+                let object = frame_like(&trial, page, last, &like, empty.clone(), &beside);
                 let ObjectKind::Text(t) = &object.kind else { return Vec::new() };
                 let ways = if ways.any { master_obstacles(&trial, page) } else { Vec::new() };
                 slots_of(t, 0, page, page_fields(&trial, page), blocks_for(t, 0, &ways), true)
@@ -753,13 +754,47 @@ fn pages_needed(doc: &mut Document, head: Id, chain: &[Id]) -> Option<Command> {
     }
     for i in 0..count {
         let (page_id, frame_id) = (doc.new_id(), doc.new_id());
-        let object = frame_in_margins(&trial, from + 1 + i % 2.min(count), frame_id, &like, empty.clone());
+        let object = frame_like(&trial, from + 1 + i % 2.min(count), frame_id, &like, empty.clone(), &beside);
         links.frames.push(frame_id);
         let page = Page { id: page_id, objects: vec![object], added_for: Some(frame_id), ..blank.clone() };
         commands.push(Command::InsertPage { index: from + 1 + i, page });
     }
     commands.push(Command::SetLinks { id: head, links: Some(links) });
     Some(Command::Batch(commands))
+}
+
+/// How far a frame's edges are from its page's margins, and whether that is
+/// a left page: the next pages get theirs at the same distances (owner,
+/// 26 Dec: a frame made smaller stays so on added pages).
+struct BesideMargins {
+    edges: [Length; 4],
+    left_page: bool,
+}
+
+fn beside_margins(doc: &Document, id: Id, page: usize) -> BesideMargins {
+    let left_page = crate::pages::side(doc, page) == crate::pages::Side::Left;
+    let m = crate::aids::margin_box(doc, page);
+    let edges = match text_frame(doc, id) {
+        Some(t) if t.turn.is_none() => [t.x - m.left, t.y - m.top, t.x + t.width - m.right, t.y + t.height - m.bottom],
+        _ => [Length::ZERO; 4],
+    };
+    BesideMargins { edges, left_page }
+}
+
+/// `frame_in_margins`, its edges as far from the margins as `beside` says
+/// (mirrored on the other side of a spread).
+fn frame_like(doc: &Document, index: usize, id: Id, like: &TextFlow, story: Story, beside: &BesideMargins) -> Object {
+    let mut object = frame_in_margins(doc, index, id, like, story);
+    let [l, top, r, b] = beside.edges;
+    let swapped = (crate::pages::side(doc, index) == crate::pages::Side::Left) != beside.left_page;
+    let (l, r) = if swapped { (Length::ZERO - r, Length::ZERO - l) } else { (l, r) };
+    if let ObjectKind::Text(t) = &mut object.kind {
+        let (width, height) = (t.width + r - l, t.height + b - top);
+        if width > Length::ZERO && height > Length::ZERO {
+            (t.x, t.y, t.width, t.height) = (t.x + l, t.y + top, width, height);
+        }
+    }
+    object
 }
 
 /// What pushes text on a page with nothing of its own.

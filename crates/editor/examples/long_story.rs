@@ -8,7 +8,7 @@ use document::text::{Caret, CharStyle, ParagraphStyle, Story, TextFrame, TextSiz
 use document::units::Length;
 use document::wrap::{Wrap, WrapKind};
 use editor::text_edit::TextEdit;
-use editor::text_style::{toggle_bold, toggle_italic};
+use editor::text_style::{change_frames, toggle_bold, toggle_italic, FrameChange};
 use std::time::Instant;
 
 fn main() {
@@ -75,6 +75,15 @@ fn main() {
     edit.anchor = text.len() / 3;
     edit.caret = Caret::at(text.len() / 3);
     time("20 letters", &mut || (0..20).for_each(|_| assert!(edit.insert(&mut doc, &mut history, "a"))));
+    time("10 steps of dragging the column gap on all pages", &mut || {
+        change_frames(&mut doc, &mut history, &[id], None, FrameChange::Columns(2), true);
+        document::text::keep_shaped(true);
+        for i in 0..10 {
+            change_frames(&mut doc, &mut history, &[id], None, FrameChange::Gap(mm(5.0 + i as f64)), true);
+        }
+        document::text::keep_shaped(false);
+    });
+    time("undo them", &mut || (0..11).for_each(|_| drop(history.undo(&mut doc))));
     // The auto-save after a letter at the start and one at the end.
     let lib = std::env::temp_dir().join(format!("long_story_{}", std::process::id()));
     std::fs::create_dir_all(&lib).unwrap();

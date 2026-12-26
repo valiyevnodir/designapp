@@ -98,6 +98,8 @@ pub struct CanvasState {
     pub linking: Option<Id>,
     /// The mouse moved during a drag and nothing followed it yet.
     pub moved_since: bool,
+    /// The selected linked frame before this drag.
+    pub frame_before: Option<editor::flow::FrameBefore>,
 }
 
 /// The letter a key stands for in shortcuts: the Latin letter it types, or,
@@ -746,6 +748,7 @@ impl App {
         // Just outside a corner of one selected shape: turn it.
         if count == 1 && self.canvas.tool.press_rotate(&self.session.doc, page, at, self.px_to_pt(1.0)) {
             self.canvas.held = Some(Held::Select);
+        self.canvas.frame_before = self.frame_before();
             self.update_overlay();
             return;
         }
@@ -767,12 +770,14 @@ impl App {
             self.canvas.tool.press(&self.session.doc, page, at, tol, shift, ctrl);
         }
         self.canvas.held = Some(Held::Select);
+        self.canvas.frame_before = self.frame_before();
         self.update_overlay();
     }
 
     /// The mouse moved (with or without a button held).
     /// The last movement of a drag, when it still waits (see `moved_since`).
     pub fn catch_up(&mut self) {
+        self.right_catch_up();
         if std::mem::take(&mut self.canvas.moved_since) {
             self.moved();
         }
@@ -860,7 +865,11 @@ impl App {
             Some(Held::Select) => {
                 let session = &mut self.session;
                 let recorded = self.canvas.tool.release_in(&mut session.doc, &mut session.history);
+                let before = self.canvas.frame_before.take();
                 if recorded {
+                    if let Some(before) = before {
+                        self.follow_frame(&before);
+                    }
                     self.settle_on_page();
                     let memory = self.canvas.duplicate_memory.take();
                     self.changed();
@@ -1217,8 +1226,12 @@ impl App {
                 _ => None,
             };
             if let Some((dx, dy)) = delta {
+                let before = self.frame_before();
                 let session = &mut self.session;
                 if self.canvas.tool.nudge(&mut session.doc, &mut session.history, dx, dy) {
+                    if let Some(before) = before {
+                        self.follow_frame(&before);
+                    }
                     let memory = self.canvas.duplicate_memory.take();
                     self.changed();
                     self.remember_move(memory);

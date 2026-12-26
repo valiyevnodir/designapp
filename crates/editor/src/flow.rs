@@ -271,11 +271,108 @@ pub fn corners(doc: &Document, id: Id) -> Option<[(f64, f64); 4]> {
 /// What "start on the next ..." stands for in menus.
 pub const BREAKS: [StartsIn; 3] = [StartsIn::Column, StartsIn::Frame, StartsIn::Page];
 
+/// A linked frame before its place or size is changed (`follow_frame`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameBefore {
+    id: Id,
+    page: usize,
+    /// Left, top, right, bottom.
+    edges: [Length; 4],
+}
+
+fn edges(t: &TextFrame) -> [Length; 4] {
+    [t.x, t.y, t.x + t.width, t.y + t.height]
+}
+
+/// The one selected frame, when its text has several.
+pub fn frame_before(doc: &Document, ids: &[Id]) -> Option<FrameBefore> {
+    let [id] = *ids else { return None };
+    let t = text(doc, id)?;
+    (flow::chain_of(doc, id).len() > 1).then_some(())?;
+    Some(FrameBefore { id, page: document::pages::page_of_object(doc, id)?, edges: edges(t) })
+}
+
+/// The other frames of the text move and grow like the changed one, as part
+/// of the same undo step: each edge by the same distance; on the other side
+/// of a spread left and right are swapped, so margins stay mirrored. Turned
+/// frames, and ones that would get too small, stay as they are.
+pub fn follow_frame(doc: &mut Document, history: &mut History, before: &FrameBefore) -> bool {
+    use document::pages::{side, Side};
+    let (Some(t), Some(page)) = (text(doc, before.id), document::pages::page_of_object(doc, before.id)) else { return false };
+    let now = edges(t);
+    if page != before.page || now == before.edges || !t.turn.is_none() {
+        return false;
+    }
+    let by: Vec<Length> = now.iter().zip(before.edges).map(|(a, b)| *a - b).collect();
+    let left = side(doc, page) == Side::Left;
+    let least = Length::from_mm(1.0);
+    let mut commands = Vec::new();
+    // (The pages once: looking for each frame among all of them would take
+    // the square of the time in a book.)
+    let chain: std::collections::HashSet<Id> = flow::chain_of(doc, before.id).into_iter().collect();
+    for (i, p) in doc.pages.iter().enumerate() {
+        let swapped = (side(doc, i) == Side::Left) != left;
+        let (dl, dr) = if swapped { (Length::ZERO - by[2], Length::ZERO - by[0]) } else { (by[0], by[2]) };
+        document::model::for_each_object(&p.objects, &mut |o| {
+            let ObjectKind::Text(t) = &o.kind else { return };
+            if o.id == before.id || !chain.contains(&o.id) || !t.turn.is_none() || o.locked {
+                return;
+            }
+            let e = edges(t);
+            let (l, top, r, b) = (e[0] + dl, e[1] + by[1], e[2] + dr, e[3] + by[3]);
+            if r - l < least || b - top < least {
+                return;
+            }
+            let mut o = o.clone();
+            if let ObjectKind::Text(t) = &mut o.kind {
+                (t.x, t.y, t.width, t.height) = (l, top, r - l, b - top);
+            }
+            commands.push(Command::Replace { object: o });
+        });
+    }
+    !commands.is_empty() && history.execute_joined(doc, Command::Batch(commands)).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use document::text::{Caret, CaretMove, CharStyle, ParagraphStyle, Story};
     use crate::text_edit::TextEdit;
+
+    #[test]
+    fn a_frames_place_and_size_follow_on_all_pages_mirrored_in_spreads() {
+        for facing in [false, true] {
+            let mut doc = Document::sample_pages(1);
+            let mut h = History::new();
+            doc.facing_pages = facing;
+            let (c, id) = fill_pages(&mut doc, 0).unwrap();
+            h.execute(&mut doc, c).unwrap();
+            let mut e = TextEdit::new(&doc, id, 0, false).unwrap();
+            e.paste_text(&mut doc, &mut h, &"some words in a line of text\n".repeat(400));
+            let boxes = |doc: &Document| -> Vec<[Length; 4]> { flow::chain_of(doc, id).iter().map(|f| edges(text(doc, *f).unwrap())).collect() };
+            let old = boxes(&doc);
+            let pages = doc.pages.len();
+            // The third page's frame: 20 mm narrower at its right, 5 mm lower, 40 mm less at the foot.
+            let third = flow::chain_of(&doc, id)[2];
+            let before = frame_before(&doc, &[third]).unwrap();
+            let mut o = doc.find_object(third).unwrap().clone();
+            let ObjectKind::Text(t) = &mut o.kind else { unreachable!() };
+            (t.y, t.width, t.height) = (t.y + mm(5.0), t.width - mm(20.0), t.height - mm(45.0));
+            h.execute(&mut doc, Command::Replace { object: o }).unwrap();
+            assert!(follow_frame(&mut doc, &mut h, &before));
+            let new = boxes(&doc);
+            assert!(new.len() > old.len(), "less room: pages added");
+            for (i, b) in new.iter().enumerate() {
+                // (An added page: like the one before it on the same side.)
+                let was = if i < old.len() { old[i] } else { old[if i % 2 == 0 { 2 } else { 1 }] };
+                let mirrored = facing && i % 2 == 1;
+                let want = if mirrored { [was[0] + mm(20.0), was[1] + mm(5.0), was[2], was[3] - mm(40.0)] } else { [was[0], was[1] + mm(5.0), was[2] - mm(20.0), was[3] - mm(40.0)] };
+                assert_eq!(*b, want, "page {i}, facing {facing}");
+            }
+            assert!(h.undo(&mut doc).unwrap());
+            assert_eq!((boxes(&doc), doc.pages.len()), (old, pages), "one undo step");
+        }
+    }
 
     fn mm(v: f64) -> Length {
         Length::from_mm(v)

@@ -3,7 +3,8 @@
 //! colour and how close to it a colour must be (`ClearColor`); from them a
 //! see-through channel is worked out whenever the photo is drawn, written
 //! into a PDF or asked for its outline. Only background connected to the
-//! photo's edge goes: a white shirt on white stays.
+//! photo's edge goes: a white shirt on white stays
+//! (unless `everywhere`).
 
 use crate::image::{ImageData, Look};
 use crate::model::Color;
@@ -16,6 +17,10 @@ pub struct ClearColor {
     pub color: Color,
     /// How far a colour may be from it and still be background, in percent.
     pub near: u8,
+    /// The colour goes wherever it is in the photo, not only where it is
+    /// connected to the edge (owner, 26 Dec: for rare cases).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub everywhere: bool,
 }
 
 /// The closeness a photo starts with.
@@ -33,7 +38,8 @@ impl ClearColor {
     /// Names a photo's channel for these settings.
     pub fn key(&self, picture: &str) -> String {
         let c = self.color;
-        format!("{picture}|clear {:02x}{:02x}{:02x} {}", c.r, c.g, c.b, self.near)
+        let all = if self.everywhere { " all" } else { "" };
+        format!("{picture}|clear {:02x}{:02x}{:02x} {}{all}", c.r, c.g, c.b, self.near)
     }
 }
 
@@ -55,6 +61,12 @@ pub fn solid_of(width: usize, height: usize, channels: usize, pixels: &[u8], alp
         }
         (0..3).map(|c| (pixels[i * channels + if channels == 1 { 0 } else { c }] as i32 - want[c] as i32).abs()).max().unwrap_or(0)
     };
+    if clear.everywhere {
+        for (i, s) in solid.iter_mut().enumerate() {
+            *s = ((away(i) - full).clamp(0, none - full) * 255 / (none - full)) as u8;
+        }
+        return solid;
+    }
     let mut seen = vec![false; n];
     let mut next: Vec<u32> = Vec::new();
     let mut visit = |i: usize, next: &mut Vec<u32>| {
@@ -200,21 +212,35 @@ mod tests {
         let photo = ring();
         let color = edge_color(&photo).unwrap();
         assert_eq!(color, Color { r: 238, g: 238, b: 238 });
-        let m = mask("ring", &photo, &ClearColor { color, near: NEAR }).unwrap();
+        let m = mask("ring", &photo, &ClearColor { color, near: NEAR, everywhere: false }).unwrap();
         let at = |x: usize, y: usize| m.solid[y * 40 + x];
         assert_eq!((at(0, 0), at(20, 2)), (0, 0), "background");
         assert_eq!(at(9, 20), 255, "the ring");
         assert_eq!(at(20, 20), 255, "the same gray inside the ring stays");
         // Another colour: nothing goes.
-        let white = mask("ring", &photo, &ClearColor { color: Color { r: 255, g: 0, b: 0 }, near: NEAR }).unwrap();
+        let white = mask("ring", &photo, &ClearColor { color: Color { r: 255, g: 0, b: 0 }, near: NEAR, everywhere: false }).unwrap();
         assert!(white.solid.iter().all(|s| *s == 255));
+    }
+
+    #[test]
+    fn everywhere_takes_a_colour_out_inside_the_photo_too() {
+        let photo = ring();
+        let at = |clear: ClearColor, x: usize| mask("ring", &photo, &clear).unwrap().solid[20 * 40 + x];
+        let gray = ClearColor { color: Color { r: 238, g: 238, b: 238 }, near: NEAR, everywhere: true };
+        assert_eq!([at(gray, 0), at(gray, 9), at(gray, 20)], [0, 255, 0], "the gray inside the ring goes as well");
+        // A colour that is nowhere at the edge: the ring's own.
+        let dark = ClearColor { color: Color { r: 30, g: 60, b: 90 }, ..gray };
+        assert_eq!([at(dark, 0), at(dark, 9), at(dark, 20)], [255, 0, 255]);
+        let edge_only = ClearColor { everywhere: false, ..dark };
+        assert_eq!(at(edge_only, 9), 255);
+        assert!(!serde_json::to_string(&edge_only).unwrap().contains("everywhere"), "left out of files as long as it is off");
     }
 
     #[test]
     fn the_edge_fades() {
         // One row from white to black.
         let data: Vec<u8> = (0..256).rev().map(|v| v as u8).collect();
-        let solid = solid_of(256, 1, 1, &data, None, &ClearColor { color: Color { r: 255, g: 255, b: 255 }, near: 10 });
+        let solid = solid_of(256, 1, 1, &data, None, &ClearColor { color: Color { r: 255, g: 255, b: 255 }, near: 10, everywhere: false });
         assert_eq!((solid[0], solid[25]), (0, 0));
         assert!(solid[30] > 0 && solid[30] < 255, "{}", solid[30]);
         assert_eq!(solid[60], 255);

@@ -37,7 +37,7 @@ fn main() {
     let add = |doc: &mut Document, page: usize, r: [f64; 4], turn: f64, photo: Option<&String>, round: bool, wrap: Wrap| {
         let image = photo.map(|p| {
             let data = document::image::import(&std::fs::read(p).unwrap()).unwrap().data;
-            ImageFill { image: doc.add_image(data), mode: ImageMode::Fit, crop: None, tile_width: None, clear: (p == on_white).then(|| { let d = document::image::import(&std::fs::read(p).unwrap()).unwrap().data; document::clear::ClearColor { color: document::clear::edge_color(&d).unwrap(), near: document::clear::NEAR } }) }
+            ImageFill { image: doc.add_image(data), mode: ImageMode::Fit, crop: None, tile_width: None, clear: (p == on_white).then(|| { let d = document::image::import(&std::fs::read(p).unwrap()).unwrap().data; document::clear::ClearColor { color: document::clear::edge_color(&d).unwrap(), near: document::clear::NEAR, everywhere: false } }) }
         });
         let fill = image.is_none().then_some(Color { r: 240, g: 190, b: 120 });
         let shape = BoxShape { x: mm(r[0]), y: mm(r[1]), width: mm(r[2]), height: mm(r[3]), corner: Corner::default(), style: Style { fill, stroke: None, image }, turn: document::turn::Turn::default().with_degrees(turn) };

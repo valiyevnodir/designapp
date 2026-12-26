@@ -83,7 +83,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 
 Steps 1-21 are done and committed (Step 21: 8aa78dd). Memory for big files (23 Dec): done, see `big-documents.md`. Step 22 (linked text, columns, text wrap, story editor): built 24 Dec, on the branch `feature/step-22-linked-text`; the owner is testing it, see `step-22.md`.
 
-**What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec); start with number 1. Its "Proposed" list is not approved: ask first. New plans go there, not here.
+**What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec); start with number 1. New plans go there, not here.
 
 **Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters.
 

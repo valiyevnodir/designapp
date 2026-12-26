@@ -392,7 +392,7 @@ pub(crate) fn take_over_white(doc: &mut Document) {
             _ => None,
         };
         if let Some(fill) = style.and_then(|s| s.image.as_mut()) {
-            fill.clear = Some(crate::clear::ClearColor { color: crate::model::Color { r: 255, g: 255, b: 255 }, near: 6 });
+            fill.clear = Some(crate::clear::ClearColor { color: crate::model::Color { r: 255, g: 255, b: 255 }, near: 6, everywhere: false });
         }
         o.children_mut().into_iter().flatten().for_each(give);
     }
@@ -751,7 +751,7 @@ mod tests {
         for (see_through, clear, seen) in [(true, false, true), (false, true, true), (false, false, false)] {
             let mut doc = Document::new();
             let key = doc.add_image(photo(see_through));
-            let clear_color = clear.then_some(crate::clear::ClearColor { color: crate::model::Color { r: 255, g: 255, b: 255 }, near: 10 });
+            let clear_color = clear.then_some(crate::clear::ClearColor { color: crate::model::Color { r: 255, g: 255, b: 255 }, near: 10, everywhere: false });
             let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None, clear: clear_color }) };
             let mut o = shape(ObjectKind::Rect, style);
             let mut wrap = Wrap::new(WrapKind::Shape);

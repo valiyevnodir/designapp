@@ -24,6 +24,7 @@ const CLEAR: u32 = 906;
 pub const CLEAR_SWATCH: u32 = 907;
 const CLEAR_HEX: u32 = 908;
 const CLEAR_NEAR: u32 = 909;
+const CLEAR_ALL: u32 = 910;
 
 pub fn is_image_id(id: u32) -> bool {
     (900..950).contains(&id)
@@ -131,7 +132,10 @@ impl App {
             let r = row(y);
             let text = near.map_or_else(|| tr!("mixed"), |n| tr!("image-clear-near", percent = n as u32));
             c.push(Control::Note { rect: [left, y, left + 128.0, y + ROW], text, dim: true });
-            c.push(Control::Slider { id: CLEAR_NEAR, rect: [left + 134.0, r[1], right - 6.0, r[3]], min: 0.0, max: 60.0, value: near.map(|n| n as f64) });
+            c.push(Control::Slider { id: CLEAR_NEAR, rect: [left + 134.0, r[1], right - 6.0, r[3]], min: 0.0, max: 100.0, value: near.map(|n| n as f64) });
+            y += ROW;
+            let all = clears.iter().flatten().all(|c| c.everywhere);
+            c.push(Control::Toggle { id: CLEAR_ALL, rect: row(y), label: tr!("image-clear-all"), on: all });
             y += ROW;
         }
         // Replace / Remove.
@@ -278,6 +282,10 @@ impl App {
 
     pub fn image_click(&mut self, id: u32) {
         match id {
+            CLEAR_ALL => {
+                let all = self.pictured().iter().filter_map(|o| editor::images::image_fill(o)?.clear).all(|c| c.everywhere);
+                self.change_clear(|c| c.everywhere = !all, false);
+            }
             CLEAR => {
                 let on = self.pictured().iter().all(|o| editor::images::image_fill(o).is_some_and(|f| f.clear.is_some()));
                 let objects = self.each_pictured(|doc, o| {
@@ -288,7 +296,7 @@ impl App {
                         Some(c) => Some(c),
                         None => {
                             let color = document::clear::edge_color(doc.image_data.get(&fill.image)?).unwrap_or(Color { r: 255, g: 255, b: 255 });
-                            Some(ClearColor { color, near: document::clear::NEAR })
+                            Some(ClearColor { color, near: document::clear::NEAR, everywhere: false })
                         }
                     };
                     editor::images::with_clear(o, clear)

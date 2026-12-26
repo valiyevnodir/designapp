@@ -774,7 +774,7 @@ mod tests {
         let mut s = Session::new(picture_doc(), Some(&lib));
         let photo = s.doc.pages[0].objects[0].clone();
         let color = document::model::Color { r: 120, g: 120, b: 120 };
-        let clear = |near| Some(document::clear::ClearColor { color, near });
+        let clear = |near| Some(document::clear::ClearColor { color, near, everywhere: false });
         s.doc.pages[0].objects[0] = crate::images::with_clear(&photo, clear(20)).unwrap();
         s.mark_changed();
         assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);

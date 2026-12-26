@@ -691,3 +691,4 @@ starts-page = Next page
 image-clear = See-through background
 image-clear-color = Background
 image-clear-near = Closeness { $percent }%
+image-clear-all = Also inside the photo

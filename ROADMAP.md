@@ -6,14 +6,16 @@ What comes next is in "The order of work" (owner, 24-26 Dec 2026). The rest is t
 Each step starts with its own questions to the owner.
 
 1. **Small fixes:** the 3x3 reference grid applies to resizing, moving, rotating and typed numbers; equal gaps between objects shown like in Figma, not as red lines.
-2. **Hyphenation** (questions among others: which languages).
-3. **Attachment grid** (3x3, right panel, like Figma's constraints): each object remembers the side it holds on to when its frame or page is resized.
-4. **Tables.**
-5. **Masking.**
-6. **Colour:** CMYK, a global colour-mode switch.
-7. **Small books on larger paper** (with vertical spreads).
-8. **Fonts:** Google Fonts, then other free libraries; "Noto Fallback" as ONE entry in the font list that picks the installed Noto font needed.
-9. **Files, in rounds** (each reader's licence checked first):
+2. **Version history** (added 26 Dec): go back to any earlier state of a document, also after closing it.
+3. **Hyphenation** (questions among others: which languages), with the **baseline grid** (added 26 Dec).
+4. **Two-language books** (added 26 Dec): two texts side by side, one on the left pages and one on the right pages (or in two columns), that add pages together; optionally with paragraphs starting at the same height.
+5. **Attachment grid** (3x3, right panel, like Figma's constraints): each object remembers the side it holds on to when its frame or page is resized.
+6. **Tables.**
+7. **Masking,** with **turning a photo inside its frame** (straightening, added 26 Dec).
+8. **Colour:** CMYK, a global colour-mode switch, **named colours** that change everywhere at once; with **object styles** (fill, outline, corners and wrap under one name, like text styles; both added 26 Dec).
+9. **Small books on larger paper** (with vertical spreads), with the **check before printing** (added 26 Dec).
+10. **Fonts:** Google Fonts, then other free libraries; "Noto Fallback" as ONE entry in the font list that picks the installed Noto font needed.
+11. **Files, in rounds** (each reader's licence checked first):
    - a. BMP, AVIF, JPEG XL
    - b. TXT, MD, CSV, TSV
    - c. SVG, Inkscape SVG
@@ -24,9 +26,11 @@ Each step starts with its own questions to the owner.
    - h. ORA, KRA, XCF
    - i. DXF, HTML
    - j. after legal checks: DWG, CDR, AF, FIG, EPS
-10. **MCP** (lets AI assistants work with the app).
-11. **Plugins** (other apps add functions).
-12. **KDE .colors themes,** with the final redesign.
+12. **MCP** (lets AI assistants work with the app).
+13. **Plugins** (other apps add functions).
+14. **KDE .colors themes,** with the final redesign.
+
+The places of the tools added on 26 Dec were chosen by Claude (owner: "add the missing features"); the owner can move them.
 
 **Decided:** the base file always stays PDF, never DXF. PDF has no millimetres of its own, so our exact units travel inside it (the embedded JSON). To ask in the DXF round: an optional DXF attached inside the PDF for CAD users.
 
@@ -34,16 +38,6 @@ Each step starts with its own questions to the owner.
 Every tool keeps the original and stores a setting that can be changed or switched off later, also after saving and reopening. Checked on 26 Dec:
 - Already so: cropping, photo modes and ppi, see-through background, rotation and flipping, corners, dashes, arrowheads, opacity, capitals and other type options, named styles, columns, text wrap, linked frames, auto layout, masters. Pictures are stored whole; export settings touch only the exported file.
 - Not so: undo ends when the document is closed; a deleted photo leaves the file at closing; ungrouping loses the group's name and opacity (only undo brings them back).
-
-## Proposed on 26 Dec 2026, NOT decided (ask the owner)
-- **Version history:** go back to any earlier state of a document, also after closing it.
-- **Two-language books:** two texts side by side, one on the left pages and one on the right pages (or in two columns), that add pages together; optionally with paragraphs starting at the same height.
-- **Photo adjustments as settings:** brightness, contrast, saturation, black and white, one-colour tint (with Colour).
-- **Fades, blend modes, shadows:** gradient fills, a soft fading edge as a mask, Multiply and similar, drop shadow (with Masking and Colour).
-- **Colours with names:** change one colour and it changes everywhere (with Colour).
-- **Turning a photo inside its frame** (straightening).
-- **Object styles:** fill, outline, corners and wrap under one name, like text styles.
-- **Check before printing;** baseline grid; notes at the foot of the page, table of contents (the last two are in v1.x below).
 
 ## Principles
 - Version order: DTP first, then vector tools, then raster tools. UI grows along the way.
@@ -83,10 +77,10 @@ Quality
 Tables, footnotes/endnotes, table of contents (owner, 20 Nov: DTP features, in 1.x), index, cross-references, data merge (variable data), booklet/imposition, import IDML (open XML format), spell check (owner: later; dictionary licenses checked one by one), more export formats.
 
 ## v2.0: Vector tools
-Pen and node editing, boolean operations, shape builder, gradients and patterns, stroke options, text on path, symbols/components, icon and logo workflows, SVG export, color-aware effects.
+Pen and node editing, boolean operations, shape builder, patterns, stroke options, text on path, symbols/components, icon and logo workflows, SVG export, color-aware effects.
 
 ## v3.0: Raster tools
-Non-destructive image adjustments, crop/mask, filters, layers, brushes, retouching, CMYK-aware conversion, PSD import.
+Non-destructive image adjustments (brightness, contrast, saturation, black and white, one-colour tint), gradients, soft fading edges, blend modes and shadows (owner, 26 Dec: all of these here, not in the DTP version), crop/mask, filters, layers, brushes, retouching, CMYK-aware conversion, PSD import.
 
 ## v4.0: Platform and UI growth
 Docking panels, themes, customizable shortcuts, command palette, low-hardware edition, plugins, collaboration.

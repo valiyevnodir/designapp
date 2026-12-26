@@ -2127,7 +2127,7 @@ mod tests {
             let shape = |style| ObjectKind::Rect(BoxShape { x: mm(10.0), y: mm(10.0), width: mm(50.0), height: mm(50.0), corner: Default::default(), style, turn: Default::default() });
             let (below, above) = (doc.new_id(), doc.new_id());
             doc.pages[0].objects.push(Object::new(below, shape(Style { fill: Some(BLUE), stroke: None, image: None })));
-            let clear = gone.then_some(document::clear::ClearColor { color: Color { r: 250, g: 250, b: 250 }, near: 10 });
+            let clear = gone.then_some(document::clear::ClearColor { color: Color { r: 250, g: 250, b: 250 }, near: 10, everywhere: false });
             let photo = Object::new(above, shape(Style { fill: None, stroke: None, image: Some(ImageFill { image, mode: ImageMode::Fill, crop: None, tile_width: None, clear }) }));
             doc.pages[0].objects.push(photo);
             let (w, _, px) = render_page(&doc, 0, 1.0, false).unwrap();

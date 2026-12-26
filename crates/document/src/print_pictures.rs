@@ -496,7 +496,7 @@ mod tests {
         let mut doc = Document::new();
         doc.add_page(Length::from_mm(100.0), Length::from_mm(100.0));
         let image = doc.add_image(ImageData::Pixels { width: 20, height: 20, look: Look { colors: Colors::Cmyk, bits: 8, icc: None }, data: data.clone(), alpha: None });
-        let clear = Some(ClearColor { color: Color { r: 255, g: 255, b: 255 }, near: 10 });
+        let clear = Some(ClearColor { color: Color { r: 255, g: 255, b: 255 }, near: 10, everywhere: false });
         let style = Style { fill: None, stroke: None, image: Some(ImageFill { image, mode: ImageMode::Fill, crop: None, tile_width: None, clear }) };
         let at = Length::from_mm(20.0);
         let id = doc.new_id();

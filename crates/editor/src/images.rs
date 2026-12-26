@@ -43,7 +43,7 @@ pub fn placed(doc: &mut Document, page: usize, data: ImageData, file_ppi: Option
     let x = round(center.0.units() - w.units() / 2);
     let y = round(center.1.units() - h.units() / 2);
     let key = doc.add_image(data);
-    let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };
+    let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None, clear: None }) };
     let id = doc.new_id();
     let mut object = Object::new(id, ObjectKind::Rect(BoxShape { turn: Default::default(), x, y, width: w, height: h, corner: Default::default(), style }));
     object.name = name;
@@ -87,7 +87,7 @@ fn layer_objects(doc: &mut Document, items: &[document::layers::LayerItem], at: 
                 };
                 let u = |v: f64| Length::from_units(v.round() as i64);
                 let key = doc.add_image(data.clone());
-                let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };
+                let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None, clear: None }) };
                 let shape = BoxShape {
                     turn: Default::default(),
                     x: u(x0 + *left as f64 * sx),
@@ -151,7 +151,7 @@ pub fn picture_document(pictures: Vec<(document::image::Imported, Option<String>
         doc.add_page(w, h);
         let page = doc.pages.len() - 1;
         let key = doc.add_image(imported.data);
-        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };
+        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None, clear: None }) };
         let id = doc.new_id();
         let mut object = Object::new(id, ObjectKind::Rect(BoxShape { turn: Default::default(), x: Length::ZERO, y: Length::ZERO, width: w, height: h, corner: Default::default(), style }));
         object.name = name;
@@ -408,7 +408,7 @@ pub enum CopyView {
     /// stored pixels.
     Part([f64; 4]),
     /// Seen through a turn, a mirror, an ellipse, round or cut corners or as
-    /// tiles: only a drawing of it shows it as seen.
+    /// tiles, or without its background: only a drawing of it shows it as seen.
     Drawn,
 }
 
@@ -421,7 +421,7 @@ pub fn copy_view(doc: &Document, object: &Object) -> Option<CopyView> {
         ObjectKind::Frame(f) => f.corner.is_sharp() && f.children.is_empty(),
         _ => false,
     };
-    if !plain_box || fill.mode == ImageMode::Tile || !document::turn::turn_of(&object.kind).is_none() {
+    if !plain_box || fill.clear.is_some() || fill.mode == ImageMode::Tile || !document::turn::turn_of(&object.kind).is_none() {
         return Some(CopyView::Drawn);
     }
     if let ObjectKind::Frame(f) = &object.kind {
@@ -496,6 +496,8 @@ pub fn with_picture(doc: &Document, object: &Object, key: &str) -> Option<Object
     match style.image.as_mut() {
         Some(fill) => {
             fill.image = key.to_string();
+            // (Another photo has another background.)
+            fill.clear = None;
             if fill.mode == ImageMode::Crop {
                 if let (Some(p), Some(b)) = (old, b) {
                     let h = (p[2] - p[0]) * new_size.1 as f64 / new_size.0.max(1) as f64;
@@ -503,8 +505,15 @@ pub fn with_picture(doc: &Document, object: &Object, key: &str) -> Option<Object
                 }
             }
         }
-        None => style.image = Some(ImageFill { image: key.to_string(), mode: ImageMode::Fill, crop: None, tile_width: None }),
+        None => style.image = Some(ImageFill { image: key.to_string(), mode: ImageMode::Fill, crop: None, tile_width: None, clear: None }),
     }
+    Some(o)
+}
+
+/// A copy with the photo's background see-through (None: as it is again).
+pub fn with_clear(object: &Object, clear: Option<document::clear::ClearColor>) -> Option<Object> {
+    let mut o = object.clone();
+    style_mut(&mut o)?.image.as_mut()?.clear = clear;
     Some(o)
 }
 

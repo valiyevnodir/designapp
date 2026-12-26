@@ -398,7 +398,6 @@ fn svg_object(o: &Object, origin: &Bounds, out: &mut String, ids: &mut usize) {
         format!(" transform=\"matrix({})\"", c.join(" "))
     });
     let opacity = if o.faded() { format!(" opacity=\"{}\"", fmt(o.alpha() as f64)) } else { String::new() };
-    let opacity = if o.white_clear() { format!("{opacity} style=\"mix-blend-mode:multiply\"") } else { opacity };
     let wrap = transform.is_some() || !opacity.is_empty();
     if wrap {
         out.push_str(&format!("<g{}{}>\n", transform.as_deref().unwrap_or(""), opacity));

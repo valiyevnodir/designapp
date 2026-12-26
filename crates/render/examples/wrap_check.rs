@@ -37,7 +37,7 @@ fn main() {
     let add = |doc: &mut Document, page: usize, r: [f64; 4], turn: f64, photo: Option<&String>, round: bool, wrap: Wrap| {
         let image = photo.map(|p| {
             let data = document::image::import(&std::fs::read(p).unwrap()).unwrap().data;
-            ImageFill { image: doc.add_image(data), mode: ImageMode::Fit, crop: None, tile_width: None }
+            ImageFill { image: doc.add_image(data), mode: ImageMode::Fit, crop: None, tile_width: None, clear: (p == on_white).then(|| { let d = document::image::import(&std::fs::read(p).unwrap()).unwrap().data; document::clear::ClearColor { color: document::clear::edge_color(&d).unwrap(), near: document::clear::NEAR } }) }
         });
         let fill = image.is_none().then_some(Color { r: 240, g: 190, b: 120 });
         let shape = BoxShape { x: mm(r[0]), y: mm(r[1]), width: mm(r[2]), height: mm(r[3]), corner: Corner::default(), style: Style { fill, stroke: None, image }, turn: document::turn::Turn::default().with_degrees(turn) };
@@ -51,7 +51,11 @@ fn main() {
     add(&mut doc, 0, [150.0, 195.0, 30.0, 40.0], 30.0, None, false, shape());
     add(&mut doc, 0, [20.0, 220.0, 30.0, 15.0], 0.0, None, false, Wrap::new(WrapKind::Jump));
     add(&mut doc, 1, [70.0, 25.0, 60.0, 60.0], 0.0, Some(cut_out), false, shape());
-    add(&mut doc, 1, [120.0, 100.0, 60.0, 60.0], 20.0, Some(on_white), false, Wrap { skip_white: true, side: WrapSide::Wider, ..shape() });
+    add(&mut doc, 1, [120.0, 100.0, 60.0, 60.0], 20.0, Some(on_white), false, {
+        let mut wrap = shape();
+        wrap.side = WrapSide::Wider;
+        wrap
+    });
     document::layout::relayout(&mut doc);
     std::fs::write(pdf, document::pdf::to_pdf_bytes(&doc).unwrap()).unwrap();
     // Each page at 144 dpi, on white.

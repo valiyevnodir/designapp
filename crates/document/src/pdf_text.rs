@@ -73,9 +73,15 @@ pub(crate) struct FontSet {
     by_face: HashMap<FaceKey, usize>,
     /// The groups' drawings, collected the same way (`/Gr1`, `/Gr2` ...).
     pub(crate) groups: Vec<String>,
-    /// The opacities used (1/1000; true: white lets what is below show
-    /// through), each a graphics state `/GSn` (Steps 17a, 22).
-    pub(crate) alphas: Vec<(u16, bool)>,
+    /// The opacities used (1/1000), each a graphics state `/GSn` (Step 17a).
+    pub(crate) alphas: Vec<u16>,
+    /// Photos whose background is see-through (Step 22): how each one's
+    /// see-through channel is drawn, each a graphics state `/SMn`.
+    pub(crate) soft_masks: Vec<String>,
+    /// The channels themselves (`/Man`), once for all pages.
+    pub(crate) used_masks: Vec<(String, crate::clear::ClearColor)>,
+    /// Pictures made anew for print: the photo each came from, by the shape.
+    pub(crate) made_from: HashMap<crate::model::Id, String>,
     /// Pictures reworked for print (Step 20d): the exact place (own space,
     /// points) of each shape's new picture, by the shape.
     pub(crate) exact_pictures: HashMap<crate::model::Id, [f64; 4]>,
@@ -89,11 +95,11 @@ pub(crate) struct FontSet {
 
 impl FontSet {
     /// The number n of the graphics state `/GSn` with this opacity.
-    pub(crate) fn alpha(&mut self, opacity: u16, multiply: bool) -> usize {
-        match self.alphas.iter().position(|a| *a == (opacity, multiply)) {
+    pub(crate) fn alpha(&mut self, opacity: u16) -> usize {
+        match self.alphas.iter().position(|a| *a == opacity) {
             Some(i) => i + 1,
             None => {
-                self.alphas.push((opacity, multiply));
+                self.alphas.push(opacity);
                 self.alphas.len()
             }
         }

@@ -3,6 +3,7 @@
 
 pub mod aids;
 pub mod bounds;
+pub mod clear;
 pub mod edit;
 pub mod file;
 pub mod flow;

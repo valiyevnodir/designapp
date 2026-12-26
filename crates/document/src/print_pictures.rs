@@ -32,6 +32,8 @@ use crate::units::Length;
 pub(crate) struct Prepared {
     pub doc: Document,
     pub exact: HashMap<Id, [f64; 4]>,
+    /// The photo each picture made anew came from.
+    pub made_from: HashMap<Id, String>,
 }
 
 /// One shape's picture, worked out.
@@ -78,7 +80,7 @@ impl Use {
 /// `spill`: where pictures made anew wait, and whether to pack them there.
 pub(crate) fn prepare(doc: &Document, pages: &[usize], ppi: Option<f64>, cut_pictures: bool, page_only: bool, spill: Option<(&crate::spill::Spill, bool)>) -> Prepared {
     let areas = printed_areas(doc, pages, page_only);
-    let mut out = Prepared { doc: doc.clone(), exact: HashMap::new() };
+    let mut out = Prepared { doc: doc.clone(), exact: HashMap::new(), made_from: HashMap::new() };
     for (&i, area) in &areas {
         let area = Bounds { left: Length::from_pt(area[0]), top: Length::from_pt(area[1]), right: Length::from_pt(area[2]), bottom: Length::from_pt(area[3]) };
         prune(&mut out.doc.pages[i].objects, &area);
@@ -120,6 +122,7 @@ pub(crate) fn prepare(doc: &Document, pages: &[usize], ppi: Option<f64>, cut_pic
             }
         }
         out.exact.insert(u.id, u.place(*part));
+        out.made_from.insert(u.id, u.key.clone());
     }
     out
 }
@@ -449,7 +452,7 @@ mod tests {
         let mut doc = Document::new();
         doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
         let key = doc.add_image(data);
-        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode, crop: None, tile_width: None }) };
+        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode, crop: None, tile_width: None, clear: None }) };
         let shape = BoxShape { x: Length::from_mm(10.0), y: Length::from_mm(10.0), width: Length::from_mm(w), height: Length::from_mm(h), corner: Default::default(), style, turn: Default::default() };
         let id = doc.new_id();
         doc.pages[0].objects.push(Object::new(id, ObjectKind::Rect(shape)));

@@ -451,7 +451,8 @@ impl Session {
     pub fn tidy_now(&mut self) {
         let Some(layout) = &self.layout else { return };
         let used: std::collections::HashSet<String> = document::image::used_images(&self.doc).into_iter().collect();
-        let unused = layout.images.keys().any(|k| !used.contains(k));
+        let clear: Vec<String> = document::clear::used(&self.doc).iter().map(|(k, c)| c.key(k)).collect();
+        let unused = layout.images.keys().any(|k| !used.contains(k) && !clear.contains(k));
         if self.state != SaveState::Saved || (!layout.tidy_due_on_close() && !unused) {
             return;
         }
@@ -765,6 +766,32 @@ mod tests {
         fs::write(s.file().unwrap(), bytes).unwrap();
         s.mark_changed();
         assert!(!s.save_in_background(Some(&lib)));
+    }
+
+    #[test]
+    fn a_photos_see_through_background_is_a_setting_and_its_channel_is_written_once() {
+        let lib = test_dir::fresh("clear-background");
+        let mut s = Session::new(picture_doc(), Some(&lib));
+        let photo = s.doc.pages[0].objects[0].clone();
+        let color = document::model::Color { r: 120, g: 120, b: 120 };
+        let clear = |near| Some(document::clear::ClearColor { color, near });
+        s.doc.pages[0].objects[0] = crate::images::with_clear(&photo, clear(20)).unwrap();
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let len = |s: &Session| fs::metadata(s.file().unwrap()).unwrap().len();
+        let first = len(&s);
+        // Another change: neither the photo nor its channel is written again.
+        s.doc.add_page(Length::from_mm(50.0), Length::from_mm(50.0));
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        assert!(len(&s) - first < 9_000, "{} bytes more", len(&s) - first);
+        let back = open_checked_from_path(s.file().unwrap()).unwrap();
+        assert_eq!((back.status, &back.document.pages), (ContentStatus::Unchanged, &s.doc.pages));
+        assert_eq!(back.document.image_data.len(), 1, "the channel is no picture of the document");
+        assert!(back.layout.unwrap().images.len() == 2, "but it is known, to be used again");
+        // Off again: the photo as it was (nothing was changed for good).
+        s.doc.pages[0].objects[0] = crate::images::with_clear(&s.doc.pages[0].objects[0].clone(), None).unwrap();
+        assert_eq!(s.doc.pages[0].objects[0], photo);
     }
 
     /// Bytes that do not compress (a simple pseudo-random sequence).

@@ -385,6 +385,7 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, ligh
         let classic = light.is_some() || bytes.get(places.xref as usize..).is_some_and(|b| b.starts_with(b"xref"));
         classic.then(|| crate::update::layout_of(&pdf, places, font_files))
     };
+    crate::wrap::take_over_white(&mut document);
     // What each frame of a flowing text shows is worked out, never saved.
     crate::flow::place(&mut document);
     Ok(Loaded { document, status, layout, recovered: false, file })
@@ -881,7 +882,7 @@ mod tests {
         let keys = [doc.add_image(jpeg), doc.add_image(png)];
         for (i, key) in keys.iter().enumerate() {
             let id = doc.new_id();
-            let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key.clone(), mode: ImageMode::Fit, crop: None, tile_width: None }) };
+            let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key.clone(), mode: ImageMode::Fit, crop: None, tile_width: None, clear: None }) };
             let shape = BoxShape { turn: Default::default(), x: Length::from_mm(10.0 + 60.0 * i as f64), y: Length::from_mm(10.0), width: Length::from_mm(50.0), height: Length::from_mm(40.0), corner: Default::default(), style };
             let kind = if i == 0 { ObjectKind::Rect(shape) } else { ObjectKind::Ellipse(shape) };
             doc.pages[0].objects.push(Object::new(id, kind));

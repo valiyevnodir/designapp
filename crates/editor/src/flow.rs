@@ -181,7 +181,6 @@ pub enum WrapChange {
     AllDistances(Length),
     /// Percent.
     Solid(u8),
-    SkipWhite(bool),
 }
 
 /// The wrap of the selected objects: None when they differ.
@@ -205,7 +204,6 @@ pub fn change_wrap(doc: &mut Document, history: &mut History, ids: &[Id], change
             (WrapChange::Distance(i, l), Some(w)) => w.distance[i.min(3)] = l.max(Length::ZERO),
             (WrapChange::AllDistances(l), Some(w)) => w.distance = [l.max(Length::ZERO); 4],
             (WrapChange::Solid(v), Some(w)) => w.solid = v.min(99),
-            (WrapChange::SkipWhite(on), Some(w)) => w.skip_white = on,
         }
         if wrap != object.wrap {
             commands.push(Command::Replace { object: Object { wrap, ..object.clone() } });

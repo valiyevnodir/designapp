@@ -1486,7 +1486,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fill_covers_and_fit_shows_all() {
-        let mut f = ImageFill { image: String::new(), mode: ImageMode::Fill, crop: None, tile_width: None };
+        let mut f = ImageFill { image: String::new(), mode: ImageMode::Fill, crop: None, tile_width: None, clear: None };
         // A 200 x 100 picture in a 100 x 100 box.
         assert_eq!(placement(&f, (200, 100), [0.0, 0.0, 100.0, 100.0]), [-50.0, 0.0, 150.0, 100.0]);
         f.mode = ImageMode::Fit;
@@ -1496,7 +1496,7 @@ pub(crate) mod tests {
     #[test]
     fn a_hand_placed_picture_is_never_stretched() {
         // Placed to fill a 100 x 50 box exactly (a 200 x 100 picture)...
-        let f = ImageFill { image: String::new(), mode: ImageMode::Crop, crop: Some([0, 0, 1_000_000, 1_000_000]), tile_width: None };
+        let f = ImageFill { image: String::new(), mode: ImageMode::Crop, crop: Some([0, 0, 1_000_000, 1_000_000]), tile_width: None, clear: None };
         assert_eq!(placement(&f, (200, 100), [0.0, 0.0, 100.0, 50.0]), [0.0, 0.0, 100.0, 50.0]);
         // ...then the box is made twice as tall: the picture grows evenly.
         let r = placement(&f, (200, 100), [0.0, 0.0, 100.0, 100.0]);
@@ -1538,7 +1538,7 @@ pub(crate) mod tests {
         let mut doc = Document::new();
         let key = doc.add_image(data.clone());
         let id = doc.new_id();
-        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key.clone(), mode: ImageMode::Fill, crop: None, tile_width: None }) };
+        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key.clone(), mode: ImageMode::Fill, crop: None, tile_width: None, clear: None }) };
         let shape = BoxShape { x: Length::ZERO, y: Length::ZERO, width: Length::from_mm(50.0), height: Length::from_mm(50.0), corner: Corner::default(), style, turn: Default::default() };
         doc.add_page(Length::from_mm(100.0), Length::from_mm(100.0)).objects.push(Object::new(id, ObjectKind::Rect(shape)));
         let bytes = crate::pdf::to_pdf_bytes(&doc).unwrap();

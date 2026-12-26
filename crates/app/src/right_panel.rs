@@ -773,6 +773,18 @@ impl App {
                 PanelEvent::Choose(id, i) if crate::line_panel::is_line_id(id) => self.line_choose(id, i),
                 PanelEvent::Commit(id, text) if crate::image_panel::is_image_id(id) => self.image_commit(id, &text),
                 PanelEvent::ScrubStart(id) if crate::image_panel::is_image_id(id) => self.image_scrub_start(id),
+                PanelEvent::Slide(id, v) if crate::image_panel::is_image_id(id) => self.image_slide(v),
+                PanelEvent::SlideEnd(id) if crate::image_panel::is_image_id(id) => self.right.live_step = false,
+                PanelEvent::Color(crate::image_panel::CLEAR_SWATCH, rgb) => self.image_color(rgb, true),
+                PanelEvent::PickerHex(crate::image_panel::CLEAR_SWATCH, text) => {
+                    if let Some(c) = parse_hex_color(&text) {
+                        if let Some(picker) = self.right.state.picker.as_mut() {
+                            picker.set_rgb([c.r, c.g, c.b]);
+                        }
+                        self.right.live_step = false;
+                        self.image_color([c.r, c.g, c.b], false);
+                    }
+                }
                 PanelEvent::Scrub(id, dx) if crate::image_panel::is_image_id(id) => self.image_scrub(id, dx),
                 PanelEvent::ScrubEnd(id) if crate::image_panel::is_image_id(id) => {
                     self.right.image_scrub = None;

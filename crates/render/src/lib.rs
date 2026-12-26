@@ -11,7 +11,7 @@ use document::model::{Color, Document, Object, ObjectKind, Page, Point, Segment,
 use document::units::Length;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{self, BezPath, Cap, Join, Rect};
-use vello_cpu::peniko::{BlendMode, Compose, Fill, Mix};
+use vello_cpu::peniko::Fill;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use vello_cpu::{Pixmap, RenderContext, RenderSettings, Resources};
@@ -1282,10 +1282,8 @@ fn draw_objects(ctx: &mut RenderContext, doc: &Document, objects: &[Object], vie
     for object in objects.iter().filter(|o| !o.hidden) {
         // A see-through object fades as one piece (Step 17a): drawn into a
         // layer that is then laid on the picture at its opacity.
-        // So does a photo whose white lets the text below show (Step 22).
-        if object.faded() || object.white_clear() {
-            let blend = object.white_clear().then(|| BlendMode::new(Mix::Multiply, Compose::SrcOver));
-            ctx.push_layer(None, blend, Some(object.alpha()), None, None);
+        if object.faded() {
+            ctx.push_opacity_layer(object.alpha());
             draw_kind(ctx, doc, &object.kind, view);
             ctx.pop_layer();
         } else {
@@ -1580,8 +1578,10 @@ struct Pictures {
     shown: std::collections::HashSet<String>,
 }
 
-/// A picture to read: key, picture, full-size copy wanted, only this level (Light).
-type PictureJob = (String, std::sync::Arc<document::image::ImageData>, bool, Option<usize>);
+/// A picture to read: key, picture, its background to take out (with the
+/// photo's own key), full-size copy wanted, only this level (Light).
+type PictureJob = (String, std::sync::Arc<document::image::ImageData>, Clear, bool, Option<usize>);
+type Clear = Option<(String, document::clear::ClearColor)>;
 
 struct PictureQueue {
     jobs: std::sync::Mutex<std::collections::VecDeque<PictureJob>>,
@@ -1696,7 +1696,10 @@ pub(crate) fn halve(w: u32, h: u32, px: &[u8]) -> (u32, u32, Vec<u8>) {
 
 /// Reads a picture and makes its copies (level 0 only when `full`; with
 /// `only`, just that level: Light memory mode).
-fn make_copies(data: &document::image::ImageData, full: bool, only: Option<usize>) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
+fn make_copies(data: &document::image::ImageData, clear: &Clear, full: bool, only: Option<usize>) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
+    if let Some((photo, clear)) = clear {
+        return make_copies(&document::clear::cleared(photo, data, clear)?, &None, full, only);
+    }
     if let Some(level) = only {
         return reduced_copy(data, level);
     }
@@ -1841,11 +1844,11 @@ fn picture_workers() -> &'static PictureQueue {
                         jobs = queue.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                let (key, data, full, only) = job;
+                let (key, data, clear, full, only) = job;
                 if std::env::var_os("DESIGNAPP_PICTURES").is_some() {
                     eprintln!("reading picture {key} (level {only:?}, full size {full})");
                 }
-                store_copies(&key, make_copies(&data, full, only));
+                store_copies(&key, make_copies(&data, &clear, full, only));
                 drop(data);
                 give_back_memory();
                 if let Some(f) = ON_READY.get() {
@@ -1870,8 +1873,12 @@ pub fn give_back_memory() {
 
 /// The copy of picture `key` nearest to `level` that is ready (finer ones
 /// first); asks for the wanted copy to be made when it is missing.
-fn picture(key: &str, data: &std::sync::Arc<document::image::ImageData>, level: u32) -> Option<std::sync::Arc<Pixmap>> {
+/// Of a photo with a see-through background: with it gone. While that is
+/// being made, the photo as it was drawn last stands in.
+fn picture(photo: &str, data: &std::sync::Arc<document::image::ImageData>, clear: Option<document::clear::ClearColor>, level: u32) -> Option<std::sync::Arc<Pixmap>> {
     let level = level as usize;
+    let named = clear.map(|c| c.key(photo));
+    let key = named.as_deref().unwrap_or(photo);
     let (found, wanted) = with_pictures(|p| {
         if let Some(i) = p.used.iter().position(|k| k == key) {
             p.used.remove(i);
@@ -1911,15 +1918,40 @@ fn picture(key: &str, data: &std::sync::Arc<document::image::ImageData>, level: 
         };
         (near, (!asked).then_some(full))
     });
+    let found = found.or_else(|| {
+        clear?;
+        with_pictures(|p| {
+            let other = |k: &&String| k.as_str() == photo || k.strip_prefix(photo).is_some_and(|r| r.starts_with('|'));
+            p.used.iter().rev().filter(other).find_map(|k| {
+                let (i, m) = p.ready.get(k)?.iter().enumerate().find_map(|(i, m)| Some((i, m.clone()?)))?;
+                p.seen.insert((k.clone(), i));
+                Some(m)
+            })
+        })
+    });
     let Some(full) = wanted else { return found };
     let only = one_copy().then_some(level);
     if PICTURES_NOW.with(|n| n.get()) {
-        store_copies(key, make_copies(data, full, only));
-        return picture(key, data, level as u32);
+        store_copies(key, make_copies(data, &clear.map(|c| (photo.to_string(), c)), full, only));
+        return picture(photo, data, clear, level as u32);
     }
     with_pictures(|p| p.loading.insert(key.to_string(), full));
     let queue = picture_workers();
-    queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back((key.to_string(), data.clone(), full, only));
+    let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    if clear.is_some() {
+        // While the slider moves: settings already passed are not made.
+        let mut passed = Vec::new();
+        jobs.retain(|j| {
+            let old = j.2.as_ref().is_some_and(|c| c.0 == photo);
+            if old {
+                passed.push(j.0.clone());
+            }
+            !old
+        });
+        with_pictures(|p| p.loading.retain(|k, _| !passed.contains(k)));
+    }
+    jobs.push_back((key.to_string(), data.clone(), clear.map(|c| (photo.to_string(), c)), full, only));
+    drop(jobs);
     queue.wake.notify_one();
     found
 }
@@ -1947,7 +1979,7 @@ fn draw_picture_ghost(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind
     while level < 12 && shown_w / 2f64.powi(level as i32 + 1) >= on_screen {
         level += 1;
     }
-    let Some(pixmap) = picture(&fill.image, data, level) else { return };
+    let Some(pixmap) = picture(&fill.image, data, fill.clear, level) else { return };
     // Everything but the shape: the whole window with the shape cut out.
     let mut outside = bez_path(&segments, view);
     add_rect(&mut outside, Rect::new(0.0, 0.0, size.0, size.1), false);
@@ -1995,7 +2027,7 @@ fn draw_image(ctx: &mut RenderContext, doc: &Document, kind: &ObjectKind, fill: 
     while level < 12 && shown_w / 2f64.powi(level as i32 + 1) >= on_screen {
         level += 1;
     }
-    let Some(pixmap) = picture(&fill.image, data, level) else {
+    let Some(pixmap) = picture(&fill.image, data, fill.clear, level) else {
         // Still being read (or unreadable): a light gray stands in.
         ctx.set_paint(AlphaColor::from_rgb8(0xe4, 0xe4, 0xe4));
         ctx.fill_path(path);
@@ -2082,28 +2114,27 @@ mod tests {
     }
 
     #[test]
-    fn a_photos_white_lets_the_text_below_show_when_it_is_skipped() {
+    fn a_photos_background_lets_what_is_below_show_when_it_is_taken_out() {
         use document::model::{ImageFill, ImageMode, Style};
         use document::units::Length;
-        use document::wrap::{Wrap, WrapKind};
         // A white 4 x 4 PNG over a blue box.
         const WHITE: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0, 0, 38, 147, 9, 41, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 252, 255, 255, 63, 3, 12, 48, 49, 32, 1, 220, 28, 0, 150, 110, 3, 5, 242, 37, 190, 249, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
         let mm = Length::from_mm;
-        for skip_white in [false, true] {
+        for gone in [false, true] {
             let mut doc = Document::new();
             doc.add_page(mm(100.0), mm(100.0));
             let image = doc.add_image(document::image::import(WHITE).unwrap().data);
             let shape = |style| ObjectKind::Rect(BoxShape { x: mm(10.0), y: mm(10.0), width: mm(50.0), height: mm(50.0), corner: Default::default(), style, turn: Default::default() });
             let (below, above) = (doc.new_id(), doc.new_id());
             doc.pages[0].objects.push(Object::new(below, shape(Style { fill: Some(BLUE), stroke: None, image: None })));
-            let mut photo = Object::new(above, shape(Style { fill: None, stroke: None, image: Some(ImageFill { image, mode: ImageMode::Fill, crop: None, tile_width: None }) }));
-            photo.wrap = Some(Wrap { skip_white, ..Wrap::new(WrapKind::Shape) });
+            let clear = gone.then_some(document::clear::ClearColor { color: Color { r: 250, g: 250, b: 250 }, near: 10 });
+            let photo = Object::new(above, shape(Style { fill: None, stroke: None, image: Some(ImageFill { image, mode: ImageMode::Fill, crop: None, tile_width: None, clear }) }));
             doc.pages[0].objects.push(photo);
             let (w, _, px) = render_page(&doc, 0, 1.0, false).unwrap();
             let i = (100 * w as usize + 100) * 4;
-            assert_eq!(px[i..i + 3], if skip_white { [0, 0, 255] } else { [255, 255, 255] });
+            assert_eq!(px[i..i + 3], if gone { [0, 0, 255] } else { [255, 255, 255] });
             let pdf = document::pdf::to_pdf_bytes(&doc).unwrap();
-            assert_eq!(pdf.windows(8).any(|b| b == b"Multiply"), skip_white, "the PDF does the same");
+            assert_eq!(pdf.windows(10).any(|b| b == b"Luminosity"), gone, "the PDF does the same");
         }
     }
 

@@ -26,7 +26,6 @@ const WRAP_ALL: u32 = 1613;
 const WRAP_DISTANCE: u32 = 1614;
 const WRAP_APART: u32 = 1618;
 const WRAP_SOLID: u32 = 1619;
-const WRAP_WHITE: u32 = 1620;
 
 const ROW: f64 = 32.0;
 const FIELD_H: f64 = 26.0;
@@ -203,8 +202,6 @@ impl App {
             c.push(Control::Note { rect: [left, y, left + 128.0, y + ROW], text: label, dim: true });
             c.push(Control::Slider { id: WRAP_SOLID, rect: [left + 134.0, r[1], right - 6.0, r[3]], min: 1.0, max: 99.0, value: Some(w.solid as f64) });
             y += ROW;
-            c.push(Control::Toggle { id: WRAP_WHITE, rect: row(left, right, y), label: tr!("wrap-white"), on: w.skip_white });
-            y += ROW;
         }
         for line in crate::text_panel::wrap(&tr!("wrap-note"), right - left) {
             c.push(Control::Note { rect: [left, y, right, y + 20.0], text: line, dim: true });
@@ -347,12 +344,6 @@ impl App {
                     self.set_wrap(WrapChange::AllDistances(w.distance[0]), false);
                 } else {
                     self.right.wrap_apart = true;
-                }
-                None
-            }
-            WRAP_WHITE => {
-                if let Some(w) = wrap {
-                    self.set_wrap(WrapChange::SkipWhite(!w.skip_white), false);
                 }
                 None
             }

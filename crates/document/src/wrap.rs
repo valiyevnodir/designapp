@@ -30,9 +30,10 @@ pub struct Wrap {
     /// percent (soft shadows are fainter and do not push the text).
     #[serde(default = "Wrap::standard_solid", skip_serializing_if = "Wrap::is_standard_solid")]
     pub solid: u8,
-    /// Photos: a white background does not push the text either.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub skip_white: bool,
+    /// Only read: files of 24-26 Dec 2026 had "Skip white background" here
+    /// (now the photo's own setting, `clear`; see `take_over_white`).
+    #[serde(default, skip_serializing)]
+    pub(crate) skip_white: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +65,6 @@ impl WrapSide {
 
 impl Wrap {
     pub const STANDARD_SOLID: u8 = 50;
-    /// Pixels at least this light in every colour are a white background.
-    const WHITE: u8 = 240;
 
     /// 3 mm all round, text on both sides.
     pub fn new(kind: WrapKind) -> Wrap {
@@ -360,7 +359,7 @@ fn rows_of(doc: &Document, object: &Object, wrap: &Wrap) -> Option<Rows> {
         return Some(rows);
     };
     let Some(data) = doc.image_data.get(&fill.image) else { return Some(rows) };
-    if !data.has_alpha() && !wrap.skip_white {
+    if !data.has_alpha() && fill.clear.is_none() {
         return Some(rows);
     }
     let own = crate::turn::own_box(&kind)?;
@@ -372,7 +371,7 @@ fn rows_of(doc: &Document, object: &Object, wrap: &Wrap) -> Option<Rows> {
     // keeps its outline.
     let (x, y) = (own[0], own[1]);
     let (there, back) = (Affine::translate((x, y)), Affine::translate((-x, -y)));
-    match photo_rows(&fill.image, data, back * to_own, [0.0, 0.0, own[2] - x, own[3] - y], back * turn * there, wrap) {
+    match photo_rows(&fill.image, data, back * to_own, [0.0, 0.0, own[2] - x, own[3] - y], back * turn * there, wrap, fill.clear) {
         Some(mut seen) => {
             seen.top += y;
             seen.rows.iter_mut().flatten().for_each(|r| *r = (r.0 + x, r.1 + x));
@@ -382,13 +381,41 @@ fn rows_of(doc: &Document, object: &Object, wrap: &Wrap) -> Option<Rows> {
     }
 }
 
-/// A photo made small: for each spot how solid it is, and how light its
-/// darkest colour.
+/// "Skip white background" of older files becomes the photo's see-through
+/// background, white.
+pub(crate) fn take_over_white(doc: &mut Document) {
+    fn give(o: &mut Object) {
+        let style = match &mut o.kind {
+            ObjectKind::Rect(b) | ObjectKind::Ellipse(b) => Some(&mut b.style),
+            ObjectKind::Frame(f) => Some(&mut f.style),
+            ObjectKind::Path(p) => Some(&mut p.style),
+            _ => None,
+        };
+        if let Some(fill) = style.and_then(|s| s.image.as_mut()) {
+            fill.clear = Some(crate::clear::ClearColor { color: crate::model::Color { r: 255, g: 255, b: 255 }, near: 6 });
+        }
+        o.children_mut().into_iter().flatten().for_each(give);
+    }
+    fn walk(list: &mut [Object]) {
+        for o in list {
+            if o.wrap.as_mut().is_some_and(|w| std::mem::take(&mut w.skip_white)) {
+                give(o);
+            }
+            if let Some(children) = o.children_mut() {
+                walk(children);
+            }
+        }
+    }
+    doc.object_lists_mut().for_each(|l| walk(l));
+}
+
+/// A photo made small: for each spot how solid it is, and its colour.
 struct Small {
     width: usize,
     height: usize,
     solid: Vec<u8>,
-    light: Vec<u8>,
+    /// Red, green, blue.
+    colors: Vec<u8>,
 }
 
 const SMALL_SIDE: usize = 800;
@@ -415,20 +442,20 @@ fn small(key: &str, data: &crate::image::ImageData) -> Option<Arc<Small>> {
     }
     let cell = w.max(h).div_ceil(SMALL_SIDE).max(1);
     let (sw, sh) = (w.div_ceil(cell), h.div_ceil(cell));
-    let mut out = Small { width: sw, height: sh, solid: Vec::with_capacity(sw * sh), light: Vec::with_capacity(sw * sh) };
+    let mut out = Small { width: sw, height: sh, solid: Vec::with_capacity(sw * sh), colors: Vec::with_capacity(sw * sh * 3) };
     for cy in 0..sh {
         for cx in 0..sw {
-            let (mut solid, mut light, mut n) = (0u64, 0u64, 0u64);
+            let (mut solid, mut sum, mut n) = (0u64, [0u64; 3], 0u64);
             for y in cy * cell..((cy + 1) * cell).min(h) {
                 for x in cx * cell..((cx + 1) * cell).min(w) {
                     let i = y * w + x;
                     solid += alpha.as_ref().map_or(255, |a| a[i]) as u64;
-                    light += pixels[i * channels..(i + 1) * channels].iter().copied().min().unwrap_or(255) as u64;
+                    (0..3).for_each(|c| sum[c] += pixels[i * channels + if channels == 1 { 0 } else { c }] as u64);
                     n += 1;
                 }
             }
             out.solid.push((solid / n.max(1)) as u8);
-            out.light.push((light / n.max(1)) as u8);
+            out.colors.extend(sum.map(|s| (s / n.max(1)) as u8));
         }
     }
     let out = Arc::new(out);
@@ -445,10 +472,10 @@ fn small(key: &str, data: &crate::image::ImageData) -> Option<Arc<Small>> {
 /// What can be seen of a photo inside its shape's box, as rows on the page.
 /// `to_own` puts the stored picture (0..1) into the shape's upright space,
 /// `turn` puts that on the page. None: the photo cannot be read.
-fn photo_rows(key: &str, data: &crate::image::ImageData, to_own: Affine, own: [f64; 4], turn: Affine, wrap: &Wrap) -> Option<Rows> {
+fn photo_rows(key: &str, data: &crate::image::ImageData, to_own: Affine, own: [f64; 4], turn: Affine, wrap: &Wrap, clear: Option<crate::clear::ClearColor>) -> Option<Rows> {
     // (Rounded far below what can be seen: every position differs a hair.)
     let near = |a: Affine| a.as_coeffs().map(|v| (v * 1e6).round() as i64);
-    let name = format!("{key}|{:?}|{:?}|{:?}|{}|{}", near(to_own), own.map(|v| (v * 1e6).round() as i64), near(turn), wrap.solid, wrap.skip_white);
+    let name = format!("{key}|{:?}|{:?}|{:?}|{}|{:?}", near(to_own), own.map(|v| (v * 1e6).round() as i64), near(turn), wrap.solid, clear);
     if let Some(found) = PHOTO_ROWS.with(|r| r.borrow().get(&name).cloned()) {
         return Some(found);
     }
@@ -459,10 +486,12 @@ fn photo_rows(key: &str, data: &crate::image::ImageData, to_own: Affine, own: [f
     let mut rows = Rows::between(top, bottom);
     let (sw, sh) = (small.width as f64, small.height as f64);
     let limit = (wrap.solid.min(99) as u32 * 255 / 100) as u8;
+    // (On the small copy: quick enough while the slider moves.)
+    let background = clear.map(|c| crate::clear::solid_of(small.width, small.height, 3, &small.colors, Some(&small.solid), &c));
     for cy in 0..small.height {
         for cx in 0..small.width {
             let i = cy * small.width + cx;
-            if small.solid[i] <= limit || (wrap.skip_white && small.light[i] >= Wrap::WHITE) {
+            if small.solid[i] <= limit || background.as_ref().is_some_and(|b| (b[i] as u32 * small.solid[i] as u32 / 255) as u8 <= limit) {
                 continue;
             }
             let a = to_own * Point::new(cx as f64 / sw, cy as f64 / sh);
@@ -565,6 +594,23 @@ mod tests {
 
     fn mm(v: f64) -> f64 {
         Length::from_mm(v).to_pt()
+    }
+
+    #[test]
+    fn skip_white_of_older_files_becomes_the_photos_setting() {
+        let mut doc = Document::new();
+        let key = doc.add_image(photo(false));
+        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None, clear: None }) };
+        let mut o = shape(ObjectKind::Rect, style);
+        let old = r#"{"kind":"Shape","distance":[0,0,0,0],"skip_white":true}"#;
+        o.wrap = Some(serde_json::from_str(old).unwrap());
+        doc.add_page(Length::from_mm(50.0), Length::from_mm(50.0));
+        doc.pages[0].objects.push(o);
+        take_over_white(&mut doc);
+        let o = &doc.pages[0].objects[0];
+        let clear = crate::model::style_of(&o.kind).unwrap().image.as_ref().unwrap().clear.unwrap();
+        assert_eq!((clear.color.r, clear.near), (255, 6));
+        assert!(!serde_json::to_string(&o.wrap).unwrap().contains("skip_white"));
     }
 
     /// Runs `f` on a thread of its own; fails when it does not end.
@@ -702,18 +748,18 @@ mod tests {
 
     #[test]
     fn a_photo_pushes_text_only_where_it_can_be_seen() {
-        for (see_through, skip_white, seen) in [(true, false, true), (false, true, true), (false, false, false)] {
+        for (see_through, clear, seen) in [(true, false, true), (false, true, true), (false, false, false)] {
             let mut doc = Document::new();
             let key = doc.add_image(photo(see_through));
-            let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };
+            let clear_color = clear.then_some(crate::clear::ClearColor { color: crate::model::Color { r: 255, g: 255, b: 255 }, near: 10 });
+            let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None, clear: clear_color }) };
             let mut o = shape(ObjectKind::Rect, style);
             let mut wrap = Wrap::new(WrapKind::Shape);
             wrap.distance = [Length::from_mm(0.0); 4];
-            wrap.skip_white = skip_white;
             let b = area(&doc, &o, &wrap).unwrap().bounds();
             let want = if seen { [60.0, 60.0, 80.0, 80.0] } else { [50.0, 50.0, 90.0, 90.0] };
             for (a, w) in b.iter().zip(want) {
-                assert!((a - mm(w)).abs() < 1.1, "{see_through} {skip_white}: {b:?}");
+                assert!((a - mm(w)).abs() < 1.1, "{see_through} {clear}: {b:?}");
             }
             // Turned by 45 degrees: the square stands on its corner.
             if seen {

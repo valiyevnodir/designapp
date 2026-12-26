@@ -982,6 +982,9 @@ pub struct ImageFill {
     /// Tile: one tile's width (None = the picture at 300 per inch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_width: Option<Length>,
+    /// Its background, see-through (the photo itself stays as it is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear: Option<crate::clear::ClearColor>,
 }
 
 /// How a picture sits in its shape (Figma's four modes).
@@ -1318,13 +1321,6 @@ impl Object {
     /// Partly see-through (opacity below 100%)?
     pub fn faded(&self) -> bool {
         self.opacity < FULL_OPACITY
-    }
-
-    /// Its white lets what lies below show through (Step 22, "Skip white
-    /// background"): the text pushed to the photo's edge would else be
-    /// covered by the photo's white. Drawn with the blend mode Multiply.
-    pub fn white_clear(&self) -> bool {
-        self.wrap.as_ref().is_some_and(|w| w.kind == crate::wrap::WrapKind::Shape && w.skip_white) && crate::wrap::has_picture(self)
     }
 
     /// The opacity as a fraction (0.0 to 1.0).

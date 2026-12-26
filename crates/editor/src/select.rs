@@ -2263,7 +2263,7 @@ mod tests {
         let key = doc.add_image(data);
         if let Some(o) = doc.find_object_mut(ids[0]) {
             if let ObjectKind::Rect(r) = &mut o.kind {
-                r.style.image = Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None });
+                r.style.image = Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None, clear: None });
             }
         }
         let g = crate::images::shape_box(doc.find_object(ids[0]).unwrap()).unwrap();
@@ -2289,7 +2289,7 @@ mod tests {
         let key = doc.add_image(data);
         if let Some(o) = doc.find_object_mut(ids[0]) {
             if let ObjectKind::Rect(r) = &mut o.kind {
-                r.style.image = Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None });
+                r.style.image = Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None, clear: None });
             }
         }
         let before = crate::images::picture_rect(&doc, doc.find_object(ids[0]).unwrap()).unwrap();

@@ -57,7 +57,7 @@ fn main() {
     if let Some(path) = std::env::args().nth(3) {
         if let Some(photo) = std::env::args().nth(4) {
             let data = document::image::import(&std::fs::read(photo).unwrap()).unwrap().data;
-            let fill = document::model::ImageFill { image: doc.add_image(data), mode: document::model::ImageMode::Fit, crop: None, tile_width: None };
+            let fill = document::model::ImageFill { image: doc.add_image(data), mode: document::model::ImageMode::Fit, crop: None, tile_width: None, clear: None };
             let style = Style { fill: None, stroke: None, image: Some(fill) };
             let id = doc.new_id();
             let mut o = Object::new(id, ObjectKind::Rect(BoxShape { x: mm(60.0), y: mm(60.0), width: mm(80.0), height: mm(80.0), corner: Default::default(), style, turn: Default::default() }));

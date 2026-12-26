@@ -6,7 +6,8 @@
 //! have none get an "Add image…" button.
 
 use document::edit::Command;
-use document::model::{ImageMode, Object};
+use document::clear::ClearColor;
+use document::model::{Color, ImageMode, Object};
 use document::units::Length;
 use ui::{tr, ChoiceOption, Control};
 
@@ -18,6 +19,11 @@ const TILE: u32 = 902;
 const REPLACE: u32 = 903;
 const REMOVE: u32 = 904;
 const ADD: u32 = 905;
+/// The see-through background (Step 22): on, its colour, how close.
+const CLEAR: u32 = 906;
+pub const CLEAR_SWATCH: u32 = 907;
+const CLEAR_HEX: u32 = 908;
+const CLEAR_NEAR: u32 = 909;
 
 pub fn is_image_id(id: u32) -> bool {
     (900..950).contains(&id)
@@ -108,6 +114,26 @@ impl App {
             }
         }
         y += ROW;
+        // The background made see-through: its colour and how close to it.
+        let clears: Vec<Option<ClearColor>> = pictured.iter().filter_map(|o| editor::images::image_fill(o).map(|f| f.clear)).collect();
+        let on = clears.iter().all(|c| c.is_some());
+        c.push(Control::Toggle { id: CLEAR, rect: row(y), label: tr!("image-clear"), on });
+        y += ROW;
+        if on {
+            let color = same(clears.iter().flatten().map(|c| c.color)).flatten();
+            let near = same(clears.iter().flatten().map(|c| c.near)).flatten();
+            let r = row(y);
+            let sx = r[0] + 104.0;
+            c.push(Control::Note { rect: [left, y, sx, y + ROW], text: tr!("image-clear-color"), dim: true });
+            c.push(Control::Swatch { id: CLEAR_SWATCH, rect: [sx, r[1], sx + FIELD_H, r[3]], color: color.map(|c| [c.r, c.g, c.b]), mixed: color.is_none() });
+            c.push(Control::Field { id: CLEAR_HEX, rect: [sx + FIELD_H + 6.0, r[1], r[2], r[3]], text: color.map_or_else(|| tr!("mixed"), |c| ui::hex_text([c.r, c.g, c.b])), label: None, scrub: false });
+            y += ROW;
+            let r = row(y);
+            let text = near.map_or_else(|| tr!("mixed"), |n| tr!("image-clear-near", percent = n as u32));
+            c.push(Control::Note { rect: [left, y, left + 128.0, y + ROW], text, dim: true });
+            c.push(Control::Slider { id: CLEAR_NEAR, rect: [left + 134.0, r[1], right - 6.0, r[3]], min: 0.0, max: 60.0, value: near.map(|n| n as f64) });
+            y += ROW;
+        }
         // Replace / Remove.
         let r = row(y);
         c.push(Control::Button { id: REPLACE, rect: [r[0], r[1], r[0] + half, r[3]], text: tr!("image-replace") });
@@ -147,6 +173,32 @@ impl App {
         self.apply_objects(objects, live);
     }
 
+    /// Changes the see-through background of the selected photos that have one.
+    fn change_clear(&mut self, change: impl Fn(&mut ClearColor), live: bool) {
+        // (A drag: from the objects as they were before it.)
+        if live && self.right.live_step {
+            let session = &mut self.session;
+            let _ = session.history.undo(&mut session.doc);
+            self.right.live_step = false;
+        }
+        let objects = self.each_pictured(|_, o| {
+            let mut clear = editor::images::image_fill(o)?.clear?;
+            change(&mut clear);
+            editor::images::with_clear(o, Some(clear))
+        });
+        self.apply_objects(objects, live);
+        self.redraw();
+    }
+
+    /// The picker's colour (`live`: while it is dragged).
+    pub fn image_color(&mut self, [r, g, b]: [u8; 3], live: bool) {
+        self.change_clear(|c| c.color = Color { r, g, b }, live);
+    }
+
+    pub fn image_slide(&mut self, v: f64) {
+        self.change_clear(|c| c.near = v.round().clamp(0.0, 100.0) as u8, true);
+    }
+
     fn set_tile(&mut self, width: Length, live: bool) {
         let objects = self.each_pictured(|_, o| {
             let mut n = o.clone();
@@ -163,6 +215,11 @@ impl App {
 
     pub fn image_commit(&mut self, id: u32, text: &str) {
         match id {
+            CLEAR_HEX => {
+                if let Some(c) = editor::input::parse_hex_color(text) {
+                    self.image_color([c.r, c.g, c.b], false);
+                }
+            }
             PPI => {
                 let t = text.trim().trim_end_matches("ppi").trim_end_matches("dpi").trim();
                 if let Some(v) = editor::input::parse_number(t).filter(|v| *v > 0.0) {
@@ -221,6 +278,23 @@ impl App {
 
     pub fn image_click(&mut self, id: u32) {
         match id {
+            CLEAR => {
+                let on = self.pictured().iter().all(|o| editor::images::image_fill(o).is_some_and(|f| f.clear.is_some()));
+                let objects = self.each_pictured(|doc, o| {
+                    let fill = editor::images::image_fill(o)?;
+                    // Its colour: what most of the photo's edge has.
+                    let clear = match fill.clear {
+                        _ if on => None,
+                        Some(c) => Some(c),
+                        None => {
+                            let color = document::clear::edge_color(doc.image_data.get(&fill.image)?).unwrap_or(Color { r: 255, g: 255, b: 255 });
+                            Some(ClearColor { color, near: document::clear::NEAR })
+                        }
+                    };
+                    editor::images::with_clear(o, clear)
+                });
+                self.apply_objects(objects, false);
+            }
             REMOVE => {
                 let objects = self.each_pictured(|_, o| editor::images::without_picture(o));
                 self.apply_objects(objects, false);

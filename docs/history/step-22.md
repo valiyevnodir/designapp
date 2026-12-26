@@ -9,7 +9,9 @@ Answers (24 Dec 2026): all as recommended, except question 8 (A, and also the sp
 - **Columns:** count and gap. "Change all pages of this text" (shown for linked texts; on in a book, off for frames linked by hand): columns, gap and "Ignore text wrap" change in all its frames (owner, 26 Dec). "Fill pages with text" follows the page's columns.
 - **Breaks:** Text > Insert: next column (Ctrl+Shift+Enter), next frame, next page (Ctrl+Enter). No single line alone at the top or bottom; headings stay with the text below ("Keep with the next paragraph" in Typography > Paragraph; heading styles of NEW documents have it on).
 - **Text wrap** (right panel, any object): Off / Box / Shape / Jump over; Both / Left / Right / Wider side; distance from the visible edge, outline width included (3 mm; Box: four sides, Jump: top and bottom). The dashed line shows it when selected. Only text BELOW the object moves; master objects push text on every page; a frame can ignore it. Hidden objects push nothing; auto-width text never wraps; wrapped text starts at the top.
-- **Photos:** Shape follows the solid part; "Empty below n %" (50). "Skip white background" also makes the white see-through (blend mode Multiply on screen, in the PDF, in SVG): the photo lies above the text and its white would cover the letters. On a coloured background the photo takes on some of that colour. Decided while building, told to the owner in the step report.
+- **Photos:** Shape follows the solid part; "Empty below n %" (50).
+- **See-through background** (Image section, owner's answers of 26 Dec): a setting of the photo (`ImageFill::clear`: colour and closeness), the photo itself is never changed. The colour is first taken from the photo's edge; only background connected to the edge goes; the edge fades softly. Text wrap follows it. It replaced "Skip white background" (24-26 Dec); files with that open and get white, 6 %.
+- **Position and size** of a linked frame follow on all pages with "Change all pages of this text" on: each edge by the same distance, left and right swapped on the other side of a spread; added pages get frames like the last one. While dragging only the dragged frame moves, the others follow on release.
 - **Story editor** (Ctrl+E, Text menu, button in the panel): between canvas and right panel, its edge can be dragged. Whole text in one size, bold and italic, style names at the left, breaks as "Next page" lines, a red bar beside text that does not fit. Same cursor as on the page.
 
 ## How it is built
@@ -26,6 +28,8 @@ Answers (24 Dec 2026): all as recommended, except question 8 (A, and also the sp
 - 1 million letters, 213 pages: paste 0.15 s (was 1.4), bold and italic 0.1 s (was 1.3), a letter 16 ms, a step of dragging a shape 5 ms (was 18). In one unlinked frame: a letter 50 ms (was 800).
 
 ## Traps
+- A see-through background in the working file is a soft mask of the graphics state (the photo's bytes stay shared and untouched). Scribus 1.6.5 misplaces that for turned photos, so the PDF for print has it inside the picture (`print_pictures::reworked`, own colours and bits kept). Okular's engine and Ghostscript show both right.
+- Panel drags (labels, sliders, picker) run once per picture (`right_catch_up`); while a label is dragged the letters are kept shaped (`text::keep_shaped`), only lines are broken anew.
 - `TextEdit.id` is the head, `TextEdit.shown` the frame with the cursor. Use `shown` for places, `id` for the text.
 - Never lay out all frames after a letter: `sync_fonts` did and took 1 second in a 254-page text. Fonts are now remembered per paragraph.
 - Never look up paragraph after paragraph from the start of a text (`paragraph_bytes`, `paragraph_index` in a loop): with thousands of paragraphs selected the window hung and KDE killed it (25 Dec). `styles::each_paragraph` goes through them once; `with_paragraphs` changes them.

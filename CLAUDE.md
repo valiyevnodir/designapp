@@ -4,7 +4,7 @@ This file is loaded in every chat, so it stays short (under 200 lines). The deta
 
 ## The project
 
-DesignApp is an open-source desktop-publishing app in Rust, licensed MIT. Think Figma, but for print: simple enough for a complete beginner, but complete. Order: DTP (page layout) first (v1.0), then vector tools (v2), then raster and photo tools (v3), all in the same window. ROADMAP.md holds the wider plan (draft).
+DesignApp is an open-source desktop-publishing app in Rust, licensed MIT. Think Figma, but for print: simple enough for a complete beginner, but complete. Order: DTP (page layout) first (v1.0), then vector tools (v2), then raster and photo tools (v3), all in the same window. `ROADMAP.md` holds the order of work and the wider plan.
 
 Hard rules:
 - **Pure Rust wherever possible; the app must stay MIT.** Dependencies: MIT, Apache-2.0, BSD, Zlib, ISC and similar. No GPL, AGPL, LGPL code inside, or commercial licenses. `deny.toml` holds the allow-list. **The owner decides on new licenses:** explain in plain words, recommend, wait. Never edit `deny.toml` without permission.
@@ -53,6 +53,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 - **Working file:** a normal PDF with the editable JSON `designapp-document.json` embedded, plus a fingerprint of the pages. Pictures and shareable fonts are stored once in the same file, never linked. New fields are left out of the JSON when they hold the default. `format_version` stays 1 until the first public release.
 - **Saving:** auto-save into the library folder; later saves add to the end of the file, a tidy-up rewrites it whole; whole saves use a temporary file and a rename.
 - **Every new model feature** needs: screen, PDF, print PDF, measuring (`bounds`), hits, clipboard SVG, scaling (`scale.rs`), masters, and a save-and-reload test.
+- **Non-destructive (owner, 26 Dec):** a tool keeps the original and stores a setting that can be changed or switched off later.
 - **Every new control** needs: text in `en.ftl`, keyboard focus and a screen-reader name, one undo step per drag. Interface English only until shortly before the first release.
 - **One text layout** (parley) serves screen and PDF. Interface text uses the desktop's own font.
 - Pictures are never recompressed or lose quality unless the owner of the document asks at export.
@@ -82,8 +83,8 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 
 Steps 1-21 are done and committed (Step 21: 8aa78dd). Memory for big files (23 Dec): done, see `big-documents.md`. Step 22 (linked text, columns, text wrap, story editor): built 24 Dec, on the branch `feature/step-22-linked-text`; the owner is testing it, see `step-22.md`.
 
-**Approved order for what is left of the DTP version:** hyphenation (next, its own step; ask its questions first, among them the languages), tables, masking, colour (CMYK + a global colour-mode switch), small books on larger paper (with vertical spreads), font installing (Google Fonts), then files in rounds: BMP + AVIF; SVG + Inkscape SVG; PDF import + AI + UserUnit; super compatible PDF; ORA, KRA, XCF; SLA, IDML; DXF, HTML; after legal checks DWG, CDR, AF, FIG, EPS.
+**What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec); start with number 1. Its "Proposed" list is not approved: ask first. New plans go there, not here.
 
-**Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters; (c) proposed 23 Dec, not answered: version history; a check before printing; a baseline grid.
+**Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters.
 
 **Before any public release:** third-party notices file, `ROADMAP.md` and `ARCHITECTURE.md` cleaned up, the ".pdf survives other programs" tests (Okular, Scribus, qpdf, pdftk).

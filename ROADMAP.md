@@ -1,4 +1,49 @@
-# DesignApp roadmap (owner's answers of 20 Nov 2026 included; still a draft where marked)
+# DesignApp roadmap
+
+What comes next is in "The order of work" (owner, 24-26 Dec 2026). The rest is the wider plan of 20 Nov 2026; where they differ, the order of work counts. Finished steps: `docs/history/`.
+
+## The order of work (rest of the DTP version)
+Each step starts with its own questions to the owner.
+
+1. **Small fixes:** the 3x3 reference grid applies to resizing, moving, rotating and typed numbers; equal gaps between objects shown like in Figma, not as red lines.
+2. **Hyphenation** (questions among others: which languages).
+3. **Attachment grid** (3x3, right panel, like Figma's constraints): each object remembers the side it holds on to when its frame or page is resized.
+4. **Tables.**
+5. **Masking.**
+6. **Colour:** CMYK, a global colour-mode switch.
+7. **Small books on larger paper** (with vertical spreads).
+8. **Fonts:** Google Fonts, then other free libraries; "Noto Fallback" as ONE entry in the font list that picks the installed Noto font needed.
+9. **Files, in rounds** (each reader's licence checked first):
+   - a. BMP, AVIF, JPEG XL
+   - b. TXT, MD, CSV, TSV
+   - c. SVG, Inkscape SVG
+   - d. PDF import, AI, UserUnit: text of PDFs not made by us stays editable with no letter moving or changing shape; glyphs from the embedded font, outlines when the font's licence does not allow it
+   - e. super compatible PDF
+   - f. SLA, IDML, then INDD marked experimental (candidate: github.com/storytold/indd-utils; its licence and what it reads are NOT checked by us yet)
+   - g. DOCX, ODT, XLSX, ODS, PPTX, ODP, ODG
+   - h. ORA, KRA, XCF
+   - i. DXF, HTML
+   - j. after legal checks: DWG, CDR, AF, FIG, EPS
+10. **MCP** (lets AI assistants work with the app).
+11. **Plugins** (other apps add functions).
+12. **KDE .colors themes,** with the final redesign.
+
+**Decided:** the base file always stays PDF, never DXF. PDF has no millimetres of its own, so our exact units travel inside it (the embedded JSON). To ask in the DXF round: an optional DXF attached inside the PDF for CAD users.
+
+## Rule: nothing is set permanently (non-destructive editing, owner, 26 Dec 2026)
+Every tool keeps the original and stores a setting that can be changed or switched off later, also after saving and reopening. Checked on 26 Dec:
+- Already so: cropping, photo modes and ppi, see-through background, rotation and flipping, corners, dashes, arrowheads, opacity, capitals and other type options, named styles, columns, text wrap, linked frames, auto layout, masters. Pictures are stored whole; export settings touch only the exported file.
+- Not so: undo ends when the document is closed; a deleted photo leaves the file at closing; ungrouping loses the group's name and opacity (only undo brings them back).
+
+## Proposed on 26 Dec 2026, NOT decided (ask the owner)
+- **Version history:** go back to any earlier state of a document, also after closing it.
+- **Two-language books:** two texts side by side, one on the left pages and one on the right pages (or in two columns), that add pages together; optionally with paragraphs starting at the same height.
+- **Photo adjustments as settings:** brightness, contrast, saturation, black and white, one-colour tint (with Colour).
+- **Fades, blend modes, shadows:** gradient fills, a soft fading edge as a mask, Multiply and similar, drop shadow (with Masking and Colour).
+- **Colours with names:** change one colour and it changes everywhere (with Colour).
+- **Turning a photo inside its frame** (straightening).
+- **Object styles:** fill, outline, corners and wrap under one name, like text styles.
+- **Check before printing;** baseline grid; notes at the foot of the page, table of contents (the last two are in v1.x below).
 
 ## Principles
 - Version order: DTP first, then vector tools, then raster tools. UI grows along the way.

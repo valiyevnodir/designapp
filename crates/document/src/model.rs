@@ -1275,7 +1275,7 @@ pub enum Join {
     Cut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Color {
     pub r: u8,
     pub g: u8,

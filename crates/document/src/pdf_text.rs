@@ -80,8 +80,6 @@ pub(crate) struct FontSet {
     pub(crate) soft_masks: Vec<String>,
     /// The channels themselves (`/Man`), once for all pages.
     pub(crate) used_masks: Vec<(String, crate::clear::ClearColor)>,
-    /// Pictures made anew for print: the photo each came from, by the shape.
-    pub(crate) made_from: HashMap<crate::model::Id, String>,
     /// Pictures reworked for print (Step 20d): the exact place (own space,
     /// points) of each shape's new picture, by the shape.
     pub(crate) exact_pictures: HashMap<crate::model::Id, [f64; 4]>,

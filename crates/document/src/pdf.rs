@@ -782,12 +782,11 @@ impl PageWriter<'_> {
     }
 
     /// The graphics state `/SMn` that lets a photo's background show what is
-    /// below (Step 22): the see-through channel of the photo in the
-    /// document, drawn exactly where the photo is (one made anew for print
-    /// can be cut or smaller; its channel stays whole).
+    /// below (Step 22): the photo's see-through channel, drawn exactly where
+    /// the photo is. (In the PDF for print it is part of the picture.)
     fn soft_mask(&mut self, fill: &crate::model::ImageFill, b: [f64; 4]) -> Option<usize> {
         let clear = fill.clear?;
-        let from = self.drawing.and_then(|id| self.fonts.made_from.get(&id)).unwrap_or(&fill.image).clone();
+        let from = fill.image.clone();
         let data = self.doc.image_data.get(&from)?;
         let used = &mut self.fonts.used_masks;
         let index = used.iter().position(|u| u.0 == from && u.1 == clear).unwrap_or_else(|| {
@@ -1909,7 +1908,6 @@ pub fn write_print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions, 
     let pages_id = pdf.new_object_id();
     let mut fonts = FontSet::default();
     fonts.exact_pictures = prepared.exact;
-    fonts.made_from = prepared.made_from;
     fonts.picture_packing = options.picture_packing;
     let mm = |v: f64| Length::from_mm(v);
     let marks_wanted = options.crop_marks || options.info.is_some();

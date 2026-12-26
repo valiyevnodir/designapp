@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 
+use crate::clear::ClearColor;
 use crate::image::{Colors, ImageData, Look};
 use crate::bounds::Bounds;
 use crate::model::{Document, Id, ImageMode, Object};
@@ -32,14 +33,15 @@ use crate::units::Length;
 pub(crate) struct Prepared {
     pub doc: Document,
     pub exact: HashMap<Id, [f64; 4]>,
-    /// The photo each picture made anew came from.
-    pub made_from: HashMap<Id, String>,
 }
 
 /// One shape's picture, worked out.
 struct Use {
     id: Id,
     key: String,
+    /// Its background, taken out in the new picture itself (programs like
+    /// Scribus misplace a see-through channel that stands beside it).
+    clear: Option<ClearColor>,
     /// The part of the upright picture kept (pixels: left, top, right, bottom).
     part: (u32, u32, u32, u32),
     /// Its new size in pixels.
@@ -80,7 +82,7 @@ impl Use {
 /// `spill`: where pictures made anew wait, and whether to pack them there.
 pub(crate) fn prepare(doc: &Document, pages: &[usize], ppi: Option<f64>, cut_pictures: bool, page_only: bool, spill: Option<(&crate::spill::Spill, bool)>) -> Prepared {
     let areas = printed_areas(doc, pages, page_only);
-    let mut out = Prepared { doc: doc.clone(), exact: HashMap::new(), made_from: HashMap::new() };
+    let mut out = Prepared { doc: doc.clone(), exact: HashMap::new() };
     for (&i, area) in &areas {
         let area = Bounds { left: Length::from_pt(area[0]), top: Length::from_pt(area[1]), right: Length::from_pt(area[2]), bottom: Length::from_pt(area[3]) };
         prune(&mut out.doc.pages[i].objects, &area);
@@ -105,24 +107,24 @@ pub(crate) fn prepare(doc: &Document, pages: &[usize], ppi: Option<f64>, cut_pic
     // every shape that shows it.
     let mut jobs: Vec<Job> = Vec::new();
     for u in &uses {
-        let job = (u.key.clone(), u.part, u.size, u.cut);
+        let job = (u.key.clone(), u.part, u.size, u.cut, u.clear);
         if !jobs.contains(&job) {
             jobs.push(job);
         }
     }
     let made = make_all(doc, &jobs, spill);
     for u in uses {
-        let Some(Some((data, part))) = made.get(&(u.key.clone(), u.part, u.size, u.cut)) else { continue };
+        let Some(Some((data, part))) = made.get(&(u.key.clone(), u.part, u.size, u.cut, u.clear)) else { continue };
         let key = out.doc.add_image(data.clone());
         // The new picture is plain pixels: what the original file was no
         // longer matters (nothing is attached to a PDF for print anyway).
         if let Some(object) = out.doc.find_object_mut(u.id) {
             if let Some(fill) = style_mut(object).and_then(|s| s.image.as_mut()) {
                 fill.image = key;
+                fill.clear = None;
             }
         }
         out.exact.insert(u.id, u.place(*part));
-        out.made_from.insert(u.id, u.key.clone());
     }
     out
 }
@@ -265,18 +267,18 @@ fn rework(doc: &Document, object: &Object, area: [f64; 4], ppi: Option<f64>, cut
         }
         _ => (cw, ch),
     };
-    if part == (0, 0, iw, ih) && size == (cw, ch) {
+    if part == (0, 0, iw, ih) && size == (cw, ch) && fill.clear.is_none() {
         return None;
     }
     // A cropped JPEG at its own pixels stays a JPEG: whole (nothing to do)
     // or cut on its grid.
     let jpeg = matches!(data.as_ref(), ImageData::Jpeg { .. }) || matches!(data.as_ref(), ImageData::InFile(f) if matches!(f.form, crate::image::InFileForm::Jpeg { .. }));
-    let cut = jpeg && size == (cw, ch);
-    Some(Rework::Use(Use { id: object.id, key: fill.image.clone(), part, size, cut, rect, shown: (iw, ih), tile: fill.mode == ImageMode::Tile }))
+    let cut = jpeg && size == (cw, ch) && fill.clear.is_none();
+    Some(Rework::Use(Use { id: object.id, key: fill.image.clone(), clear: fill.clear, part, size, cut, rect, shown: (iw, ih), tile: fill.mode == ImageMode::Tile }))
 }
 
 /// A piece to make: the picture, the part, the new size, cut as a JPEG.
-type Job = (String, (u32, u32, u32, u32), (u32, u32), bool);
+type Job = (String, (u32, u32, u32, u32), (u32, u32), bool, Option<ClearColor>);
 
 /// Every piece made, on up to 4 cores.
 fn make_all(doc: &Document, jobs: &[Job], spill: Option<(&crate::spill::Spill, bool)>) -> HashMap<Job, Option<(ImageData, crate::jpeg_cut::Part)>> {
@@ -289,7 +291,7 @@ fn make_all(doc: &Document, jobs: &[Job], spill: Option<(&crate::spill::Spill, b
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(job) = jobs.get(i) else { break };
-                let made = doc.image_data.get(&job.0).and_then(|d| if job.3 { jpeg_part(d, job.1) } else { reworked(d, job.1, job.2).map(|r| (r, job.1)) });
+                let made = doc.image_data.get(&job.0).and_then(|d| if job.3 { jpeg_part(d, job.1) } else { reworked(d, job.4.map(|c| (job.0.as_str(), c)), job.1, job.2).map(|r| (r, job.1)) });
                 let made = match spill {
                     Some((spill, pack)) => made.map(|(data, part)| (spill.keep(data, pack), part)),
                     None => made,
@@ -322,15 +324,30 @@ pub fn jpeg_part(data: &ImageData, part: (u32, u32, u32, u32)) -> Option<(ImageD
 /// The part `part` (upright pixels) of a picture at `size` pixels, as
 /// lossless pixels: colours, bits, profile and see-through kept (a palette
 /// or fewer than 8 bits become 8-bit colours or gray when made smaller:
-/// averaged pixels need in-between values).
-pub fn reworked(data: &ImageData, part: (u32, u32, u32, u32), size: (u32, u32)) -> Option<ImageData> {
+/// averaged pixels need in-between values). `clear`: with this background
+/// taken out (and the picture's key).
+pub fn reworked(data: &ImageData, clear: Option<(&str, ClearColor)>, part: (u32, u32, u32, u32), size: (u32, u32)) -> Option<ImageData> {
+    let gone = match &clear {
+        Some((key, c)) => Some(crate::clear::mask(key, data, c)?),
+        None => None,
+    };
     let data = data.in_memory()?;
     let (sw, sh) = data.shown_size();
     let (l, t, r, b) = part;
     if r > sw || b > sh || r <= l || b <= t || size.0 == 0 || size.1 == 0 {
         return None;
     }
-    let (look, pixels, alpha) = crate::picture_file::upright_pixels(&data)?;
+    let (look, pixels, mut alpha) = crate::picture_file::upright_pixels(&data)?;
+    if let Some(gone) = gone {
+        let gone = crate::picture_file::turn_upright(&gone.solid, gone.width, gone.height, 1, data.orientation());
+        // (A 16-bit picture has a 16-bit channel.)
+        alpha = Some(match (alpha, look.alpha_bits()) {
+            (None, 16) => gone.iter().flat_map(|g| [*g, *g]).collect(),
+            (None, _) => gone,
+            (Some(own), 16) => own.as_chunks::<2>().0.iter().zip(&gone).flat_map(|(a, g)| ((u16::from_be_bytes(*a) as u32 * *g as u32 / 255) as u16).to_be_bytes()).collect(),
+            (Some(own), _) => own.iter().zip(&gone).map(|(a, g)| (*a as u32 * *g as u32 / 255) as u8).collect(),
+        });
+    }
     let alpha_look = Look { colors: Colors::Gray, bits: look.alpha_bits(), icc: None };
     let (cw, ch) = (r - l, b - t);
     let (mut look, mut pixels, mut alpha) = if part == (0, 0, sw, sh) {
@@ -466,6 +483,34 @@ mod tests {
     }
 
     #[test]
+    fn a_see_through_background_becomes_part_of_the_picture() {
+        use crate::model::{BoxShape, Color, ImageFill, ObjectKind, Style};
+        // CMYK, so nothing may turn into screen colours on the way: paper
+        // white around one full cyan pixel block.
+        let mut data = Vec::new();
+        for y in 0..20 {
+            for x in 0..20 {
+                data.extend_from_slice(if (5..15).contains(&x) && (5..15).contains(&y) { &[255, 0, 0, 0] } else { &[0, 0, 0, 0] });
+            }
+        }
+        let mut doc = Document::new();
+        doc.add_page(Length::from_mm(100.0), Length::from_mm(100.0));
+        let image = doc.add_image(ImageData::Pixels { width: 20, height: 20, look: Look { colors: Colors::Cmyk, bits: 8, icc: None }, data: data.clone(), alpha: None });
+        let clear = Some(ClearColor { color: Color { r: 255, g: 255, b: 255 }, near: 10 });
+        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image, mode: ImageMode::Fill, crop: None, tile_width: None, clear }) };
+        let at = Length::from_mm(20.0);
+        let id = doc.new_id();
+        doc.pages[0].objects.push(Object::new(id, ObjectKind::Rect(BoxShape { x: at, y: at, width: at, height: at, corner: Default::default(), style, turn: Default::default() })));
+        let p = prepare(&doc, &[0], None, false, false, None);
+        let fill = crate::model::style_of(&p.doc.find_object(id).unwrap().kind).unwrap().image.clone().unwrap();
+        assert_eq!(fill.clear, None);
+        let ImageData::Pixels { look, data: made, alpha, .. } = p.doc.image_data[&fill.image].as_ref() else { panic!() };
+        assert!(look.colors == Colors::Cmyk && *made == data, "its own colours, untouched");
+        let alpha = alpha.as_ref().unwrap();
+        assert_eq!((alpha[0], alpha[10 * 20 + 10]), (0, 255));
+    }
+
+    #[test]
     fn sharper_pictures_come_down_to_the_chosen_ppi_and_softer_ones_stay() {
         // 400 px over 2 inches (50.8 mm) = 200 ppi.
         let (doc, id) = with_picture(halves(), 50.8, 25.4, ImageMode::Fill);
@@ -547,7 +592,7 @@ mod tests {
             }
         }
         let pic = ImageData::Pixels { width: 4, height: 4, look: Look { colors: Colors::Gray, bits: 16, icc: None }, data, alpha: Some(alpha) };
-        let out = reworked(&pic, (0, 0, 4, 4), (1, 1)).unwrap();
+        let out = reworked(&pic, None, (0, 0, 4, 4), (1, 1)).unwrap();
         let ImageData::Pixels { data, alpha, look, .. } = out else { panic!() };
         assert_eq!(look.bits, 16);
         // The colour comes only from the solid half (white), half solid.

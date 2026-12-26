@@ -295,7 +295,7 @@ pub(crate) fn upright_pixels(data: &ImageData) -> Option<(Look, Vec<u8>, Option<
 }
 
 /// 8-bit pixels (n bytes each) turned upright by an EXIF orientation.
-fn turn_upright(raw: &[u8], w: u32, h: u32, n: usize, orientation: u8) -> Vec<u8> {
+pub(crate) fn turn_upright(raw: &[u8], w: u32, h: u32, n: usize, orientation: u8) -> Vec<u8> {
     if !(2..=8).contains(&orientation) {
         return raw.to_vec();
     }

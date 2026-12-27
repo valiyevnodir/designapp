@@ -5,7 +5,7 @@ What comes next is in "The order of work" (owner, 24-26 Dec 2026). The rest is t
 ## The order of work (rest of the DTP version)
 Each step starts with its own questions to the owner.
 
-1. **Small fixes:** the 3x3 reference grid applies to resizing, moving, rotating and typed numbers; equal gaps between objects shown like in Figma, not as red lines.
+1. **Small fixes** (done, 27 Dec): the 3x3 reference grid applies to resizing, moving, rotating and typed numbers; equal gaps between objects shown like in Figma, not as red lines.
 2. **Version history** (added 26 Dec): go back to any earlier state of a document, also after closing it.
 3. **Hyphenation** (questions among others: which languages), with the **baseline grid** (added 26 Dec).
 4. **Two-language books** (added 26 Dec): two texts side by side, one on the left pages and one on the right pages (or in two columns), that add pages together; optionally with paragraphs starting at the same height.

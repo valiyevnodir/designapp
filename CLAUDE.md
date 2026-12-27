@@ -84,7 +84,9 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 
 Steps 1-22 are done and merged into `main` (Step 22: pull request 1, 27 Dec 2026, see `step-22.md`). Memory for big files: see `big-documents.md`.
 
-**Now: ROADMAP number 1, small fixes,** built on the branch `fix/reference-grid-and-gaps` (see `small-fixes-grid-gaps.md`); waiting for the owner's test, then a pull request when the owner says so. After that: number 2, version history (questions first).
+ROADMAP number 1 (small fixes) is done and merged (pull request 2, 27 Dec 2026, see `small-fixes-grid-gaps.md`).
+
+**Now: ROADMAP number 2, version history,** on the branch `feature/version-history` (only these notes so far). Start with the questions to the owner.
 
 **What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 

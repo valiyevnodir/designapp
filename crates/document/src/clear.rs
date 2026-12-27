@@ -23,8 +23,9 @@ pub struct ClearColor {
     pub everywhere: bool,
 }
 
-/// The closeness a photo starts with.
-pub const NEAR: u8 = 10;
+/// What a photo starts with (owner, 27 Dec: enough for the whole background
+/// round an object on white; the panel shows it as Closeness 40 %).
+pub const NEAR: u8 = 60;
 
 /// A see-through channel for the photo's stored pixels: 0 = clear.
 #[derive(Debug, PartialEq)]
@@ -212,13 +213,13 @@ mod tests {
         let photo = ring();
         let color = edge_color(&photo).unwrap();
         assert_eq!(color, Color { r: 238, g: 238, b: 238 });
-        let m = mask("ring", &photo, &ClearColor { color, near: NEAR, everywhere: false }).unwrap();
+        let m = mask("ring", &photo, &ClearColor { color, near: 10, everywhere: false }).unwrap();
         let at = |x: usize, y: usize| m.solid[y * 40 + x];
         assert_eq!((at(0, 0), at(20, 2)), (0, 0), "background");
         assert_eq!(at(9, 20), 255, "the ring");
         assert_eq!(at(20, 20), 255, "the same gray inside the ring stays");
         // Another colour: nothing goes.
-        let white = mask("ring", &photo, &ClearColor { color: Color { r: 255, g: 0, b: 0 }, near: NEAR, everywhere: false }).unwrap();
+        let white = mask("ring", &photo, &ClearColor { color: Color { r: 255, g: 0, b: 0 }, near: 10, everywhere: false }).unwrap();
         assert!(white.solid.iter().all(|s| *s == 255));
     }
 
@@ -226,7 +227,7 @@ mod tests {
     fn everywhere_takes_a_colour_out_inside_the_photo_too() {
         let photo = ring();
         let at = |clear: ClearColor, x: usize| mask("ring", &photo, &clear).unwrap().solid[20 * 40 + x];
-        let gray = ClearColor { color: Color { r: 238, g: 238, b: 238 }, near: NEAR, everywhere: true };
+        let gray = ClearColor { color: Color { r: 238, g: 238, b: 238 }, near: 10, everywhere: true };
         assert_eq!([at(gray, 0), at(gray, 9), at(gray, 20)], [0, 255, 0], "the gray inside the ring goes as well");
         // A colour that is nowhere at the edge: the ring's own.
         let dark = ClearColor { color: Color { r: 30, g: 60, b: 90 }, ..gray };
@@ -234,6 +235,20 @@ mod tests {
         let edge_only = ClearColor { everywhere: false, ..dark };
         assert_eq!(at(edge_only, 9), 255);
         assert!(!serde_json::to_string(&edge_only).unwrap().contains("everywhere"), "left out of files as long as it is off");
+    }
+
+    #[test]
+    fn what_a_photo_starts_with_takes_the_whole_background_of_an_object_on_white() {
+        // White that darkens to a soft shadow round a black box.
+        let w = 60usize;
+        let data: Vec<u8> = (0..w * w)
+            .map(|i| {
+                let d = (i % w).abs_diff(30).max((i / w).abs_diff(30));
+                if d <= 10 { 0 } else { (150 + (d - 11) * 8).min(255) as u8 }
+            })
+            .collect();
+        let solid = solid_of(w, w, 1, &data, None, &ClearColor { color: Color { r: 255, g: 255, b: 255 }, near: NEAR, everywhere: false });
+        assert!((0..w * w).all(|i| solid[i] == if data[i] == 0 { 255 } else { 0 }), "all of the shadow goes, all of the box stays");
     }
 
     #[test]

@@ -34,6 +34,12 @@ const ROW: f64 = 32.0;
 const FIELD_H: f64 = 26.0;
 const MODES: [ImageMode; 4] = [ImageMode::Fill, ImageMode::Fit, ImageMode::Crop, ImageMode::Tile];
 
+/// The panel shows how close a colour must be to count as background (100 % =
+/// only exactly this colour; owner, 27 Dec); files hold how far away it may be.
+fn closeness(near: u8) -> u8 {
+    100 - near.min(100)
+}
+
 /// One value shared by all, or "Mixed".
 fn same<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Option<Option<T>> {
     let mut out = None;
@@ -130,9 +136,9 @@ impl App {
             c.push(Control::Field { id: CLEAR_HEX, rect: [sx + FIELD_H + 6.0, r[1], r[2], r[3]], text: color.map_or_else(|| tr!("mixed"), |c| ui::hex_text([c.r, c.g, c.b])), label: None, scrub: false });
             y += ROW;
             let r = row(y);
-            let text = near.map_or_else(|| tr!("mixed"), |n| tr!("image-clear-near", percent = n as u32));
+            let text = near.map_or_else(|| tr!("mixed"), |n| tr!("image-clear-near", percent = closeness(n) as u32));
             c.push(Control::Note { rect: [left, y, left + 128.0, y + ROW], text, dim: true });
-            c.push(Control::Slider { id: CLEAR_NEAR, rect: [left + 134.0, r[1], right - 6.0, r[3]], min: 0.0, max: 100.0, value: near.map(|n| n as f64) });
+            c.push(Control::Slider { id: CLEAR_NEAR, rect: [left + 134.0, r[1], right - 6.0, r[3]], min: 0.0, max: 100.0, value: near.map(|n| closeness(n) as f64) });
             y += ROW;
             let all = clears.iter().flatten().all(|c| c.everywhere);
             c.push(Control::Toggle { id: CLEAR_ALL, rect: row(y), label: tr!("image-clear-all"), on: all });
@@ -200,7 +206,7 @@ impl App {
     }
 
     pub fn image_slide(&mut self, v: f64) {
-        self.change_clear(|c| c.near = v.round().clamp(0.0, 100.0) as u8, true);
+        self.change_clear(|c| c.near = closeness(v.round().clamp(0.0, 100.0) as u8), true);
     }
 
     fn set_tile(&mut self, width: Length, live: bool) {

@@ -117,7 +117,17 @@ impl DrawTool {
         snap_distance: Length,
         keys: Keys,
     ) {
-        let targets = snap::targets_with(doc, page, &[], self.aids);
+        let mut targets = snap::targets_with(doc, page, &[], self.aids);
+        // Drawn inside a frame, its contents are the neighbours (an auto
+        // layout frame places the new shape itself: none).
+        let objects = doc.pages.get(page).map_or(&[][..], |p| &p.objects);
+        let frame = crate::reorder::frame_under(objects, at, false).and_then(|f| doc.find_object(f));
+        if let Some(ObjectKind::Frame(f)) = frame.map(|o| &o.kind) {
+            targets.siblings = match f.layout {
+                Some(_) => Vec::new(),
+                None => f.children.iter().filter_map(crate::hit::bounds).collect(),
+            };
+        }
         let (start, guides) = snap::snap_point((pt(at.0), pt(at.1)), &targets, snap_distance, keys.ctrl, self.step);
         self.drawing = Some(Drawing {
             page,
@@ -142,7 +152,20 @@ impl DrawTool {
         }
         d.dragged = true;
         d.keys = keys;
-        let (end, _) = snap::snap_point((pt(at.0), pt(at.1)), &d.targets, snap_distance, keys.ctrl, self.step);
+        let to = (pt(at.0), pt(at.1));
+        // Also where a gap to a neighbour becomes equal to another gap.
+        let mut targets = std::borrow::Cow::Borrowed(&d.targets);
+        if self.shape != Shape::Line && !keys.ctrl && !d.targets.siblings.is_empty() {
+            let from = if keys.alt { (d.start.0 + d.start.0 - to.0, d.start.1 + d.start.1 - to.1) } else { d.start };
+            let m = crate::hit::Bounds::from_corners(from, to);
+            let line = |at: Length| snap::Line { at, from: at, to: at };
+            let t = targets.to_mut();
+            let xs = snap::spacing_edges(&m, &d.targets.siblings, true, to.0 >= d.start.0, !keys.alt);
+            let ys = snap::spacing_edges(&m, &d.targets.siblings, false, to.1 >= d.start.1, !keys.alt);
+            t.xs.extend(xs.into_iter().map(line));
+            t.ys.extend(ys.into_iter().map(line));
+        }
+        let (end, _) = snap::snap_point(to, &targets, snap_distance, keys.ctrl, self.step);
         d.end = end;
     }
 
@@ -187,6 +210,15 @@ impl DrawTool {
             Some(b) => snap::guides(&b, &d.targets),
             None => d.start_guides.clone(),
         }
+    }
+
+    /// The equal gaps to show while drawing.
+    pub fn equal_gaps(&self) -> Vec<snap::EqualGap> {
+        let Some(d) = self.drawing.as_ref().filter(|d| !d.keys.ctrl && self.shape != Shape::Line) else {
+            return Vec::new();
+        };
+        let drawn = self.preview().and_then(|kind| crate::hit::geometry_bounds(&kind));
+        drawn.map_or(Vec::new(), |b| snap::equal_gaps(&b, &d.targets.siblings))
     }
 
     /// Esc: stop without making anything.
@@ -394,6 +426,21 @@ mod tests {
         let mut doc = Document::sample(); // the rect's top edge is at y 217 mm
         let o = draw(&mut doc, Shape::Rectangle, p(130.4, 217.6), p(160.0, 240.0), Keys::default()).unwrap();
         assert_eq!(bounds(&o).1, mm(217.0));
+    }
+
+    #[test]
+    fn drawing_stops_where_the_gaps_are_equal() {
+        let mut doc = blank();
+        draw(&mut doc, Shape::Rectangle, p(10.0, 50.0), p(30.0, 80.0), Keys::default()).unwrap();
+        draw(&mut doc, Shape::Rectangle, p(90.0, 50.0), p(110.0, 80.0), Keys { ctrl: true, ..Keys::default() }).unwrap();
+        // From 37 (a 7 mm gap): the right edge is pulled to 83.
+        let mut tool = DrawTool::new(Shape::Rectangle);
+        tool.press(&doc, 0, p(37.0, 55.0), SNAP, Keys::default());
+        tool.drag(p(82.4, 72.0), THRESHOLD, SNAP, Keys::default());
+        let gaps = tool.equal_gaps();
+        assert_eq!(gaps.iter().map(|g| g.size).collect::<Vec<_>>(), vec![mm(7.0), mm(7.0)]);
+        tool.drag(p(78.0, 72.0), THRESHOLD, SNAP, Keys::default());
+        assert!(tool.equal_gaps().is_empty());
     }
 
     #[test]

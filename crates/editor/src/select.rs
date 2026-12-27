@@ -14,7 +14,7 @@
 use document::units::Step;
 use crate::hit::{self, Bounds};
 use crate::draw::Keys;
-use crate::snap::{self, Axis, Guide, RefPoint, Targets};
+use crate::snap::{self, Axis, EqualGap, Guide, RefPoint, Targets};
 use document::edit::Command;
 use document::history::History;
 use document::model::{Document, Id, Object};
@@ -51,6 +51,8 @@ enum Gesture {
         moved: (Length, Length),
         /// The lines it is snapped to right now.
         guides: Vec<Guide>,
+        /// Gaps to its neighbours that are equal right now.
+        gaps: Vec<EqualGap>,
         /// The diagonal guide it is snapped onto right now, if any.
         slant: Option<document::model::Slant>,
         /// ONE turned shape: its own corners, edge middles and middle at the
@@ -81,6 +83,7 @@ enum Gesture {
         targets: Targets,
         changed: bool,
         guides: Vec<Guide>,
+        gaps: Vec<EqualGap>,
         /// The diagonal guide the dragged handle is snapped onto, if any.
         slant: Option<document::model::Slant>,
         /// The shape was pulled to its picture's own proportions.
@@ -213,24 +216,27 @@ impl Handle {
 struct EdgeSnap<'a> {
     lines: &'a [snap::Line],
     distance: Length,
-    keys: Keys,
+    /// Ctrl: no snapping, no rounding.
+    free: bool,
+    /// The middle stays: the other edge moves the opposite way.
+    centered: bool,
     snapping: bool,
     step: Step,
 }
 
 /// One axis of a handle drag: the new low and high edges.
 fn resize_axis(lo: Length, hi: Length, side: i8, raw: Length, how: &EdgeSnap) -> (Length, Length) {
-    let EdgeSnap { lines, distance, keys, snapping, step } = *how;
+    let EdgeSnap { lines, distance, free, centered, snapping, step } = *how;
     if side == 0 {
         return (lo, hi);
     }
     let min = Length::from_mm(MIN_SIZE_MM);
     let dragged = if side < 0 { lo } else { hi };
     let mut edge = dragged + raw;
-    if !keys.ctrl {
+    if !free {
         edge = snap::snap_value(edge, lines, distance, snapping, step);
     }
-    if keys.alt {
+    if centered {
         // From the center: the other edge moves the opposite way.
         let twice_center = lo.units() + hi.units();
         let half = ((edge.units() * 2 - twice_center).abs() / 2).max(min.units() / 2);
@@ -244,6 +250,20 @@ fn resize_axis(lo: Length, hi: Length, side: i8, raw: Length, how: &EdgeSnap) ->
         (edge.min(hi - min), hi)
     } else {
         (lo, edge.max(lo + min))
+    }
+}
+
+/// Two edges set `size` apart; `stays`: 0 the low edge stays, 1 the middle,
+/// 2 the high edge.
+fn sized(lo: Length, hi: Length, stays: usize, size: Length) -> (Length, Length) {
+    match stays {
+        0 => (lo, lo + size),
+        1 => {
+            let twice = lo.units() + hi.units();
+            let low = Length::from_units((twice - size.units()).div_euclid(2));
+            (low, low + size)
+        }
+        _ => (hi - size, hi),
     }
 }
 
@@ -273,7 +293,7 @@ fn turned_snap(
     m: kurbo::Affine,
     edges: &mut (Length, Length, Length, Length),
     (mx, my): (i8, i8),
-    alt: bool,
+    centered: (bool, bool),
     targets: &snap::Targets,
     distance: Length,
 ) -> Option<(Vec<Guide>, Option<document::model::Slant>)> {
@@ -289,18 +309,18 @@ fn turned_snap(
             acc
         })
     };
-    // Moves one edge (and with Alt the other one the opposite way).
-    let set = |lo: &mut Length, hi: &mut Length, side: i8, to: Length| {
+    // Moves one edge (from the middle: the other one the opposite way).
+    let set = |lo: &mut Length, hi: &mut Length, side: i8, both: bool, to: Length| {
         if side < 0 {
             let d = to - *lo;
             *lo = to;
-            if alt {
+            if both {
                 *hi = *hi - d;
             }
         } else {
             let d = to - *hi;
             *hi = to;
-            if alt {
+            if both {
                 *lo = *lo - d;
             }
         }
@@ -318,8 +338,8 @@ fn turned_snap(
         let q = kurbo::Point::new(sx.to_pt(), sy.to_pt());
         let local = inv * q;
         let (mut l, mut r, mut t, mut b) = *edges;
-        set(&mut l, &mut r, mx, pt(local.x));
-        set(&mut t, &mut b, my, pt(local.y));
+        set(&mut l, &mut r, mx, centered.0, pt(local.x));
+        set(&mut t, &mut b, my, centered.1, pt(local.y));
         let min = Length::from_mm(MIN_SIZE_MM);
         if r - l < min || b - t < min {
             return None;
@@ -378,10 +398,10 @@ fn turned_snap(
     let (mut l, mut r, mut tp, mut b) = *edges;
     if horizontal {
         let now = if side < 0 { l } else { r };
-        set(&mut l, &mut r, side, now + pt(t));
+        set(&mut l, &mut r, side, centered.0, now + pt(t));
     } else {
         let now = if side < 0 { tp } else { b };
-        set(&mut tp, &mut b, side, now + pt(t));
+        set(&mut tp, &mut b, side, centered.1, now + pt(t));
     }
     let min = Length::from_mm(MIN_SIZE_MM);
     if r - l < min || b - tp < min {
@@ -779,6 +799,7 @@ impl SelectTool {
                     targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                     changed: false,
                     guides: Vec::new(),
+                    gaps: Vec::new(),
                     slant: None,
                     ratio: false,
                     turned: Some(Box::new(TurnedResize { real: o.clone(), matrix, own })),
@@ -794,6 +815,7 @@ impl SelectTool {
                     targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                     changed: false,
                     guides: Vec::new(),
+                    gaps: Vec::new(),
                     slant: None,
                     ratio: false,
                     turned: None,
@@ -922,6 +944,7 @@ impl SelectTool {
                         targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                         moved: (Length::default(), Length::default()),
                         guides: Vec::new(),
+                        gaps: Vec::new(),
                         slant: None,
                         points: turned_points(&self.selected(doc)),
                         copy: None,
@@ -994,6 +1017,7 @@ impl SelectTool {
                         targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
                         moved: (Length::from_units(0), Length::from_units(0)),
                         guides: Vec::new(),
+                        gaps: Vec::new(),
                         slant: None,
                         points: turned_points(&self.selected(doc)),
                         copy,
@@ -1023,6 +1047,7 @@ impl SelectTool {
                 targets,
                 moved,
                 guides,
+                gaps,
                 slant,
                 points,
                 ..
@@ -1091,12 +1116,10 @@ impl SelectTool {
                     right: b.right + dx,
                     bottom: b.bottom + dy,
                 };
-                *guides = if free || !snapping {
-                    Vec::new()
+                (*guides, *gaps) = if free || !snapping {
+                    (Vec::new(), Vec::new())
                 } else {
-                    let mut g = snap::guides(&now, targets);
-                    g.extend(snap::spacing_guides(&now, &targets.siblings));
-                    g
+                    (snap::guides(&now, targets), snap::equal_gaps(&now, &targets.siblings))
                 };
                 let want = (dx, dy);
                 if want == *moved {
@@ -1143,8 +1166,8 @@ impl SelectTool {
 
     /// A handle is being dragged to `at`: resize the selection as one.
     fn resize_to(&mut self, doc: &mut Document, at: (f64, f64), distance: Length, keys: Keys) -> bool {
-        let (snapping, step) = (self.snapping, self.step);
-        let Gesture::Resizing { handle, start, start_bounds: b, originals, targets, changed, guides, slant, ratio, turned } =
+        let (snapping, step, grid) = (self.snapping, self.step, self.reference);
+        let Gesture::Resizing { handle, start, start_bounds: b, originals, targets, changed, guides, gaps, slant, ratio, turned } =
             &mut self.gesture
         else {
             return false;
@@ -1181,9 +1204,9 @@ impl SelectTool {
             for at in [picture[1], picture[3]] {
                 lines.ys.push(snap::Line { at: pt(at), from: xf, to: xt });
             }
-            let keys = Keys { ctrl: false, shift: false, ..keys };
-            let x = EdgeSnap { lines: &lines.xs, distance, keys, snapping, step };
-            let y = EdgeSnap { lines: &lines.ys, distance, keys, snapping, step };
+            // (Cropping moves only the dragged sides, whatever the grid says.)
+            let x = EdgeSnap { lines: &lines.xs, distance, free: false, centered: keys.alt, snapping, step };
+            let y = EdgeSnap { lines: &lines.ys, distance, free: false, centered: keys.alt, snapping, step };
             // Work on the shape's own box (without its outline): the outline
             // sits on it, so both move by the same amounts.
             let (left, right) = resize_axis(geometry.left, geometry.right, mx, raw.0, &x);
@@ -1193,17 +1216,33 @@ impl SelectTool {
             let _ = Command::Replace { object: object.clone() }.apply(doc);
             *changed = object != originals[0];
             *slant = None;
+            gaps.clear();
             *guides = if snapping { snap::guides(&nb, &lines) } else { Vec::new() };
             return true;
         }
 
-        // Dragged past the opposite edge (with Alt: past the middle): the
+        // What stays where it is, on each axis (0 = the low edge, 1 = the
+        // middle, 2 = the high edge): the point chosen in the 3 x 3 grid
+        // (owner, 27 Dec 2026). On the dragged side itself: the opposite
+        // side. Alt: always the middle.
+        let flips = turned.as_ref().map_or((false, false), |t| t.own.flips);
+        let grid = grid.mirrored(flips.0, flips.1);
+        let stay = |side: i8, chosen: usize| match side {
+            _ if keys.alt || chosen == 1 => 1,
+            0 => chosen,
+            s if s < 0 => 2,
+            _ => 0,
+        };
+        let centered = (stay(mx, grid.column()) == 1, stay(my, grid.row()) == 1);
+
+        // Dragged past the opposite edge (from the middle: past that): the
         // selection flips (owner, 2 Dec 2026). It is mirrored across the
         // edge that stays (or the middle) and resized from there on.
         let mut working = originals.clone();
         let mut bx = *b;
         for horizontal in [true, false] {
-            let (lo, hi, side, d) = if horizontal { (bx.left, bx.right, mx, raw.0) } else { (bx.top, bx.bottom, my, raw.1) };
+            let (lo, hi, side, d, both) =
+                if horizontal { (bx.left, bx.right, mx, raw.0, centered.0) } else { (bx.top, bx.bottom, my, raw.1, centered.1) };
             if side == 0 {
                 continue;
             }
@@ -1211,7 +1250,7 @@ impl SelectTool {
             let dragged = if side < 0 { lo } else { hi };
             let target = dragged + d;
             // The line it is mirrored across, doubled (whole units).
-            let twice_axis = if keys.alt { twice_mid } else if side < 0 { 2 * hi.units() } else { 2 * lo.units() };
+            let twice_axis = if both { twice_mid } else if side < 0 { 2 * hi.units() } else { 2 * lo.units() };
             let crossed = if side < 0 { 2 * target.units() > twice_axis } else { 2 * target.units() < twice_axis };
             if !crossed {
                 continue;
@@ -1232,12 +1271,28 @@ impl SelectTool {
             }
         }
         let b = &bx;
+        let (stay_x, stay_y) = (stay(mx, grid.column()), stay(my, grid.row()));
 
         // A turned shape: free edges, snapped in page space (below), else
         // its own SIZE in whole steps (its edges lie across the page's lines).
-        let edge_keys = if turned.is_some() { Keys { ctrl: true, ..keys } } else { keys };
-        let x = EdgeSnap { lines: &targets.xs, distance, keys: edge_keys, snapping, step };
-        let y = EdgeSnap { lines: &targets.ys, distance, keys: edge_keys, snapping, step };
+        let free = turned.is_some() || keys.ctrl;
+        // Upright: also where a gap to a neighbour becomes equal to another.
+        let (mut xs, mut ys) = (std::borrow::Cow::Borrowed(&targets.xs), std::borrow::Cow::Borrowed(&targets.ys));
+        if !free && snapping && !targets.siblings.is_empty() {
+            let rough = |lines, centered| EdgeSnap { lines, distance, free: true, centered, snapping, step };
+            let (left, right) = resize_axis(b.left, b.right, mx, raw.0, &rough(&targets.xs, centered.0));
+            let (top, bottom) = resize_axis(b.top, b.bottom, my, raw.1, &rough(&targets.ys, centered.1));
+            let m = Bounds { left, top, right, bottom };
+            let line = |at: Length| snap::Line { at, from: at, to: at };
+            if mx != 0 {
+                xs.to_mut().extend(snap::spacing_edges(&m, &targets.siblings, true, mx > 0, !centered.0).into_iter().map(line));
+            }
+            if my != 0 {
+                ys.to_mut().extend(snap::spacing_edges(&m, &targets.siblings, false, my > 0, !centered.1).into_iter().map(line));
+            }
+        }
+        let x = EdgeSnap { lines: &xs, distance, free, centered: centered.0, snapping, step };
+        let y = EdgeSnap { lines: &ys, distance, free, centered: centered.1, snapping, step };
         let (mut left, mut right) = resize_axis(b.left, b.right, mx, raw.0, &x);
         let (mut top, mut bottom) = resize_axis(b.top, b.bottom, my, raw.1, &y);
         let mut turned_guides = Vec::new();
@@ -1245,7 +1300,7 @@ impl SelectTool {
         let snapped = match turned.as_ref() {
             Some(t) if snapping && !keys.ctrl => {
                 let mut edges = (left, right, top, bottom);
-                let hit = turned_snap(t.matrix, &mut edges, (mx, my), keys.alt, targets, distance);
+                let hit = turned_snap(t.matrix, &mut edges, (mx, my), centered, targets, distance);
                 (left, right, top, bottom) = edges;
                 hit.map(|(g, s)| {
                     turned_guides = g;
@@ -1256,12 +1311,12 @@ impl SelectTool {
             _ => false,
         };
         if turned.is_some() && !keys.ctrl && !snapped {
-            let whole = |lo: &mut Length, hi: &mut Length, side: i8| {
+            let whole = |lo: &mut Length, hi: &mut Length, side: i8, both: bool| {
                 if side == 0 {
                     return;
                 }
                 let size = round_to_step(*hi - *lo, step).max(Length::from_mm(MIN_SIZE_MM));
-                if keys.alt {
+                if both {
                     let twice = lo.units() + hi.units();
                     *lo = Length::from_units((twice - size.units()).div_euclid(2));
                     *hi = Length::from_units((twice + size.units()).div_euclid(2));
@@ -1271,8 +1326,8 @@ impl SelectTool {
                     *hi = *lo + size;
                 }
             };
-            whole(&mut left, &mut right, mx);
-            whole(&mut top, &mut bottom, my);
+            whole(&mut left, &mut right, mx, centered.0);
+            whole(&mut top, &mut bottom, my, centered.1);
         }
 
         // Diagonal guides win over the whole-step rounding too: a dragged
@@ -1284,12 +1339,26 @@ impl SelectTool {
             let hy = match my { -1 => top, 1 => bottom, _ => mid(top, bottom) };
             let on = |v: Length, lines: &[snap::Line]| lines.iter().any(|l| l.at == v);
             // An axis that does not move, or is caught by a straight line, stays.
-            let x_fixed = mx == 0 || on(hx, &targets.xs);
-            let y_fixed = my == 0 || on(hy, &targets.ys);
+            let x_fixed = mx == 0 || on(hx, &xs);
+            let y_fixed = my == 0 || on(hy, &ys);
             if let Some(((nx, ny), s)) = snap::onto_slant((hx, hy), x_fixed, y_fixed, &targets.slants, distance) {
                 let (mut l, mut r, mut t, mut bt) = (left, right, top, bottom);
-                match mx { -1 => l = nx, 1 => r = nx, _ => {} }
-                match my { -1 => t = ny, 1 => bt = ny, _ => {} }
+                // (From the middle: the other edge goes the opposite way.)
+                let opposite = |lo: Length, hi: Length, to: Length| lo + hi - to;
+                match mx {
+                    0 => {}
+                    s => {
+                        let other = if centered.0 { opposite(l, r, nx) } else if s < 0 { r } else { l };
+                        (l, r) = if s < 0 { (nx, other) } else { (other, nx) };
+                    }
+                }
+                match my {
+                    0 => {}
+                    s => {
+                        let other = if centered.1 { opposite(t, bt, ny) } else if s < 0 { bt } else { t };
+                        (t, bt) = if s < 0 { (ny, other) } else { (other, ny) };
+                    }
+                }
                 let min = Length::from_mm(0.1);
                 if r - l >= min && bt - t >= min {
                     (left, right, top, bottom) = (l, r, t, bt);
@@ -1314,12 +1383,10 @@ impl SelectTool {
             let (gw, gh) = ((right - left - ox).units() as f64, (bottom - top - oy).units() as f64);
             let near = |a: f64, b: f64| (a - b).abs() <= distance.units() as f64;
             let set_w = |w: f64, left: &mut Length, right: &mut Length| {
-                let w = Length::from_units(w.round() as i64) + ox;
-                if mx > 0 { *right = *left + w } else { *left = *right - w }
+                (*left, *right) = sized(*left, *right, stay_x, Length::from_units(w.round() as i64) + ox);
             };
             let set_h = |h: f64, top: &mut Length, bottom: &mut Length| {
-                let h = Length::from_units(h.round() as i64) + oy;
-                if my > 0 { *bottom = *top + h } else { *top = *bottom - h }
+                (*top, *bottom) = sized(*top, *bottom, stay_y, Length::from_units(h.round() as i64) + oy);
             };
             let (dw, dh) = ((gh * r - gw).abs(), (gw / r - gh).abs());
             if mx != 0 && (my == 0 || dw <= dh) && near(gh * r, gw) {
@@ -1333,8 +1400,8 @@ impl SelectTool {
 
         // Shift: keep the proportion. A corner follows whichever side the mouse
         // is further out on (the larger of the two sizes, like Figma), so the
-        // box never jumps; an edge handle stretches the other side around its
-        // middle.
+        // box never jumps; an edge handle stretches the other side too, away
+        // from the point that stays.
         if keys.shift && b.width().units() > 0 && b.height().units() > 0 {
             let fx = (right - left).units() as f64 / b.width().units() as f64;
             let fy = (bottom - top).units() as f64 / b.height().units() as f64;
@@ -1343,22 +1410,9 @@ impl SelectTool {
                 (_, 0) => fx,
                 _ => fx.max(fy),
             };
-            let fit = |lo: Length, hi: Length, side: i8, size: f64| -> (Length, Length) {
-                let size = Length::from_units(size.round() as i64);
-                match side {
-                    _ if keys.alt || side == 0 => {
-                        let twice = lo.units() + hi.units();
-                        (
-                            Length::from_units((twice - size.units()).div_euclid(2)),
-                            Length::from_units((twice + size.units()).div_euclid(2)),
-                        )
-                    }
-                    -1 => (hi - size, hi),
-                    _ => (lo, lo + size),
-                }
-            };
-            (left, right) = fit(b.left, b.right, mx, b.width().units() as f64 * f);
-            (top, bottom) = fit(b.top, b.bottom, my, b.height().units() as f64 * f);
+            let fit = |lo: Length, hi: Length, stays: usize, size: f64| sized(lo, hi, stays, Length::from_units(size.round() as i64));
+            (left, right) = fit(b.left, b.right, stay_x, b.width().units() as f64 * f);
+            (top, bottom) = fit(b.top, b.bottom, stay_y, b.height().units() as f64 * f);
         }
 
         // Resize the original objects to the new box, exactly.
@@ -1381,9 +1435,10 @@ impl SelectTool {
                 objects = o;
             }
         }
-        // Centered resizes keep the middle exactly; put the box where asked.
+        // Put the point that stays exactly where it was.
         if let Some(now) = hit::bounds_of_all(objects.iter()) {
-            let (dx, dy) = (left - now.left, top - now.top);
+            let dx = snap::pick(stay_x, left, right) - snap::pick(stay_x, now.left, now.right);
+            let dy = snap::pick(stay_y, top, bottom) - snap::pick(stay_y, now.top, now.bottom);
             if dx.units() != 0 || dy.units() != 0 {
                 for o in &mut objects {
                     crate::props::translate_object(o, dx, dy);
@@ -1420,16 +1475,30 @@ impl SelectTool {
             }
             *changed = objects[..] != [t.real.clone()];
             *guides = turned_guides;
+            gaps.clear();
             return true;
         }
         for object in &objects {
             let _ = Command::Replace { object: object.clone() }.apply(doc);
         }
+        // An auto layout frame whose height follows its contents (or width):
+        // the point that stays does so there too.
+        let mut now = hit::bounds_of_all(objects.iter());
+        if let [Object { id, kind: document::model::ObjectKind::Frame(document::model::Frame { layout: Some(_), .. }), .. }] = objects[..] {
+            let placed = doc.find_object(id).and_then(hit::bounds).filter(|_| crate::reorder::layout_parent(doc, id).is_none());
+            if let Some(nb) = placed {
+                let dx = snap::pick(stay_x, left, right) - snap::pick(stay_x, nb.left, nb.right);
+                let dy = snap::pick(stay_y, top, bottom) - snap::pick(stay_y, nb.top, nb.bottom);
+                if dx.units() != 0 || dy.units() != 0 {
+                    let _ = Command::Move { ids: vec![id], dx, dy }.apply(doc);
+                }
+                now = doc.find_object(id).and_then(hit::bounds);
+            }
+        }
         *changed = objects != *originals;
-        *guides = if keys.ctrl || !snapping {
-            Vec::new()
-        } else {
-            hit::bounds_of_all(objects.iter()).map_or(Vec::new(), |nb| snap::guides(&nb, targets))
+        (*guides, *gaps) = match now {
+            Some(nb) if !keys.ctrl && snapping => (snap::guides(&nb, targets), snap::equal_gaps(&nb, &targets.siblings)),
+            _ => (Vec::new(), Vec::new()),
         };
         true
     }
@@ -1644,6 +1713,14 @@ impl SelectTool {
     pub fn guides(&self) -> &[Guide] {
         match &self.gesture {
             Gesture::Moving { guides, .. } | Gesture::Resizing { guides, .. } => guides,
+            _ => &[],
+        }
+    }
+
+    /// The equal gaps to show right now.
+    pub fn equal_gaps(&self) -> &[EqualGap] {
+        match &self.gesture {
+            Gesture::Moving { gaps, .. } | Gesture::Resizing { gaps, .. } => gaps,
             _ => &[],
         }
     }
@@ -2436,5 +2513,111 @@ mod tests {
         let b = outer(&doc, ids[0]);
         assert!((b.right - Length::from_mm(150.5)).units().abs() <= 2, "{}", b.right.to_mm());
         assert!(tool.slant_guide().is_some(), "shown in red");
+    }
+
+    #[test]
+    fn dragging_a_handle_keeps_the_chosen_grid_point() {
+        let mm = Length::from_mm;
+        // The rect is 20..120 x 217..267 mm. Its right edge goes 10 mm out.
+        for (point, box_x) in [
+            (RefPoint::TopLeft, (20.0, 130.0)),
+            (RefPoint::Center, (10.0, 130.0)),
+            (RefPoint::Bottom, (10.0, 130.0)),
+            (RefPoint::Right, (20.0, 130.0)),
+        ] {
+            let (mut doc, ids, mut tool, mut h) = setup();
+            tool.reference = point;
+            tool.snapping = false;
+            click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+            resize(&mut tool, &mut doc, p(120.0, 242.0), p(130.0, 242.0), Keys::default());
+            let b = outer(&doc, ids[0]);
+            assert_eq!((b.left, b.right), (mm(box_x.0), mm(box_x.1)), "{point:?}");
+            assert_eq!((b.top, b.bottom), (mm(217.0), mm(267.0)), "{point:?}: the height stays");
+            tool.escape(&mut doc);
+            // With Shift the height grows too (110%), away from the point.
+            tool.reference = if point == RefPoint::Bottom { RefPoint::BottomLeft } else { RefPoint::TopLeft };
+            let shift = Keys { shift: true, ..Keys::default() };
+            resize(&mut tool, &mut doc, p(120.0, 242.0), p(130.0, 242.0), shift);
+            let b = outer(&doc, ids[0]);
+            let expected = if point == RefPoint::Bottom { (212.0, 267.0) } else { (217.0, 272.0) };
+            assert_eq!((b.top, b.bottom), (mm(expected.0), mm(expected.1)), "{point:?}");
+        }
+    }
+
+    #[test]
+    fn from_the_centre_a_turned_shape_grows_both_ways_and_flips_past_the_middle() {
+        let mm = Length::from_mm;
+        let (mut doc, ids, mut tool, mut h) = setup();
+        if let Some(document::model::ObjectKind::Rect(b)) = doc.find_object_mut(ids[0]).map(|o| &mut o.kind) {
+            b.turn = document::turn::Turn { angle: 90 * document::turn::DEGREE, ..Default::default() };
+        }
+        tool.reference = RefPoint::Center;
+        tool.snapping = false;
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        // Upright: y 192..292. The top goes 10 mm up, so the bottom 10 down.
+        let boxes = drag_through(&mut tool, &mut doc, ids[0], p(70.0, 192.0), &[p(70.0, 182.0), p(70.0, 262.0)]);
+        assert_eq!((boxes[0].top, boxes[0].bottom), (mm(182.0), mm(302.0)));
+        assert_eq!((boxes[1].top, boxes[1].bottom), (mm(222.0), mm(262.0)), "past the middle: flipped round it");
+        assert!(document::turn::turn_of(&doc.find_object(ids[0]).unwrap().kind).flip_x);
+    }
+
+    #[test]
+    fn a_dragged_edge_snaps_to_an_equal_gap() {
+        let mm = Length::from_mm;
+        let (mut doc, ids, mut tool, mut h) = setup();
+        // Two neighbours of the rect (20..120): 7 mm to its left, and from 163.
+        for (l, r) in [(3.0, 13.0), (163.0, 183.0)] {
+            let mut o = doc.pages[0].objects[0].clone();
+            o.id = doc.new_id();
+            if let document::model::ObjectKind::Rect(b) = &mut o.kind {
+                (b.x, b.width) = (mm(l), mm(r - l));
+            }
+            doc.pages[0].objects.push(o);
+        }
+        click(&mut tool, &mut doc, &mut h, p(70.0, 240.0), false);
+        resize(&mut tool, &mut doc, p(120.0, 242.0), p(155.6, 242.0), Keys::default());
+        assert_eq!(outer(&doc, ids[0]).right, mm(156.0));
+        assert_eq!(tool.equal_gaps().iter().map(|g| g.size).collect::<Vec<_>>(), vec![mm(7.0), mm(7.0)]);
+        assert!(tool.release(&mut h));
+        assert!(tool.equal_gaps().is_empty());
+    }
+
+    #[test]
+    fn a_frame_that_grows_with_its_contents_keeps_the_chosen_grid_point() {
+        use document::model::{BoxShape, Direction, Frame, Layout, ObjectKind, Sizing, Style};
+        let mm = Length::from_mm;
+        let (mut doc, _, mut tool, mut h) = setup();
+        let plain = Style { fill: None, stroke: None, image: None };
+        let children = (0..4)
+            .map(|_| {
+                Object::new(doc.new_id(), ObjectKind::Rect(BoxShape {
+                    x: mm(0.0), y: mm(0.0), width: mm(25.0), height: mm(20.0),
+                    corner: Default::default(), style: plain.clone(), turn: Default::default(),
+                }))
+            })
+            .collect();
+        let id = doc.new_id();
+        doc.pages[0].objects = vec![Object::new(id, ObjectKind::Frame(Frame {
+            x: mm(20.0), y: mm(100.0), width: mm(120.0), height: mm(20.0),
+            corner: Default::default(), style: plain,
+            layout: Some(Layout {
+                direction: Direction::Row, wrap: true, gap: mm(5.0), gap_cross: mm(5.0), padding: Default::default(),
+                auto_gap: false, align_x: Default::default(), align_y: Default::default(),
+                width: Sizing::Fixed, height: Sizing::Hug,
+            }),
+            children, turn: Default::default(),
+        }))];
+        document::layout::relayout(&mut doc);
+        let start = doc.clone();
+        tool.snapping = false;
+        tool.reference = RefPoint::BottomLeft;
+        tool.selection.ids = vec![id];
+        // Narrower: two rows (45 mm high); the bottom edge stays at 120.
+        resize(&mut tool, &mut doc, p(140.0, 110.0), p(80.0, 110.0), Keys::default());
+        let b = outer(&doc, id);
+        assert_eq!((b.left, b.right, b.top, b.bottom), (mm(20.0), mm(80.0), mm(75.0), mm(120.0)));
+        assert!(tool.release_in(&mut doc, &mut h));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc, start, "one undo step");
     }
 }

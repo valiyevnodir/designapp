@@ -369,7 +369,10 @@ impl App {
         let tool = &self.canvas.tool;
         let box_of = |b: editor::hit::Bounds| [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
         let st = &self.settings;
+        let unit = doc.unit();
+        let gap_of = |g: &editor::snap::EqualGap| (box_of(g.area), unit.format(g.size));
         let mut overlay = render::Overlay {
+            equal_gaps: tool.equal_gaps().iter().map(gap_of).collect(),
             selected: editor::hit::bounds_of_all(tool.selected(doc).into_iter()).map(box_of).into_iter().collect(),
             selection_box: tool.selection_box().map(|(a, b)| [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]),
             guides: tool.guides().iter().map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt())).collect(),
@@ -474,6 +477,7 @@ impl App {
             overlay.turned_hover = None;
             overlay.handles.clear();
             overlay.guides = draw.guides().iter().map(|g| (g.vertical, g.at.to_pt(), g.from.to_pt(), g.to.to_pt())).collect();
+            overlay.equal_gaps = draw.equal_gaps().iter().map(gap_of).collect();
             overlay.preview = draw.preview();
         }
         self.spacing_overlay(&mut overlay);

@@ -321,15 +321,42 @@ fn draw_runs<'a>(ctx: &mut RenderContext, doc: &Document, runs: impl IntoIterato
                 path.extend(Affine::translate((left, base)) * outline);
             }
         }
-        ctx.set_fill_rule(Fill::NonZero);
         ctx.set_paint(color.paint());
-        ctx.fill_path(&path);
         // Stem darkening (as desktop text does): a hair of
         // outline thickens small letters so they keep their
         // weight, most of all light letters on dark.
-        ctx.set_stroke(kurbo::Stroke::new(UI_TEXT_BOLDEN * factor));
-        ctx.stroke_path(&path);
+        fill_text(ctx, &path, factor);
     }
+}
+
+/// A number drawn over the pages (distances, rulers) in the built-in Source
+/// Sans 3, whatever the interface's font is: its outline in real pixels, from
+/// its baseline's start.
+pub(crate) fn number_path(text: &str, size: f64, weight: u16, factor: f64) -> BezPath {
+    UI_DOC.with(|doc| {
+        let doc = &*doc.borrow();
+        let mut frame = ui_frame("", size, weight);
+        let style = CharStyle { size: Length::from_pt(size), weight, ..CharStyle::standard() };
+        frame.story = Story::plain(text, style, ParagraphStyle::standard());
+        let mut path = BezPath::new();
+        for run in &document::text::layout(doc, &frame).runs {
+            let Some(bytes) = document::text::font_bytes(doc, &run.font_key) else { continue };
+            for &(glyph, x, _) in &run.glyphs {
+                if let Some(outline) = document::text::hinted_glyph_outline(&bytes, run, glyph, run.size * factor as f32) {
+                    path.extend(Affine::translate(((x as f64 * factor).round(), 0.0)) * outline);
+                }
+            }
+        }
+        path
+    })
+}
+
+/// Fill letters in the current color, thickened like all interface text.
+pub(crate) fn fill_text(ctx: &mut RenderContext, path: &BezPath, factor: f64) {
+    ctx.set_fill_rule(Fill::NonZero);
+    ctx.fill_path(path);
+    ctx.set_stroke(kurbo::Stroke::new(UI_TEXT_BOLDEN * factor));
+    ctx.stroke_path(path);
 }
 
 /// The pure color of a hue (degrees, 0 = red).

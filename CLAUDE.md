@@ -74,6 +74,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 | `step-20.md` | Pixels and ppi, zoom, pictures in the print PDF |
 | `step-21.md` | Master pages, page numbers, sections |
 | `step-22.md` | Linked frames, columns, automatic pages, text wrap, story editor |
+| `small-fixes-grid-gaps.md` | The 3x3 grid while resizing, equal gaps in pink |
 | `big-documents.md` | Speed and memory with hundreds of pages; what is still open |
 | `old-rules-and-layout.md` | The earlier rules and a longer code map |
 
@@ -81,9 +82,11 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 
 ## Now
 
-Steps 1-21 are done and committed (Step 21: 8aa78dd). Memory for big files (23 Dec): done, see `big-documents.md`. Step 22 (linked text, columns, text wrap, story editor): built 24 Dec, on the branch `feature/step-22-linked-text`; the owner is testing it, see `step-22.md`.
+Steps 1-22 are done and merged into `main` (Step 22: pull request 1, 27 Dec 2026, see `step-22.md`). Memory for big files: see `big-documents.md`.
 
-**What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec); start with number 1. New plans go there, not here.
+**Now: ROADMAP number 1, small fixes,** built on the branch `fix/reference-grid-and-gaps` (see `small-fixes-grid-gaps.md`); waiting for the owner's test, then a pull request when the owner says so. After that: number 2, version history (questions first).
+
+**What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 
 **Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters.
 

@@ -68,12 +68,12 @@ impl RefPoint {
     }
 
     /// 0 = left, 1 = middle, 2 = right.
-    fn column(self) -> usize {
+    pub fn column(self) -> usize {
         RefPoint::ALL.iter().position(|r| *r == self).unwrap_or(0) % 3
     }
 
     /// 0 = top, 1 = middle, 2 = bottom.
-    fn row(self) -> usize {
+    pub fn row(self) -> usize {
         RefPoint::ALL.iter().position(|r| *r == self).unwrap_or(0) / 3
     }
 
@@ -86,7 +86,8 @@ impl RefPoint {
     }
 }
 
-fn pick(index: usize, low: Length, high: Length) -> Length {
+/// The low edge (0), the middle (1) or the high edge (2).
+pub fn pick(index: usize, low: Length, high: Length) -> Length {
     match index {
         0 => low,
         1 => middle(low, high),
@@ -275,7 +276,7 @@ pub fn spacing_positions(m: &Bounds, siblings: &[Bounds], horizontal: bool) -> V
     let (lo, hi, a_lo, a_hi) = axes(horizontal);
     let row: Vec<&Bounds> = siblings
         .iter()
-        .filter(|b| a_lo(b) < a_hi(m) && a_lo(m) < a_hi(b))
+        .filter(|b| a_lo(b) < a_hi(m) && a_lo(m) < a_hi(b) && !holds(b, m))
         .collect();
     let size = hi(m) - lo(m);
     let mut sorted = row.clone();
@@ -301,6 +302,42 @@ pub fn spacing_positions(m: &Bounds, siblings: &[Bounds], horizontal: bool) -> V
     out
 }
 
+/// Is `m` completely on (or in) `b`? Such a background is no neighbour.
+fn holds(b: &Bounds, m: &Bounds) -> bool {
+    b != m && b.left <= m.left && b.top <= m.top && b.right >= m.right && b.bottom >= m.bottom
+}
+
+/// Positions for ONE edge of the box `m` (its high edge: right or bottom, or
+/// its low one) while the box is resized or drawn, that make the gap to the
+/// next neighbour equal to another gap `equal_gaps` compares it with.
+/// `other_stays`: the opposite edge does not move, so the gap on that side
+/// counts too.
+pub fn spacing_edges(m: &Bounds, siblings: &[Bounds], horizontal: bool, high: bool, other_stays: bool) -> Vec<Length> {
+    let (lo, hi, a_lo, a_hi) = axes(horizontal);
+    let row = || siblings.iter().filter(|b| a_lo(b) < a_hi(m) && a_lo(m) < a_hi(b) && !holds(b, m));
+    let middle_of = |b: &Bounds| lo(b).units() + hi(b).units();
+    let mut before: Vec<&Bounds> = row().filter(|b| middle_of(b) < middle_of(m)).collect();
+    let mut after: Vec<&Bounds> = row().filter(|b| middle_of(b) >= middle_of(m)).collect();
+    before.sort_by_key(|b| -hi(b).units());
+    after.sort_by_key(|b| lo(b));
+    let (next, behind) = if high { (after.first(), before.first()) } else { (before.first(), after.first()) };
+    let Some(next) = next else { return Vec::new() };
+    let mut gaps = Vec::new();
+    if let [a, b, ..] = before[..] {
+        gaps.push(lo(a) - hi(b));
+    }
+    if let [a, b, ..] = after[..] {
+        gaps.push(lo(b) - hi(a));
+    }
+    if let (Some(b), true) = (behind, other_stays) {
+        gaps.push(if high { lo(m) - hi(b) } else { lo(b) - hi(m) });
+    }
+    gaps.into_iter()
+        .filter(|g| g.units() > 0)
+        .map(|g| if high { lo(next) - g } else { hi(next) + g })
+        .collect()
+}
+
 type Edge = fn(&Bounds) -> Length;
 
 /// (low edge, high edge) along the axis, then along the other axis.
@@ -312,16 +349,24 @@ fn axes(horizontal: bool) -> (Edge, Edge, Edge, Edge) {
     }
 }
 
-/// Red marks for equal gaps around the box `m`: if its gap to a neighbour is
-/// the same as the gap on its other side, or as the gap between that neighbour
-/// and the next one, each of those equal gaps gets a short line across it.
-pub fn spacing_guides(m: &Bounds, siblings: &[Bounds]) -> Vec<Guide> {
+/// A gap that equals another one, shown filled in pink with its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EqualGap {
+    /// The space between the two boxes, as high (or wide) as both share.
+    pub area: Bounds,
+    pub size: Length,
+}
+
+/// The equal gaps around the box `m`: if its gap to a neighbour is the same
+/// as the gap on its other side, or as the gap between that neighbour and the
+/// next one, each of those equal gaps.
+pub fn equal_gaps(m: &Bounds, siblings: &[Bounds]) -> Vec<EqualGap> {
     let mut out = Vec::new();
     for horizontal in [true, false] {
         let (lo, hi, a_lo, a_hi) = axes(horizontal);
         let mut row: Vec<Bounds> = siblings
             .iter()
-            .filter(|b| a_lo(b) < a_hi(m) && a_lo(m) < a_hi(b))
+            .filter(|b| a_lo(b) < a_hi(m) && a_lo(m) < a_hi(b) && !holds(b, m))
             .copied()
             .collect();
         row.push(*m);
@@ -351,8 +396,11 @@ pub fn spacing_guides(m: &Bounds, siblings: &[Bounds]) -> Vec<Guide> {
             if matched {
                 let across_lo = a_lo(&row[a]).max(a_lo(&row[b]));
                 let across_hi = a_hi(&row[a]).min(a_hi(&row[b]));
-                let at = Length::from_units((across_lo.units() + across_hi.units()).div_euclid(2));
-                out.push(Guide { vertical: !horizontal, at, from: hi(&row[a]), to: lo(&row[b]) });
+                // (Two neighbours of m need not share any height themselves.)
+                let across = (across_lo.min(across_hi), across_lo.max(across_hi));
+                let along = (hi(&row[a]), lo(&row[b]));
+                let (x, y) = if horizontal { (along, across) } else { (across, along) };
+                out.push(EqualGap { area: Bounds { left: x.0, top: y.0, right: x.1, bottom: y.1 }, size: g });
             }
         }
     }
@@ -657,11 +705,34 @@ mod tests {
         let places = spacing_positions(&moving, &siblings, true);
         assert!(places.contains(&mm(60.0)), "10 mm to the right of the second box: {places:?}");
         // Placed there, both 10 mm gaps get a mark.
-        let marks = spacing_guides(&b(60.0, 80.0), &siblings);
+        let marks = equal_gaps(&b(60.0, 80.0), &siblings);
         assert_eq!(marks.len(), 2, "{marks:?}");
-        assert!(marks.iter().all(|g| !g.vertical && g.to - g.from == mm(10.0)));
+        assert!(marks.iter().all(|g| g.size == mm(10.0) && g.area.width() == mm(10.0) && g.area.height() == mm(10.0)));
         // Somewhere else: no marks.
-        assert!(spacing_guides(&b(65.0, 85.0), &siblings).is_empty());
+        assert!(equal_gaps(&b(65.0, 85.0), &siblings).is_empty());
+    }
+
+    #[test]
+    fn a_background_is_no_neighbour() {
+        let b = |l: f64, r: f64| Bounds::from_corners((mm(l), mm(10.0)), (mm(r), mm(20.0)));
+        let photo = Bounds::from_corners((mm(-10.0), mm(0.0)), (mm(200.0), mm(100.0)));
+        let siblings = [photo, b(0.0, 20.0), b(30.0, 50.0)];
+        assert_eq!(equal_gaps(&b(60.0, 80.0), &siblings).len(), 2);
+    }
+
+    #[test]
+    fn a_dragged_edge_finds_equal_gaps() {
+        let b = |l: f64, r: f64| Bounds::from_corners((mm(l), mm(0.0)), (mm(r), mm(10.0)));
+        // Left neighbour 10 mm away, right neighbour from 100.
+        let siblings = [b(0.0, 20.0), b(100.0, 120.0), b(134.0, 150.0)];
+        let m = b(30.0, 85.0);
+        // Right edge: 10 mm (the gap on its left) or 14 mm (the one beyond).
+        assert_eq!(spacing_edges(&m, &siblings, true, true, true), vec![mm(86.0), mm(90.0)]);
+        // The left edge moves along (from the centre): only the other gap.
+        assert_eq!(spacing_edges(&m, &siblings, true, true, false), vec![mm(86.0)]);
+        assert_eq!(equal_gaps(&b(30.0, 90.0), &siblings).len(), 2);
+        // The left edge.
+        assert_eq!(spacing_edges(&m, &siblings, true, false, true), vec![mm(34.0), mm(35.0)]);
     }
 
     #[test]
@@ -670,7 +741,7 @@ mod tests {
         let siblings = [b(0.0, 20.0), b(80.0, 100.0)];
         let places = spacing_positions(&b(0.0, 20.0), &siblings, true);
         assert!(places.contains(&mm(40.0)), "{places:?}");
-        assert_eq!(spacing_guides(&b(40.0, 60.0), &siblings).len(), 2);
+        assert_eq!(equal_gaps(&b(40.0, 60.0), &siblings).len(), 2);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use document::geometry::{ellipse_segments, rect_segments};
 use document::model::{Color, Document, Object, ObjectKind, Page, Point, Segment, StrokePlace, Style};
 use document::units::Length;
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{self, BezPath, Cap, Join, Rect};
+use vello_cpu::kurbo::{self, BezPath, Join, Rect};
 use vello_cpu::peniko::Fill;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -69,8 +69,7 @@ pub struct Overlay {
     /// Moving or scaling a picture inside its shape (double-click): the
     /// shape, whose whole picture is shown faded outside it.
     pub picture_ghost: Option<ObjectKind>,
-    /// Number labels (distances): center in points, and the text. Only the
-    /// characters 0-9 . - are drawn (a small built-in number font).
+    /// Number labels (distances): center in points, and the text (Source Sans 3).
     pub labels: Vec<(f64, f64, String)>,
     /// Objects drawn shifted for a moment (a short sliding animation): the
     /// object's ID and the shift in points.
@@ -207,58 +206,23 @@ pub struct AidsShown {
 
 /// Resize handles: squares of this many window pixels.
 const HANDLE_PX: f64 = 7.0;
-/// Number labels: digit height in window pixels.
-const DIGIT_PX: f64 = 9.0;
-
-/// A tiny number font drawn as lines on a 3 x 5 grid (y down). Each character
-/// is a list of strokes; each stroke a list of points. Ours, so no font file
-/// or font license is needed; real text rendering replaces it later.
-fn glyph(c: char) -> &'static [&'static [(f64, f64)]] {
-    match c {
-        '0' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 5.0), (0.0, 5.0), (0.0, 0.0)]],
-        '1' => &[&[(0.5, 1.0), (1.5, 0.0), (1.5, 5.0)]],
-        '2' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 2.5), (0.0, 2.5), (0.0, 5.0), (3.0, 5.0)]],
-        '3' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 5.0), (0.0, 5.0)], &[(0.0, 2.5), (3.0, 2.5)]],
-        '4' => &[&[(0.0, 0.0), (0.0, 2.5), (3.0, 2.5)], &[(3.0, 0.0), (3.0, 5.0)]],
-        '5' => &[&[(3.0, 0.0), (0.0, 0.0), (0.0, 2.5), (3.0, 2.5), (3.0, 5.0), (0.0, 5.0)]],
-        '6' => &[&[(3.0, 0.0), (0.0, 0.0), (0.0, 5.0), (3.0, 5.0), (3.0, 2.5), (0.0, 2.5)]],
-        '7' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 5.0)]],
-        '8' => &[&[(0.0, 0.0), (3.0, 0.0), (3.0, 5.0), (0.0, 5.0), (0.0, 0.0)], &[(0.0, 2.5), (3.0, 2.5)]],
-        '9' => &[&[(3.0, 2.5), (0.0, 2.5), (0.0, 0.0), (3.0, 0.0), (3.0, 5.0), (0.0, 5.0)]],
-        '.' => &[&[(0.5, 4.4), (0.5, 5.0)]],
-        '-' => &[&[(0.0, 2.5), (3.0, 2.5)]],
-        _ => &[],
-    }
-}
-
-/// How wide a character is on the grid, with the space after it.
-fn advance(c: char) -> f64 {
-    if c == '.' { 2.0 } else { 4.0 }
-}
+/// Number labels (distances): Source Sans 3 at this size (window pixels) and weight.
+const LABEL_TEXT: (f64, u16) = (13.0, 600);
+/// The rulers' numbers.
+const RULER_TEXT: (f64, u16) = (11.0, 400);
 
 /// A colored box with the text in white, centered on (cx, cy) in real pixels.
 fn draw_label(ctx: &mut RenderContext, cx: f64, cy: f64, text: &str, color: AlphaColor<Srgb>, pixel_factor: f64) {
-    let unit = DIGIT_PX * pixel_factor / 5.0;
-    let width: f64 = text.chars().map(advance).sum::<f64>() - 1.0;
-    let (w, h) = (width * unit, 5.0 * unit);
+    let path = ui::number_path(text, LABEL_TEXT.0, LABEL_TEXT.1, pixel_factor);
+    let ink = kurbo::Shape::bounding_box(&path);
     let pad = 3.0 * pixel_factor;
-    let (left, top) = ((cx - w / 2.0).round(), (cy - h / 2.0).round());
+    // Moved by whole pixels, so the letters stay as sharp as they were made.
+    let by = kurbo::Vec2::new((cx - ink.center().x).round(), (cy - ink.center().y).round());
+    let area = (ink + by).inflate(pad, pad);
     ctx.set_paint(color);
-    ctx.fill_rect(&Rect::new(left - pad, top - pad, left + w + pad, top + h + pad));
+    ctx.fill_rect(&Rect::new(area.x0.round(), area.y0.round(), area.x1.round(), area.y1.round()));
     ctx.set_paint(PAPER);
-    ctx.set_stroke(kurbo::Stroke::new(1.2 * pixel_factor).with_caps(Cap::Round).with_join(Join::Round));
-    let mut x = left;
-    for c in text.chars() {
-        for stroke in glyph(c) {
-            let mut path = BezPath::new();
-            for (i, (gx, gy)) in stroke.iter().enumerate() {
-                let p = kurbo::Point::new(x + gx * unit, top + gy * unit);
-                if i == 0 { path.move_to(p) } else { path.line_to(p) }
-            }
-            ctx.stroke_path(&path);
-        }
-        x += advance(c) * unit;
-    }
+    ui::fill_text(ctx, &(kurbo::Affine::translate(by) * path), pixel_factor);
 }
 
 /// Where the page sits in the window and how big it is drawn. This is the one
@@ -937,24 +901,14 @@ fn draw_guide_preview(ctx: &mut RenderContext, doc: &Document, current: usize, g
     stroke_guide(ctx, view, seg, pixel_factor);
 }
 
-/// Text in the tiny built-in number font, `height` pixels high, starting at
-/// (x, y) (top-left); `upright` turns it to read from bottom to top.
-fn draw_digits(ctx: &mut RenderContext, x: f64, y: f64, text: &str, height: f64, upright: bool, pixel_factor: f64) {
-    let unit = height / 5.0;
-    ctx.set_stroke(kurbo::Stroke::new(1.0 * pixel_factor).with_caps(Cap::Round).with_join(Join::Round));
-    let mut along = 0.0;
-    for c in text.chars() {
-        for stroke in glyph(c) {
-            let mut path = BezPath::new();
-            for (i, (gx, gy)) in stroke.iter().enumerate() {
-                let (gx, gy) = (along + gx * unit, gy * unit);
-                let p = if upright { kurbo::Point::new(x + gy, y - gx) } else { kurbo::Point::new(x + gx, y + gy) };
-                if i == 0 { path.move_to(p) } else { path.line_to(p) }
-            }
-            ctx.stroke_path(&path);
-        }
-        along += advance(c) * unit;
-    }
+/// A ruler's number with its top-left corner at (x, y); `upright` turns it to
+/// read from bottom to top.
+fn draw_ruler_number(ctx: &mut RenderContext, x: f64, y: f64, text: &str, upright: bool, pixel_factor: f64) {
+    let path = ui::number_path(text, RULER_TEXT.0, RULER_TEXT.1, pixel_factor);
+    let ink = kurbo::Shape::bounding_box(&path);
+    let turn = if upright { kurbo::Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, 0.0]) } else { kurbo::Affine::IDENTITY };
+    let at = kurbo::Affine::translate((x.round(), y.round()));
+    ui::fill_text(ctx, &(at * turn * kurbo::Affine::translate((-ink.x0.round(), -ink.y0.round())) * path), pixel_factor);
 }
 
 /// Rulers along the top and left, in the document's unit, with 0 at the
@@ -979,7 +933,6 @@ fn draw_rulers(
     let per_unit = unit.length(1.0).to_pt() * view.scale;
     let line_w = pixel_factor.round().max(1.0);
     let crisp = |v: f64| v.round() + if line_w as i64 % 2 == 1 { 0.5 } else { 0.0 };
-    let digit_h = 6.0 * pixel_factor;
     let label = |v: f64| {
         let t = format!("{:.3}", v);
         let t = t.trim_end_matches('0').trim_end_matches('.').to_string();
@@ -995,7 +948,7 @@ fn draw_rulers(
         path.line_to((x, top + size));
         ctx.stroke_path(&path);
         if big {
-            draw_digits(ctx, x + 3.0 * pixel_factor, top + 3.0 * pixel_factor, &label(value), digit_h, false, pixel_factor);
+            draw_ruler_number(ctx, x + 3.0 * pixel_factor, top + 3.0 * pixel_factor, &label(value), false, pixel_factor);
         }
     }
     for (y, big, value) in ruler_ticks(view.top, per_unit, top + size, h, 60.0 * pixel_factor) {
@@ -1007,7 +960,7 @@ fn draw_rulers(
         path.line_to((left + size, y));
         ctx.stroke_path(&path);
         if big {
-            draw_digits(ctx, left + 3.0 * pixel_factor, y - 3.0 * pixel_factor, &label(value), digit_h, true, pixel_factor);
+            draw_ruler_number(ctx, left + 3.0 * pixel_factor, y - 3.0 * pixel_factor, &label(value), true, pixel_factor);
         }
     }
     // The corner, and the rulers' inner edges.

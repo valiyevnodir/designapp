@@ -14,3 +14,7 @@
 - Turning and X/Y followed the grid in every case.
 
 **Not changed:** a text frame that grows while typing or with a bigger font size still grows right and down.
+
+**Numbers over the pages (27 Dec, owner's request):** distance labels and ruler numbers are drawn in the built-in Source Sans 3 (`ui::number_path`); the hand-drawn 3 x 5 number font is gone. The rest of the interface keeps the desktop's font.
+
+**Tested by the owner (27 Dec):** the grid and the pink gaps work.

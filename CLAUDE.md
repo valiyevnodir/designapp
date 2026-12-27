@@ -81,9 +81,18 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 
 ## Now
 
-Steps 1-21 are done and committed (Step 21: 8aa78dd). Memory for big files (23 Dec): done, see `big-documents.md`. Step 22 (linked text, columns, text wrap, story editor): built 24 Dec, on the branch `feature/step-22-linked-text`; the owner is testing it, see `step-22.md`.
+Steps 1-22 are done and merged into `main` (Step 22: pull request 1, 27 Dec 2026, see `step-22.md`). Memory for big files: see `big-documents.md`.
 
-**What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec); start with number 1. New plans go there, not here.
+**Now: ROADMAP number 1, small fixes,** on the branch `fix/reference-grid-and-gaps` (only these notes so far). ASK THE OWNER THESE QUESTIONS FIRST, in the first reply of the new chat (recommendation in brackets):
+1. Dragging a handle with the mouse: A = the point chosen in the 3x3 reference grid stays still (centre: both sides grow; point on the dragged side: the opposite side stays, as now; with the usual top-left almost nothing changes); B = as now: the opposite side always stays, Alt = from the centre [A].
+2. Moving with the mouse: A = as now, all edges and centres snap; B = only the chosen point snaps (more exact, fewer helpful lines) [A].
+3. Did typed numbers or rotating ever ignore the grid? What was done? (By the code, not tried in the app: typed X/Y/W/H and rotating follow it; moving uses it only for rounding to whole mm; `props.rs`, `select.rs`.)
+4. How equal gaps look: A = each equal gap filled light pink with its size in the middle (matches the pink spacing handles); B = a thin pink line with small end marks and the size; C = only the size. Red lines for aligned edges stay. (No official Figma page describing its look was found.) [A]
+5. When equal gaps appear: A = while moving, resizing and drawing; B = only while moving, as now [A].
+
+Code: `snap.rs` (`spacing_guides`, equal-gap snapping), `select.rs` (`resize_to`), `Overlay::guides` and `draw_label` in `render/src/lib.rs`.
+
+**What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 
 **Open, not decided:** (a) the same file open in two DesignApp windows gives "changed by another program" messages (believed cause); offered: bring the existing window forward; (b) find and replace does not search text on masters.
 

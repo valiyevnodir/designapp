@@ -74,6 +74,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 | `step-20.md` | Pixels and ppi, zoom, pictures in the print PDF |
 | `step-21.md` | Master pages, page numbers, sections |
 | `step-22.md` | Linked frames, columns, automatic pages, text wrap, story editor |
+| `small-fixes-grid-gaps.md` | The 3x3 grid while resizing, equal gaps in pink |
 | `big-documents.md` | Speed and memory with hundreds of pages; what is still open |
 | `old-rules-and-layout.md` | The earlier rules and a longer code map |
 
@@ -83,14 +84,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 
 Steps 1-22 are done and merged into `main` (Step 22: pull request 1, 27 Dec 2026, see `step-22.md`). Memory for big files: see `big-documents.md`.
 
-**Now: ROADMAP number 1, small fixes,** on the branch `fix/reference-grid-and-gaps` (only these notes so far). ASK THE OWNER THESE QUESTIONS FIRST, in the first reply of the new chat (recommendation in brackets):
-1. Dragging a handle with the mouse: A = the point chosen in the 3x3 reference grid stays still (centre: both sides grow; point on the dragged side: the opposite side stays, as now; with the usual top-left almost nothing changes); B = as now: the opposite side always stays, Alt = from the centre [A].
-2. Moving with the mouse: A = as now, all edges and centres snap; B = only the chosen point snaps (more exact, fewer helpful lines) [A].
-3. Did typed numbers or rotating ever ignore the grid? What was done? (By the code, not tried in the app: typed X/Y/W/H and rotating follow it; moving uses it only for rounding to whole mm; `props.rs`, `select.rs`.)
-4. How equal gaps look: A = each equal gap filled light pink with its size in the middle (matches the pink spacing handles); B = a thin pink line with small end marks and the size; C = only the size. Red lines for aligned edges stay. (No official Figma page describing its look was found.) [A]
-5. When equal gaps appear: A = while moving, resizing and drawing; B = only while moving, as now [A].
-
-Code: `snap.rs` (`spacing_guides`, equal-gap snapping), `select.rs` (`resize_to`), `Overlay::guides` and `draw_label` in `render/src/lib.rs`.
+**Now: ROADMAP number 1, small fixes,** built on the branch `fix/reference-grid-and-gaps` (see `small-fixes-grid-gaps.md`); waiting for the owner's test, then a pull request when the owner says so. After that: number 2, version history (questions first).
 
 **What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 

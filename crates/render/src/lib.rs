@@ -55,6 +55,9 @@ pub struct Overlay {
     /// Snap lines: (vertical?, position, from, to), all in points. A vertical
     /// line at x = position runs from y = from to y = to (and the other way round).
     pub guides: Vec<(bool, f64, f64, f64)>,
+    /// Equal gaps between objects: the space (points), filled light pink, and
+    /// its size, shown in its middle.
+    pub equal_gaps: Vec<([f64; 4], String)>,
     /// A box around what a click would select (the mouse is over it).
     pub hover: Option<[f64; 4]>,
     /// The shape being drawn, before it becomes part of the document.
@@ -233,14 +236,14 @@ fn advance(c: char) -> f64 {
     if c == '.' { 2.0 } else { 4.0 }
 }
 
-/// A red box with the text in white, centered on (cx, cy) in real pixels.
-fn draw_label(ctx: &mut RenderContext, cx: f64, cy: f64, text: &str, pixel_factor: f64) {
+/// A colored box with the text in white, centered on (cx, cy) in real pixels.
+fn draw_label(ctx: &mut RenderContext, cx: f64, cy: f64, text: &str, color: AlphaColor<Srgb>, pixel_factor: f64) {
     let unit = DIGIT_PX * pixel_factor / 5.0;
     let width: f64 = text.chars().map(advance).sum::<f64>() - 1.0;
     let (w, h) = (width * unit, 5.0 * unit);
     let pad = 3.0 * pixel_factor;
     let (left, top) = ((cx - w / 2.0).round(), (cy - h / 2.0).round());
-    ctx.set_paint(SNAP_RED);
+    ctx.set_paint(color);
     ctx.fill_rect(&Rect::new(left - pad, top - pad, left + w + pad, top + h + pad));
     ctx.set_paint(PAPER);
     ctx.set_stroke(kurbo::Stroke::new(1.2 * pixel_factor).with_caps(Cap::Round).with_join(Join::Round));
@@ -1127,6 +1130,11 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         };
         ctx.fill_rect(&bar);
     }
+    ctx.set_paint(SPACING_AREA);
+    for (gap, _) in &overlay.equal_gaps {
+        let (x0, y0) = (view.left + gap[0] * view.scale, view.top + gap[1] * view.scale);
+        ctx.fill_rect(&Rect::new(x0, y0, view.left + gap[2] * view.scale, view.top + gap[3] * view.scale));
+    }
     ctx.set_paint(SNAP_RED);
     for &seg in &overlay.slant_marks {
         stroke_guide(ctx, view, seg, pixel_factor);
@@ -1168,8 +1176,13 @@ fn draw_overlay(ctx: &mut RenderContext, overlay: &Overlay, view: &View, pixel_f
         ctx.set_paint(SELECTION_BLUE);
         ctx.stroke_rect(&to_window(b));
     }
+    for (gap, size) in &overlay.equal_gaps {
+        let (x, y) = ((gap[0] + gap[2]) / 2.0, (gap[1] + gap[3]) / 2.0);
+        draw_label(ctx, view.left + x * view.scale, view.top + y * view.scale, size, SPACING_PINK, pixel_factor);
+        ctx.set_stroke(kurbo::Stroke::new(width));
+    }
     for (x, y, text) in &overlay.labels {
-        draw_label(ctx, view.left + x * view.scale, view.top + y * view.scale, text, pixel_factor);
+        draw_label(ctx, view.left + x * view.scale, view.top + y * view.scale, text, SNAP_RED, pixel_factor);
         ctx.set_stroke(kurbo::Stroke::new(width));
     }
     if let Some(b) = &overlay.selection_box {
@@ -2430,6 +2443,7 @@ mod tests {
             selected: vec![[20.0, 20.0, 60.0, 60.0]],
             selection_box: None,
             guides: vec![(false, 100.0, 0.0, 50.0)],
+            equal_gaps: vec![([10.0, 180.0, 90.0, 196.0], "7".to_string())],
             hover: None,
             preview: None,
             handles: Vec::new(),
@@ -2458,6 +2472,10 @@ mod tests {
         assert_ne!(pixel(&px, 100, 110), [242, 72, 34, 255], "it stops at x 50 pt");
         // The label: a red box around (50, 170) in pixels.
         assert_eq!(pixel(&px, 50 - 9, 170 - 6), [242, 72, 34, 255], "label box");
+        // An equal gap: light pink over the white page, its size on pink.
+        let [r, g, b, _] = pixel(&px, 25, 198);
+        assert!(r > 245 && g < 235 && b > g, "light pink: {r} {g} {b}");
+        assert_eq!(pixel(&px, 60 - 4, 198 - 6), [242, 78, 158, 255], "its size");
     }
 
     /// Two pages 100 x 100 pt, and on the first one a red rectangle 20 pt wide

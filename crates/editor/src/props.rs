@@ -333,6 +333,16 @@ pub fn apply(
     if read(doc, ids, reference).is_none() {
         return Ok(false);
     }
+    // Auto layout frames whose size follows their contents: a new width,
+    // gap or padding can change the other side as well.
+    let resizes = matches!(change, Change::W(..) | Change::H(..) | Change::WholeW(..) | Change::WholeH(..) | Change::Layout(_));
+    let frames: Vec<(Id, (Length, Length))> = ids
+        .iter()
+        .filter_map(|id| doc.find_object(*id))
+        .filter(|o| resizes && matches!(&o.kind, ObjectKind::Frame(f) if f.layout.is_some()))
+        .filter_map(|o| Some((o.id, crate::rotate::anchor(o, reference)?)))
+        .collect();
+    let whole = matches!(change, Change::WholeW(..) | Change::WholeH(..)) && ids.len() > 1;
     let command = match change {
         Change::X(v) => on_copy(doc, ids, true, |d, set| place(d, set, reference, true, v))?,
         Change::Y(v) => on_copy(doc, ids, true, |d, set| place(d, set, reference, false, v))?,
@@ -566,6 +576,22 @@ pub fn apply(
         }
     }
     history.execute(doc, command).map_err(PropError::Edit)?;
+    // They keep their reference point (several as one: placed already).
+    if !whole {
+        let back: Vec<Command> = frames
+            .into_iter()
+            .filter_map(|(id, was)| {
+                let now = crate::rotate::anchor(doc.find_object(id)?, reference)?;
+                let (dx, dy) = (was.0 - now.0, was.1 - now.1);
+                // (Not the rounding of a turned box.)
+                let moved = dx.units().abs().max(dy.units().abs()) > 2 && crate::reorder::layout_parent(doc, id).is_none();
+                moved.then_some(Command::Move { ids: vec![id], dx, dy })
+            })
+            .collect();
+        if !back.is_empty() {
+            history.execute_joined(doc, Command::Batch(back)).map_err(PropError::Edit)?;
+        }
+    }
     Ok(true)
 }
 
@@ -646,6 +672,9 @@ fn size_to(
             resize(doc, ids, reference, !horizontal, scaled_other)?
                 .apply(doc)
                 .map_err(PropError::Edit)?;
+            // Sharp outline corners: the other side's change may have moved
+            // the typed size a little; it stays exact.
+            resize(doc, ids, reference, horizontal, value)?.apply(doc).map_err(PropError::Edit)?;
         }
     }
     Ok(())
@@ -734,8 +763,12 @@ pub fn resized(originals: &[Object], reference: RefPoint, horizontal: bool, size
     }
     let new_outer = hit::bounds_of_all(scaled.iter()).ok_or(PropError::NoSize)?;
     let shift = old_ref - pick_axis(reference.of(&new_outer), horizontal);
+    // Sharp outline corners change the size across a little too: the
+    // reference point stays there as well.
+    let across = pick_axis(reference.of(&outer), !horizontal) - pick_axis(reference.of(&new_outer), !horizontal);
     for o in &mut scaled {
         translate(o, horizontal, shift);
+        translate(o, !horizontal, across);
     }
     Ok(scaled)
 }
@@ -1094,5 +1127,114 @@ mod tests {
             let ObjectKind::Text(t) = &wider[0].kind else { panic!() };
             assert_eq!((t.sizing, t.width), (TextSizing::Fixed, Length::from_mm(60.0)), "{sizing:?}");
         }
+    }
+
+    /// Every kind of object, plain, turned and mirrored.
+    fn one_of_each() -> Vec<(String, Document, Id)> {
+        use document::model::{Layout, Sizing};
+        use document::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing};
+        let words = "Some words that need more than one line in a narrow box. ".repeat(3);
+        let text = |sizing| {
+            ObjectKind::Text(TextFrame { flow: Default::default(), turn: Default::default(),
+                x: mm(40.0), y: mm(50.0), width: mm(60.0), height: mm(40.0), sizing,
+                valign: document::text::VerticalAlign::Top, trim: Default::default(),
+                story: Story::plain(&words, CharStyle::standard(), ParagraphStyle::standard()),
+            })
+        };
+        let sample = Document::sample();
+        let objects = &sample.pages[0].objects;
+        let mut outlined = objects[0].clone();
+        style_of_mut(&mut outlined).unwrap().stroke = Some(Stroke { width: mm(1.0), ..Default::default() });
+        let mut kinds = vec![
+            ("rect".to_string(), objects[0].kind.clone()),
+            ("outlined rect".to_string(), outlined.kind),
+            ("group".to_string(), objects[1].kind.clone()),
+            ("curve".to_string(), objects[2].kind.clone()),
+            ("text auto width".to_string(), text(TextSizing::AutoWidth)),
+            ("text auto height".to_string(), text(TextSizing::AutoHeight)),
+            ("text fixed".to_string(), text(TextSizing::Fixed)),
+        ];
+        for (name, layout) in [
+            ("frame", None),
+            ("frame hug", Some((Sizing::Hug, Sizing::Hug))),
+            ("frame fixed", Some((Sizing::Fixed, Sizing::Fixed))),
+            ("frame fixed x hug", Some((Sizing::Fixed, Sizing::Hug))),
+            ("frame wrapping", Some((Sizing::Fixed, Sizing::Hug))),
+        ] {
+            let mut doc = Document::sample();
+            let child = Object::new(doc.new_id(), text(TextSizing::AutoHeight));
+            let mut children = vec![child];
+            if name == "frame wrapping" {
+                children = (0..4).map(|_| Object::new(doc.new_id(), ObjectKind::Rect(BoxShape {
+                    x: mm(0.0), y: mm(0.0), width: mm(25.0), height: mm(20.0), corner: Default::default(),
+                    style: Style { fill: None, stroke: None, image: None }, turn: Default::default(),
+                }))).collect();
+            }
+            let layout = layout.map(|(width, height)| Layout {
+                direction: Direction::Row, wrap: name == "frame wrapping", gap: mm(5.0), gap_cross: mm(5.0), padding: Default::default(),
+                auto_gap: false, align_x: Default::default(), align_y: Default::default(), width, height,
+            });
+            kinds.push((name.to_string(), ObjectKind::Frame(document::model::Frame {
+                x: mm(30.0), y: mm(40.0), width: mm(90.0), height: mm(70.0), corner: Default::default(),
+                style: Style { fill: None, stroke: None, image: None }, layout, children, turn: Default::default(),
+            })));
+        }
+        let mut out = Vec::new();
+        for (name, kind) in kinds {
+            for look in ["", " turned", " mirrored"] {
+                let mut doc = Document::sample();
+                doc.pages[0].objects.clear();
+                // (Ids inside the kinds come from the same sample: no clash.)
+                for _ in 0..20 {
+                    doc.new_id();
+                }
+                let id = doc.new_id();
+                let mut o = Object::new(id, kind.clone());
+                match look {
+                    " turned" => crate::rotate::turn_round(&mut o, 30_000, (mm(70.0).units() as f64, mm(80.0).units() as f64)),
+                    " mirrored" => crate::rotate::mirror(&mut o, true, mm(70.0).units() as f64),
+                    _ => {}
+                }
+                doc.pages[0].objects.push(o);
+                document::layout::relayout(&mut doc);
+                out.push((format!("{name}{look}"), doc, id));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn typed_numbers_keep_the_chosen_grid_point_for_every_kind_of_object() {
+        let mut wrong = Vec::new();
+        for (name, doc, id) in one_of_each() {
+            for r in RefPoint::ALL {
+                let o = doc.find_object(id).unwrap();
+                let (w, h) = crate::rotate::own_size(o).unwrap();
+                let before = crate::rotate::anchor(o, r).unwrap();
+                let (dx, dy) = (mm(7.0), mm(-3.0));
+                let zero = mm(0.0);
+                for (what, c, moved) in [
+                    ("W", Change::W(w + mm(11.0), false), (zero, zero)),
+                    ("narrower", Change::W(Length::from_units(w.units() * 6 / 10), false), (zero, zero)),
+                    ("H", Change::H(h + mm(9.0), false), (zero, zero)),
+                    ("W linked", Change::W(w + mm(11.0), true), (zero, zero)),
+                    ("angle", Change::Angle(75.0), (zero, zero)),
+                    ("X", Change::X(before.0 + dx), (dx, zero)),
+                    ("Y", Change::Y(before.1 + dy), (zero, dy)),
+                ] {
+                    let (mut doc, mut h) = (doc.clone(), History::new());
+                    if let Err(e) = apply(&mut doc, &mut h, &[id], r, c) {
+                        wrong.push(format!("{name}, {what}, {}: {e:?}", r.name()));
+                        continue;
+                    }
+                    let now = crate::rotate::anchor(doc.find_object(id).unwrap(), r).unwrap();
+                    let (ex, ey) = (now.0 - before.0 - moved.0, now.1 - before.1 - moved.1);
+                    if ex.units().abs() > 2 || ey.units().abs() > 2 {
+                        wrong.push(format!("{name}, {what}, {}: off by {:.3}, {:.3} mm", r.name(), ex.to_mm(), ey.to_mm()));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
     }
 }

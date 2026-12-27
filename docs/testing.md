@@ -17,7 +17,8 @@ Collected from the step notes (docs/history); read when a change must be seen ru
 - Examples that draw the same thing on screen and in the PDF: `cargo run -p render --example <name> -- out.ppm out.pdf` (`turn_check`, `dash_check`, `sides_check`, `arrow_check`); screen only: `text_check`, `pages_check`, `label_check`, and `-p ui --example bar_check`.
 - PDF for print: `cargo run -p document --example print_check -- out.pdf`.
 - Compare with Ghostscript; look inside with `pdfinfo -box`, `pdffonts`, `pdfimages`, `pdfdetach`, `pdftotext`.
-- Scribus without a window: `HOME=<scratch> QT_QPA_PLATFORM=offscreen scribus -g -ns -py script.py`.
+- Scribus is a Flatpak here (`net.scribus.Scribus`, 27 Dec 2026): `flatpak run --filesystem=<scratch> --env=HOME=<scratch> net.scribus.Scribus`. Opening a PDF asks a question even with `-g`, so run it on the hidden display (`--nosocket=wayland --socket=x11 --env=QT_QPA_PLATFORM=xcb`), Esc for "New Document", Return for "PDF-Import".
+- Scribus without a window (when `scribus` is installed directly): `HOME=<scratch> QT_QPA_PLATFORM=offscreen scribus -g -ns -py script.py`.
 - Inkscape: always inside `dbus-run-session` with its own `XDG_CONFIG_HOME`, or the file opens in the owner's running Inkscape.
 
 ## Timing

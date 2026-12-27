@@ -1696,14 +1696,17 @@ pub(crate) fn halve(w: u32, h: u32, px: &[u8]) -> (u32, u32, Vec<u8>) {
 
 /// Reads a picture and makes its copies (level 0 only when `full`; with
 /// `only`, just that level: Light memory mode).
-fn make_copies(data: &document::image::ImageData, clear: &Clear, full: bool, only: Option<usize>) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
+fn make_copies(photo: &str, data: &document::image::ImageData, clear: &Clear, full: bool, only: Option<usize>) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
     if let Some((photo, clear)) = clear {
-        return make_copies(&document::clear::cleared(photo, data, clear)?, &None, full, only);
+        return make_copies("", &document::clear::cleared(photo, data, clear)?, &None, full, only);
     }
     if let Some(level) = only {
-        return reduced_copy(data, level);
+        return reduced_copy(photo, data, level);
     }
     let (mut w, mut h, mut px) = data.rgba()?;
+    if !photo.is_empty() {
+        document::wrap::remember_small(photo, w, h, 4, &px, None);
+    }
     let meta = vello_cpu::PixelMetadata { may_have_transparency: data.has_alpha(), alpha_type: vello_cpu::peniko::ImageAlphaType::Alpha };
     let mut levels = Vec::new();
     loop {
@@ -1728,7 +1731,7 @@ fn make_copies(data: &document::image::ImageData, clear: &Clear, full: bool, onl
 /// times, or as small as the halving goes), each of its pixels the average
 /// of the block of stored pixels it covers, made straight from the stored
 /// pixels (no full-size copy in between).
-fn reduced_copy(data: &document::image::ImageData, level: usize) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
+fn reduced_copy(photo: &str, data: &document::image::ImageData, level: usize) -> Option<Vec<Option<std::sync::Arc<Pixmap>>>> {
     let data = data.in_memory()?;
     let (w, h) = data.raw_size();
     // As far as halving goes (down to about 64 pixels), like `make_copies`.
@@ -1743,6 +1746,9 @@ fn reduced_copy(data: &document::image::ImageData, level: usize) -> Option<Vec<O
     let mut out = vec![0u8; lw as usize * lh as usize * 4];
     let (channels, pixels, alpha) = data.pixels()?;
     let channels = channels as usize;
+    if !photo.is_empty() {
+        document::wrap::remember_small(photo, w, h, channels, &pixels, alpha.as_deref());
+    }
     for oy in 0..lh as usize {
         for ox in 0..lw as usize {
             let (x0, y0) = (ox * block, oy * block);
@@ -1848,7 +1854,7 @@ fn picture_workers() -> &'static PictureQueue {
                 if std::env::var_os("DESIGNAPP_PICTURES").is_some() {
                     eprintln!("reading picture {key} (level {only:?}, full size {full})");
                 }
-                store_copies(&key, make_copies(&data, &clear, full, only));
+                store_copies(&key, make_copies(&key, &data, &clear, full, only));
                 drop(data);
                 give_back_memory();
                 if let Some(f) = ON_READY.get() {
@@ -1928,7 +1934,7 @@ fn picture(photo: &str, data: &std::sync::Arc<document::image::ImageData>, clear
         let only = one_copy().then_some(level);
         let job = clear.map(|c| (photo.to_string(), c));
         if PICTURES_NOW.with(|n| n.get()) {
-            store_copies(key, make_copies(data, &job, full, only));
+            store_copies(key, make_copies(key, data, &job, full, only));
             return picture(photo, data, clear, level as u32);
         }
         // Of a photo whose background is being set only one is made at a

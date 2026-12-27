@@ -301,7 +301,7 @@ impl App {
                         _ if on => None,
                         Some(c) => Some(c),
                         None => {
-                            let color = document::clear::edge_color(doc.image_data.get(&fill.image)?).unwrap_or(Color { r: 255, g: 255, b: 255 });
+                            let color = document::wrap::edge_color(&fill.image, doc.image_data.get(&fill.image)?).unwrap_or(Color { r: 255, g: 255, b: 255 });
                             Some(ClearColor { color, near: document::clear::NEAR, everywhere: false })
                         }
                     };

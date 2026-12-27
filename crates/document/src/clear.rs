@@ -150,9 +150,11 @@ pub fn cleared(picture: &str, data: &ImageData, clear: &ClearColor) -> Option<Im
 pub fn edge_color(data: &ImageData) -> Option<Color> {
     let data = data.in_memory()?;
     let (w, h) = data.raw_size();
-    let (w, h) = (w as usize, h as usize);
     let (channels, pixels, alpha) = data.pixels()?;
-    let channels = channels as usize;
+    edge_color_of(w as usize, h as usize, channels as usize, &pixels, alpha.as_deref())
+}
+
+pub(crate) fn edge_color_of(w: usize, h: usize, channels: usize, pixels: &[u8], alpha: Option<&[u8]>) -> Option<Color> {
     if w == 0 || h == 0 {
         return None;
     }

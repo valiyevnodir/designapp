@@ -419,24 +419,66 @@ struct Small {
 }
 
 const SMALL_SIDE: usize = 800;
-const SMALL_KEPT: usize = 16;
+const SMALL_KEPT: usize = 24;
+/// Shared by all threads: whoever reads a photo first makes its small copy
+/// too (`remember_small`). The latest used last.
+static SMALL: std::sync::Mutex<Vec<(String, Arc<Small>)>> = std::sync::Mutex::new(Vec::new());
 const ROWS_KEPT: usize = 256;
 
 thread_local! {
-    static SMALL: RefCell<Vec<(String, Arc<Small>)>> = const { RefCell::new(Vec::new()) };
     static PHOTO_ROWS: RefCell<HashMap<String, Rows>> = RefCell::new(HashMap::new());
 }
 
+fn known_small(key: &str) -> Option<Arc<Small>> {
+    let mut all = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+    let i = all.iter().position(|e| e.0 == key)?;
+    let found = all.remove(i);
+    all.push(found);
+    all.last().map(|e| e.1.clone())
+}
+
+/// Makes a photo's small copy from its pixels just read for the screen
+/// (`channels` values each; 4: with their see-through value), so that text wrap and the see-through
+/// background need not read a big photo again while the window waits.
+pub fn remember_small(key: &str, width: u32, height: u32, channels: usize, pixels: &[u8], alpha: Option<&[u8]>) {
+    if known_small(key).is_some() {
+        return;
+    }
+    let own = (channels == 4).then(|| pixels.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>());
+    if let Some(made) = make_small(width as usize, height as usize, channels, pixels, alpha.or(own.as_deref())) {
+        keep_small(key, Arc::new(made));
+    }
+}
+
+fn keep_small(key: &str, small: Arc<Small>) {
+    let mut all = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|e| e.0 != key);
+    if all.len() >= SMALL_KEPT {
+        all.remove(0);
+    }
+    all.push((key.to_string(), small));
+}
+
 fn small(key: &str, data: &crate::image::ImageData) -> Option<Arc<Small>> {
-    let found = SMALL.with(|s| s.borrow().iter().find(|e| e.0 == key).map(|e| e.1.clone()));
-    if found.is_some() {
-        return found;
+    if let Some(found) = known_small(key) {
+        return Some(found);
     }
     let data = data.in_memory()?;
     let (w, h) = data.raw_size();
-    let (w, h) = (w as usize, h as usize);
     let (channels, pixels, alpha) = data.pixels()?;
-    let channels = channels as usize;
+    let out = Arc::new(make_small(w as usize, h as usize, channels as usize, &pixels, alpha.as_deref())?);
+    keep_small(key, out.clone());
+    Some(out)
+}
+
+/// The likely background colour of a photo (`clear::edge_color`), from its
+/// small copy.
+pub fn edge_color(key: &str, data: &crate::image::ImageData) -> Option<crate::model::Color> {
+    let s = small(key, data)?;
+    crate::clear::edge_color_of(s.width, s.height, 3, &s.colors, Some(&s.solid))
+}
+
+fn make_small(w: usize, h: usize, channels: usize, pixels: &[u8], alpha: Option<&[u8]>) -> Option<Small> {
     if w == 0 || h == 0 || pixels.len() < w * h * channels {
         return None;
     }
@@ -449,7 +491,7 @@ fn small(key: &str, data: &crate::image::ImageData) -> Option<Arc<Small>> {
             for y in cy * cell..((cy + 1) * cell).min(h) {
                 for x in cx * cell..((cx + 1) * cell).min(w) {
                     let i = y * w + x;
-                    solid += alpha.as_ref().map_or(255, |a| a[i]) as u64;
+                    solid += alpha.map_or(255, |a| a[i]) as u64;
                     (0..3).for_each(|c| sum[c] += pixels[i * channels + if channels == 1 { 0 } else { c }] as u64);
                     n += 1;
                 }
@@ -458,14 +500,6 @@ fn small(key: &str, data: &crate::image::ImageData) -> Option<Arc<Small>> {
             out.colors.extend(sum.map(|s| (s / n.max(1)) as u8));
         }
     }
-    let out = Arc::new(out);
-    SMALL.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.len() >= SMALL_KEPT {
-            s.remove(0);
-        }
-        s.push((key.to_string(), out.clone()));
-    });
     Some(out)
 }
 
@@ -594,6 +628,15 @@ mod tests {
 
     fn mm(v: f64) -> f64 {
         Length::from_mm(v).to_pt()
+    }
+
+    #[test]
+    fn the_small_copy_made_for_the_screen_is_the_same() {
+        let data = photo(true);
+        let (w, h, rgba) = data.rgba().unwrap();
+        remember_small("made for the screen", w, h, 4, &rgba, None);
+        let (a, b) = (known_small("made for the screen").unwrap(), small("made alone", &data).unwrap());
+        assert!((a.width, a.height, &a.solid, &a.colors) == (b.width, b.height, &b.solid, &b.colors));
     }
 
     #[test]

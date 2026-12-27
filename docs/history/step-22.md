@@ -28,6 +28,7 @@ Answers (24 Dec 2026): all as recommended, except question 8 (A, and also the sp
 - 1 million letters, 213 pages: paste 0.15 s (was 1.4), bold and italic 0.1 s (was 1.3), a letter 16 ms, a step of dragging a shape 5 ms (was 18). In one unlinked frame: a letter 50 ms (was 800).
 
 ## Traps
+- While a photo's background is being set, the screen shows it taken out of the small copy at hand (`render::quickly_cleared`, 27 Dec); the exact one is made from every pixel in the background, one at a time per photo. Reading the whole photo for each slider position fell behind and threw work away. No auto-save while a panel slider or label is held: it wrote a see-through channel for positions in between.
 - A see-through background in the working file is a soft mask of the graphics state (the photo's bytes stay shared and untouched). Scribus 1.6.5 misplaces that for turned photos, so the PDF for print has it inside the picture (`print_pictures::reworked`, own colours and bits kept). Okular's engine and Ghostscript show both right.
 - Panel drags (labels, sliders, picker) run once per picture (`right_catch_up`); while a label is dragged the letters are kept shaped (`text::keep_shaped`), only lines are broken anew.
 - `TextEdit.id` is the head, `TextEdit.shown` the frame with the cursor. Use `shown` for places, `id` for the text.

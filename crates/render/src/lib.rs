@@ -1873,8 +1873,7 @@ pub fn give_back_memory() {
 
 /// The copy of picture `key` nearest to `level` that is ready (finer ones
 /// first); asks for the wanted copy to be made when it is missing.
-/// Of a photo with a see-through background: with it gone. While that is
-/// being made, the photo as it was drawn last stands in.
+/// Of a photo with a see-through background: with it gone (`clear`).
 fn picture(photo: &str, data: &std::sync::Arc<document::image::ImageData>, clear: Option<document::clear::ClearColor>, level: u32) -> Option<std::sync::Arc<Pixmap>> {
     let level = level as usize;
     let named = clear.map(|c| c.key(photo));
@@ -1897,6 +1896,13 @@ fn picture(photo: &str, data: &std::sync::Arc<document::image::ImageData>, clear
         if exact.is_some() {
             p.seen.insert((key.to_string(), used_level));
         }
+        if clear.is_some() {
+            // The photo as it is stays at hand (Light drops what was not
+            // drawn): the next setting is made from its copy.
+            if let Some(i) = p.ready.get(photo).and_then(|l| (0..l.len()).find(|&i| i >= level.min(l.len() - 1) && l[i].is_some())) {
+                p.seen.insert((photo.to_string(), i));
+            }
+        }
         if p.failed.get(key).is_some_and(|t| t.elapsed() >= RETRY_FAILED) {
             p.failed.remove(key);
         }
@@ -1918,42 +1924,68 @@ fn picture(photo: &str, data: &std::sync::Arc<document::image::ImageData>, clear
         };
         (near, (!asked).then_some(full))
     });
-    let found = found.or_else(|| {
-        clear?;
-        with_pictures(|p| {
-            let other = |k: &&String| k.as_str() == photo || k.strip_prefix(photo).is_some_and(|r| r.starts_with('|'));
-            p.used.iter().rev().filter(other).find_map(|k| {
-                let (i, m) = p.ready.get(k)?.iter().enumerate().find_map(|(i, m)| Some((i, m.clone()?)))?;
-                p.seen.insert((k.clone(), i));
-                Some(m)
-            })
-        })
-    });
-    let Some(full) = wanted else { return found };
-    let only = one_copy().then_some(level);
-    if PICTURES_NOW.with(|n| n.get()) {
-        store_copies(key, make_copies(data, &clear.map(|c| (photo.to_string(), c)), full, only));
-        return picture(photo, data, clear, level as u32);
+    if let Some(full) = wanted {
+        let only = one_copy().then_some(level);
+        let job = clear.map(|c| (photo.to_string(), c));
+        if PICTURES_NOW.with(|n| n.get()) {
+            store_copies(key, make_copies(data, &job, full, only));
+            return picture(photo, data, clear, level as u32);
+        }
+        // Of a photo whose background is being set only one is made at a
+        // time (when it is ready, the setting of that moment is asked for):
+        // a slider passes dozens, and none would ever be finished.
+        let busy = clear.is_some() && with_pictures(|p| p.loading.keys().any(|k| k.strip_prefix(photo).is_some_and(|r| r.starts_with('|'))));
+        if !busy {
+            with_pictures(|p| p.loading.insert(key.to_string(), full));
+            let queue = picture_workers();
+            queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back((key.to_string(), data.clone(), job, full, only));
+            queue.wake.notify_one();
+        }
     }
-    with_pictures(|p| p.loading.insert(key.to_string(), full));
-    let queue = picture_workers();
-    let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-    if clear.is_some() {
-        // While the slider moves: settings already passed are not made.
-        let mut passed = Vec::new();
-        jobs.retain(|j| {
-            let old = j.2.as_ref().is_some_and(|c| c.0 == photo);
-            if old {
-                passed.push(j.0.clone());
-            }
-            !old
-        });
-        with_pictures(|p| p.loading.retain(|k, _| !passed.contains(k)));
+    if found.is_some() {
+        return found;
     }
-    jobs.push_back((key.to_string(), data.clone(), clear.map(|c| (photo.to_string(), c)), full, only));
-    drop(jobs);
-    queue.wake.notify_one();
-    found
+    quickly_cleared(photo, key, data, clear?, level)
+}
+
+/// At most this many pixels are cleared at once while drawing.
+const QUICK_PIXELS: usize = 3_000_000;
+
+/// The photo with its background taken out of the copy the screen has
+/// anyway: some milliseconds, so it follows a slider. It stands in until the
+/// exact one (made from every pixel of the photo) is ready.
+fn quickly_cleared(photo: &str, key: &str, data: &std::sync::Arc<document::image::ImageData>, clear: document::clear::ClearColor, level: usize) -> Option<std::sync::Arc<Pixmap>> {
+    /// The last ones made: key, and the copy each was made from.
+    #[allow(clippy::type_complexity)]
+    static MADE: std::sync::Mutex<Vec<(String, std::sync::Weak<Pixmap>, std::sync::Arc<Pixmap>)>> = std::sync::Mutex::new(Vec::new());
+    let made = || MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(whole) = picture(photo, data, None, level as u32) else {
+        // The photo itself is still being read: as it was shown last.
+        return made().iter().rev().find(|m| m.0.strip_prefix(photo).is_some_and(|r| r.starts_with('|'))).map(|m| m.2.clone());
+    };
+    let from = std::sync::Arc::downgrade(&whole);
+    if let Some(found) = made().iter().find(|m| m.0 == key && m.1.ptr_eq(&from)) {
+        return Some(found.2.clone());
+    }
+    let (mut w, mut h) = (whole.width() as u32, whole.height() as u32);
+    let mut px = whole.data_as_u8_slice().to_vec();
+    while w as usize * h as usize > QUICK_PIXELS {
+        (w, h, px) = halve(w, h, &px);
+    }
+    let alpha: Vec<u8> = px.iter().skip(3).step_by(4).copied().collect();
+    let solid = document::clear::solid_of(w as usize, h as usize, 4, &px, Some(&alpha), &clear);
+    for (p, s) in px.iter_mut().skip(3).step_by(4).zip(solid) {
+        *p = (*p as u32 * s as u32 / 255) as u8;
+    }
+    let meta = vello_cpu::PixelMetadata { may_have_transparency: true, alpha_type: vello_cpu::peniko::ImageAlphaType::Alpha };
+    let new = std::sync::Arc::new(Pixmap::from_parts(px, w as u16, h as u16, meta));
+    let mut all = made();
+    all.push((key.to_string(), from, new.clone()));
+    // (The page, its small picture in the page list, and one before.)
+    if all.len() > 4 {
+        all.remove(0);
+    }
+    Some(new)
 }
 
 /// The whole picture of a shape, faded, where the shape cuts it off (while
@@ -2092,6 +2124,48 @@ mod tests {
         let (_, _, clear) = render_page(&doc, 0, 0.5, true).unwrap();
         assert_eq!(clear[3], 0, "see-through background");
         assert!(render_page(&doc, 0, 100.0, false).is_none(), "too big");
+    }
+
+    #[test]
+    fn a_photos_background_goes_in_the_very_next_picture() {
+        // 27 Dec 2026: while the slider moved nothing changed, or it went
+        // blank: the big photo was read anew for every position.
+        use document::image::{ImageData, Look};
+        use document::model::{ImageFill, ImageMode, Style};
+        use document::units::Length;
+        let mm = Length::from_mm;
+        let mut doc = Document::new();
+        doc.add_page(mm(100.0), mm(100.0));
+        // Light gray, a dark box in the middle.
+        let n = 1600usize;
+        let inside = |i: usize| (n / 4..n * 3 / 4).contains(&(i % n)) && (n / 4..n * 3 / 4).contains(&(i / n));
+        let data: Vec<u8> = (0..n * n).flat_map(|i| [if inside(i) { 20 } else { 230 }; 3]).collect();
+        let image = doc.add_image(ImageData::Pixels { width: n as u32, height: n as u32, look: Look::plain(3), data, alpha: None });
+        let shape = |style| ObjectKind::Rect(BoxShape { x: mm(0.0), y: mm(0.0), width: mm(100.0), height: mm(100.0), corner: Default::default(), style, turn: Default::default() });
+        let (below, above) = (doc.new_id(), doc.new_id());
+        doc.pages[0].objects.push(Object::new(below, shape(Style { fill: Some(BLUE), stroke: None, image: None })));
+        let fill = ImageFill { image, mode: ImageMode::Fill, crop: None, tile_width: None, clear: None };
+        doc.pages[0].objects.push(Object::new(above, shape(Style { fill: None, stroke: None, image: Some(fill.clone()) })));
+        let x = document::pages::canvas_positions(&doc)[0].0.to_pt();
+        let view = View { scale: 1.0, left: -x, top: 0.0 };
+        let mut renderer = Renderer::new();
+        // The photo is on screen.
+        let shown = |renderer: &mut Renderer, doc: &Document| {
+            let px = renderer.render_document(doc, 0, &Overlay::default(), view, 1.0, 280, 280).to_vec();
+            let at = |x: usize, y: usize| px[(y * 280 + x) * 4];
+            (at(20, 20), at(140, 140))
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while shown(&mut renderer, &doc) != (230, 20) {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for near in [2, 10, 20, 30] {
+            let clear = document::clear::ClearColor { color: Color { r: 230, g: 230, b: 230 }, near, everywhere: false };
+            let ObjectKind::Rect(b) = &mut doc.pages[0].objects[1].kind else { unreachable!() };
+            b.style.image = Some(ImageFill { clear: Some(clear), ..fill.clone() });
+            assert_eq!(shown(&mut renderer, &doc), (0, 20), "blue shows, the box stays, {near} %");
+        }
     }
 
     #[test]

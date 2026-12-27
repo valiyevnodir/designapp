@@ -253,10 +253,12 @@ impl App {
         }
         // Never in the middle of a drag: asked again shortly. (Left in the past,
         // the time would wake the program without a pause.)
-        if self.canvas.held.is_some() && self.canvas.save_at.is_some_and(|t| t <= now) {
+        // (A slider or label of the panel being dragged is one too.)
+        let held = self.canvas.held.is_some() || self.right_holding();
+        if held && self.canvas.save_at.is_some_and(|t| t <= now) {
             self.canvas.save_at = Some(now + SAVE_LOOK);
         }
-        if self.canvas.save_at.is_some_and(|t| t <= now) && self.canvas.held.is_none() {
+        if self.canvas.save_at.is_some_and(|t| t <= now) && !held {
             let library = self.settings.library.clone();
             if self.session.is_saving() {
                 self.canvas.save_at = Some(now + SAVE_LOOK);

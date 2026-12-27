@@ -17,9 +17,11 @@ mod images;
 mod dialogs;
 mod drop;
 mod export;
+mod flow_panel;
 mod focus;
 mod layout_panel;
 mod line_panel;
+mod links;
 mod main_menu;
 mod masters_panel;
 mod page_panel;
@@ -30,6 +32,7 @@ mod find_bar;
 mod right_panel;
 mod spacing;
 mod text_panel;
+mod story_panel;
 mod text;
 mod zoom;
 
@@ -121,6 +124,8 @@ struct App {
     doc_rename: Option<ui::TextField>,
     /// Find and replace (Step 19b).
     find: find_bar::FindBar,
+    /// The story editor beside the pages (Step 22).
+    story: story_panel::StoryPanel,
     title_name_rect: std::cell::Cell<[f64; 4]>,
     /// The mouse is over the document's name (it shows a soft box).
     title_name_hovered: bool,
@@ -293,7 +298,7 @@ impl App {
             v.left += before - left;
         }
         self.pages.applied_width = Some(left);
-        self.viewport.width = (size.width as f64 / factor - left - self.right_width()).max(1.0);
+        self.viewport.width = (size.width as f64 / factor - left - self.story_width() - self.right_width()).max(1.0);
         self.viewport.height = (size.height as f64 / factor - bars::TOOLBAR_H).max(1.0);
         self.update_overlay();
         self.redraw();
@@ -305,6 +310,7 @@ impl App {
     }
 
     fn draw(&mut self) {
+        self.catch_up();
         self.forget_typography();
         self.forget_line_style();
         // Things that move by themselves: edge scrolling, sliding items,
@@ -323,6 +329,7 @@ impl App {
         // The toolbar, built for every picture so it always shows the
         // current zoom, save state, selection and mouse position.
         self.update_hundred();
+        self.story_sync();
         self.widgets = self.build_widgets();
         // Screen readers get the description of what this picture shows.
         self.access_update();
@@ -531,6 +538,10 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let factor = self.scale_factor();
+        // A key or the button released: the drag goes to its last place first.
+        if !matches!(event, WindowEvent::PointerMoved { .. } | WindowEvent::RedrawRequested) {
+            self.catch_up();
+        }
         match event {
             // Files or pictures dragged in from other programs.
             WindowEvent::DragEntered { id, position } => self.drag_entered(event_loop, id, position.map(|p| (p.x / factor, p.y / factor))),
@@ -595,6 +606,16 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                // The story editor: held, or the mouse over it.
+                if self.story_holding() || (!holding && !self.right_holding() && !self.panel_holding() && self.on_story(self.mouse) && !self.guide_box_open()) {
+                    self.unhover();
+                    if self.widgets.hover(&mut self.widget_state, Some(self.mouse)) {
+                        self.tip_shown = false;
+                        self.redraw();
+                    }
+                    self.story_moved(self.mouse);
+                    return;
+                }
                 // The right panel: its edge, a label or picker drag held, or
                 // the mouse over it.
                 if self.right_holding() || (!holding && !self.panel_holding() && self.on_right_panel(self.mouse) && !self.guide_box_open()) {
@@ -629,7 +650,16 @@ impl ApplicationHandler for App {
                     }
                 } else {
                     self.widgets.hover(&mut self.widget_state, None);
-                    self.moved();
+                    // A mouse tells its place far more often than a picture
+                    // is drawn, and every step of a drag can move the text
+                    // of a book: only the latest place counts, with the
+                    // next picture (`draw`) or before anything else.
+                    if self.canvas.held.is_some() || self.typing.dragging {
+                        self.canvas.moved_since = true;
+                        self.redraw();
+                    } else {
+                        self.moved();
+                    }
                     if !holding {
                         // The mouse position in the status line.
                         self.update_overlay();
@@ -758,6 +788,21 @@ impl ApplicationHandler for App {
                 if self.right_typing() && state == ElementState::Pressed && !self.on_right_panel(self.mouse) {
                     self.right_commit();
                 }
+                // The story editor.
+                if self.story_holding() && state == ElementState::Released {
+                    self.story_release();
+                    return;
+                }
+                if state == ElementState::Pressed && self.canvas.held.is_none() && !self.typing.dragging && !self.guide_box_open() && self.on_story(self.mouse) {
+                    match which {
+                        Some(MouseButton::Left) if self.story_press(self.mouse) => return,
+                        Some(MouseButton::Right) => {
+                            self.story_context_menu();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 // The middle button (a touchpad's middle) works on the panel's
                 // labels like the left one; it never moves the page from there.
                 if state == ElementState::Pressed
@@ -840,6 +885,12 @@ impl ApplicationHandler for App {
                 MouseScrollDelta::PixelDelta(p) => self.typography_scroll(p.y / factor),
                 _ => {}
             },
+            WindowEvent::MouseWheel { delta, .. } if self.on_story(self.mouse) => match delta {
+                MouseScrollDelta::LineDelta(_, y) => self.story_scroll(y as f64 * WHEEL_PAN_STEP),
+                MouseScrollDelta::PixelDelta(p) => self.story_scroll(p.y / factor * TOUCHPAD_PAN_SPEED),
+                _ => {}
+            },
+            WindowEvent::PinchGesture { .. } if self.on_story(self.mouse) => {}
             WindowEvent::MouseWheel { delta, .. } if self.on_right_panel(self.mouse) => match delta {
                 MouseScrollDelta::LineDelta(_, y) => self.right_scroll(Some(y as f64), None),
                 MouseScrollDelta::PixelDelta(p) => self.right_scroll(None, Some(p.y / factor)),
@@ -1073,6 +1124,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         edge_cursor: false,
         doc_rename: None,
         find: Default::default(),
+        story: Default::default(),
         title_name_rect: Default::default(),
         title_name_hovered: false,
         quit_requested: false,

@@ -356,7 +356,7 @@ mod tests {
                 doc.originals.insert(image.clone(), std::sync::Arc::new(crate::image::Original::new("a (1).webp".into(), std::sync::Arc::new(noise(5000, 9)))));
             }
             let mm = crate::units::Length::from_mm;
-            let style = crate::model::Style { image: Some(crate::model::ImageFill { image, mode: crate::model::ImageMode::Fill, crop: None, tile_width: None }), fill: None, stroke: None };
+            let style = crate::model::Style { image: Some(crate::model::ImageFill { image, mode: crate::model::ImageMode::Fill, crop: None, tile_width: None, clear: None }), fill: None, stroke: None };
             let shape = crate::model::BoxShape { turn: Default::default(), x: mm(1.0), y: mm(1.0), width: mm(9.0), height: mm(9.0), corner: Default::default(), style };
             let id = doc.new_id();
             doc.pages[k as usize].objects.push(crate::model::Object::new(id, crate::model::ObjectKind::Rect(shape)));

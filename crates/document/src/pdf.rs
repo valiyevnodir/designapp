@@ -781,6 +781,32 @@ impl PageWriter<'_> {
         }
     }
 
+    /// The graphics state `/SMn` that lets a photo's background show what is
+    /// below (Step 22): the photo's see-through channel, drawn exactly where
+    /// the photo is. (In the PDF for print it is part of the picture.)
+    fn soft_mask(&mut self, fill: &crate::model::ImageFill, b: [f64; 4]) -> Option<usize> {
+        let clear = fill.clear?;
+        let from = fill.image.clone();
+        let data = self.doc.image_data.get(&from)?;
+        let used = &mut self.fonts.used_masks;
+        let index = used.iter().position(|u| u.0 == from && u.1 == clear).unwrap_or_else(|| {
+            used.push((from, clear));
+            used.len() - 1
+        });
+        let rect = crate::image::placement(&crate::model::ImageFill { image: String::new(), ..fill.clone() }, data.shown_size(), b);
+        let tiles = if fill.mode == crate::model::ImageMode::Tile { tile_rects(rect, b) } else { vec![rect] };
+        let h = self.page.height.to_pt();
+        let mut drawn = String::new();
+        for r in tiles {
+            let m = crate::image::raw_matrix(data.orientation(), r);
+            let cm = [m[0], -m[1], -m[2], m[3], m[2] + m[4], h - m[3] - m[5]];
+            let n: Vec<String> = cm.iter().map(|v| fmt_num(*v)).collect();
+            drawn.push_str(&format!("q\n{} cm\n/Ma{} Do\nQ\n", n.join(" "), index + 1));
+        }
+        self.fonts.soft_masks.push(drawn);
+        Some(self.fonts.soft_masks.len())
+    }
+
     /// A picture inside the shape's outline (the outline is the clip).
     fn image(&mut self, fill: &crate::model::ImageFill, kind: &ObjectKind, shape: &impl Fn(&mut Self)) {
         let Some(index) = self.images.iter().position(|k| *k == fill.image) else { return };
@@ -797,14 +823,25 @@ impl PageWriter<'_> {
         if fill.mode == crate::model::ImageMode::Tile {
             tiles = tile_rects(rect, b);
         }
-        for r in tiles {
+        let mut drawn = String::new();
+        for r in &tiles {
+            let r = *r;
             // Our matrix maps the stored picture's unit square (u right, v
             // down) onto the page (y down); a PDF picture's unit square has
             // its first row at the top (u = a, v = 1 - b) and y goes up.
             let m = crate::image::raw_matrix(data.orientation(), r);
             let cm = [m[0], -m[1], -m[2], m[3], m[2] + m[4], h - m[3] - m[5]];
             let n: Vec<String> = cm.iter().map(|v| fmt_num(*v)).collect();
-            self.out.push_str(&format!("q\n{} cm\n/Im{} Do\nQ\n", n.join(" "), index + 1));
+            drawn.push_str(&format!("q\n{} cm\n/Im{} Do\nQ\n", n.join(" "), index + 1));
+        }
+        match self.soft_mask(fill, b) {
+            // As one group: a picture's own see-through channel would
+            // replace the graphics state's.
+            Some(k) => {
+                self.out.push_str(&format!("/SM{k} gs\n"));
+                self.as_group(|w| w.out.push_str(&drawn));
+            }
+            None => self.out.push_str(&drawn),
         }
         self.out.push_str("Q\n");
     }
@@ -1605,6 +1642,8 @@ fn shared_resources(
     let mut blob_bytes = 0u64;
     let groups = std::mem::take(&mut fonts.groups);
     let alphas = std::mem::take(&mut fonts.alphas);
+    let soft_masks = std::mem::take(&mut fonts.soft_masks);
+    let masks = std::mem::take(&mut fonts.used_masks);
     let packing = fonts.picture_packing;
     let font_list = fonts.write(pdf)?;
     let mut resources = if font_list.is_empty() {
@@ -1613,16 +1652,12 @@ fn shared_resources(
         dictionary! { "Font" => font_list }
     };
     // Opacities (Step 17a): /GS1, /GS2 ... set the fill and outline alpha.
-    if !alphas.is_empty() {
-        let mut states = lopdf::Dictionary::new();
+    let mut states = lopdf::Dictionary::new();
+    {
         for (i, a) in alphas.iter().enumerate() {
             let v = real(*a as f64 / crate::model::FULL_OPACITY as f64);
-            states.set(
-                format!("GS{}", i + 1),
-                dictionary! { "Type" => "ExtGState", "ca" => v.clone(), "CA" => v },
-            );
+            states.set(format!("GS{}", i + 1), dictionary! { "Type" => "ExtGState", "ca" => v.clone(), "CA" => v });
         }
-        resources.set("ExtGState", states);
     }
     // The pictures: /Im1, /Im2 ... in the order `used_images` gives.
     let mut pictures = lopdf::Dictionary::new();
@@ -1667,9 +1702,46 @@ fn shared_resources(
         images.insert(key.clone(), (id, mask_id));
         pictures.set(format!("Im{}", i + 1), id);
     }
+    let resources_id = pdf.new_object_id();
+    // Photos' see-through channels (`/Ma1` ...), written once like pictures,
+    // and the graphics states using them.
+    for (i, (key, clear)) in masks.iter().enumerate() {
+        let name = clear.key(key);
+        let id = match images.get(&name) {
+            Some(&(id, _)) => id,
+            None => {
+                let mask = doc.image_data.get(key).and_then(|d| crate::clear::mask(key, d, clear)).ok_or("a picture could not be read from the working file (is its drive still there?)")?;
+                let mut dict = mask_dict(mask.width, mask.height, 8);
+                dict.set("DesignAppClear", Object::string_literal(name.as_str()));
+                let mut stream = Stream::new(dict, mask.solid.clone());
+                pack_pixels(&mut stream);
+                blob_bytes += stream.content.len() as u64;
+                let id = pdf.add_object(stream);
+                images.insert(name, (id, None));
+                id
+            }
+        };
+        pictures.set(format!("Ma{}", i + 1), id);
+    }
+    for (i, drawing) in soft_masks.iter().enumerate() {
+        let form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![real(-GROUP_REACH), real(-GROUP_REACH), real(GROUP_REACH), real(GROUP_REACH)],
+                "Group" => dictionary! { "Type" => "Group", "S" => "Transparency", "CS" => "DeviceGray" },
+                "Resources" => resources_id,
+            },
+            drawing.clone().into_bytes(),
+        );
+        let form = pdf.add_object(form);
+        states.set(format!("SM{}", i + 1), dictionary! { "Type" => "ExtGState", "SMask" => dictionary! { "Type" => "Mask", "S" => "Luminosity", "G" => form } });
+    }
+    if !states.is_empty() {
+        resources.set("ExtGState", states);
+    }
     // The groups' drawings (`/Gr1`, `/Gr2` ...): form XObjects sharing the
     // pages' resources, each a plain transparency group.
-    let resources_id = pdf.new_object_id();
     for (i, drawing) in groups.iter().enumerate() {
         let form = Stream::new(
             dictionary! {
@@ -1903,7 +1975,7 @@ pub fn write_print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions, 
             let mut style = crate::text::CharStyle::standard();
             style.size = Length::from_pt(INFO_SIZE_PT);
             let frame = crate::text::TextFrame {
-                x: mm(3.0),
+                flow: Default::default(), x: mm(3.0),
                 y: page.height + off[3] + mm(1.0),
                 width: page.width,
                 height: Length::from_pt(INFO_SIZE_PT * 1.5),
@@ -2036,6 +2108,7 @@ mod tests {
             export: None,
             master: None,
             detached: Vec::new(),
+            added_for: None,
             section: None,
             objects: Vec::new(),
         };
@@ -2080,7 +2153,7 @@ mod tests {
         for k in 0..3u8 {
             let data = crate::image::ImageData::Pixels { width: 1, height: 1, look: crate::image::Look::plain(3), data: vec![k; 3], alpha: None };
             let image = doc.add_image(data);
-            let style = Style { image: Some(crate::model::ImageFill { image, mode: crate::model::ImageMode::Fill, crop: None, tile_width: None }), fill: None, stroke: None };
+            let style = Style { image: Some(crate::model::ImageFill { image, mode: crate::model::ImageMode::Fill, crop: None, tile_width: None, clear: None }), fill: None, stroke: None };
             let mm = Length::from_mm;
             let shape = BoxShape { turn: Default::default(), x: mm(1.0), y: mm(1.0), width: mm(9.0), height: mm(9.0), corner: Default::default(), style };
             let id = doc.new_id();
@@ -2188,7 +2261,7 @@ mod tests {
         let text = doc.new_id();
         let (left, right) = (doc.new_id(), doc.new_id());
         let frame = TextFrame {
-            turn: Default::default(),
+            flow: Default::default(), turn: Default::default(),
             x: Length::from_mm(10.0),
             y: Length::from_mm(10.0),
             width: Length::from_mm(50.0),

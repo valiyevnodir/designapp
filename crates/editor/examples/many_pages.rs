@@ -60,7 +60,7 @@ fn main() {
         let picture = editor::images::placed(&mut s.doc, i, data, None, None, None);
         let story = Story::plain(&format!("Page {i}: {}", "some words under the picture. ".repeat(20)), CharStyle::standard(), ParagraphStyle::standard());
         let frame = TextFrame {
-            x: mm(20.0),
+            flow: Default::default(), x: mm(20.0),
             y: mm(210.0),
             width: mm(170.0),
             height: mm(20.0),

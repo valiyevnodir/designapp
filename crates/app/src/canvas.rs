@@ -28,6 +28,8 @@ const EDGE_SPEED_MIN: f64 = 60.0;
 const EDGE_SPEED_MAX: f64 = 1800.0;
 /// Auto-save waits this long after the last change; a failed save retries.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// How often a save in the background is looked at.
+const SAVE_LOOK: Duration = Duration::from_millis(100);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// How often the saved file is checked (still there, unchanged).
 pub const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -91,6 +93,13 @@ pub struct CanvasState {
     /// A gap being dragged, and the gap under the mouse.
     pub gap: Option<crate::spacing::GapDrag>,
     hot_gap: Option<usize>,
+    /// A text frame whose mark was clicked: the next press says where its
+    /// text goes on (Step 22).
+    pub linking: Option<Id>,
+    /// The mouse moved during a drag and nothing followed it yet.
+    pub moved_since: bool,
+    /// The selected linked frame before this drag.
+    pub frame_before: Option<editor::flow::FrameBefore>,
 }
 
 /// The letter a key stands for in shortcuts: the Latin letter it types, or,
@@ -214,6 +223,12 @@ impl App {
     pub fn changed(&mut self) {
         self.canvas.duplicate_memory = None;
         self.session.mark_changed();
+        // Pages a shorter text no longer needs are gone.
+        let pages = self.session.doc.pages.len();
+        if self.viewport.page >= pages && pages > 0 {
+            self.viewport.page = pages - 1;
+            self.canvas.tool.forget_missing(&self.session.doc);
+        }
         self.canvas.save_at = Some(Instant::now() + SAVE_DELAY);
         self.update_overlay();
     }
@@ -223,12 +238,37 @@ impl App {
         let now = Instant::now();
         // A document that arrived with changes to save (a picture opened as
         // a document, a recovered file) is saved like a changed one.
-        if self.canvas.save_at.is_none() && matches!(self.session.state(), SaveState::Pending) {
+        if self.canvas.save_at.is_none() && !self.session.is_saving() && matches!(self.session.state(), SaveState::Pending) {
             self.canvas.save_at = Some(now + SAVE_DELAY);
         }
-        if self.canvas.save_at.is_some_and(|t| t <= now) && self.canvas.held.is_none() {
-            self.save_now();
+        // A save made in the background has ended.
+        if self.session.is_saving() && self.session.take_saved() {
+            render::give_back_memory();
+            // Not taken over: written whole now (it says so if it fails).
+            if self.canvas.save_at.is_none() && self.session.has_unsaved_changes() {
+                self.save_now();
+            }
+            self.update_title();
+            self.redraw();
         }
+        // Never in the middle of a drag: asked again shortly. (Left in the past,
+        // the time would wake the program without a pause.)
+        // (A slider or label of the panel being dragged is one too.)
+        let held = self.canvas.held.is_some() || self.right_holding();
+        if held && self.canvas.save_at.is_some_and(|t| t <= now) {
+            self.canvas.save_at = Some(now + SAVE_LOOK);
+        }
+        if self.canvas.save_at.is_some_and(|t| t <= now) && !held {
+            let library = self.settings.library.clone();
+            if self.session.is_saving() {
+                self.canvas.save_at = Some(now + SAVE_LOOK);
+            } else if self.session.save_in_background(library.as_deref()) {
+                self.canvas.save_at = None;
+            } else {
+                self.save_now();
+            }
+        }
+        let saving = self.session.is_saving().then_some(now + SAVE_LOOK);
         if self.canvas.next_disk_check.is_none_or(|t| t <= now) {
             let library = self.settings.library.clone();
             if self.session.check_disk(library.as_deref()) {
@@ -255,7 +295,7 @@ impl App {
         let spring = self.panel_timers();
         let tidy = self.tidy_timer(now);
         let toast = self.toast_timer(now);
-        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring, tidy, toast].into_iter().flatten().min()
+        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring, tidy, toast, saving].into_iter().flatten().min()
     }
 
     /// Tidying up the library file (the whole file written anew without the
@@ -438,6 +478,7 @@ impl App {
         }
         self.spacing_overlay(&mut overlay);
         self.typing_overlay(&mut overlay);
+        self.link_overlay(&mut overlay);
         if self.canvas.adjust.is_some() {
             self.adjust_overlay(&mut overlay);
         }
@@ -619,6 +660,17 @@ impl App {
 
     // --- The mouse -------------------------------------------------------------
 
+    /// How many clicks in a row this press is.
+    pub fn count_click(&mut self, (wx, wy): (f64, f64)) -> u32 {
+        let now = Instant::now();
+        let count = match self.canvas.last_click {
+            Some((t, (x, y), n)) if now.duration_since(t) < DOUBLE_CLICK_TIME && (x - wx).hypot(y - wy) < DOUBLE_CLICK_PX => n + 1,
+            _ => 1,
+        };
+        self.canvas.last_click = Some((now, (wx, wy), count));
+        count
+    }
+
     /// The left button went down (or the middle one: `pan`).
     pub fn press(&mut self, pan: bool) {
         self.pages.focused = false;
@@ -631,12 +683,11 @@ impl App {
             return;
         }
         // Double-clicks: two presses close in time and place.
-        let now = Instant::now();
-        let count = match self.canvas.last_click {
-            Some((t, (x, y), n)) if now.duration_since(t) < DOUBLE_CLICK_TIME && (x - wx).hypot(y - wy) < DOUBLE_CLICK_PX => n + 1,
-            _ => 1,
-        };
-        self.canvas.last_click = Some((now, (wx, wy), count));
+        let count = self.count_click((wx, wy));
+        // A text frame's link mark, or where its text goes on.
+        if self.canvas.draw.is_none() && self.canvas.adjust.is_none() && self.link_press() {
+            return;
+        }
         // Typing: a press in the frame works on its text; elsewhere typing ends.
         if self.is_editing_text() {
             let tol = self.tolerance();
@@ -699,6 +750,7 @@ impl App {
         // Just outside a corner of one selected shape: turn it.
         if count == 1 && self.canvas.tool.press_rotate(&self.session.doc, page, at, self.px_to_pt(1.0)) {
             self.canvas.held = Some(Held::Select);
+        self.canvas.frame_before = self.frame_before();
             self.update_overlay();
             return;
         }
@@ -720,10 +772,19 @@ impl App {
             self.canvas.tool.press(&self.session.doc, page, at, tol, shift, ctrl);
         }
         self.canvas.held = Some(Held::Select);
+        self.canvas.frame_before = self.frame_before();
         self.update_overlay();
     }
 
     /// The mouse moved (with or without a button held).
+    /// The last movement of a drag, when it still waits (see `moved_since`).
+    pub fn catch_up(&mut self) {
+        self.right_catch_up();
+        if std::mem::take(&mut self.canvas.moved_since) {
+            self.moved();
+        }
+    }
+
     pub fn moved(&mut self) {
         let (wx, wy) = self.pointer;
         if self.typing.dragging {
@@ -806,7 +867,11 @@ impl App {
             Some(Held::Select) => {
                 let session = &mut self.session;
                 let recorded = self.canvas.tool.release_in(&mut session.doc, &mut session.history);
+                let before = self.canvas.frame_before.take();
                 if recorded {
+                    if let Some(before) = before {
+                        self.follow_frame(&before);
+                    }
                     self.settle_on_page();
                     let memory = self.canvas.duplicate_memory.take();
                     self.changed();
@@ -832,6 +897,14 @@ impl App {
             self.settle_on_page();
             self.changed();
             let text = matches!(self.session.doc.find_object(id).map(|o| &o.kind), Some(ObjectKind::Text(_)));
+            let from = self.canvas.linking;
+            self.stop_linking();
+            if let (Some(from), true) = (from, text) {
+                self.set_tool(None);
+                self.link_drawn(from, id);
+                self.update_overlay();
+                return;
+            }
             if text {
                 // A new text frame: back to Select and type right away.
                 self.set_tool(None);
@@ -875,6 +948,9 @@ impl App {
         if self.canvas.adjust.is_some() {
             let cursor = self.page_point(wx, wy).and_then(|at| self.adjust_cursor(at));
             self.set_cursor(cursor.unwrap_or(CursorIcon::Default));
+            return;
+        }
+        if self.canvas.draw.is_none() && self.link_hover(wx, wy) {
             return;
         }
         if self.is_editing_text() {
@@ -1000,6 +1076,7 @@ impl App {
             return;
         }
         self.finish_text_edit();
+        self.stop_linking();
         self.canvas.draw = shape.map(DrawTool::new);
         self.apply_aid_settings();
         self.set_cursor(match shape {
@@ -1108,6 +1185,7 @@ impl App {
             match letter {
                 Some('g') => self.group(shift),
                 Some('d') if !shift => self.duplicate(),
+                Some('e') if !shift => self.toggle_story_editor(),
                 Some('z') => self.undo(shift),
                 Some('s') if !shift => self.save_or_explain(),
                 Some('s') if shift => self.save_copy(),
@@ -1133,7 +1211,7 @@ impl App {
                 Some('-') => self.zoom_step(false),
                 _ => {}
             }
-            if matches!(letter, Some('g' | 'd' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v' | 'q' | '=' | '+' | '-' | 'n' | 'o')) || (shift && matches!(letter, Some('n' | 'k'))) {
+            if matches!(letter, Some('g' | 'd' | 'e' | 'z' | 's' | 'b' | 'i' | ';' | '\\' | 'a' | 'c' | 'x' | 'v' | 'q' | '=' | '+' | '-' | 'n' | 'o')) || (shift && matches!(letter, Some('n' | 'k'))) {
                 return true;
             }
         }
@@ -1150,8 +1228,12 @@ impl App {
                 _ => None,
             };
             if let Some((dx, dy)) = delta {
+                let before = self.frame_before();
                 let session = &mut self.session;
                 if self.canvas.tool.nudge(&mut session.doc, &mut session.history, dx, dy) {
+                    if let Some(before) = before {
+                        self.follow_frame(&before);
+                    }
                     let memory = self.canvas.duplicate_memory.take();
                     self.changed();
                     self.remember_move(memory);
@@ -1227,6 +1309,14 @@ impl App {
     }
 
     fn escape(&mut self) {
+        if self.canvas.linking.is_some() {
+            self.stop_linking();
+            self.canvas.draw = None;
+            self.canvas.held = None;
+            self.canvas.hovered = None;
+            self.set_cursor(CursorIcon::Default);
+            return;
+        }
         if self.gap_cancel() {
             return;
         }
@@ -1349,6 +1439,10 @@ impl App {
                     self.typing.preedit = None;
                 }
                 self.canvas.tool.forget_missing(&self.session.doc);
+                self.stop_linking();
+                if let Some(e) = &self.typing.edit {
+                    self.canvas.tool.selection.ids = vec![e.shown];
+                }
                 // The selection may now be on another page (an undone move).
                 let doc = &self.session.doc;
                 let page = self.canvas.tool.selection.ids.first().and_then(|id| document::pages::page_of_object(doc, *id));
@@ -1358,6 +1452,9 @@ impl App {
                     None => {}
                 }
                 self.changed();
+                if self.is_editing_text() {
+                    self.show_caret();
+                }
             }
             Ok(false) => {}
             Err(e) => eprintln!("Could not undo: {e}"),
@@ -1395,5 +1492,6 @@ impl CanvasState {
         self.hovered = None;
         self.gap = None;
         self.hot_gap = None;
+        self.linking = None;
     }
 }

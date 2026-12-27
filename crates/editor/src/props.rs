@@ -1079,7 +1079,7 @@ mod tests {
     fn resizing_a_text_frame_makes_it_fixed() {
         use document::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing, VerticalAlign};
         for sizing in [TextSizing::AutoWidth, TextSizing::AutoHeight, TextSizing::Fixed] {
-            let frame = TextFrame { turn: Default::default(),
+            let frame = TextFrame { flow: Default::default(), turn: Default::default(),
                 x: Length::from_mm(10.0),
                 y: Length::from_mm(10.0),
                 width: Length::from_mm(40.0),

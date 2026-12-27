@@ -26,6 +26,7 @@ const PAGES: u64 = 4;
 const CANVAS: u64 = 5;
 const PANEL: u64 = 6;
 const POPUP: u64 = 7;
+const STORY: u64 = 8;
 const BUTTONS: u64 = 1_000_000;
 const LABELS: u64 = 1_500_000;
 const CONTROLS: u64 = 2_000_000;
@@ -51,6 +52,8 @@ enum Act {
     PageMenu((f64, f64)),
     Message(usize),
     MessagePage([f64; 4]),
+    /// The story editor's text.
+    Story,
 }
 
 #[derive(Default)]
@@ -123,12 +126,17 @@ fn node(role: Role, label: &str, r: [f64; 4], f: f64) -> Node {
 }
 
 /// What a screen reader says for an object: its name, and a text frame's text.
-fn object_label(o: &Object) -> String {
+fn object_label(doc: &document::model::Document, o: &Object) -> String {
     let name = editor::layers::shown_name(o);
     match &o.kind {
         // A text frame without its own name is called by its text: say the text once.
         ObjectKind::Text(t) => {
-            let text: String = t.story.text.replace(['\n', '\u{2028}'], " ").replace([document::text::PAGE_NUMBER, document::text::PAGE_COUNT], "#").chars().take(400).collect();
+            // (A linked frame: the part it shows.)
+            let linked = t.flow.placed().is_some_and(|p| p.linked);
+            let shown = linked.then(|| document::flow::shown_story(doc, o.id)).flatten();
+            // (Only its start is read out: never go through all of a long text.)
+            let start: String = shown.as_ref().unwrap_or(&t.story).text.chars().take(400).collect();
+            let text = start.replace(['\n', '\u{2028}'], " ").replace([document::text::PAGE_NUMBER, document::text::PAGE_COUNT], "#");
             if o.name.is_some() { format!("{name}: {text}") } else { text }
         }
         _ => name,
@@ -224,6 +232,7 @@ impl App {
                     self.menu_hover(p);
                     self.menu_release(p);
                 }
+                Act::Story => self.story_take_keys(),
                 Act::MessagePage(r) => self.message_press(center(r)),
                 Act::Message(i) => {
                     if let Some(b) = self.dialogs.message.as_ref().and_then(|m| m.button_rects().get(i).copied()) {
@@ -326,7 +335,9 @@ impl App {
         let view = self.viewport.view(doc);
         let mut canvas = node(Role::Canvas, &tr!("access-page", page = self.viewport.page + 1), [ox, oy, ox + self.viewport.width, oy + self.viewport.height], f);
         let selected = &self.canvas.tool.selection.ids;
+        #[allow(clippy::too_many_arguments)]
         fn add_objects(
+            doc: &document::model::Document,
             objects: &[Object],
             view: Option<render::View>,
             origin: (f64, f64),
@@ -352,10 +363,10 @@ impl App {
                     ObjectKind::Group(_) | ObjectKind::Frame(_) => Role::Group,
                     _ => Role::Image,
                 };
-                let mut n = node(role, &object_label(o), r, f);
+                let mut n = node(role, &object_label(doc, o), r, f);
                 n.add_action(Action::Click);
                 n.set_selected(selected.contains(&o.id));
-                let kids = add_objects(o.children(), view, origin, f, selected, nodes, acts);
+                let kids = add_objects(doc, o.children(), view, origin, f, selected, nodes, acts);
                 n.set_children(kids);
                 acts.insert(nid, Act::Object(o.id));
                 nodes.push((nid, n));
@@ -364,10 +375,21 @@ impl App {
             out
         }
         let objects = doc.pages.get(self.viewport.page).map_or(&[][..], |p| &p.objects);
-        let kids = add_objects(objects, view, (ox, oy), f, selected, &mut nodes, &mut acts);
+        let kids = add_objects(doc, objects, view, (ox, oy), f, selected, &mut nodes, &mut acts);
         canvas.set_children(kids);
         nodes.push((id(CANVAS), canvas));
         root_children.push(id(CANVAS));
+
+        // The story editor's text (at most the first 4000 letters are read).
+        if let Some(r) = self.story_rect() {
+            let mut n = node(Role::MultilineTextInput, &tr!("story-text"), r, f);
+            let text = self.one_story().and_then(|s| document::flow::text_frame(doc, s)).map(|t| t.story.text.chars().take(4000).collect::<String>());
+            n.set_value(text.unwrap_or_default());
+            n.add_action(Action::Click);
+            acts.insert(id(STORY), Act::Story);
+            nodes.push((id(STORY), n));
+            root_children.push(id(STORY));
+        }
 
         // The right panel's controls (with the Typography window).
         if self.right_width() > 0.0 {
@@ -552,6 +574,7 @@ impl App {
             Some(crate::focus::Target::Button(b, _)) => Some(id(BUTTONS + b as u64)),
             Some(crate::focus::Target::Page(i, _)) => Some(id(PAGE_ITEMS + i as u64)),
             Some(crate::focus::Target::Layer(page, _, k, _)) => Some(id(LAYERS + (page as u64) * 10_000 + k as u64)),
+            Some(crate::focus::Target::Story(_)) => Some(id(STORY)),
             Some(crate::focus::Target::Control(k, _)) => match self.right_controls().controls.get(k) {
                 Some(Control::Choice { selected: Some(i), .. }) => Some(id(OPTIONS + (k as u64) * 32 + *i as u64)),
                 _ => Some(id(CONTROLS + k as u64)),

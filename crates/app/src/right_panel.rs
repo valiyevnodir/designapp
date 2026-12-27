@@ -59,6 +59,14 @@ const OUTLINE_WIDTH: u32 = 43;
 const CORNERS: u32 = 50;
 const CORNER_SIZE: u32 = 51;
 
+/// A movement of a panel drag that waits for the next picture.
+pub enum Late {
+    /// A label: its id, and how far it was dragged.
+    Scrub(u32, f64),
+    /// A slider or the colour picker: where the mouse is.
+    Held((f64, f64)),
+}
+
 #[derive(Default)]
 pub struct RightPanel {
     pub state: PanelState,
@@ -130,6 +138,19 @@ pub struct RightPanel {
     /// The last label or picker drag change is in the history; the next
     /// one replaces it (so a whole drag is one undo step).
     pub live_step: bool,
+    /// Step 22: "Columns and pages" is open; the wrap distances are set
+    /// one by one; a label drag's start, and the undo step of a wrap drag.
+    pub flow_open: bool,
+    /// A drag's latest movement, not carried out yet.
+    pub late: Option<Late>,
+    /// A linked frame as it was before a label drag of its place or size.
+    pub frame_before: Option<editor::flow::FrameBefore>,
+    /// Chosen for this text (its first frame): do frame settings change all
+    /// its frames? (Not chosen: in a book yes, for frames linked by hand no.)
+    pub all_frames: Option<(document::model::Id, bool)>,
+    pub wrap_apart: bool,
+    pub flow_scrub: Option<i64>,
+    pub wrap_step: Option<u64>,
     /// The named text style being renamed (its id), Step 19c.
     pub style_rename: Option<String>,
 }
@@ -170,7 +191,7 @@ impl App {
 
     /// The panel holds the mouse (its edge, a label drag, a picker drag).
     pub fn right_holding(&self) -> bool {
-        self.right.resizing.is_some() || self.right_controls().holding(&self.right.state)
+        self.right.resizing.is_some() || self.right.state.holding()
     }
 
     /// Width and height are linked in the panel (handles keep the proportion).
@@ -359,6 +380,7 @@ impl App {
         self.line_controls(&mut c);
         if !self.is_editing_text() {
             y = self.layout_controls(&mut c, y + 4.0, left, right);
+            y = self.wrap_controls(&mut c, y + 4.0, left, right);
         }
 
         // Fill, outline and corners (not while typing).
@@ -483,10 +505,30 @@ impl App {
                 }
             }
             let dx = self.right.scrub_dx;
-            self.right_events(vec![PanelEvent::Scrub(id, dx)]);
+            self.right.late = Some(Late::Scrub(id, dx));
             self.redraw();
             return;
         }
+        // A slider or the colour picker held: with the next picture too.
+        if self.right.state.holding() {
+            self.right.late = Some(Late::Held(p));
+            self.redraw();
+            return;
+        }
+        self.right_moved_now(p);
+    }
+
+    /// The last movement of a panel drag, once per picture (`catch_up`): a
+    /// mouse reports far more often than anything can be laid out.
+    pub fn right_catch_up(&mut self) {
+        match self.right.late.take() {
+            Some(Late::Scrub(id, dx)) => self.right_events(vec![PanelEvent::Scrub(id, dx)]),
+            Some(Late::Held(p)) => self.right_moved_now(p),
+            None => {}
+        }
+    }
+
+    fn right_moved_now(&mut self, p: (f64, f64)) {
         let panel = self.right_controls();
         let events = panel.moved(&mut self.right.state, p);
         let had = !events.is_empty();
@@ -547,7 +589,7 @@ impl App {
             f.0 = (f.0 + dx).rem_euclid(w.max(1.0));
         }
         let total = self.right.scrub_dx;
-        self.right_events(vec![PanelEvent::Scrub(id, total)]);
+        self.right.late = Some(Late::Scrub(id, total));
         self.redraw();
     }
 
@@ -715,6 +757,14 @@ impl App {
                 PanelEvent::ScrubEnd(id) if crate::export::is_export_id(id) => self.export_scrub_end(),
                 PanelEvent::Click(id) if crate::export::is_export_id(id) => self.export_click(id),
                 PanelEvent::Choose(id, i) if crate::export::is_export_id(id) => self.export_choose(id, i),
+                PanelEvent::Commit(id, text) if crate::flow_panel::is_flow_id(id) => self.flow_commit(id, &text),
+                PanelEvent::ScrubStart(id) if crate::flow_panel::is_flow_id(id) => self.flow_scrub_start(id),
+                PanelEvent::Scrub(id, dx) if crate::flow_panel::is_flow_id(id) => self.flow_scrub(id, dx),
+                PanelEvent::ScrubEnd(id) if crate::flow_panel::is_flow_id(id) => self.flow_scrub_end(),
+                PanelEvent::Slide(id, v) if crate::flow_panel::is_flow_id(id) => self.flow_slide(v),
+                PanelEvent::SlideEnd(id) if crate::flow_panel::is_flow_id(id) => self.right.wrap_step = None,
+                PanelEvent::Click(id) if crate::flow_panel::is_flow_id(id) => self.flow_click(id),
+                PanelEvent::Choose(id, i) if crate::flow_panel::is_flow_id(id) => self.flow_choose(id, i),
                 PanelEvent::Commit(id, text) if crate::line_panel::is_line_id(id) => self.line_commit(id, &text),
                 PanelEvent::ScrubStart(id) if crate::line_panel::is_line_id(id) => self.line_scrub_start(id),
                 PanelEvent::Scrub(id, dx) if crate::line_panel::is_line_id(id) => self.line_scrub(id, dx),
@@ -723,6 +773,18 @@ impl App {
                 PanelEvent::Choose(id, i) if crate::line_panel::is_line_id(id) => self.line_choose(id, i),
                 PanelEvent::Commit(id, text) if crate::image_panel::is_image_id(id) => self.image_commit(id, &text),
                 PanelEvent::ScrubStart(id) if crate::image_panel::is_image_id(id) => self.image_scrub_start(id),
+                PanelEvent::Slide(id, v) if crate::image_panel::is_image_id(id) => self.image_slide(v),
+                PanelEvent::SlideEnd(id) if crate::image_panel::is_image_id(id) => self.right.live_step = false,
+                PanelEvent::Color(crate::image_panel::CLEAR_SWATCH, rgb) => self.image_color(rgb, true),
+                PanelEvent::PickerHex(crate::image_panel::CLEAR_SWATCH, text) => {
+                    if let Some(c) = parse_hex_color(&text) {
+                        if let Some(picker) = self.right.state.picker.as_mut() {
+                            picker.set_rgb([c.r, c.g, c.b]);
+                        }
+                        self.right.live_step = false;
+                        self.image_color([c.r, c.g, c.b], false);
+                    }
+                }
                 PanelEvent::Scrub(id, dx) if crate::image_panel::is_image_id(id) => self.image_scrub(id, dx),
                 PanelEvent::ScrubEnd(id) if crate::image_panel::is_image_id(id) => {
                     self.right.image_scrub = None;
@@ -868,6 +930,7 @@ impl App {
                     } else {
                         self.field_value(id)
                     };
+                    self.right.frame_before = self.frame_before();
                     self.begin_endless_drag();
                 }
                 PanelEvent::Scrub(id, dx) => {
@@ -893,6 +956,9 @@ impl App {
                 PanelEvent::ScrubEnd(_) => {
                     self.right.scrub_start = None;
                     self.right.scrub_count = None;
+                    if let Some(before) = self.right.frame_before.take().filter(|_| self.right.live_step) {
+                        self.follow_frame(&before);
+                    }
                     self.right.live_step = false;
                     self.end_endless_drag();
                 }
@@ -1037,9 +1103,15 @@ impl App {
     fn apply_change(&mut self, change: Change) {
         let ids: Vec<Id> = self.canvas.tool.selection.ids.clone();
         let reference = self.canvas.tool.reference;
+        let before = self.frame_before();
         let session = &mut self.session;
         match props::apply(&mut session.doc, &mut session.history, &ids, reference, change) {
-            Ok(true) => self.changed(),
+            Ok(true) => {
+                if let Some(before) = before {
+                    self.follow_frame(&before);
+                }
+                self.changed();
+            }
             Ok(false) => {}
             Err(e) => eprintln!("Not changed: {e}"),
         }

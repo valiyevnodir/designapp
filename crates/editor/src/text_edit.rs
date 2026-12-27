@@ -8,8 +8,9 @@
 
 use document::edit::Command;
 use document::history::History;
-use document::model::{Document, Id, Object, ObjectKind};
+use document::model::{for_each_object, Document, Id, Object, ObjectKind};
 use document::text::{self, Caret, CaretMove, CharStyle, ListStyle, Story, TextFrame};
+use document::units::Length;
 use std::ops::Range;
 
 /// The clipboard type for text with its styles (our own JSON: a `Story`).
@@ -27,8 +28,11 @@ enum Burst {
 /// Editing one text frame.
 #[derive(Debug, Clone)]
 pub struct TextEdit {
-    /// The text frame being edited.
+    /// The text frame being edited; of a linked text (Step 22) the first
+    /// one, which holds the text.
     pub id: Id,
+    /// The frame the cursor is in (one of the linked ones).
+    pub shown: Id,
     /// Where the selection started (bytes); equal to the cursor = nothing selected.
     pub anchor: usize,
     pub caret: Caret,
@@ -44,9 +48,12 @@ pub struct TextEdit {
     last_step: Option<u64>,
 }
 
-/// What to draw while editing, in points on the frame's page.
+/// What to draw in one frame while editing, in points on its page.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TextEditView {
+    pub page: usize,
+    /// A turned frame's matrix: the marks turn with the text.
+    pub turn: Option<kurbo::Affine>,
     /// The cursor line: (x, top, bottom), when nothing is selected.
     pub caret: Option<(f64, f64, f64)>,
     /// Highlighted areas of the selected text: (left, top, right, bottom).
@@ -104,25 +111,68 @@ pub fn text_frame_at(doc: &Document, page: usize, at: (f64, f64), tolerance: f64
 }
 
 impl TextEdit {
-    /// Is a page point (points) inside the edited frame's box (or near it)?
-    pub fn contains(&self, doc: &Document, at: (f64, f64), tolerance: f64) -> bool {
-        doc.find_object(self.id).is_some_and(|o| crate::hit::hits(o, at.0, at.1, tolerance))
+    /// The edited text's frame at a point of page `page` (points): the one
+    /// the cursor is in, or another linked one there or on a page beside.
+    /// Its page, itself, and the point on its page.
+    pub fn frame_at(&self, doc: &Document, page: usize, at: (f64, f64), tolerance: f64) -> Option<(usize, Id, (f64, f64))> {
+        let on = |to: usize| {
+            let (dx, dy) = document::pages::offset_between(doc, page, to);
+            (at.0 + dx.to_pt(), at.1 + dy.to_pt())
+        };
+        if !document::flow::is_linked(doc, self.id) {
+            let hit = doc.find_object(self.id).is_some_and(|o| crate::hit::hits(o, at.0, at.1, tolerance));
+            return hit.then_some((page, self.id, at));
+        }
+        let (left, top) = *document::pages::canvas_positions(doc).get(page)?;
+        let near = document::pages::nearest_page(doc, left + Length::from_pt(at.0), top + Length::from_pt(at.1))?;
+        let beside = document::pages::partner(doc, near).map(|p| p.0);
+        [Some(page), Some(near), beside].into_iter().flatten().find_map(|p| {
+            let at = on(p);
+            let mut found = None;
+            for_each_object(&doc.pages[p].objects, &mut |o| {
+                if self.shows(o) && !o.hidden && crate::hit::hits(o, at.0, at.1, tolerance) {
+                    found = Some((p, o.id, at));
+                }
+            });
+            found
+        })
+    }
+
+    /// Does this object show the edited text?
+    fn shows(&self, o: &Object) -> bool {
+        matches!(&o.kind, ObjectKind::Text(t) if o.id == self.id || t.flow.placed().is_some_and(|p| p.head == self.id))
+    }
+
+    /// Finds the frame the cursor is in (after it moved or the text changed).
+    pub fn find_shown(&mut self, doc: &Document) {
+        let here = |id: Id| frame_of(doc, id).is_some_and(|f| text::layout_for(doc, id, f).caret_line(self.caret).is_some());
+        if !document::flow::is_linked(doc, self.id) {
+            self.shown = self.id;
+        } else if document::flow::head_of(doc, self.shown) != self.id || !here(self.shown) {
+            let all = document::flow::frames_showing(doc, self.id, self.caret.index);
+            self.shown = all.iter().copied().find(|f| here(*f)).or(all.last().copied()).unwrap_or(self.id);
+        }
     }
 
     /// Start editing a text frame with the cursor at `index` (or everything selected).
     pub fn new(doc: &Document, id: Id, index: usize, select_all: bool) -> Option<TextEdit> {
+        let clicked = id;
+        let id = document::flow::head_of(doc, id);
         let frame = frame_of(doc, id)?;
         let len = frame.story.text.len();
         let index = text::floor_boundary(&frame.story.text, index);
-        Some(TextEdit {
+        let mut edit = TextEdit {
             id,
+            shown: clicked,
             anchor: if select_all { 0 } else { index },
             caret: Caret::at(if select_all { len } else { index }),
             goal_x: None,
             burst: None,
             last_step: None,
             pending: None,
-        })
+        };
+        edit.find_shown(doc);
+        Some(edit)
     }
 
     pub fn frame<'a>(&self, doc: &'a Document) -> Option<&'a TextFrame> {
@@ -157,14 +207,16 @@ impl TextEdit {
     }
 
     /// After undo/redo or a change elsewhere: keep the cursor inside the text.
-    /// False if the frame is gone.
+    /// False if the frame is gone. (A linked text goes on in its next frame.)
     pub fn refresh(&mut self, doc: &Document) -> bool {
+        self.id = document::flow::head_of(doc, self.id);
         let Some(frame) = self.frame(doc) else { return false };
         let text = &frame.story.text;
         self.anchor = text::floor_boundary(text, self.anchor);
         self.caret.index = text::floor_boundary(text, self.caret.index);
         self.burst = None;
         self.pending = None;
+        self.find_shown(doc);
         true
     }
 
@@ -190,6 +242,7 @@ impl TextEdit {
         self.caret = Caret::at(caret);
         self.goal_x = None;
         self.pending = None;
+        self.find_shown(doc);
         true
     }
 
@@ -270,6 +323,28 @@ impl TextEdit {
         self.insert(doc, history, "\n")
     }
 
+    /// "Continue on the next page" (frame, column): what follows the cursor
+    /// starts there, as a paragraph of its own.
+    pub fn start_next(&mut self, doc: &mut Document, history: &mut History, starts: document::flow::StartsIn) -> bool {
+        let Some(frame) = self.frame(doc) else { return false };
+        let range = self.selection();
+        let style = self.typing_style(doc);
+        let text = &frame.story.text;
+        // At the start of a paragraph that one goes; elsewhere it is split.
+        let at_start = range.is_empty() && (range.start == 0 || text[..range.start].ends_with('\n'));
+        let (mut story, caret) = if at_start && range.start > 0 {
+            (frame.story.clone(), range.start)
+        } else {
+            (frame.story.replace(range.clone(), "\n", &style), range.start + 1)
+        };
+        let i = story.paragraph_index(caret);
+        if let Some(p) = story.paragraphs.get_mut(i) {
+            p.starts = Some(starts);
+        }
+        self.burst = None;
+        self.change(doc, history, story, caret, None)
+    }
+
     /// Shift+Enter: a new line in the same paragraph.
     pub fn line_break(&mut self, doc: &mut Document, history: &mut History) -> bool {
         self.insert(doc, history, &LINE_BREAK.to_string())
@@ -277,6 +352,16 @@ impl TextEdit {
 
     /// Backspace (Ctrl: a whole word): the selection, or what is before the cursor.
     pub fn backspace(&mut self, doc: &mut Document, history: &mut History, word: bool) -> bool {
+        // At the start of a paragraph that starts on a new page (or column):
+        // it follows the one before again.
+        if let (Some((i, start)), Some(frame)) = (self.caret_paragraph(doc), self.frame(doc)) {
+            if start == self.caret.index && frame.story.paragraphs.get(i).is_some_and(|p| p.starts.is_some()) {
+                let mut story = frame.story.clone();
+                story.paragraphs[i].starts = None;
+                self.burst = None;
+                return self.change(doc, history, story, start, None);
+            }
+        }
         // At the start of a list item: its marker goes (Word's way), the text stays.
         if let (Some((i, start)), Some(frame)) = (self.caret_paragraph(doc), self.frame(doc)) {
             if start == self.caret.index && frame.story.paragraphs.get(i).is_some_and(|p| !p.list.is_none()) {
@@ -330,15 +415,34 @@ impl TextEdit {
             self.anchor = to;
             self.caret = Caret::at(to);
             self.goal_x = None;
+            self.find_shown(doc);
             return;
         }
-        let layout = text::layout_for(doc, self.id, frame);
-        let (caret, goal) = layout.move_caret(frame.story.text.len(), self.caret, how, self.goal_x);
+        let len = frame.story.text.len();
+        let Some(here) = frame_of(doc, self.shown) else { return };
+        let layout = text::layout_for(doc, self.shown, here);
+        let (mut caret, goal) = layout.move_caret(len, self.caret, how, self.goal_x);
+        // Up or down out of a linked frame: into the one before or after.
+        if caret == self.caret && matches!(how, CaretMove::Up | CaretMove::Down) && document::flow::is_linked(doc, self.id) {
+            let up = how == CaretMove::Up;
+            let chain = document::flow::chain_of(doc, self.id);
+            let k = chain.iter().position(|f| *f == self.shown).unwrap_or(0);
+            let next = |id: Id| {
+                let f = frame_of(doc, id)?;
+                text::layout_for(doc, id, f).enter(up, goal.unwrap_or(0.0)).map(|c| (id, c))
+            };
+            let found = if up { chain[..k].iter().rev().find_map(|f| next(*f)) } else { chain[k + 1..].iter().find_map(|f| next(*f)) };
+            if let Some((id, c)) = found {
+                self.shown = id;
+                caret = c;
+            }
+        }
         self.caret = caret;
         self.goal_x = goal;
         if !extend {
             self.anchor = caret.index;
         }
+        self.find_shown(doc);
     }
 
     /// Ctrl+A: all the text of the frame.
@@ -350,10 +454,19 @@ impl TextEdit {
         }
     }
 
-    /// The cursor position under a page point (points).
-    pub fn index_at(&self, doc: &Document, at: (f64, f64)) -> Option<Caret> {
-        let frame = self.frame(doc)?;
-        let layout = text::layout_for(doc, self.id, frame);
+    /// The frame and cursor position under a point of page `page` (points);
+    /// outside every frame of the text: the nearest in the cursor's frame.
+    pub fn index_at(&self, doc: &Document, page: usize, at: (f64, f64)) -> Option<(Id, Caret)> {
+        let (id, at) = match self.frame_at(doc, page, at, 0.0) {
+            Some((_, id, at)) => (id, at),
+            None => {
+                let own = if document::flow::is_linked(doc, self.id) { document::pages::page_of_object(doc, self.shown)? } else { page };
+                let (dx, dy) = document::pages::offset_between(doc, page, own);
+                (self.shown, (at.0 + dx.to_pt(), at.1 + dy.to_pt()))
+            }
+        };
+        let frame = frame_of(doc, id)?;
+        let layout = text::layout_for(doc, id, frame);
         // A turned frame: the point taken into the frame's own upright space.
         let kind = ObjectKind::Text(frame.clone());
         let at = match document::turn::matrix_pt(&kind) {
@@ -363,13 +476,14 @@ impl TextEdit {
             }
             None => at,
         };
-        Some(layout.caret_at((at.0 - frame.x.to_pt()) as f32, (at.1 - frame.y.to_pt()) as f32))
+        Some((id, layout.caret_at((at.0 - frame.x.to_pt()) as f32, (at.1 - frame.y.to_pt()) as f32)))
     }
 
     /// A click (Shift: extend the selection) or a drag with the button down
     /// (always extends from where it started).
-    pub fn click(&mut self, doc: &Document, at: (f64, f64), extend: bool) {
-        if let Some(caret) = self.index_at(doc, at) {
+    pub fn click(&mut self, doc: &Document, page: usize, at: (f64, f64), extend: bool) {
+        if let Some((shown, caret)) = self.index_at(doc, page, at) {
+            self.shown = shown;
             self.caret = caret;
             if !extend {
                 self.anchor = caret.index;
@@ -381,14 +495,15 @@ impl TextEdit {
     }
 
     /// Double-click: the word; triple-click: the paragraph.
-    pub fn select_around(&mut self, doc: &Document, at: (f64, f64), paragraph: bool) {
-        let Some(caret) = self.index_at(doc, at) else { return };
+    pub fn select_around(&mut self, doc: &Document, page: usize, at: (f64, f64), paragraph: bool) {
+        let Some((_, caret)) = self.index_at(doc, page, at) else { return };
         let Some(frame) = self.frame(doc) else { return };
         let text = &frame.story.text;
         let range = if paragraph { text::paragraph_range(text, caret.index) } else { text::word_range(text, caret.index) };
         self.anchor = range.start;
         self.caret = Caret::at(range.end);
         self.burst = None;
+        self.find_shown(doc);
     }
 
     /// The selection for the clipboard: plain text (a line break inside a
@@ -434,6 +549,7 @@ impl TextEdit {
         self.caret = Caret::at(self.anchor);
         self.goal_x = None;
         self.pending = None;
+        self.find_shown(doc);
         true
     }
 
@@ -454,26 +570,48 @@ impl TextEdit {
     /// without text is deleted (joined to the last step, so creating an
     /// empty frame and leaving it leaves nothing behind). True if deleted.
     pub fn finish(&self, doc: &mut Document, history: &mut History) -> bool {
-        let empty = self.frame(doc).is_some_and(|f| f.story.text.is_empty());
+        // (An empty text with several frames stays: they were made on purpose.)
+        let empty = self.frame(doc).is_some_and(|f| f.story.text.is_empty()) && document::flow::chain_of(doc, self.id).len() == 1;
         empty && history.execute_joined(doc, Command::Delete { id: self.id }).is_ok()
     }
 
-    /// What to draw: the cursor or the highlighted selection, in page points.
-    pub fn view(&self, doc: &Document) -> Option<TextEditView> {
-        let frame = self.frame(doc)?;
-        let layout = text::layout_for(doc, self.id, frame);
-        let (fx, fy) = (frame.x.to_pt(), frame.y.to_pt());
+    /// What to draw on these pages: the cursor in its frame, or the selected
+    /// text in each frame showing some of it.
+    pub fn view(&self, doc: &Document, pages: &[usize]) -> Vec<TextEditView> {
+        self.view_between(doc, pages, &|_| (f64::NEG_INFINITY, f64::INFINITY))
+    }
+
+    /// The same, the selection only between two heights of each page
+    /// (points; what the window shows).
+    pub fn view_between(&self, doc: &Document, pages: &[usize], seen: &dyn Fn(usize) -> (f64, f64)) -> Vec<TextEditView> {
         let range = self.selection();
-        if range.is_empty() {
-            let (x, top, bottom) = layout.caret_line(self.caret)?;
-            return Some(TextEditView { caret: Some((fx + x as f64, fy + top as f64, fy + bottom as f64)), selection: Vec::new() });
+        let mut out = Vec::new();
+        for &page in pages {
+            for_each_object(&doc.pages[page].objects, &mut |o| {
+                let ObjectKind::Text(frame) = &o.kind else { return };
+                let wanted = if range.is_empty() {
+                    o.id == self.shown
+                } else {
+                    let reaches = |p: &document::flow::Piece| range.start <= p.shown.end && range.end >= p.shown.start;
+                    self.shows(o) && frame.flow.placed().is_none_or(|p| reaches(p))
+                };
+                if !wanted || o.hidden {
+                    return;
+                }
+                let layout = text::layout_for(doc, o.id, frame);
+                let (fx, fy) = (frame.x.to_pt(), frame.y.to_pt());
+                let mut view = TextEditView { page, turn: document::turn::matrix_pt(&o.kind), ..Default::default() };
+                if range.is_empty() {
+                    view.caret = layout.caret_line(self.caret).map(|(x, top, bottom)| (fx + x as f64, fy + top as f64, fy + bottom as f64));
+                } else {
+                    let (from, to) = if view.turn.is_none() { seen(page) } else { (f64::NEG_INFINITY, f64::INFINITY) };
+                    let rects = layout.selection_rects_between(range.clone(), (from - fy) as f32, (to - fy) as f32).into_iter();
+                    view.selection = rects.map(|(l, t, r, b)| (fx + l as f64, fy + t as f64, fx + r as f64, fy + b as f64)).collect();
+                }
+                out.push(view);
+            });
         }
-        let selection = layout
-            .selection_rects(range)
-            .into_iter()
-            .map(|(l, t, r, b)| (fx + l as f64, fy + t as f64, fx + r as f64, fy + b as f64))
-            .collect();
-        Some(TextEditView { caret: None, selection })
+        out
     }
 }
 
@@ -481,12 +619,11 @@ impl TextEdit {
 mod tests {
     use super::*;
     use document::text::{ParagraphStyle, TextSizing};
-    use document::units::Length;
 
     fn setup(text: &str) -> (Document, History, TextEdit) {
         let mut doc = Document::sample_pages(1);
         let id = doc.new_id();
-        let frame = TextFrame { turn: Default::default(),
+        let frame = TextFrame { flow: Default::default(), turn: Default::default(),
             x: Length::from_mm(10.0),
             y: Length::from_mm(10.0),
             width: Length::from_mm(80.0),
@@ -583,7 +720,7 @@ mod tests {
     #[test]
     fn selections_are_replaced_and_moved_over() {
         let (mut doc, mut h, mut e) = setup("one two three");
-        e.select_around(&doc, (Length::from_mm(10.0).to_pt() + 1.0, Length::from_mm(10.0).to_pt() + 5.0), false);
+        e.select_around(&doc, 0, (Length::from_mm(10.0).to_pt() + 1.0, Length::from_mm(10.0).to_pt() + 5.0), false);
         assert_eq!(e.selection(), 0..3);
         e.insert(&mut doc, &mut h, "1");
         assert_eq!(text_of(&doc, &e), "1 two three");
@@ -626,11 +763,11 @@ mod tests {
     #[test]
     fn the_view_shows_a_cursor_or_a_selection() {
         let (doc, _, mut e) = setup("Hello");
-        let v = e.view(&doc).unwrap();
+        let v = e.view(&doc, &[0]).remove(0);
         let (x, top, bottom) = v.caret.unwrap();
         assert!(x > Length::from_mm(10.0).to_pt() && bottom > top);
         e.anchor = 0;
-        let v = e.view(&doc).unwrap();
+        let v = e.view(&doc, &[0]).remove(0);
         assert!(v.caret.is_none() && v.selection.len() == 1);
     }
 }

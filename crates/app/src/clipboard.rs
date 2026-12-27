@@ -221,7 +221,7 @@ impl App {
             let Some((plain, json)) = edit.copy(&self.session.doc) else { return false };
             // Page numbers go to other programs as the numbers they show.
             let doc = &self.session.doc;
-            let page = document::pages::page_of_object(doc, edit.id).map(|i| doc.pages[i].id);
+            let page = document::pages::page_of_object(doc, edit.shown).map(|i| doc.pages[i].id);
             let written = |s: &Story| document::text::on_page(doc, page, || document::text::story_written(doc, s));
             let plain = document::text::on_page(doc, page, || document::text::fields_written(doc, &plain));
             let html = serde_json::from_str::<Story>(&json).map(|s| clip::story_html(&written(&s))).unwrap_or_default();
@@ -293,8 +293,8 @@ impl App {
             if done {
                 self.changed();
             }
-            self.wake_caret();
-            self.update_overlay();
+            // (A long text may end pages further on.)
+            self.show_caret();
             return;
         }
         if types.contains(clip::MIME) {
@@ -398,7 +398,7 @@ impl App {
         let visible = self.paste_area();
         let page = self.viewport.page;
         let Some(page_id) = self.session.doc.pages.get(page).map(|p| p.id) else { return };
-        let mut frame = TextFrame { turn: Default::default(),
+        let mut frame = TextFrame { flow: Default::default(), turn: Default::default(),
             x: Length::default(),
             y: Length::default(),
             width: Length::default(),

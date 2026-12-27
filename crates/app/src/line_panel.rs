@@ -87,7 +87,7 @@ impl App {
         let p = self.selected_props().filter(|p| !matches!(p.outline, Shared::Same(None)))?;
         let mut scratch = Vec::new();
         let height = self.line_rows(&p, &mut scratch, 0.0, 0.0, LINE_W - 24.0) + 10.0;
-        let x1 = self.window_size().0 - self.right_width() - 8.0;
+        let x1 = self.window_size().0 - self.right_width() - self.story_width() - 8.0;
         let (_, h) = self.window_size();
         let lowest = (h - 8.0 - height).max(crate::bars::TOOLBAR_H + 8.0);
         let top = (self.right.line_y.get() - 6.0).clamp(crate::bars::TOOLBAR_H + 8.0, lowest);

@@ -3,8 +3,10 @@
 
 pub mod aids;
 pub mod bounds;
+pub mod clear;
 pub mod edit;
 pub mod file;
+pub mod flow;
 pub mod fonts;
 pub mod geometry;
 pub mod history;
@@ -28,3 +30,4 @@ pub mod text;
 pub mod turn;
 pub mod units;
 pub mod update;
+pub mod wrap;

@@ -67,11 +67,15 @@ const SMALLER: u32 = 3063;
 const TYPOGRAPHY: u32 = 3064;
 const INSERT_PAGE_NUMBER: u32 = 3065;
 const INSERT_PAGE_COUNT: u32 = 3066;
+const FILL_PAGES: u32 = 3067;
+const STORY_EDITOR: u32 = 3068;
 const ADD_PAGE: u32 = 3070;
 const DUPLICATE_PAGE: u32 = 3071;
 const DELETE_PAGE: u32 = 3072;
 const FACING: u32 = 3073;
 const TOOL: u32 = 3080; // + 0..5
+/// Text > Insert: the rest starts in the next column, frame, page.
+const START_NEXT: u32 = 3090; // + 0..3
 // The right-click menu's master entries (Step 21b-2).
 const CTX_DETACH_OBJECT: u32 = 3200;
 const CTX_BACK_TO_MASTER: u32 = 3201;
@@ -231,6 +235,8 @@ impl App {
                     E::action(SMALLER, &tr!("menu-smaller"), "Ctrl+Shift+<", text),
                     E::action(TYPOGRAPHY, &tr!("menu-typography"), "", text).line(),
                     E::group(&tr!("menu-insert"), self.insert_entries()).line(),
+                    E::action(FILL_PAGES, &tr!("menu-fill-pages"), "", editor::flow::can_link(&self.session.doc)).line(),
+                    E::switch(STORY_EDITOR, &tr!("menu-story-editor"), "Ctrl+E", self.story.open),
                 ],
             ),
             E::group(
@@ -408,6 +414,9 @@ impl App {
         vec![
             MenuEntry::action(INSERT_PAGE_NUMBER, &tr!("menu-insert-page-number"), "", typing),
             MenuEntry::action(INSERT_PAGE_COUNT, &tr!("menu-insert-page-count"), "", typing),
+            MenuEntry::action(START_NEXT, &tr!("menu-next-column"), "Ctrl+Shift+Enter", typing).line(),
+            MenuEntry::action(START_NEXT + 1, &tr!("menu-next-frame"), "", typing),
+            MenuEntry::action(START_NEXT + 2, &tr!("menu-next-page"), "Ctrl+Enter", typing),
         ]
     }
 
@@ -633,6 +642,9 @@ impl App {
             BIGGER => self.press_shortcut(true, true, false, '>'),
             SMALLER => self.press_shortcut(true, true, false, '<'),
             INSERT_PAGE_NUMBER => self.insert_char(document::text::PAGE_NUMBER),
+            FILL_PAGES => self.fill_pages(),
+            STORY_EDITOR => self.toggle_story_editor(),
+            _ if (START_NEXT..START_NEXT + 3).contains(&id) => self.start_next(editor::flow::BREAKS[(id - START_NEXT) as usize]),
             INSERT_PAGE_COUNT => self.insert_char(document::text::PAGE_COUNT),
             TYPOGRAPHY => {
                 self.right.typography = true;

@@ -58,7 +58,7 @@ const REF_POINTS: [RefPoint; 9] = [
 impl App {
     /// The window's size in window pixels.
     pub fn window_size(&self) -> (f64, f64) {
-        (self.viewport.width + self.left_width() + self.right_width(), self.viewport.height + TOOLBAR_H)
+        (self.viewport.width + self.left_width() + self.story_width() + self.right_width(), self.viewport.height + TOOLBAR_H)
     }
 
     /// The toolbar as it is now: tools on the left, the document's name and
@@ -166,6 +166,7 @@ impl App {
         }
         // The left panel; a guide's position box, over the canvas.
         self.panel_widgets(&mut out);
+        self.story_widgets(&mut out);
         self.right_widgets(&mut out);
         self.font_list_widgets(&mut out);
         self.focus_widgets(&mut out);
@@ -315,7 +316,7 @@ impl App {
     fn page_point_of_mouse(&self) -> Option<(f64, f64)> {
         let (mx, my) = self.mouse;
         let (w, h) = self.window_size();
-        if my < TOOLBAR_H || my >= h || mx < self.left_width() || mx >= w - self.right_width() {
+        if my < TOOLBAR_H || my >= h || mx < self.left_width() || mx >= w - self.right_width() - self.story_width() {
             return None;
         }
         self.viewport.page_point(&self.session.doc, self.pointer.0, self.pointer.1)
@@ -345,6 +346,7 @@ impl App {
                 }
             }
             _ if crate::find_bar::is_find_button(id) => self.find_button(id),
+            crate::story_panel::CLOSE => self.toggle_story_editor(),
             crate::masters_panel::MASTER_ADD_BUTTON => self.add_master(),
             _ if (REFERENCE..REFERENCE + 9).contains(&id) => {
                 let point = REF_POINTS[(id - REFERENCE) as usize];

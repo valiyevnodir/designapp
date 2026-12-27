@@ -363,6 +363,11 @@ pub struct Page {
     /// page: 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<Section>,
+    /// The app added this page for text that did not fit (Step 22): the
+    /// text frame it made here. Such a page goes away again when the text no
+    /// longer reaches it and nothing else was put on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_for: Option<Id>,
     /// Back to front: the first object is drawn first, the last one is on top.
     pub objects: Vec<Object>,
 }
@@ -532,6 +537,7 @@ impl Page {
             master: None,
             detached: Vec::new(),
             section: None,
+            added_for: None,
             objects,
         }
     }
@@ -580,6 +586,9 @@ pub struct Object {
     /// On a master: a page number the app places by itself (Step 21c-3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_number: Option<crate::numbers::AutoNumber>,
+    /// Text moves out of this object's way (Step 22; None: it does not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<crate::wrap::Wrap>,
     #[serde(flatten)]
     pub kind: ObjectKind,
 }
@@ -973,6 +982,9 @@ pub struct ImageFill {
     /// Tile: one tile's width (None = the picture at 300 per inch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_width: Option<Length>,
+    /// Its background, see-through (the photo itself stays as it is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear: Option<crate::clear::ClearColor>,
 }
 
 /// How a picture sits in its shape (Figma's four modes).
@@ -1263,7 +1275,7 @@ pub enum Join {
     Cut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -1301,6 +1313,7 @@ impl Object {
             export: None,
             from_master: None,
             auto_number: None,
+            wrap: None,
             kind,
         }
     }
@@ -1524,6 +1537,7 @@ impl Document {
             master: None,
             detached: Vec::new(),
             section: None,
+            added_for: None,
             objects: Vec::new(),
         });
         self.pages.last_mut().expect("a page was just added")

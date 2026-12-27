@@ -159,12 +159,11 @@ pub fn geometry_bounds(kind: &ObjectKind) -> Option<Bounds> {
     }
 }
 
-/// The box around the painted outline, worked out in length units: the outline
-/// shape is built with the same width, corners and ends as the PDF (dashes
+/// The painted outline as shapes, worked out in length units: it is built with the same width, corners and ends as the PDF (dashes
 /// left out: the box is that of the whole line) and measured, then rounded
 /// to the nearest unit. An outside outline is twice as wide here: its inner
 /// half lies on the shape, which the box covers anyway.
-fn stroke_bounds(segments: &[Segment], stroke: &crate::model::Stroke) -> Option<Bounds> {
+pub(crate) fn stroke_paths(segments: &[Segment], stroke: &crate::model::Stroke) -> Vec<BezPath> {
     let u = |p: crate::model::Point| kurbo::Point::new(p.x.units() as f64, p.y.units() as f64);
     let mut path = BezPath::new();
     for segment in segments {
@@ -181,11 +180,14 @@ fn stroke_bounds(segments: &[Segment], stroke: &crate::model::Stroke) -> Option<
     let arrows = crate::geometry::arrows(stroke, &path, Length::UNITS_PER_POINT as f64);
     let line = arrows.as_ref().map_or(path, |a| a.line.clone());
     let outline = kurbo::stroke(line, &style, &kurbo::StrokeOpts::default(), 0.25);
-    let mut boxes: Vec<kurbo::Rect> = arrows.iter().flat_map(|a| a.heads.iter().map(|h| h.bounding_box())).collect();
-    if !outline.elements().is_empty() {
-        boxes.push(outline.bounding_box());
-    }
-    let r = boxes.into_iter().reduce(|a, b| a.union(b))?;
+    let mut out: Vec<BezPath> = arrows.map(|a| a.heads).unwrap_or_default();
+    out.push(outline);
+    out.retain(|p| !p.elements().is_empty());
+    out
+}
+
+fn stroke_bounds(segments: &[Segment], stroke: &crate::model::Stroke) -> Option<Bounds> {
+    let r = stroke_paths(segments, stroke).iter().map(|p| p.bounding_box()).reduce(|a, b| a.union(b))?;
     let unit = |v: f64| Length::from_units(v.round() as i64);
     Some(Bounds {
         left: unit(r.x0),

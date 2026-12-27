@@ -33,7 +33,7 @@ const ONE_LINE_PT: f64 = 14.4;
 /// A new, empty text frame (Source Sans 3 Regular 12 pt, black, left).
 fn text_frame(x: Length, y: Length, width: Length, sizing: document::text::TextSizing) -> ObjectKind {
     use document::text::{CharStyle, ParagraphStyle, Story, TextFrame};
-    ObjectKind::Text(TextFrame { turn: Default::default(),
+    ObjectKind::Text(TextFrame { flow: Default::default(), turn: Default::default(),
         x,
         y,
         width,

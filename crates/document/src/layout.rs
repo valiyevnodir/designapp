@@ -25,6 +25,21 @@ pub fn relayout(doc: &mut Document) {
     size_text_frames(doc);
     crate::numbers::place_all(doc);
     crate::text::sync_fonts(doc);
+    place_frames(doc);
+    // Texts that flow come last: where everything is decides where their
+    // lines go. One that grows can move what stands beside it in auto
+    // layout, which can push other text again; a few rounds settle it.
+    for _ in 0..4 {
+        if !crate::flow::place(doc) {
+            break;
+        }
+        size_text_frames(doc);
+        place_frames(doc);
+    }
+}
+
+/// Lays out the auto layout frames of every page and master.
+fn place_frames(doc: &mut Document) {
     for page in &mut doc.pages {
         let area = Bounds {
             left: Length::default(),
@@ -66,7 +81,8 @@ fn size_text_frames(doc: &mut Document) {
         let page = (i < pages).then(|| doc.pages[i].id);
         crate::model::for_each_object(list, &mut |o| {
             if let ObjectKind::Text(t) = &o.kind {
-                if t.sizing != TextSizing::Fixed {
+                // (A text that flows round something gets its height in `flow::place`.)
+                if t.sizing != TextSizing::Fixed && t.flow.placed().is_none() {
                     let l = crate::text::on_page(doc, page, || crate::text::layout(doc, t));
                     let width = if t.sizing == TextSizing::AutoWidth { Length::from_pt(l.width as f64) } else { t.width };
                     sizes.push((o.id, width, Length::from_pt(l.height as f64)));
@@ -80,20 +96,25 @@ fn size_text_frames(doc: &mut Document) {
             if (t.width, t.height) == (width, height) {
                 continue;
             }
-            // A turned frame grows from its own top-left corner, which stays
-            // where it is on the page (where the text starts).
-            let corner = |t: &crate::text::TextFrame| {
-                let kind = ObjectKind::Text(t.clone());
-                crate::turn::matrix_units(&kind).map(|m| m * kurbo::Point::new(t.x.units() as f64, t.y.units() as f64))
-            };
-            let before = corner(t);
-            t.width = width;
-            t.height = height;
-            if let (Some(a), Some(b)) = (before, corner(t)) {
-                t.x = t.x + Length::from_units((a.x - b.x).round() as i64);
-                t.y = t.y + Length::from_units((a.y - b.y).round() as i64);
-            }
+            resize_text(t, width, height);
         }
+    }
+}
+
+/// Gives a text frame another size.
+pub(crate) fn resize_text(t: &mut crate::text::TextFrame, width: Length, height: Length) {
+    // A turned frame grows from its own top-left corner, which stays
+    // where it is on the page (where the text starts).
+    let corner = |t: &crate::text::TextFrame| {
+        let kind = ObjectKind::Text(t.clone());
+        crate::turn::matrix_units(&kind).map(|m| m * kurbo::Point::new(t.x.units() as f64, t.y.units() as f64))
+    };
+    let before = corner(t);
+    t.width = width;
+    t.height = height;
+    if let (Some(a), Some(b)) = (before, corner(t)) {
+        t.x = t.x + Length::from_units((a.x - b.x).round() as i64);
+        t.y = t.y + Length::from_units((a.y - b.y).round() as i64);
     }
 }
 
@@ -516,7 +537,7 @@ mod tests {
         use crate::text::{CharStyle, ParagraphStyle, Story, TextFrame, TextSizing};
         let mut doc = Document::sample_pages(1);
         let id = doc.new_id();
-        let frame = TextFrame { turn: Default::default(),
+        let frame = TextFrame { flow: Default::default(), turn: Default::default(),
             x: mm(10.0),
             y: mm(10.0),
             width: mm(1.0),

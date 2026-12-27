@@ -237,6 +237,15 @@ pub struct PanelState {
     pub hot: Option<u32>,
 }
 
+impl PanelState {
+    /// Something holds the mouse (a label drag, a picker drag). Asked at
+    /// every mouse movement, so it must not need the controls: making them
+    /// reads all the selected text.
+    pub fn holding(&self) -> bool {
+        self.scrub.is_some() || self.slide.is_some() || self.picker.as_ref().is_some_and(|k| k.dragging.is_some())
+    }
+}
+
 /// The controls of one picture.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Panel {
@@ -422,11 +431,6 @@ impl Panel {
             out.push(PanelEvent::ColorDone(picker.id));
         }
         out
-    }
-
-    /// Something holds the mouse (a label drag, a picker drag).
-    pub fn holding(&self, state: &PanelState) -> bool {
-        state.scrub.is_some() || state.slide.is_some() || state.picker.as_ref().is_some_and(|k| k.dragging.is_some())
     }
 
     /// Is a point over a draggable label (for the pointer shape)?

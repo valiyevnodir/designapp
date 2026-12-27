@@ -30,8 +30,19 @@ impl History {
     /// Apply a command as a new step. Anything that could be redone is dropped.
     pub fn execute(&mut self, doc: &mut Document, command: Command) -> Result<(), EditError> {
         let undo = command.apply(doc)?;
+        let undo = settled(doc, undo);
         self.record_done(undo);
         Ok(())
+    }
+
+    /// After a change made live and recorded with `record_done` (a drag):
+    /// what follows from it for texts that run through several frames joins
+    /// the same step.
+    pub fn settle(&mut self, doc: &mut Document) {
+        if let Some(mut last) = self.undo.pop() {
+            last.command = settled(doc, last.command);
+            self.undo.push(last);
+        }
     }
 
     /// Record a change that was already made (for example a whole drag, which
@@ -49,11 +60,12 @@ impl History {
     /// Without a latest step it becomes a step of its own.
     pub fn execute_joined(&mut self, doc: &mut Document, command: Command) -> Result<(), EditError> {
         let undo = command.apply(doc)?;
+        let undo = settled(doc, undo);
         match self.undo.pop() {
             // Replacing the same object again (typing letter by letter): the
             // older reverse alone already brings back the state before the
             // step, so the newer one is not kept (no copy per letter).
-            Some(last) if replaces_same(&undo, &last.command) => self.record_done(last.command),
+            Some(last) if covered(&undo, &last.command) => self.record_done(last.command),
             Some(last) => self.record_done(Command::Batch(vec![undo, last.command])),
             None => self.record_done(undo),
         }
@@ -126,9 +138,49 @@ impl History {
     }
 }
 
-/// Both put back an earlier version of the same one object.
-fn replaces_same(a: &Command, b: &Command) -> bool {
-    matches!((a, b), (Command::Replace { object: x }, Command::Replace { object: y }) if x.id == y.id)
+/// Makes what follows from a change for linked texts (Step 22): a text whose
+/// first frame was deleted goes on in the next one, and pages are added for
+/// a text or taken away. `undo` reverses the change; the result reverses
+/// both. (Not part of `Command::apply`: a drag applies many commands and
+/// records only one reverse of its own.)
+fn settled(doc: &mut Document, undo: Command) -> Command {
+    let editing = doc.leave_editing();
+    let mut all = vec![undo];
+    for gone in crate::flow::lost_heads(doc, &all[0]) {
+        if let Some(back) = crate::flow::hand_on(doc, &gone).and_then(|c| c.apply(doc).ok()) {
+            all.push(back);
+        }
+    }
+    // A new page can turn out a little different from what was reckoned
+    // (page counts in the text): then once more.
+    for _ in 0..4 {
+        let Some(back) = crate::flow::settle_pages(doc).and_then(|c| c.apply(doc).ok()) else { break };
+        all.push(back);
+    }
+    if let Some(master) = editing {
+        doc.start_editing(master);
+    }
+    if all.len() == 1 {
+        return all.remove(0);
+    }
+    all.reverse();
+    Command::Batch(all)
+}
+
+/// `newer` puts back an earlier version of an object that `older`, applied
+/// right after it, puts back to a still earlier one anyway.
+fn covered(newer: &Command, older: &Command) -> bool {
+    /// Some(true): `id` is put back; Some(false): something that may need
+    /// the object as it was comes first; None: go on looking.
+    fn look(c: &Command, id: crate::model::Id) -> Option<bool> {
+        match c {
+            Command::Replace { object } if object.id == id => Some(true),
+            Command::Batch(all) => all.iter().find_map(|c| look(c, id)),
+            Command::Replace { .. } | Command::SetLinks { .. } | Command::DeletePage { .. } | Command::InsertPage { .. } => None,
+            _ => Some(false),
+        }
+    }
+    matches!(newer, Command::Replace { object } if look(older, object.id) == Some(true))
 }
 
 #[cfg(test)]

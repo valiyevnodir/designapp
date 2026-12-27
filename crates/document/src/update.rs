@@ -364,6 +364,13 @@ pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTre
         let mask = stream.dict.get(b"SMask").ok().and_then(|r| r.as_reference().ok());
         images.insert(String::from_utf8_lossy(key).to_string(), (*id, mask));
     }
+    // (And the see-through channels made for photos, `clear`.)
+    for (id, object) in &pdf.objects {
+        let Ok(stream) = object.as_stream() else { continue };
+        if let Ok(key) = stream.dict.get(b"DesignAppClear").and_then(|k| k.as_str()) {
+            images.insert(String::from_utf8_lossy(key).to_string(), (*id, None));
+        }
+    }
     let mut originals = BTreeMap::new();
     for (id, object) in &pdf.objects {
         let Ok(stream) = object.as_stream() else { continue };
@@ -411,7 +418,7 @@ mod tests {
         let data = ImageData::Pixels { width: 64, height: 32, look: crate::image::Look::plain(3), data: (0..64 * 32 * 3).map(|i| (i * 7 % 251) as u8).collect(), alpha: None };
         let key = doc.add_image(data);
         let id = doc.new_id();
-        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None }) };
+        let style = Style { fill: None, stroke: None, image: Some(ImageFill { image: key, mode: ImageMode::Fill, crop: None, tile_width: None, clear: None }) };
         let kind = ObjectKind::Rect(BoxShape { turn: Default::default(), x: Length::from_mm(10.0), y: Length::from_mm(10.0), width: Length::from_mm(64.0), height: Length::from_mm(32.0), corner: Default::default(), style });
         doc.pages[0].objects.push(DocObject::new(id, kind));
         doc

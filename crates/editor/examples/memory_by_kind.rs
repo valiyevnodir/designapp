@@ -32,7 +32,7 @@ fn main() {
     let shapes = used();
     for i in 0..TEXTS {
         let story = Story::plain(&format!("{i} {}", "some words in a paragraph of text. ".repeat(57)), CharStyle::standard(), ParagraphStyle::standard());
-        let frame = TextFrame { x: mm(20.0), y: mm(20.0), width: mm(170.0), height: mm(20.0), sizing: TextSizing::AutoHeight, valign: Default::default(), trim: Default::default(), turn: Default::default(), story };
+        let frame = TextFrame { flow: Default::default(), x: mm(20.0), y: mm(20.0), width: mm(170.0), height: mm(20.0), sizing: TextSizing::AutoHeight, valign: Default::default(), trim: Default::default(), turn: Default::default(), story };
         let id = doc.new_id();
         doc.pages[i % 1000].objects.push(Object::new(id, ObjectKind::Text(frame)));
     }

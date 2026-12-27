@@ -47,6 +47,7 @@ pub fn make_from_page(doc: &mut Document, index: usize, whole_spread: bool) -> O
     };
     let fresh = |doc: &mut Document, mut list: Vec<Object>| -> Vec<Object> {
         for o in &mut list {
+            document::flow::separate(doc, o);
             doc.renumber(o);
             o.from_master = None;
         }

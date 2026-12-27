@@ -75,6 +75,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 | `step-21.md` | Master pages, page numbers, sections |
 | `step-22.md` | Linked frames, columns, automatic pages, text wrap, story editor |
 | `small-fixes-grid-gaps.md` | The 3x3 grid while resizing, equal gaps in pink |
+| `project-canvas.md` | Several frames and books in one file: answers |
 | `big-documents.md` | Speed and memory with hundreds of pages; what is still open |
 | `old-rules-and-layout.md` | The earlier rules and a longer code map |
 
@@ -86,7 +87,7 @@ Steps 1-22 are done and merged into `main` (Step 22: pull request 1, 27 Dec 2026
 
 ROADMAP number 1 (small fixes) is done and merged (pull request 2, 27 Dec 2026, see `small-fixes-grid-gaps.md`).
 
-**Now: ROADMAP number 2, version history,** on the branch `feature/version-history` (only these notes so far). Start with the questions to the owner.
+**Now: ROADMAP number 2, project canvas** (several frames and books in one file; owner, 27 Dec 2026): all answers are in `project-canvas.md`; built on the branch `feature/project-canvas`. Version history comes after it; ask its questions again then (seven were asked on 27 Dec, not answered).
 
 **What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 

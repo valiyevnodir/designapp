@@ -31,6 +31,7 @@ const BUTTONS: u64 = 1_000_000;
 const LABELS: u64 = 1_500_000;
 const CONTROLS: u64 = 2_000_000;
 const OPTIONS: u64 = 2_500_000;
+const ITEMS: u64 = 9_000_000_000;
 const PAGE_ITEMS: u64 = 3_000_000;
 const LAYERS: u64 = 3_500_000;
 const MENU_ROWS: u64 = 4_000_000;
@@ -46,6 +47,8 @@ enum Act {
     Panel((f64, f64)),
     Field(u32),
     Page(usize),
+    /// An item of the canvas (`crate::items`).
+    Item(usize),
     Layer(usize, Id),
     Object(Id),
     MenuRow((f64, f64)),
@@ -217,6 +220,7 @@ impl App {
                     self.right_press(p);
                     self.right_release();
                 }
+                Act::Item(i) => self.open_item(i),
                 Act::Page(i) => self.access_go_to_page(i),
                 Act::Layer(page, id) => self.access_select_layer(page, id),
                 Act::Object(id) => {
@@ -298,6 +302,16 @@ impl App {
         // The page list and the open layers.
         if self.left_width() > 0.0 {
             let mut items = Vec::new();
+            // The canvas's items; the active one's pages follow.
+            for (index, rect) in self.access_items() {
+                let nid = id(ITEMS + index as u64);
+                let mut n = node(Role::ListItem, &self.item_name(index), rect, f);
+                n.add_action(Action::Click);
+                n.set_selected(index == self.session.doc.place);
+                acts.insert(nid, Act::Item(index));
+                nodes.push((nid, n));
+                items.push(nid);
+            }
             for p in self.access_pages() {
                 let nid = id(PAGE_ITEMS + p.index as u64);
                 let mut n = node(Role::ListItem, &tr!("access-page", page = p.index + 1), p.picture, f);

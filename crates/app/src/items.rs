@@ -328,7 +328,7 @@ impl App {
     pub fn item_menu_choose(&mut self, id: u32) {
         match id {
             ITEM_RENAME => {
-                let mut field = TextField::new(&self.item_name(self.session.doc.place));
+                let mut field = TextField::new(self.item_name(self.session.doc.place));
                 field.key(ui::FieldKey::SelectAll, false, false);
                 self.pages.item_rename = Some(field);
             }

@@ -1080,6 +1080,13 @@ impl App {
         self.pages.rename.is_some() || self.pages.item_rename.is_some()
     }
 
+    /// The items' rows in view, for screen readers.
+    pub(crate) fn access_items(&self) -> Vec<(usize, [f64; 4])> {
+        let (top, bottom) = self.list_area();
+        let extras = self.list_layout().extras;
+        extras.iter().filter_map(|e| if let Extra::Item { index, row } = e { Some((*index, *row)) } else { None }).filter(|(_, r)| r[1] >= top && r[3] <= bottom).collect()
+    }
+
     /// The field over the active item's row while it is renamed.
     fn item_rename_rect(&self) -> Option<[f64; 4]> {
         self.pages.item_rename.as_ref()?;

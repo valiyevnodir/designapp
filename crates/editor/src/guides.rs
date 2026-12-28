@@ -201,6 +201,98 @@ pub fn removed(doc: &Document, page: usize, index: usize) -> Option<Command> {
     Some(Command::SetGuides { page: p.id, guides })
 }
 
+// --- Guides across the whole canvas, and on the pages of any item -----------
+
+/// Where a guide belongs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Home {
+    /// The canvas itself: the guide runs across the whole file.
+    Canvas,
+    /// A page of an item (by their places).
+    Page { item: usize, page: usize },
+}
+
+/// Where a guide dropped at a canvas point goes: the page there, or outside
+/// every page the canvas.
+pub fn home_at(doc: &Document, x: Length, y: Length) -> Home {
+    if doc.editing.is_some() {
+        return document::pages::page_at(doc, x, y).map_or(Home::Canvas, |page| Home::Page { item: doc.place, page });
+    }
+    document::items::page_at(doc, x, y).map_or(Home::Canvas, |f| Home::Page { item: f.item, page: f.page })
+}
+
+/// The canvas guide nearest to a canvas point within `tol` points.
+pub fn canvas_guide_at(doc: &Document, x: Length, y: Length, tol: f64) -> Option<usize> {
+    let off = |g: &Guide| ((if g.vertical { x } else { y }) - g.at).to_pt().abs();
+    let (i, d) = doc.canvas_guides.iter().enumerate().map(|(i, g)| (i, off(g))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+    (d <= tol).then_some(i)
+}
+
+/// Where a guide dragged to `raw` (a canvas position) lands on the canvas:
+/// on an edge or the middle of a page of any item, another canvas guide, or
+/// a loose object within `distance`; otherwise whole steps from `origin`.
+pub fn place_on_canvas(doc: &Document, vertical: bool, raw: Length, distance: Length, step: Step, origin: Length, except: Option<usize>) -> Length {
+    let mut targets = snap::canvas_targets(doc, None);
+    for (_, g) in doc.canvas_guides.iter().enumerate().filter(|(i, _)| Some(*i) != except) {
+        let line = snap::Line { at: g.at, from: raw, to: raw };
+        if g.vertical { targets.xs.push(line) } else { targets.ys.push(line) }
+    }
+    let lines = if vertical { &targets.xs } else { &targets.ys };
+    let near = lines.iter().map(|l| l.at).filter(|at| (*at - raw).units().abs() <= distance.units()).min_by_key(|at| (*at - raw).units().abs());
+    near.unwrap_or_else(|| origin + crate::select::round_to_step(raw - origin, step))
+}
+
+/// A guide taken from its place (`from`: where it belongs and its place in
+/// the list), put at `to` (positions there), moved, or placed new: one undo
+/// step; None when nothing changes.
+pub fn put(doc: &Document, from: Option<(Home, usize)>, to: Option<(Home, Guide)>) -> Option<Command> {
+    let list = |home: Home| -> Option<Vec<Guide>> {
+        Some(match home {
+            Home::Canvas => doc.canvas_guides.clone(),
+            Home::Page { item, page } if item == doc.place => doc.pages.get(page)?.guides.clone(),
+            Home::Page { item, page } => doc.items().nth(item)?.1.get(page)?.guides.clone(),
+        })
+    };
+    let set = |home: Home, guides: Vec<Guide>| -> Option<Command> {
+        Some(match home {
+            Home::Canvas => Command::SetCanvasGuides { guides },
+            Home::Page { item, page } if item == doc.place => Command::SetGuides { page: doc.pages.get(page)?.id, guides },
+            Home::Page { item, page } => {
+                let (info, pages, _) = doc.items().nth(item)?;
+                Command::InItem { item: info.id, command: Box::new(Command::SetGuides { page: pages.get(page)?.id, guides }) }
+            }
+        })
+    };
+    // (A diagonal guide has no place on the canvas: it keeps to pages.)
+    if let Some((Home::Canvas, Guide { slant: Some(_), .. })) = to {
+        return None;
+    }
+    let mut commands = Vec::new();
+    match (from, to) {
+        (Some((a, index)), Some((b, guide))) if a == b => {
+            let mut guides = list(a)?;
+            if *guides.get(index)? == guide {
+                return None;
+            }
+            guides[index] = guide;
+            commands.push(set(a, guides)?);
+        }
+        _ => {
+            if let Some((home, index)) = from {
+                let mut guides = list(home)?;
+                (index < guides.len()).then(|| guides.remove(index))?;
+                commands.push(set(home, guides)?);
+            }
+            if let Some((home, guide)) = to {
+                let mut guides = list(home)?;
+                guides.push(guide);
+                commands.push(set(home, guides)?);
+            }
+        }
+    }
+    (!commands.is_empty()).then_some(Command::Batch(commands))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +423,33 @@ mod tests {
         replace(&d, 0, 0, 0, Guide::at_angle(mm(50.0), mm(50.0), 30.0, false)).unwrap().apply(&mut d).unwrap();
         assert_eq!(d.pages[0].guides.len(), 1);
         assert!(replace(&doc, 0, 0, 0, moved).is_none(), "unchanged");
+    }
+
+    #[test]
+    fn guides_go_between_the_canvas_and_pages_of_any_item() {
+        let mut doc = doc_with_guide();
+        let (c, _) = document::items::new_item(&mut doc);
+        c.apply(&mut doc).unwrap();
+        // Page 1 lies from x -105 to 105; between the items is only canvas.
+        assert_eq!(home_at(&doc, mm(0.0), mm(10.0)), Home::Page { item: 0, page: 0 });
+        assert_eq!(home_at(&doc, mm(130.0), mm(10.0)), Home::Canvas);
+        let from = (Home::Page { item: 0, page: 0 }, 0);
+        let back = put(&doc, Some(from), Some((Home::Canvas, Guide::straight(true, mm(130.0))))).unwrap().apply(&mut doc).unwrap();
+        assert_eq!((doc.pages[0].guides.len(), doc.canvas_guides.len()), (0, 1));
+        assert_eq!(canvas_guide_at(&doc, mm(130.1), mm(9999.0), 1.0), Some(0), "it runs across everything");
+        // Objects on a page snap to it (a horizontal one crosses the page).
+        doc.canvas_guides.push(Guide::straight(false, mm(33.0)));
+        assert!(snap::targets(&doc, 0, &[]).ys.iter().any(|l| l.at == mm(33.0)));
+        doc.canvas_guides.pop();
+        // Onto the other item's page, and saved with the file.
+        put(&doc, Some((Home::Canvas, 0)), Some((Home::Page { item: 1, page: 0 }, Guide::straight(true, mm(5.0))))).unwrap().apply(&mut doc).unwrap();
+        assert_eq!((doc.waiting[0].pages[0].guides.len(), doc.canvas_guides.len()), (1, 0));
+        let _ = back;
+        doc.canvas_guides = vec![Guide::straight(false, mm(-20.0))];
+        let bytes = document::pdf::to_pdf_bytes(&doc).unwrap();
+        assert_eq!(document::load::from_pdf_bytes_checked(&bytes).unwrap().document.canvas_guides, doc.canvas_guides);
+        // Placing: the item's edge at 155 catches it, else whole steps.
+        let place = |raw: f64| place_on_canvas(&doc, true, mm(raw), mm(1.0), mm(1.0).into(), mm(0.0), None);
+        assert_eq!((place(154.4), place(140.3)), (mm(155.0), mm(140.0)));
     }
 }

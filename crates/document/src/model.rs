@@ -103,6 +103,10 @@ pub struct Document {
     /// The other items, in order.
     #[serde(default, rename = "items", skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<crate::items::Item>,
+    /// Guides across the whole canvas (positions on the canvas; straight
+    /// ones only), the same for every item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canvas_guides: Vec<Guide>,
     /// The active item's place among all items (0 in saved files).
     #[serde(skip)]
     pub place: usize,
@@ -1442,6 +1446,7 @@ impl Document {
             item: Default::default(),
             own: Default::default(),
             waiting: Vec::new(),
+            canvas_guides: Vec::new(),
             place: 0,
         }
     }

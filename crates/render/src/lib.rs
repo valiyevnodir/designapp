@@ -87,6 +87,12 @@ pub struct Overlay {
     /// A guide being placed or moved: vertical?, its position in the current
     /// page's points, and whether it runs across the spread.
     pub guide_preview: Option<document::model::Guide>,
+    /// A guide across the whole canvas being placed or moved (its position on
+    /// the canvas), and the place in the list of the one being moved.
+    pub canvas_guide_preview: Option<document::model::Guide>,
+    pub moving_canvas_guide: Option<usize>,
+    /// Nothing is selected, not even an item: no page has the blue edge.
+    pub nothing_current: bool,
     /// Where the mouse is (window pixels), marked on the rulers.
     pub pointer: Option<(f64, f64)>,
     /// Where the rulers start from the window's top (window pixels; the new
@@ -452,7 +458,7 @@ fn draw_active_item(ctx: &mut RenderContext, doc: &Document, current: usize, ove
     }
     draw_pages(ctx, doc, current, overlay, view);
     if !doc.item.loose {
-        draw_page_edges(ctx, doc, current, view, pixel_factor);
+        draw_page_edges(ctx, doc, if overlay.nothing_current { usize::MAX } else { current }, view, pixel_factor);
         draw_aids(ctx, doc, overlay.aids, overlay.moving_guide, view, pixel_factor);
     }
 }
@@ -461,6 +467,20 @@ fn draw_active_item(ctx: &mut RenderContext, doc: &Document, current: usize, ove
 fn draw_over(context: &mut RenderContext, doc: &Document, current: usize, overlay: &Overlay, view: &View, pixel_factor: f64) {
         let (view, width, height) = (*view, context.width(), context.height());
         let positions = document::pages::canvas_positions(doc);
+        // Guides across the whole canvas.
+        let on_canvas = doc.canvas_guides.iter().enumerate().filter(|(i, _)| overlay.aids.guides && Some(*i) != overlay.moving_canvas_guide).map(|(_, g)| g);
+        let across = pixel_factor.round().max(1.0);
+        context.set_paint(GUIDE_COLOR);
+        for g in on_canvas.chain(&overlay.canvas_guide_preview) {
+            let r = if g.vertical {
+                let x = (view.left + g.at.to_pt() * view.scale).round();
+                Rect::new(x, 0.0, x + across, height as f64)
+            } else {
+                let y = (view.top + g.at.to_pt() * view.scale).round();
+                Rect::new(0.0, y, width as f64, y + across)
+            };
+            context.fill_rect(&r);
+        }
         let page_view = positions
             .get(current)
             .map_or(view, |(x, y)| view.shifted(x.to_pt(), y.to_pt()));

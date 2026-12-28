@@ -388,6 +388,7 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, ligh
     };
     crate::wrap::take_over_white(&mut document);
     // What each frame of a flowing text shows is worked out, never saved.
+    crate::items::name_all(&mut document);
     for item in (0..document.item_count()).rev() {
         document.activate(item);
         crate::flow::place(&mut document);

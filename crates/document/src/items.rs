@@ -23,8 +23,6 @@ use crate::units::{Density, Length, Unit};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
-/// Items closer together than this count as being in each other's way.
-const MIN_GAP_MM: f64 = 10.0;
 
 /// What an item is besides its pages.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -32,7 +30,7 @@ pub struct ItemInfo {
     /// 0 for the item a document starts with.
     #[serde(default)]
     pub id: Id,
-    /// Empty: shown as "Page", or "Book" with several pages.
+    /// Empty: the first one, shown as "Canvas 1" (`shown_name`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     /// Where the middle of its column of pages (the spine of a book) and its
@@ -346,6 +344,56 @@ impl Document {
     }
 }
 
+/// An item's name; it never changes by itself.
+pub fn shown_name(info: &ItemInfo) -> String {
+    if info.name.is_empty() { "Canvas 1".to_string() } else { info.name.clone() }
+}
+
+fn is_plain_name(name: &str) -> bool {
+    name.strip_prefix("Canvas ").is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
+/// "Canvas 2", "Canvas 3" ...: the number after the highest one in use.
+fn next_name(doc: &Document) -> String {
+    let highest = doc.items().filter(|(i, ..)| !i.loose).filter_map(|(i, ..)| shown_name(i).strip_prefix("Canvas ")?.parse::<u32>().ok()).max();
+    format!("Canvas {}", highest.unwrap_or(0).saturating_add(1))
+}
+
+/// Items saved without a name (before 28 Dec 2026) get theirs.
+pub(crate) fn name_all(doc: &mut Document) {
+    for i in 0..doc.waiting.len() {
+        if doc.waiting[i].info.name.is_empty() && !doc.waiting[i].info.loose {
+            doc.waiting[i].info.name = next_name(doc);
+        }
+    }
+}
+
+/// What lies on the canvas itself: the items, and each loose object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Top {
+    Item(usize),
+    Loose(Id),
+}
+
+/// Everything on the canvas in the order it was made.
+pub fn top_level(doc: &Document) -> Vec<Top> {
+    let mut all: Vec<(Id, Top)> = Vec::new();
+    for (index, (info, pages, _)) in doc.items().enumerate() {
+        if info.loose {
+            all.extend(pages[0].objects.iter().map(|o| (o.id, Top::Loose(o.id))));
+        } else {
+            all.push((info.id, Top::Item(index)));
+        }
+    }
+    all.sort_by_key(|(id, _)| *id);
+    all.into_iter().map(|(_, t)| t).collect()
+}
+
+/// The area of the active item's pages on the canvas.
+pub fn active_area(doc: &Document) -> Option<Bounds> {
+    area_of(&doc.item, doc.real_pages(), doc.facing_pages)
+}
+
 /// Where the pages of every item lie on the canvas, and what is there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Found {
@@ -422,7 +470,8 @@ pub fn new_item(doc: &mut Document) -> (Command, Id) {
     let (page_size, margins, grid, bleed) = (from.page_size, from.margins, from.grid, from.bleed);
     let id = doc.new_id();
     let page = Page::blank(doc.new_id(), page_size, Vec::new());
-    let item = Item { info: ItemInfo { id, ..ItemInfo::default() }, page_size, facing_pages: false, margins, grid, bleed, pages: vec![page], own: Own::default() };
+    let name = next_name(doc);
+    let item = Item { info: ItemInfo { id, name, ..ItemInfo::default() }, page_size, facing_pages: false, margins, grid, bleed, pages: vec![page], own: Own::default() };
     (insert_right(doc, item, None), id)
 }
 
@@ -464,6 +513,9 @@ pub fn duplicate(doc: &mut Document) -> Option<(Command, Id)> {
     crate::flow::renamed(&mut item.pages, &new_ids);
     let id = doc.new_id();
     item.info.id = id;
+    if is_plain_name(&shown_name(&doc.item)) {
+        item.info.name = next_name(doc);
+    }
     let beside = area_of(&doc.item, &doc.pages, doc.facing_pages);
     Some((insert_right(doc, item, beside), id))
 }
@@ -494,12 +546,11 @@ fn taken_by_others(doc: &Document, except: Id) -> Vec<Taken> {
     doc.items().filter(|(i, _, _)| i.id != except).filter_map(|(i, p, f)| Some((area_of(i, p, f)?, p.len() > 1))).collect()
 }
 
-/// Are these in each other's way (closer than a small gap, or one in the
-/// strip below the other's pages)?
+/// Are these in each other's way (one over the other, or in the strip below
+/// the other's pages)? Touching is fine.
 fn in_the_way(a: &Taken, b: &Taken) -> bool {
-    let gap = Length::from_mm(MIN_GAP_MM);
-    let beside = a.0.right + gap <= b.0.left || b.0.right + gap <= a.0.left;
-    let above = |p: &Taken, q: &Taken| !p.1 && p.0.bottom + gap <= q.0.top;
+    let beside = a.0.right <= b.0.left || b.0.right <= a.0.left;
+    let above = |p: &Taken, q: &Taken| !p.1 && p.0.bottom <= q.0.top;
     !beside && !above(a, b) && !above(b, a)
 }
 
@@ -806,6 +857,7 @@ mod tests {
     #[test]
     fn items_slide_out_of_a_books_strip_and_move_aside_for_it() {
         let (mut doc, mut h, _) = two();
+        assert_eq!((shown_name(&doc.item), shown_name(&doc.waiting[0].info)), ("Canvas 1".into(), "Canvas 2".into()));
         // One page each: the second may stand below the first.
         doc.activate(1);
         h.work_in(doc.item.id);

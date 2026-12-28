@@ -65,6 +65,8 @@ pub enum Command {
     SetBleed { bleed: Margins },
     /// All guides of a page (adding, moving and deleting guides).
     SetGuides { page: Id, guides: Vec<Guide> },
+    /// The guides across the whole canvas.
+    SetCanvasGuides { guides: Vec<Guide> },
     /// A page's guide grid (None: no grid).
     SetGuideGrid { page: Id, grid: Option<GuideGrid> },
     /// A page's export settings (Step 18b).
@@ -370,6 +372,10 @@ impl Command {
                 let target = doc.page_by_id_mut(page).ok_or(EditError::NoSuchPage(page))?;
                 let old = std::mem::replace(&mut target.guides, guides);
                 Ok(Command::SetGuides { page, guides: old })
+            }
+            Command::SetCanvasGuides { guides } => {
+                let old = std::mem::replace(&mut doc.canvas_guides, guides);
+                Ok(Command::SetCanvasGuides { guides: old })
             }
             Command::SetGuideGrid { page, grid } => {
                 if grid.is_some_and(|g| match g.pattern {

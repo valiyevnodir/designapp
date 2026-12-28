@@ -31,3 +31,12 @@ Trap: the first test (27 Dec) said they were dropped. That was wrong: Scribus's 
 **Traps:** an ID on another item is not found by `find_object`; use `InItem` or activate first. An item's own version of a master has the SAME IDs as the shared one. After `activate` in the app, call `arrived_in_item`.
 
 **Not done:** selecting objects of several items at once; snapping to other items' objects; dragging layers in the list from one item to another; reordering items in the list.
+
+## After the owner's first test (28 Dec)
+
+- **Left panel, like Figma's layers:** Masters, then "Canvas"; every canvas is a row with ▸ that opens its "Pages" (with their layers as before). Masters, Canvas and each Pages line have a +. Several canvases can be open at once. Loose objects are ordinary rows with their own names, no heading. All in the order they were made (`items::top_level`, by ID), none dimmed. A canvas's row is marked only when the canvas itself is selected. Double-click renames.
+- **Names:** "Canvas 1", "Canvas 2" ... given once and stored; they never change by themselves (files saved earlier the same day get names when opened). In the interface an item is called a canvas.
+- **Nothing selected:** a click on the empty canvas lets go of everything (`App::nothing_selected`): no blue page edge, no marked row; the right panel shows only units and Export (all canvases ticked).
+- **Guides across the file:** `Document::canvas_guides` (canvas positions, straight only). Dropped outside every page = such a guide; onto a page = that page's. `editor::guides::{Home, put}`. A guide let go on a ruler OR anywhere past it (menus, left panel) is deleted.
+- **Canvases line up** with each other, loose objects and canvas guides while dragged (red lines, pink equal gaps; `snap::{canvas_targets, move_item}`); loose objects line up with the canvases' pages. Canvases may touch.
+- **Speed of long texts:** it was the drawing, not the text engine (laying out 1.1 million letters takes 0.1 s). See `big-documents.md`.

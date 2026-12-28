@@ -13,6 +13,8 @@ use ui::{tr, Control, Menu, MenuItem, TextField};
 
 /// The left panel's "+" (a toolbar-like button).
 pub const ITEM_ADD_BUTTON: u32 = 940;
+/// The "+" of a canvas's "Pages" line: this plus the canvas's place.
+pub const PAGE_ADD: u32 = 60_000;
 /// The menu of an item.
 const ITEM_RENAME: u32 = 960;
 const ITEM_DUPLICATE: u32 = 961;
@@ -47,30 +49,40 @@ pub struct ItemDrag {
     /// Its place before.
     from: (Length, Length),
     moved: bool,
+    /// What it can line up with, and its area at the start.
+    targets: editor::snap::Targets,
+    area: editor::hit::Bounds,
+    /// The red lines and equal gaps now (canvas positions).
+    pub lines: Vec<editor::snap::Guide>,
+    pub gaps: Vec<editor::snap::EqualGap>,
 }
 
 impl App {
-    /// An item's name as shown ("Page", "Book" or "Loose objects" when it
-    /// has none; the number when there are several without a name).
+    /// An item's name (it never changes by itself).
     pub fn item_name(&self, index: usize) -> String {
-        let doc = &self.session.doc;
-        let Some((info, pages, _)) = doc.items().nth(index) else { return String::new() };
-        if info.loose {
-            return tr!("item-loose");
+        match self.session.doc.items().nth(index) {
+            Some((info, ..)) if info.loose => tr!("item-loose"),
+            Some((info, ..)) => items::shown_name(info),
+            None => String::new(),
         }
-        if !info.name.is_empty() {
-            return info.name.clone();
-        }
-        let kind = |pages: usize| if pages > 1 { tr!("item-book") } else { tr!("item-page") };
-        let own = kind(pages.len());
-        let same = |(i, p, _): &(&items::ItemInfo, &[document::model::Page], bool)| !i.loose && i.name.is_empty() && kind(p.len()) == own;
-        let before = doc.items().take(index).filter(same).count();
-        if doc.items().filter(same).count() > 1 { format!("{own} {}", before + 1) } else { own }
+    }
+
+    /// Nothing is selected: no object, no page and no canvas (after a click
+    /// on the empty canvas, like Figma).
+    pub fn nothing_selected(&self) -> bool {
+        self.canvas.nothing && self.canvas.tool.selection.ids.is_empty() && self.typing.edit.is_none() && self.session.doc.editing.is_none()
+    }
+
+    /// After a press with the Select tool: did it land on nothing at all?
+    pub fn note_empty_press(&mut self, wx: f64, wy: f64) {
+        let on_page = self.canvas_point(wx, wy).is_some_and(|(x, y)| items::page_at(&self.session.doc, x, y).is_some());
+        self.canvas.nothing = self.canvas.tool.selection.ids.is_empty() && !on_page;
     }
 
     /// Work in another item; the view stays where it is. False when that is
     /// not possible.
     pub fn enter_item(&mut self, index: usize) -> bool {
+        self.canvas.nothing = false;
         if index == self.session.doc.place && self.session.doc.editing.is_none() {
             return true;
         }
@@ -97,6 +109,7 @@ impl App {
         self.canvas.hover_elsewhere = None;
         self.pages.shown_current = None;
         self.pages.before_master = None;
+        self.pages.open_items.insert(self.session.doc.item.id);
         self.apply_aid_settings();
     }
 
@@ -189,7 +202,7 @@ impl App {
     /// The names, to draw under the panels.
     pub fn item_name_pieces(&self) -> Vec<render::ui::UiItem> {
         let (ox, oy) = self.canvas_origin();
-        let place = self.session.doc.place;
+        let place = if self.nothing_selected() { usize::MAX } else { self.session.doc.place };
         self.item_names()
             .into_iter()
             .map(|(i, r, text)| render::ui::UiItem::Text {
@@ -216,29 +229,33 @@ impl App {
         self.canvas.tool.clear();
         // (From here on the view must not follow the item.)
         self.viewport.user_view = self.viewport.canvas_view(&self.session.doc);
-        if let Some((x, y)) = self.canvas_point(wx, wy) {
-            let info = &self.session.doc.item;
-            self.canvas.item_drag = Some(ItemDrag { start: (x.to_pt(), y.to_pt()), from: (info.x, info.y), moved: false });
+        if let (Some((x, y)), Some(area)) = (self.canvas_point(wx, wy), items::active_area(&self.session.doc)) {
+            let doc = &self.session.doc;
+            let targets = editor::snap::canvas_targets(doc, Some(doc.place));
+            self.canvas.item_drag = Some(ItemDrag { start: (x.to_pt(), y.to_pt()), from: (doc.item.x, doc.item.y), moved: false, targets, area, lines: Vec::new(), gaps: Vec::new() });
             self.canvas.held = Some(Held::Item);
         }
         self.update_overlay();
         true
     }
 
-    /// The item follows the mouse (whole steps of the unit; Ctrl: freely).
+    /// The item follows the mouse: its edges and middle line up with the other
+    /// canvases, else whole steps of the unit (Ctrl: freely).
     pub fn item_drag_to(&mut self, wx: f64, wy: f64) {
         let Some((x, y)) = self.canvas_point(wx, wy) else { return };
         let threshold = self.px_to_pt(3.0);
-        let (step, free) = (self.session.doc.unit().step(), self.canvas.ctrl);
+        let (step, free, snapping, distance) = (self.session.doc.unit().step(), self.canvas.ctrl, self.settings.snapping, self.snap_distance());
         let Some(drag) = self.canvas.item_drag.as_mut() else { return };
         let (dx, dy) = (x.to_pt() - drag.start.0, y.to_pt() - drag.start.1);
         if !drag.moved && dx.hypot(dy) < threshold {
             return;
         }
         drag.moved = true;
-        let round = |v: f64| if free { Length::from_pt(v) } else { editor::select::round_to_step(Length::from_pt(v), step) };
-        self.session.doc.item.x = drag.from.0 + round(dx);
-        self.session.doc.item.y = drag.from.1 + round(dy);
+        let (rx, ry) = (Length::from_pt(dx), Length::from_pt(dy));
+        let ((dx, dy), lines, gaps) = if free { ((rx, ry), Vec::new(), Vec::new()) } else { editor::snap::move_item(&drag.area, &drag.targets, rx, ry, distance, step, snapping) };
+        (drag.lines, drag.gaps) = (lines, gaps);
+        self.session.doc.item.x = drag.from.0 + dx;
+        self.session.doc.item.y = drag.from.1 + dy;
         self.update_overlay();
     }
 
@@ -298,6 +315,15 @@ impl App {
         self.update_overlay();
     }
 
+    /// "+" beside "Pages": a new page after a canvas's last one.
+    pub fn add_page_to(&mut self, index: usize) {
+        if self.enter_item(index) {
+            let last = self.session.doc.pages.len().saturating_sub(1);
+            self.viewport.set_page(&self.session.doc, last);
+            self.add_page(false);
+        }
+    }
+
     /// Go to an item from the list: it opens there, its first page fitted
     /// (loose objects: the box around them).
     pub fn open_item(&mut self, index: usize) {
@@ -315,6 +341,14 @@ impl App {
         self.update_overlay();
     }
 
+    /// A loose object's row was clicked: it is selected (Shift: added).
+    pub fn select_loose(&mut self, id: Id, shift: bool) {
+        let Some(holder) = items::loose_index(&self.session.doc) else { return };
+        if self.enter_item(holder) {
+            self.select_from_list(0, id, shift);
+        }
+    }
+
     pub fn open_item_menu(&mut self, index: usize, p: (f64, f64)) {
         if !self.enter_item(index) || self.session.doc.item.loose {
             return;
@@ -327,11 +361,7 @@ impl App {
 
     pub fn item_menu_choose(&mut self, id: u32) {
         match id {
-            ITEM_RENAME => {
-                let mut field = TextField::new(self.item_name(self.session.doc.place));
-                field.key(ui::FieldKey::SelectAll, false, false);
-                self.pages.item_rename = Some(field);
-            }
+            ITEM_RENAME => self.start_item_rename(),
             ITEM_DUPLICATE => {
                 if let Some((command, id)) = items::duplicate(&mut self.session.doc) {
                     self.new_item_made(command, id);
@@ -340,6 +370,17 @@ impl App {
             ITEM_DELETE => self.delete_item(),
             _ => {}
         }
+        self.update_overlay();
+    }
+
+    /// The active item's name can be typed in its row.
+    pub fn start_item_rename(&mut self) {
+        if self.session.doc.item.loose {
+            return;
+        }
+        let mut field = TextField::new(self.item_name(self.session.doc.place));
+        field.key(ui::FieldKey::SelectAll, false, false);
+        self.pages.item_rename = Some(field);
         self.update_overlay();
     }
 
@@ -360,12 +401,12 @@ impl App {
         }
     }
 
-    /// The name typed for the active item (empty: its usual name).
+    /// The name typed for the active item (empty: it keeps its name).
     pub fn apply_item_rename(&mut self, text: &str) {
         let usual = self.item_name(self.session.doc.place);
         let session = &mut self.session;
         let name = text.trim();
-        if name == usual || name == session.doc.item.name {
+        if name == usual || name.is_empty() {
             return;
         }
         let info = items::ItemInfo { name: name.to_string(), ..session.doc.item.clone() };

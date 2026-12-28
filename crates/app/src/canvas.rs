@@ -81,6 +81,9 @@ pub struct CanvasState {
     /// The copies of the last Ctrl+D and how far they were moved since.
     pub(crate) duplicate_memory: Option<(Vec<Id>, Length, Length)>,
     pub item_drag: Option<crate::items::ItemDrag>,
+    /// A click on the empty canvas let go of everything, also the item and
+    /// page being worked in (`App::nothing_selected`).
+    pub nothing: bool,
     /// The object of ANOTHER item under the mouse: its box on the canvas.
     pub hover_elsewhere: Option<editor::hit::Bounds>,
     /// The last paste (a repeated paste after a move repeats the move).
@@ -392,6 +395,9 @@ impl App {
             ruler_left: self.left_width(),
             ruler_colors: Some((self.theme.bar, self.theme.dim)),
             guide_preview: self.guide_preview(),
+            canvas_guide_preview: self.canvas_guide_preview(),
+            moving_canvas_guide: self.moving_canvas_guide(),
+            nothing_current: self.nothing_selected(),
             moving_guide: self.moving_guide(),
             slant_marks: tool
                 .slant_guide()
@@ -403,6 +409,18 @@ impl App {
                 .collect(),
             ..render::Overlay::default()
         };
+        // An item dragged by its name: what it lines up with.
+        if let (Some(drag), Some((x, y))) = (&self.canvas.item_drag, document::pages::canvas_positions(doc).get(self.viewport.page)) {
+            let (x, y) = (x.to_pt(), y.to_pt());
+            overlay.guides = drag.lines.iter().map(|g| {
+                let (at, along) = if g.vertical { (x, y) } else { (y, x) };
+                (g.vertical, g.at.to_pt() - at, g.from.to_pt() - along, g.to.to_pt() - along)
+            }).collect();
+            overlay.equal_gaps = drag.gaps.iter().map(|g| {
+                let [l, t, r, b] = box_of(g.area);
+                ([l - x, t - y, r - x, b - y], unit.format(g.size))
+            }).collect();
+        }
         // ONE turned object: its blue box and handles turn with it.
         if let Some(corners) = tool.turned_box(doc) {
             overlay.selected.clear();
@@ -745,6 +763,7 @@ impl App {
         let step = self.session.doc.unit().step();
         self.enter_item_at(wx, wy);
         if self.canvas.draw.is_some() {
+            self.canvas.nothing = false;
             if let Some(page) = self.page_for_press(wx, wy) {
                 self.switch_page(page);
             }
@@ -794,6 +813,7 @@ impl App {
             let (shift, ctrl) = (self.canvas.shift, self.canvas.ctrl);
             self.canvas.tool.press(&self.session.doc, page, at, tol, shift, ctrl);
         }
+        self.note_empty_press(wx, wy);
         self.canvas.held = Some(Held::Select);
         self.canvas.frame_before = self.frame_before();
         self.update_overlay();

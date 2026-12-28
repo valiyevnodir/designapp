@@ -194,7 +194,7 @@ impl App {
         let label = |text: String, y: f64, c: &mut Vec<Control>| c.push(Control::Note { rect: [left, y, left + 84.0, y + ROW], text, dim: true });
         // The items of the canvas, each to a file of its own.
         let ticked = self.ticked_items();
-        if !self.selecting() && self.item_choices().len() > 1 {
+        if !self.selecting() && (self.item_choices().len() > 1 || self.many_ticked()) {
             label(tr!("export-items"), y, c);
             y += ROW - 6.0;
             for (k, (index, id)) in self.item_choices().into_iter().enumerate().take(MOST_ITEMS) {
@@ -236,8 +236,10 @@ impl App {
             let names: Vec<String> = PRESETS.iter().map(|v| format_ppi(*v)).collect();
             c.push(Control::Choice { id: PPI_PRESET, rect: [left + 88.0, r[1], right, r[3]], options: options(&names), selected: preset });
             y += ROW;
-            c.push(Control::Note { rect: [left + 88.0, y, right, y + ROW], text: self.export_size_note(&s), dim: true });
-            y += ROW;
+            if !self.many_ticked() {
+                c.push(Control::Note { rect: [left + 88.0, y, right, y + ROW], text: self.export_size_note(&s), dim: true });
+                y += ROW;
+            }
             if s.format == ExportFormat::Jpeg {
                 let r = row(y);
                 c.push(Control::Field { id: QUALITY, rect: [left + 88.0, r[1], right, r[3]], text: format!("{}%", s.quality), label: Some((tr!("export-quality"), [left, r[1], left + 86.0, r[3]])), scrub: true });
@@ -246,7 +248,7 @@ impl App {
             }
             y += ROW;
             // Several pages as TIFF: one file with every page, or a file each.
-            if self.tiff_pages_possible(&s) {
+            if self.tiff_pages_possible(&s) || (s.format == ExportFormat::Tiff && self.many_ticked()) {
                 c.push(Control::Toggle { id: ONE_FILE, rect: row(y), label: tr!("export-one-tiff"), on: s.one_file });
                 y += ROW;
             }
@@ -332,13 +334,20 @@ impl App {
         let all = self.item_choices();
         match &self.right.export.ticked {
             Some(t) => all.into_iter().map(|(_, id)| id).filter(|id| t.contains(id)).collect(),
+            // Nothing selected (or loose objects worked in): every canvas.
+            None if self.no_canvas_chosen() => all.into_iter().map(|(_, id)| id).collect(),
             None => vec![self.session.doc.item.id],
         }
     }
 
-    /// Other items than just the active one are ticked.
+    fn no_canvas_chosen(&self) -> bool {
+        self.session.doc.item.loose || self.nothing_selected()
+    }
+
+    /// Whole canvases are exported (not pages of the one worked in).
     fn many_ticked(&self) -> bool {
-        !self.selecting() && self.item_choices().len() > 1 && self.ticked_items() != [self.session.doc.item.id]
+        let several = self.item_choices().len() > 1;
+        !self.selecting() && (self.session.doc.item.loose || (several && (self.nothing_selected() || self.ticked_items() != [self.session.doc.item.id])))
     }
 
     /// Every ticked item exported whole, into a folder: one PDF each, or a

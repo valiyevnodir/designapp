@@ -128,6 +128,11 @@ pub struct PagesPanel {
     pub applied_width: Option<f64>,
     /// Pages whose layers are open, and open groups and frames (not saved).
     pub(crate) open_pages: HashSet<Id>,
+    /// Canvases whose pages are listed.
+    pub(crate) open_items: HashSet<Id>,
+    last_place: Option<usize>,
+    /// The loose object the list last scrolled to.
+    shown_loose: Option<Id>,
     open_groups: HashSet<Id>,
     /// The selection and current page the open state last followed.
     last_selection: Vec<Id>,
@@ -145,7 +150,7 @@ pub struct PagesPanel {
 }
 
 /// One layer row (window pixels).
-struct Line {
+pub(crate) struct Line {
     row: LayerRow,
     rect: [f64; 4],
     /// The ▸ that opens a group or frame.
@@ -189,7 +194,17 @@ enum Hit {
     /// The canvas's "+", and an item's row.
     ItemAdd,
     Item(usize),
+    /// The ▸ of an item, its "Pages" + and one of its pages (of an item that
+    /// is not the active one).
+    ItemToggle(usize),
+    PageAdd(usize),
+    ItemPage(usize, usize),
+    /// A loose object's row (or its ▸, or its eye or lock).
+    Loose(Id),
 }
+
+/// Where a canvas's name starts in its row, and the "Pages" line's text.
+const ITEM_TEXT: f64 = 46.0;
 
 /// The fold key of the Masters part (in `Settings::folded_sections`).
 pub(crate) const MASTERS_FOLD: &str = "masters";
@@ -214,8 +229,13 @@ pub(crate) enum Extra {
     /// The tint behind all the masters.
     MastersBack { rect: [f64; 4] },
     PagesTitle { row: [f64; 4], add: [f64; 4] },
-    /// An item of the canvas (its pages follow when it is the active one).
-    Item { index: usize, row: [f64; 4] },
+    /// An item of the canvas; when it is open, its "Pages" line and its
+    /// pages follow.
+    Item { index: usize, row: [f64; 4], chevron: [f64; 4], open: bool },
+    PagesHead { index: usize, row: [f64; 4], add: [f64; 4] },
+    ItemPage { index: usize, number: usize, page: Id, picture: [f64; 4], area: [f64; 4] },
+    /// A row of a loose object (or of something inside it).
+    Loose(Line),
     Waiting { index: usize, page: Id, picture: [f64; 4], area: [f64; 4] },
 }
 
@@ -282,8 +302,9 @@ impl App {
     fn thumb_scale(&self) -> f64 {
         let doc = &self.session.doc;
         let box_w = (self.left_width() - 2.0 * SIDE).max(20.0);
-        let max_w = doc.pages.iter().map(|p| p.width.to_pt()).fold(1.0, f64::max);
-        let max_h = doc.pages.iter().map(|p| p.height.to_pt()).fold(1.0, f64::max);
+        let pages = || doc.items().filter(|(i, ..)| !i.loose).flat_map(|(_, pages, _)| pages).chain(doc.editing.iter().flat_map(|_| &doc.pages));
+        let max_w = pages().map(|p| p.width.to_pt()).fold(1.0, f64::max);
+        let max_h = pages().map(|p| p.height.to_pt()).fold(1.0, f64::max);
         (box_w / max_w).min(box_w * TALL / max_h)
     }
 
@@ -417,25 +438,42 @@ impl App {
         }
         extras.push(Extra::PagesTitle { row: title(y), add: [width - 34.0, y + 3.0, width - 8.0, y + HEADER_H - 3.0] });
         y += HEADER_H;
-        let empty_loose = |i: usize| doc.items().nth(i).is_some_and(|(info, pages, _)| info.loose && i != doc.place && pages[0].objects.is_empty());
-        let item_row = |index: usize, y: &mut f64, extras: &mut Vec<Extra>| {
-            if !empty_loose(index) {
-                extras.push(Extra::Item { index, row: [0.0, *y, width, *y + NAME_H] });
-                *y += NAME_H;
+        use document::items::Top;
+        for entry in document::items::top_level(doc) {
+            let index = match entry {
+                Top::Item(index) => index,
+                Top::Loose(id) => {
+                    let object = doc.items().filter(|(i, ..)| i.loose).flat_map(|(_, pages, _)| &pages[0].objects).find(|o| o.id == id);
+                    for line in object.map_or(Vec::new(), |o| self.lines_of(std::slice::from_ref(o), y, width)) {
+                        y = line.rect[3];
+                        extras.push(Extra::Loose(line));
+                    }
+                    continue;
+                }
+            };
+            let Some((info, pages, _)) = doc.items().nth(index) else { continue };
+            // (The one being worked in opens by itself the first time.)
+            let open = self.pages.open_items.contains(&info.id);
+            extras.push(Extra::Item { index, row: [0.0, y, width, y + NAME_H], chevron: [4.0, y, 24.0, y + NAME_H], open });
+            y += NAME_H;
+            if !open {
+                continue;
             }
-        };
-        for index in 0..=doc.place {
-            item_row(index, &mut y, &mut extras);
-        }
-        match &doc.editing {
-            Some(e) => {
+            extras.push(Extra::PagesHead { index, row: [0.0, y, width, y + NAME_H], add: [width - 34.0, y, width - 8.0, y + NAME_H] });
+            y += NAME_H;
+            if index != doc.place {
+                for (number, page) in pages.iter().enumerate() {
+                    let (picture, area) = thumb(page.width.to_pt(), page.height.to_pt(), y, true);
+                    extras.push(Extra::ItemPage { index, number, page: page.id, picture, area });
+                    y = area[3];
+                }
+            } else if let Some(e) = &doc.editing {
                 for (index, page) in e.pages.iter().enumerate() {
                     let (picture, area) = thumb(page.width.to_pt(), page.height.to_pt(), y, true);
                     extras.push(Extra::Waiting { index, page: page.id, picture, area });
                     y = area[3];
                 }
-            }
-            None => {
+            } else {
                 for (i, page) in doc.pages.iter().enumerate() {
                     let r = self.page_row(i, page, y, scale, width);
                     y = r.row[3];
@@ -443,18 +481,27 @@ impl App {
                 }
             }
         }
-        for index in doc.place + 1..doc.item_count() {
-            item_row(index, &mut y, &mut extras);
-        }
         let total = y + self.pages.scroll - top + ROW_TOP;
         ListLayout { rows, extras, total }
+    }
+
+    /// The layer rows of some objects, from `y` down.
+    fn lines_of(&self, objects: &[document::model::Object], mut y: f64, width: f64) -> Vec<Line> {
+        let page = document::model::Page::blank(Id::default(), document::model::Size::a4(), objects.to_vec());
+        let rows = layers::rows(&page, &self.pages.open_groups, &self.canvas.tool.selection.ids);
+        rows.into_iter()
+            .map(|row| {
+                let x = LAYER_LEFT + LAYER_INDENT * row.depth as f64;
+                let rect = [0.0, y, width, y + LAYER_H];
+                y += LAYER_H;
+                Line { rect, chevron: row.has_children.then_some([x, rect[1], x + 16.0, rect[3]]), icon_x: x + 16.0, text_x: x + 16.0 + 20.0, row }
+            })
+            .collect()
     }
 
     /// One page's part of the list, starting at `y`.
     fn page_row(&self, i: usize, page: &document::model::Page, y: f64, scale: f64, width: f64) -> Row {
         let selected = &self.canvas.tool.selection.ids;
-        // Loose objects: just their layers, no page.
-        let loose = self.session.doc.item.loose;
         let (w, h) = ((page.width.to_pt() * scale).round().max(4.0), (page.height.to_pt() * scale).round().max(4.0));
         let x = ((width - w) / 2.0).round();
         let picture = [x, y + ROW_TOP, x + w, y + ROW_TOP + h];
@@ -462,11 +509,11 @@ impl App {
         let number_w = ui::label_width(&self.page_label(i));
         let group_x = ((width - (14.0 + 4.0 + number_w)) / 2.0).round();
         let toggle = [group_x - 6.0, number_top, group_x + 16.0, number_top + NUMBER_H];
-        let (picture, toggle, page_area) = if loose { ([0.0, y, 0.0, y], [0.0, y, 0.0, y], [0.0, y, 0.0, y]) } else { (picture, toggle, [0.0, y, width, number_top + NUMBER_H]) };
-        let mut ly = if loose { y } else { number_top + NUMBER_H };
+        let page_area = [0.0, y, width, number_top + NUMBER_H];
+        let mut ly = number_top + NUMBER_H;
         let mut lines = Vec::new();
         let mut empty = None;
-        if loose || self.pages.open_pages.contains(&page.id) {
+        if self.pages.open_pages.contains(&page.id) {
             for row in layers::rows(page, &self.pages.open_groups, selected) {
                 let x = LAYER_LEFT + LAYER_INDENT * row.depth as f64;
                 let chevron = row.has_children.then_some([x, ly, x + 16.0, ly + LAYER_H]);
@@ -521,7 +568,17 @@ impl App {
                 Extra::MasterSide { id, side, area, .. } if inside(&area, p) => return Some(Hit::MasterSide(id, side)),
                 Extra::Waiting { index, area, .. } if inside(&area, p) => return Some(Hit::Waiting(index)),
                 Extra::PagesTitle { add, .. } if inside(&add, p) => return Some(Hit::ItemAdd),
-                Extra::Item { index, row } if inside(&row, p) => return Some(Hit::Item(index)),
+                Extra::Item { index, chevron, .. } if inside(&chevron, p) => return Some(Hit::ItemToggle(index)),
+                Extra::Item { index, row, .. } if inside(&row, p) => return Some(Hit::Item(index)),
+                Extra::PagesHead { index, add, .. } if inside(&add, p) => return Some(Hit::PageAdd(index)),
+                Extra::ItemPage { index, number, area, .. } if inside(&area, p) => return Some(Hit::ItemPage(index, number)),
+                Extra::Loose(ref line) if inside(&line.rect, p) => {
+                    if line.chevron.is_some_and(|c| inside(&c, p)) {
+                        return Some(Hit::Chevron(line.row.id));
+                    }
+                    let switch = switch_rects(&line.rect, self.left_width()).into_iter().find(|(_, r)| inside(r, p));
+                    return Some(switch.map_or(Hit::Loose(line.row.id), |(s, _)| Hit::Switch(line.row.id, s)));
+                }
                 _ => {}
             }
         }
@@ -589,6 +646,10 @@ impl App {
         let selected = self.canvas.tool.selection.ids.clone();
         let current = self.viewport.page;
         let p = &mut self.pages;
+        if p.open_items.is_empty() && p.last_place.is_none() {
+            p.open_items.insert(doc.item.id);
+        }
+        p.last_place = Some(doc.place);
         let selection_changed = p.last_selection != selected;
         if p.layers_current != Some(current) {
             p.layers_current = Some(current);
@@ -676,7 +737,44 @@ impl App {
             Some(Hit::MasterName(id)) => self.masters_press(p, id, None, right),
             Some(Hit::MasterSide(id, side)) => self.masters_press(p, id, Some(side), right),
             Some(Hit::Item(index)) if right => self.open_item_menu(index, p),
-            Some(Hit::Item(index)) => self.open_item(index),
+            Some(Hit::Item(index)) => {
+                self.pages.focused = false;
+                let id = self.session.doc.items().nth(index).map_or(Id::default(), |(i, ..)| i.id);
+                if self.second_click(id) {
+                    self.open_item(index);
+                    self.start_item_rename();
+                    return;
+                }
+                self.open_item(index);
+            }
+            Some(Hit::ItemToggle(index)) if !right => {
+                let id = self.session.doc.items().nth(index).map(|(i, ..)| i.id);
+                if let Some(id) = id {
+                    if !self.pages.open_items.remove(&id) {
+                        self.pages.open_items.insert(id);
+                    }
+                    self.clamp_page_scroll();
+                }
+            }
+            Some(Hit::PageAdd(index)) if !right => {
+                self.add_page_to(index);
+            }
+            Some(Hit::ItemPage(index, page)) if !right => {
+                self.pages.focused = true;
+                if self.enter_item(index) {
+                    self.go_to_page_from_list(page, true);
+                }
+            }
+            Some(Hit::Loose(id)) if !right => {
+                self.pages.focused = false;
+                let twice = self.second_click(id);
+                let shift = self.canvas.shift;
+                self.select_loose(id, shift);
+                if twice {
+                    self.start_rename(id);
+                    return;
+                }
+            }
             Some(Hit::ItemAdd) if !right => self.add_item(),
             _ if right => {}
             Some(Hit::Toggle(page)) => {
@@ -694,6 +792,10 @@ impl App {
             Some(Hit::Switch(id, switch)) => {
                 // Hide/show or lock/unlock that row's object (one undo step).
                 self.pages.focused = false;
+                if self.session.doc.find_object(id).is_none() {
+                    // (A loose object while another canvas is worked in.)
+                    self.select_loose(id, false);
+                }
                 self.toggle_layers(&[id], switch);
             }
             Some(Hit::Chevron(id)) => {
@@ -703,14 +805,10 @@ impl App {
             }
             Some(Hit::Layer(page, id)) => {
                 self.pages.focused = false;
-                let now = Instant::now();
-                let double = self.pages.last_row_click.is_some_and(|(t, last)| last == id && now.duration_since(t) < DOUBLE_CLICK);
-                if double {
-                    self.pages.last_row_click = None;
+                if self.second_click(id) {
                     self.start_rename(id);
                     return;
                 }
-                self.pages.last_row_click = Some((now, id));
                 let shift = self.canvas.shift;
                 let was_selected = self.canvas.tool.selection.ids.contains(&id);
                 if !was_selected {
@@ -798,7 +896,7 @@ impl App {
         } else {
             // Just moving over the list: a layer row shows its object's box.
             let row = match self.hit(p) {
-                Some(Hit::Layer(_, id) | Hit::Chevron(id) | Hit::Switch(id, _)) => Some(id),
+                Some(Hit::Layer(_, id) | Hit::Chevron(id) | Hit::Switch(id, _) | Hit::Loose(id)) => Some(id),
                 _ => None,
             };
             if row != self.pages.hovered_row || row != self.canvas.hovered {
@@ -938,6 +1036,24 @@ impl App {
     /// Before drawing: when the current page changed, scroll the list just
     /// far enough to show its picture.
     pub fn reveal_current_page(&mut self) {
+        // A loose object that was just selected: its row.
+        let selected = self.canvas.tool.selection.ids.first().copied().filter(|_| self.session.doc.item.loose);
+        if self.pages.shown_loose != selected {
+            self.pages.shown_loose = selected;
+            let row = self.list_layout().extras.iter().find_map(|e| match e {
+                Extra::Loose(l) if Some(l.row.id) == selected => Some(l.rect),
+                _ => None,
+            });
+            let (top, bottom) = self.list_area();
+            if let Some(r) = row {
+                if r[1] < top {
+                    self.pages.scroll -= top - r[1];
+                } else if r[3] > bottom {
+                    self.pages.scroll += r[3] - bottom + ROW_TOP;
+                }
+                self.clamp_page_scroll();
+            }
+        }
         let current = self.viewport.page;
         if self.pages.shown_current == Some(current) {
             return;
@@ -960,7 +1076,7 @@ impl App {
     /// A layer row was clicked: select its object (its page becomes
     /// current); Shift adds or removes it at the same level. Working inside
     /// the group or frame it is in (Esc steps out).
-    fn select_from_list(&mut self, page: usize, id: Id, shift: bool) {
+    pub(crate) fn select_from_list(&mut self, page: usize, id: Id, shift: bool) {
         if page != self.viewport.page {
             self.canvas.tool.clear();
             self.viewport.set_page(&self.session.doc, page);
@@ -1070,6 +1186,14 @@ impl App {
 
     // --- Renaming ------------------------------------------------------------------
 
+    /// Is this click on a row the second one in a row?
+    fn second_click(&mut self, id: Id) -> bool {
+        let now = Instant::now();
+        let double = self.pages.last_row_click.is_some_and(|(t, last)| last == id && now.duration_since(t) < DOUBLE_CLICK);
+        self.pages.last_row_click = (!double).then_some((now, id));
+        double
+    }
+
     fn start_rename(&mut self, id: Id) {
         let Some(object) = self.session.doc.find_object(id) else { return };
         self.pages.rename = Some((id, TextField::new(layers::shown_name(object))));
@@ -1084,7 +1208,14 @@ impl App {
     pub(crate) fn access_items(&self) -> Vec<(usize, [f64; 4])> {
         let (top, bottom) = self.list_area();
         let extras = self.list_layout().extras;
-        extras.iter().filter_map(|e| if let Extra::Item { index, row } = e { Some((*index, *row)) } else { None }).filter(|(_, r)| r[1] >= top && r[3] <= bottom).collect()
+        extras.iter().filter_map(|e| if let Extra::Item { index, row, .. } = e { Some((*index, *row)) } else { None }).filter(|(_, r)| r[1] >= top && r[3] <= bottom).collect()
+    }
+
+    /// The loose objects' rows in view, for screen readers.
+    pub(crate) fn access_loose(&self) -> Vec<(Id, String, [f64; 4])> {
+        let (top, bottom) = self.list_area();
+        let extras = self.list_layout().extras;
+        extras.iter().filter_map(|e| if let Extra::Loose(l) = e { Some((l.row.id, l.row.name.clone(), l.rect)) } else { None }).filter(|(_, _, r)| r[1] >= top && r[3] <= bottom).collect()
     }
 
     /// The field over the active item's row while it is renamed.
@@ -1092,7 +1223,7 @@ impl App {
         self.pages.item_rename.as_ref()?;
         let place = self.session.doc.place;
         self.list_layout().extras.iter().find_map(|e| match e {
-            Extra::Item { index, row } if *index == place => Some([12.0 - ui::FIELD_PAD, row[1] + 1.0, row[2] - 8.0, row[3] - 1.0]),
+            Extra::Item { index, row, .. } if *index == place => Some([ITEM_TEXT - ui::FIELD_PAD, row[1] + 1.0, row[2] - 8.0, row[3] - 1.0]),
             _ => None,
         })
     }
@@ -1103,8 +1234,9 @@ impl App {
         if self.session.doc.master(*id).is_some() {
             return self.master_rename_rect(*id);
         }
-        let (rows, _) = self.page_rows();
-        let line = rows.iter().flat_map(|r| r.lines.iter()).find(|l| l.row.id == *id)?;
+        let ListLayout { rows, extras, .. } = self.list_layout();
+        let loose = extras.iter().filter_map(|e| if let Extra::Loose(l) = e { Some(l) } else { None });
+        let line = rows.iter().flat_map(|r| r.lines.iter()).chain(loose).find(|l| l.row.id == *id)?;
         Some([line.text_x - ui::FIELD_PAD, line.rect[1] + 1.0, line.rect[2] - 6.0, line.rect[3] - 1.0])
     }
 
@@ -1169,6 +1301,7 @@ impl App {
 
     /// Go to a page; `fit` = also fit it into the window (a click), like 0.
     fn go_to_page_from_list(&mut self, page: usize, fit: bool) {
+        self.canvas.nothing = false;
         if page != self.viewport.page {
             self.canvas.tool.clear();
         }
@@ -1402,17 +1535,13 @@ impl App {
             if r.row[3] < top || r.row[1] > bottom {
                 continue;
             }
-            if doc.item.loose {
-                self.layer_lines(out, r, top, bottom, width);
-                continue;
-            }
             let pic = r.picture;
             out.pages.push((i, pic, [0.0, top, width, bottom]));
             if let Some(m) = doc.pages.get(i).and_then(|p| p.master) {
                 master_badge(out, theme, doc, m, pic, top, bottom);
             }
             // The picture's edge: blue for the current page.
-            let (color, t) = if i == current { (theme.active, 2.0) } else { (theme.divider, 1.0) };
+            let (color, t) = if i == current && !self.nothing_selected() { (theme.active, 2.0) } else { (theme.divider, 1.0) };
             out.rects.push(([pic[0] - t, pic[1] - t, pic[2] + t, pic[1]], color));
             out.rects.push(([pic[0] - t, pic[3], pic[2] + t, pic[3] + t], color));
             out.rects.push(([pic[0] - t, pic[1], pic[0], pic[3]], color));
@@ -1428,7 +1557,7 @@ impl App {
                 let open = doc.pages.get(i).is_some_and(|pg| self.pages.open_pages.contains(&pg.id));
                 let chevron = icon(if open { Icon::ChevronDown } else { Icon::ChevronRight });
                 out.icons.push((chevron, r.toggle[0] + 6.0, r.toggle[1] + (NUMBER_H - 14.0) / 2.0, 14.0, true));
-                out.labels.push(Label { x: r.number_x, y: text_y(&r.toggle), text: self.page_label(i), dim: i != current });
+                out.labels.push(Label { x: r.number_x, y: text_y(&r.toggle), text: self.page_label(i), dim: false });
             }
             self.layer_lines(out, r, top, bottom, width);
         }
@@ -1491,61 +1620,70 @@ impl App {
 }
 
 impl App {
-    /// The layer rows of a page (or of the loose objects).
+    /// The layer rows of a page.
     fn layer_lines(&self, out: &mut Widgets, r: &Row, top: f64, bottom: f64, width: f64) {
-        let theme = &self.theme;
-        let doc = &self.session.doc;
         let shown = |r: &[f64; 4]| r[1] >= top - 1.0 && r[3] <= bottom + LAYER_H;
         let text_y = |r: &[f64; 4]| r[1] + ((r[3] - r[1]) - ui::text_size() * 1.2) / 2.0;
-        let renaming = self.pages.rename.as_ref().map(|(id, _)| *id);
         // The layer rows.
         if let Some(e) = r.empty.filter(|e| shown(e) && e[1] >= top) {
             out.labels.push(Label { x: LAYER_LEFT + 16.0, y: text_y(&e), text: tr!("layers-empty"), dim: true });
         }
         for line in &r.lines {
-            if !shown(&line.rect) {
-                continue;
-            }
-            if line.row.selected {
-                out.rects.push(([line.rect[0], line.rect[1], width - 1.0, line.rect[3]], theme.selection));
-            } else if self.canvas.hovered == Some(line.row.id) {
-                out.rects.push(([line.rect[0], line.rect[1], width - 1.0, line.rect[3]], theme.hover));
-            }
-            if line.rect[1] < top {
-                continue;
-            }
-            let iy = line.rect[1] + (LAYER_H - 14.0) / 2.0;
-            if let Some(c) = line.chevron {
-                let ch = icon(if line.row.open { Icon::ChevronDown } else { Icon::ChevronRight });
-                out.icons.push((ch, c[0], line.rect[1] + (LAYER_H - 12.0) / 2.0, 12.0, true));
-            }
-            // Hidden and locked objects (Step 17a): a crossed-out eye
-            // and a closed lock at the row's end, always shown; an open
-            // eye and lock only while the mouse is over the row (Figma).
-            // Hidden ones (also inside a hidden group) are dimmed.
-            let (own_hidden, own_locked) = doc.find_object(line.row.id).map_or((false, false), |o| (o.hidden, o.locked));
-            let dim = editor::layers::is_hidden(doc, line.row.id);
-            if let Some(object) = doc.find_object(line.row.id) {
-                out.icons.push((kind_icon(&object.kind), line.icon_x, iy, 14.0, dim));
-            }
-            let over = self.pages.hovered_row == Some(line.row.id) && self.mouse.0 >= 0.0 && self.mouse.0 < width;
-            let mut right = width - 8.0;
-            for (switch, rect) in switch_rects(&line.rect, width) {
-                let (on, on_icon, off_icon) = match switch {
-                    editor::layers::Switch::Hidden => (own_hidden, Icon::EyeOff, Icon::Eye),
-                    editor::layers::Switch::Locked => (own_locked, Icon::Lock, Icon::LockOpen),
-                };
-                if on || over {
-                    out.icons.push((icon(if on { on_icon } else { off_icon }), rect[0] + 2.0, iy, 14.0, !on));
-                    right = right.min(rect[0]);
-                }
-            }
-            if renaming == Some(line.row.id) {
-                continue;
-            }
-            let name = fitted(&line.row.name, right - line.text_x);
-            out.labels.push(Label { x: line.text_x, y: text_y(&line.rect), text: name, dim });
+            self.layer_line(out, line, top, bottom, width);
         }
+    }
+
+    /// One layer row (on a page, or a loose object's).
+    fn layer_line(&self, out: &mut Widgets, line: &Line, top: f64, bottom: f64, width: f64) {
+        let theme = &self.theme;
+        let doc = &self.session.doc;
+        let shown = |r: &[f64; 4]| r[1] >= top - 1.0 && r[3] <= bottom + LAYER_H;
+        let text_y = |r: &[f64; 4]| r[1] + ((r[3] - r[1]) - ui::text_size() * 1.2) / 2.0;
+        let renaming = self.pages.rename.as_ref().map(|(id, _)| *id);
+        // (A loose object may wait while another canvas is worked in.)
+        let object = doc.find_object(line.row.id).or_else(|| doc.items().filter(|(i, ..)| i.loose).find_map(|(_, pages, _)| layers::object_in(&pages[0].objects, line.row.id)));
+        if !shown(&line.rect) {
+            return;
+        }
+        if line.row.selected {
+            out.rects.push(([line.rect[0], line.rect[1], width - 1.0, line.rect[3]], theme.selection));
+        } else if self.canvas.hovered == Some(line.row.id) {
+            out.rects.push(([line.rect[0], line.rect[1], width - 1.0, line.rect[3]], theme.hover));
+        }
+        if line.rect[1] < top {
+            return;
+        }
+        let iy = line.rect[1] + (LAYER_H - 14.0) / 2.0;
+        if let Some(c) = line.chevron {
+            let ch = icon(if line.row.open { Icon::ChevronDown } else { Icon::ChevronRight });
+            out.icons.push((ch, c[0], line.rect[1] + (LAYER_H - 12.0) / 2.0, 12.0, true));
+        }
+        // Hidden and locked objects (Step 17a): a crossed-out eye
+        // and a closed lock at the row's end, always shown; an open
+        // eye and lock only while the mouse is over the row (Figma).
+        // Hidden ones (also inside a hidden group) are dimmed.
+        let (own_hidden, own_locked) = object.map_or((false, false), |o| (o.hidden, o.locked));
+        let dim = own_hidden || editor::layers::is_hidden(doc, line.row.id);
+        if let Some(object) = object {
+            out.icons.push((kind_icon(&object.kind), line.icon_x, iy, 14.0, dim));
+        }
+        let over = self.pages.hovered_row == Some(line.row.id) && self.mouse.0 >= 0.0 && self.mouse.0 < width;
+        let mut right = width - 8.0;
+        for (switch, rect) in switch_rects(&line.rect, width) {
+            let (on, on_icon, off_icon) = match switch {
+                editor::layers::Switch::Hidden => (own_hidden, Icon::EyeOff, Icon::Eye),
+                editor::layers::Switch::Locked => (own_locked, Icon::Lock, Icon::LockOpen),
+            };
+            if on || over {
+                out.icons.push((icon(if on { on_icon } else { off_icon }), rect[0] + 2.0, iy, 14.0, !on));
+                right = right.min(rect[0]);
+            }
+        }
+        if renaming == Some(line.row.id) {
+            return;
+        }
+        let name = fitted(&line.row.name, right - line.text_x);
+        out.labels.push(Label { x: line.text_x, y: text_y(&line.rect), text: name, dim });
     }
 }
 
@@ -1568,7 +1706,7 @@ impl App {
         let under = |out: &mut Widgets, p: [f64; 4], text: String| {
             if !text.is_empty() && p[3] >= top && p[3] + NUMBER_H <= bottom {
                 let x = ((p[0] + p[2]) / 2.0 - ui::label_width(&text) / 2.0).round();
-                out.labels.push(Label { x, y: p[3] + (NUMBER_H - text_h) / 2.0, text, dim: true });
+                out.labels.push(Label { x, y: p[3] + (NUMBER_H - text_h) / 2.0, text, dim: false });
             }
         };
         let mut prev_side: Option<[f64; 4]> = None;
@@ -1627,22 +1765,43 @@ impl App {
                     out.labels.push(Label { x: 12.0, y: ty, text: tr!("items-title"), dim: false });
                     out.buttons.push(ui::Button { id: crate::items::ITEM_ADD_BUTTON, rect: *add, icon: Some(icon(Icon::Plus)), label: None, active: false, tip: tr!("item-add-tip") });
                 }
-                Extra::Item { index, row } => {
+                Extra::Item { index, row, open, .. } => {
+                    // Marked when the canvas itself is selected (a click on
+                    // its name), not when something in it is.
                     let active = *index == doc.place && editing.is_none();
+                    let selected = active && !self.nothing_selected() && self.canvas.tool.selection.ids.is_empty() && self.typing.edit.is_none();
                     let r = [row[0], row[1].max(top), width - 1.0, row[3].min(bottom)];
-                    if active && r[3] > r[1] {
-                        out.rects.push((r, theme.selection));
+                    if r[3] > r[1] && (selected || inside(row, self.mouse)) {
+                        out.rects.push((r, if selected { theme.selection } else { theme.hover }));
                     }
-                    if row[1] < top || row[3] > bottom || (active && self.pages.item_rename.is_some()) {
+                    if row[1] < top || row[3] > bottom {
                         continue;
                     }
-                    let ty = row[1] + (NAME_H - text_h) / 2.0;
-                    let (loose, pages) = doc.items().nth(*index).map_or((false, 0), |(i, p, _)| (i.loose, p.len()));
-                    let count = if loose { String::new() } else { pages.to_string() };
-                    let right = width - 12.0 - ui::label_width(&count);
-                    out.labels.push(Label { x: 12.0, y: ty, text: fitted(&self.item_name(*index), right - 20.0), dim: !active });
-                    out.labels.push(Label { x: right, y: ty, text: count, dim: true });
+                    let iy = row[1] + (NAME_H - 14.0) / 2.0;
+                    out.icons.push((icon(if *open { Icon::ChevronDown } else { Icon::ChevronRight }), 8.0, iy + 1.0, 12.0, true));
+                    out.icons.push((icon(Icon::Frame), 26.0, iy, 14.0, false));
+                    if !(active && self.pages.item_rename.is_some()) {
+                        let ty = row[1] + (NAME_H - text_h) / 2.0;
+                        out.labels.push(Label { x: ITEM_TEXT, y: ty, text: fitted(&self.item_name(*index), width - ITEM_TEXT - 12.0), dim: false });
+                    }
                 }
+                Extra::PagesHead { index, row, add } => {
+                    if row[1] < top || row[3] > bottom {
+                        continue;
+                    }
+                    out.labels.push(Label { x: 26.0, y: row[1] + (NAME_H - text_h) / 2.0, text: tr!("pages-title"), dim: true });
+                    out.buttons.push(ui::Button { id: crate::items::PAGE_ADD + *index as u32, rect: *add, icon: Some(icon(Icon::Plus)), label: None, active: false, tip: tr!("page-add-tip") });
+                }
+                Extra::ItemPage { index, number, page, picture, .. } => {
+                    out.page_ids.push((*page, *picture, clip));
+                    frame(out, *picture);
+                    let pages = doc.items().nth(*index).map_or(&[][..], |(_, p, _)| p);
+                    if let Some(m) = pages.get(*number).and_then(|p| p.master) {
+                        master_badge(out, theme, doc, m, *picture, top, bottom);
+                    }
+                    under(out, *picture, place_and_number(pages, *number));
+                }
+                Extra::Loose(line) => self.layer_line(out, line, top, bottom, width),
                 Extra::Waiting { index, page, picture, .. } => {
                     out.page_ids.push((*page, *picture, clip));
                     frame(out, *picture);

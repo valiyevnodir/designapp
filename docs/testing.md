@@ -13,6 +13,8 @@ Collected from the step notes (docs/history); read when a change must be seen ru
 - Stop ONLY your own processes, by PID. Never `pkill -f`: it can close the owner's running app, or your own shell.
 - Not testable there: moving and resizing the window, real file dialogs, the print window, drag-and-drop, the touchpad.
 
+- Ready-made: `tools/hidden-display/run.sh <scratch folder> <script.py> [file]` starts the desktop and the app, plays a small script (`click`, `drag`, `key`, `shot`; see `drive.py`), stops both and leaves the pictures in `<scratch>/shots` and the frame times in `app.log`.
+
 ## Screen against PDF
 - Examples that draw the same thing on screen and in the PDF: `cargo run -p render --example <name> -- out.ppm out.pdf` (`turn_check`, `dash_check`, `sides_check`, `arrow_check`); screen only: `text_check`, `pages_check`, `label_check`, and `-p ui --example bar_check`.
 - PDF for print: `cargo run -p document --example print_check -- out.pdf`.

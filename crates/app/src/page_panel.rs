@@ -244,6 +244,13 @@ impl App {
         };
 
         y = self.detached_rows(c, crate::items::OF_MASTER, y, left, right);
+        if self.nothing_selected() {
+            for line in crate::text_panel::wrap(&tr!("nothing-selected-hint"), right - left) {
+                c.push(Control::Note { rect: [left, y, right, y + 20.0], text: line, dim: true });
+                y += 20.0;
+            }
+            return;
+        }
         if doc.item.loose {
             // Loose objects have no page to set up.
             for line in crate::text_panel::wrap(&tr!("item-loose-hint"), right - left) {

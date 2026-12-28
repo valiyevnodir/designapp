@@ -49,6 +49,8 @@ enum Act {
     Page(usize),
     /// An item of the canvas (`crate::items`).
     Item(usize),
+    /// A loose object on the canvas.
+    Loose(Id),
     Layer(usize, Id),
     Object(Id),
     MenuRow((f64, f64)),
@@ -221,6 +223,7 @@ impl App {
                     self.right_release();
                 }
                 Act::Item(i) => self.open_item(i),
+                Act::Loose(id) => self.select_loose(id, false),
                 Act::Page(i) => self.access_go_to_page(i),
                 Act::Layer(page, id) => self.access_select_layer(page, id),
                 Act::Object(id) => {
@@ -309,6 +312,15 @@ impl App {
                 n.add_action(Action::Click);
                 n.set_selected(index == self.session.doc.place);
                 acts.insert(nid, Act::Item(index));
+                nodes.push((nid, n));
+                items.push(nid);
+            }
+            for (k, (object, name, rect)) in self.access_loose().into_iter().enumerate() {
+                let nid = id(ITEMS + 1_000_000 + k as u64);
+                let mut n = node(Role::ListItem, &name, rect, f);
+                n.add_action(Action::Click);
+                n.set_selected(self.canvas.tool.selection.ids.contains(&object));
+                acts.insert(nid, Act::Loose(object));
                 nodes.push((nid, n));
                 items.push(nid);
             }

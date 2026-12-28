@@ -14,9 +14,7 @@ Claude's own choices (no objection): older files open as one book; Ctrl+P prints
 
 The file stays a PDF with the editable JSON embedded: each page of each item is one PDF page, and each item's place on the canvas is in the JSON.
 
-**Scribus test (27 Dec, Scribus 1.6.5, opening a PDF with its default choices):**
-- Objects outside the page edge (from 40 mm away, on a page whose MediaBox is the page) are DROPPED. Answer 4 as worded gives Scribus nothing.
-- With a big MediaBox and the page as CropBox, the import window offers "Crop to: Crop Box", ticked: still dropped, and the page's own object landed 0.30 / 0.34 mm off. The preview shows them, so unticking it probably brings them in (not tried). Programs that show the MediaBox (`pdftoppm`) then show the whole big sheet.
-- Waiting for the owner's choice of how loose objects are written in the working PDF.
+**Scribus test (28 Dec, Scribus 1.6.5, opening a PDF with its default choices):** objects outside the page edge are KEPT, in place: filled, outlined and round shapes, pictures, text (as outlines) and groups, 40 mm to 1 m away, both sides (4 m in a hand-made PDF); positions right to 0.003 mm at 1 m. So answer 4 works as the owner worded it, with the page's normal MediaBox (no bigger sheet, no extra page). A real document of the owner's shows the same.
+Trap: the first test (27 Dec) said they were dropped. That was wrong: Scribus's `getAllObjects()` lists only what is ON the current page, and objects outside belong to page -1. Check with a saved .sla (`PAGEOBJECT`, `OwnPage`), not with that command.
 
 **Planned way (from reading the code):** the document's `pages`, `page_size`, `margins` ... stay those of the item being worked in, and the other items wait beside them, the way real pages wait while a master is edited (`Document::editing`, `saved_form`). Undo steps remember their item.

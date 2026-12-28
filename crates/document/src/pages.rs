@@ -15,14 +15,42 @@ pub const GAP_MM: f64 = 50.0;
 /// between them. The column's middle is x = 0: a single page is centered on
 /// it; in a spread the spine (where the two pages touch) is on it.
 pub fn canvas_positions(doc: &Document) -> Vec<(Length, Length)> {
-    let mut out = vec![(Length::from_units(0), Length::from_units(0)); doc.pages.len()];
+    if doc.item.loose {
+        // Loose objects lie on the canvas itself.
+        return vec![(Length::from_units(0), Length::from_units(0)); doc.pages.len()];
+    }
+    let mut out = if doc.editing.is_some() { edited_column(doc) } else { column(&doc.pages, doc.facing_pages) };
+    for (x, y) in &mut out {
+        (*x, *y) = (*x + doc.item.x, *y + doc.item.y);
+    }
+    out
+}
+
+/// A master's sides, shown as one spread (or one page) at the item's place.
+fn edited_column(doc: &Document) -> Vec<(Length, Length)> {
+    stacked(&doc.pages, spreads(doc), |i| side(doc, i))
+}
+
+/// Where these pages lie from the middle and the top of their item's column.
+pub fn column(pages: &[Page], facing: bool) -> Vec<(Length, Length)> {
+    let count = pages.len();
+    let spreads: Vec<Vec<usize>> = if facing {
+        (0..count.min(1)).map(|i| vec![i]).chain((1..count).step_by(2).map(|i| (i..count.min(i + 2)).collect())).collect()
+    } else {
+        (0..count).map(|i| vec![i]).collect()
+    };
+    stacked(pages, spreads, |i| side_among(facing, i))
+}
+
+fn stacked(pages: &[Page], spreads: Vec<Vec<usize>>, side: impl Fn(usize) -> Side) -> Vec<(Length, Length)> {
+    let mut out = vec![(Length::from_units(0), Length::from_units(0)); pages.len()];
     let gap = Length::from_mm(GAP_MM);
     let mut top = Length::from_units(0);
-    for spread in spreads(doc) {
+    for spread in spreads {
         let mut height = Length::from_units(0);
         for &i in &spread {
-            let page = &doc.pages[i];
-            let left = match side(doc, i) {
+            let page = &pages[i];
+            let left = match side(i) {
                 Side::Single => Length::from_units(-page.width.units() / 2),
                 Side::Left => -page.width,
                 Side::Right => Length::from_units(0),

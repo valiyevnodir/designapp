@@ -3,7 +3,7 @@
 //! It has no size limit (a setting may come later).
 
 use crate::edit::{Command, EditError};
-use crate::model::Document;
+use crate::model::{Document, Id};
 
 #[derive(Debug, Default)]
 pub struct History {
@@ -13,11 +13,15 @@ pub struct History {
     last_serial: u64,
     /// The serial of the step the saved file matches (0 = the starting state).
     saved: u64,
+    /// The item being worked in (`crate::items`): steps belong to it.
+    item: Id,
 }
 
 #[derive(Debug)]
 struct Step {
     serial: u64,
+    /// The item it was made in; undoing it goes there first.
+    item: Id,
     /// The command that takes the document to the other side of this step.
     command: Command,
 }
@@ -25,6 +29,12 @@ struct Step {
 impl History {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// From now on steps are made in this item (call it after
+    /// `Document::activate`).
+    pub fn work_in(&mut self, item: Id) {
+        self.item = item;
     }
 
     /// Apply a command as a new step. Anything that could be redone is dropped.
@@ -51,6 +61,7 @@ impl History {
         self.last_serial += 1;
         self.undo.push(Step {
             serial: self.last_serial,
+            item: self.item,
             command: undo,
         });
         self.redo.clear();
@@ -88,25 +99,34 @@ impl History {
 
     /// Take back the latest step. Returns false if there was nothing to undo.
     pub fn undo(&mut self, doc: &mut Document) -> Result<bool, EditError> {
-        Self::shift(doc, &mut self.undo, &mut self.redo)
+        Self::shift(doc, &mut self.item, &mut self.undo, &mut self.redo)
     }
 
     /// Repeat the latest undone step. Returns false if there was nothing to redo.
     pub fn redo(&mut self, doc: &mut Document) -> Result<bool, EditError> {
-        Self::shift(doc, &mut self.redo, &mut self.undo)
+        Self::shift(doc, &mut self.item, &mut self.redo, &mut self.undo)
     }
 
     /// Apply the top step of `from` and put its reverse on `to`. If it cannot be
     /// applied, the document is unchanged but no longer matches the history,
     /// so the whole history is forgotten.
-    fn shift(doc: &mut Document, from: &mut Vec<Step>, to: &mut Vec<Step>) -> Result<bool, EditError> {
+    fn shift(doc: &mut Document, item: &mut Id, from: &mut Vec<Step>, to: &mut Vec<Step>) -> Result<bool, EditError> {
         let Some(step) = from.pop() else {
             return Ok(false);
         };
+        if doc.item.id != step.item {
+            // (A master being edited is left: it is shown in one item.)
+            doc.leave_editing();
+            if let Some(i) = doc.item_index(step.item) {
+                doc.activate(i);
+            }
+        }
+        *item = doc.item.id;
         match step.command.apply(doc) {
             Ok(reverse) => {
                 to.push(Step {
                     serial: step.serial,
+                    item: step.item,
                     command: reverse,
                 });
                 Ok(true)
@@ -157,6 +177,10 @@ fn settled(doc: &mut Document, undo: Command) -> Command {
         let Some(back) = crate::flow::settle_pages(doc).and_then(|c| c.apply(doc).ok()) else { break };
         all.push(back);
     }
+    // Items in the way of the changed one move aside.
+    if let Some(back) = crate::items::make_room(doc).and_then(|c| c.apply(doc).ok()) {
+        all.push(back);
+    }
     if let Some(master) = editing {
         doc.start_editing(master);
     }
@@ -186,7 +210,6 @@ fn covered(newer: &Command, older: &Command) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Id;
     use crate::units::Length;
 
     fn move_by(id: Id, mm: f64) -> Command {

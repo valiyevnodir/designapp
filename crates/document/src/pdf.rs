@@ -1446,6 +1446,40 @@ pub fn to_pdf_with_layout(doc: &Document) -> Result<(Vec<u8>, crate::update::Fil
     Ok((out, written.layout))
 }
 
+/// Every item's pages, one after the other (`crate::items`): their sizes and
+/// drawing instructions. Loose objects are drawn on the page closest to each,
+/// outside its edges, so that programs opening the file get them too
+/// (viewers do not show them).
+fn all_contents(doc: &Document, fonts: &mut FontSet) -> (Vec<crate::model::Size>, Vec<Vec<u8>>) {
+    if doc.waiting.is_empty() {
+        let contents = (0..doc.pages.len()).map(|index| page_content(doc, index, fonts).into_bytes()).collect();
+        return (doc.pages.iter().map(Page::size).collect(), contents);
+    }
+    let mut all = doc.clone();
+    let (mut sizes, mut contents) = (Vec::new(), Vec::new());
+    for item in 0..all.item_count() {
+        all.activate(item);
+        // (Items can have their own version of a master.)
+        fonts.masters.clear();
+        if !all.item.loose {
+            sizes.extend(all.pages.iter().map(Page::size));
+            contents.extend((0..all.pages.len()).map(|index| page_content(&all, index, fonts).into_bytes()));
+            continue;
+        }
+        let areas = crate::items::page_areas(&all);
+        for o in &all.pages[0].objects {
+            let Some(b) = painted_extent(o) else { continue };
+            let Some((found, area)) = crate::items::nearest_page(&all, &b) else { continue };
+            let Some(place) = areas.iter().position(|(f, _)| *f == found) else { continue };
+            let mut there = o.clone();
+            crate::edit::translate(&mut there, -area.left, -area.top);
+            let on = Page { width: area.width(), height: area.height(), objects: vec![there], ..all.pages[0].clone() };
+            contents[place].extend(format!("q\n1 0 0 1 0 0 cm\n{}Q\n", objects_content(&all, &on, fonts)).into_bytes());
+        }
+    }
+    (sizes, contents)
+}
+
 /// A document's PDF objects, before they are written out.
 pub(crate) struct Built {
     pub pdf: PdfDoc,
@@ -1478,8 +1512,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
 
     // The pages' drawing instructions first: they collect the fonts used.
     let mut fonts = FontSet::default();
-    let contents: Vec<Vec<u8>> =
-        (0..doc.pages.len()).map(|index| page_content(doc, index, &mut fonts).into_bytes()).collect();
+    let (sizes, contents) = all_contents(doc, &mut fonts);
     let groups = fonts.groups.clone();
     let mut later = LaterStreams::new();
     let (resources_id, more) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later, None)?;
@@ -1487,7 +1520,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
 
     // One PDF page per document page, all sharing one resource list.
     let mut kids: Vec<Object> = Vec::new();
-    for (page, content) in doc.pages.iter().zip(&contents) {
+    for (size, content) in sizes.iter().zip(&contents) {
         let content_id = pdf.add_object(Stream::new(dictionary! {}, content.clone()));
         let page_id = pdf.add_object(dictionary! {
             "Type" => "Page",
@@ -1495,8 +1528,8 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
             "MediaBox" => vec![
                 Object::Integer(0),
                 Object::Integer(0),
-                real(page.width.to_pt()),
-                real(page.height.to_pt()),
+                real(size.width.to_pt()),
+                real(size.height.to_pt()),
             ],
             "Contents" => content_id,
             "Resources" => resources_id,

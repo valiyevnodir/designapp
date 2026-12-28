@@ -90,6 +90,18 @@ pub enum Command {
     /// A master becomes one page (showing its left or right side) or two
     /// (Step 21b-3), with these sides; a side made unused stays in it.
     SetMasterSides { id: Id, one_page: bool, shows_left: bool, left: Box<crate::model::Page>, right: Box<crate::model::Page> },
+    /// Another version of a master in its place (the same ID).
+    SetMaster { master: Box<crate::model::Master> },
+    /// A command for another item than the active one (see `crate::items`).
+    InItem { item: Id, command: Box<Command> },
+    /// Put an item among the items (0 = first).
+    InsertItem { index: usize, item: Box<crate::items::Item> },
+    /// Remove an item (never the active one).
+    DeleteItem { id: Id },
+    /// An item's name and place on the canvas (found by the ID in it).
+    SetItem { info: crate::items::ItemInfo },
+    /// The settings an item does not share.
+    SetOwn { item: Id, own: Box<crate::items::Own> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +115,7 @@ pub enum EditError {
     ContentsDiffer(Id),
     NoSuchPage(Id),
     NoSuchMaster(Id),
+    NoSuchItem(Id),
     /// A master still used by pages cannot be removed.
     MasterInUse(Id),
     /// A document always keeps at least one page.
@@ -140,6 +153,7 @@ impl fmt::Display for EditError {
             EditError::NoSuchPage(id) => write!(f, "there is no page with ID {}", id.get()),
             EditError::MasterInUse(id) => write!(f, "the master page with ID {} is still used by pages", id.get()),
             EditError::NoSuchMaster(id) => write!(f, "there is no master page with ID {}", id.get()),
+            EditError::NoSuchItem(id) => write!(f, "there is no item with ID {} to change", id.get()),
             EditError::LastPage => write!(f, "the last page cannot be deleted"),
             EditError::PageSizeDiffers(id) => write!(
                 f,
@@ -162,7 +176,11 @@ impl Command {
         // Always on the saved form (a master being edited put back), so a
         // command means the same in both views (Step 21b).
         let editing = doc.leave_editing();
+        let before = doc.before_change(&self);
         let result = self.apply_inner(doc);
+        if let (Ok(_), Some(before)) = (&result, before) {
+            doc.note_own_versions(before);
+        }
         if result.is_ok() {
             crate::layout::relayout(doc);
         }
@@ -403,7 +421,7 @@ impl Command {
             }
             Command::DeleteMaster { id } => {
                 let index = doc.masters.iter().position(|m| m.id == id).ok_or(EditError::NoSuchMaster(id))?;
-                if doc.pages.iter().any(|p| p.master == Some(id)) {
+                if doc.pages.iter().chain(doc.waiting.iter().flat_map(|i| &i.pages)).any(|p| p.master == Some(id)) {
                     return Err(EditError::MasterInUse(id));
                 }
                 let master = doc.masters.remove(index);
@@ -449,6 +467,73 @@ impl Command {
                 let index = doc.page_index(page).ok_or(EditError::NoSuchPage(page))?;
                 let old = std::mem::replace(&mut doc.pages[index].detached, ids);
                 Ok(Command::SetDetached { page, ids: old })
+            }
+            Command::SetMaster { master } => {
+                let m = doc.masters.iter_mut().find(|m| m.id == master.id).ok_or(EditError::NoSuchMaster(master.id))?;
+                let old = std::mem::replace(m, *master);
+                Ok(Command::SetMaster { master: Box::new(old) })
+            }
+            Command::InItem { item, command } => {
+                let here = doc.place;
+                let there = doc.item_index(item).ok_or(EditError::NoSuchItem(item))?;
+                let home = doc.item.id;
+                if there == here {
+                    return command.apply_inner(doc).map(|c| Command::InItem { item, command: Box::new(c) });
+                }
+                if !doc.activate(there) {
+                    return Err(EditError::NoSuchItem(item));
+                }
+                let before = doc.before_change(&command);
+                let result = command.apply_inner(doc);
+                if let (Ok(_), Some(before)) = (&result, before) {
+                    doc.note_own_versions(before);
+                }
+                if result.is_ok() {
+                    crate::layout::relayout(doc);
+                }
+                // (Items may have come or gone meanwhile.)
+                if let Some(back) = doc.item_index(home) {
+                    doc.activate(back);
+                }
+                result.map(|c| Command::InItem { item, command: Box::new(c) })
+            }
+            Command::InsertItem { index, item } => {
+                let len = doc.item_count();
+                if index > len {
+                    return Err(EditError::IndexOutOfRange { index, len });
+                }
+                let id = item.info.id;
+                if item.pages.is_empty() || doc.item_index(id).is_some() {
+                    return Err(EditError::IdInUse(id));
+                }
+                if index <= doc.place {
+                    doc.waiting.insert(index, *item);
+                    doc.place += 1;
+                } else {
+                    doc.waiting.insert(index - 1, *item);
+                }
+                Ok(Command::DeleteItem { id })
+            }
+            Command::DeleteItem { id } => {
+                let index = doc.item_index(id).filter(|&i| i != doc.place).ok_or(EditError::NoSuchItem(id))?;
+                let item = if index < doc.place {
+                    doc.place -= 1;
+                    doc.waiting.remove(index)
+                } else {
+                    doc.waiting.remove(index - 1)
+                };
+                Ok(Command::InsertItem { index, item: Box::new(item) })
+            }
+            Command::SetItem { info } => {
+                let id = info.id;
+                let slot = if doc.item.id == id { Some(&mut doc.item) } else { doc.waiting.iter_mut().map(|i| &mut i.info).find(|i| i.id == id) };
+                let slot = slot.ok_or(EditError::NoSuchItem(id))?;
+                Ok(Command::SetItem { info: std::mem::replace(slot, info) })
+            }
+            Command::SetOwn { item, own } => {
+                let slot = if doc.item.id == item { Some(&mut doc.own) } else { doc.waiting.iter_mut().find(|i| i.info.id == item).map(|i| &mut i.own) };
+                let slot = slot.ok_or(EditError::NoSuchItem(item))?;
+                Ok(Command::SetOwn { item, own: Box::new(std::mem::replace(slot, *own)) })
             }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.

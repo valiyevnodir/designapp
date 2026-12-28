@@ -595,6 +595,28 @@ pub fn separate(doc: &Document, object: &mut Object) {
     }
 }
 
+/// Pages copied with new IDs (`new_ids`: old to new): their linked frames
+/// point at the copies.
+pub(crate) fn renamed(pages: &mut [crate::model::Page], new_ids: &std::collections::HashMap<Id, Id>) {
+    fn walk(objects: &mut [Object], new_ids: &std::collections::HashMap<Id, Id>) {
+        for o in objects {
+            if let ObjectKind::Text(t) = &mut o.kind {
+                for f in t.flow.links.iter_mut().flat_map(|l| &mut l.frames) {
+                    *f = new_ids.get(f).copied().unwrap_or(*f);
+                }
+                t.flow.placed = Placed(None);
+            }
+            if let Some(children) = o.children_mut() {
+                walk(children, new_ids);
+            }
+        }
+    }
+    for page in pages {
+        page.added_for = page.added_for.and_then(|f| new_ids.get(&f).copied());
+        walk(&mut page.objects, new_ids);
+    }
+}
+
 // --- Changes that follow from the user's ------------------------------------
 
 /// The texts that go on in other frames: first frames.

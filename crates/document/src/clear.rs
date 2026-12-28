@@ -179,7 +179,7 @@ pub(crate) fn edge_color_of(w: usize, h: usize, channels: usize, pixels: &[u8], 
 /// Every photo and setting the document's shapes use, in a stable order.
 pub fn used(doc: &crate::model::Document) -> Vec<(String, ClearColor)> {
     let mut out: Vec<(String, ClearColor)> = Vec::new();
-    for list in doc.object_lists() {
+    for list in doc.every_list() {
         crate::model::for_each_object(list, &mut |o| {
             let fill = crate::model::style_of(&o.kind).and_then(|s| s.image.as_ref());
             if let Some((fill, clear)) = fill.and_then(|f| Some((f, f.clear?))) {

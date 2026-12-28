@@ -34,6 +34,9 @@ const PIC_PRESET: u32 = 1513;
 const PIC_PACK: u32 = 1514;
 const CUT_PICTURES: u32 = 1515;
 const MORE: u32 = 1516;
+/// The tick boxes of the items (up to 30 are listed).
+const ITEMS: u32 = 1517;
+const MOST_ITEMS: usize = 30;
 
 pub fn is_export_id(id: u32) -> bool {
     (1500..1550).contains(&id)
@@ -65,6 +68,8 @@ const PICTURE_START: f64 = 300.0;
 pub struct ExportState {
     /// A label drag's starting value (ppi or quality).
     pub scrub: Option<f64>,
+    /// The items ticked for the export (None: the one being worked in).
+    pub ticked: Option<Vec<document::model::Id>>,
     /// The settings while a label is dragged (stored when it ends: one step).
     pub live: Option<ExportSettings>,
     /// The export running in the background: its answer (a message).
@@ -187,8 +192,19 @@ impl App {
         }
         let s = self.export_settings();
         let label = |text: String, y: f64, c: &mut Vec<Control>| c.push(Control::Note { rect: [left, y, left + 84.0, y + ROW], text, dim: true });
-        // Which pages (not for a selection).
-        if !self.selecting() {
+        // The items of the canvas, each to a file of its own.
+        let ticked = self.ticked_items();
+        if !self.selecting() && self.item_choices().len() > 1 {
+            label(tr!("export-items"), y, c);
+            y += ROW - 6.0;
+            for (k, (index, id)) in self.item_choices().into_iter().enumerate().take(MOST_ITEMS) {
+                c.push(Control::Toggle { id: ITEMS + k as u32, rect: row(y), label: self.item_name(index), on: ticked.contains(&id) });
+                y += ROW - 4.0;
+            }
+            y += 8.0;
+        }
+        // Which pages (not for a selection; several items: all of them).
+        if !self.selecting() && !self.many_ticked() {
             let names = [tr!("export-this-page"), tr!("export-all-pages"), tr!("export-some-pages")];
             let index = match s.pages {
                 ExportPages::This => 0,
@@ -306,6 +322,95 @@ impl App {
         y + ROW
     }
 
+    /// The items that can be exported: place and ID (not the loose objects:
+    /// those are exported by selecting them).
+    fn item_choices(&self) -> Vec<(usize, document::model::Id)> {
+        self.session.doc.items().enumerate().filter(|(_, (i, ..))| !i.loose).map(|(k, (i, ..))| (k, i.id)).collect()
+    }
+
+    fn ticked_items(&self) -> Vec<document::model::Id> {
+        let all = self.item_choices();
+        match &self.right.export.ticked {
+            Some(t) => all.into_iter().map(|(_, id)| id).filter(|id| t.contains(id)).collect(),
+            None => vec![self.session.doc.item.id],
+        }
+    }
+
+    /// Other items than just the active one are ticked.
+    fn many_ticked(&self) -> bool {
+        !self.selecting() && self.item_choices().len() > 1 && self.ticked_items() != [self.session.doc.item.id]
+    }
+
+    /// Every ticked item exported whole, into a folder: one PDF each, or a
+    /// picture of every page.
+    fn export_ticked(&mut self, s: ExportSettings) {
+        let ticked = self.ticked_items();
+        if ticked.is_empty() {
+            self.tell(&tr!("export-title"), &tr!("export-no-items"));
+            return;
+        }
+        self.settings.last_export = s.clone();
+        self.save_settings_quietly();
+        let name = self.session.name().to_string();
+        let ext = s.format.extension();
+        // (Two items may have the same name.)
+        let mut names: Vec<String> = Vec::new();
+        let mut jobs: Vec<(usize, usize, Vec<String>)> = Vec::new();
+        for (index, id) in self.item_choices() {
+            if !ticked.contains(&id) {
+                continue;
+            }
+            let clean: String = self.item_name(index).chars().map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '-' } else { c }).collect();
+            let base = format!("{name} - {clean}");
+            let mut own = base.clone();
+            let mut n = 2;
+            while names.contains(&own) {
+                own = format!("{base} ({n})");
+                n += 1;
+            }
+            names.push(own.clone());
+            let pages = self.session.doc.items().nth(index).map_or(0, |(_, p, _)| p.len());
+            let whole = pages == 1 || s.format == ExportFormat::Pdf || (s.format == ExportFormat::Tiff && s.one_file);
+            let files = if whole { vec![format!("{own}.{ext}")] } else { (1..=pages).map(|p| format!("{own} - {} {p}.{ext}", tr!("export-page-word"))).collect() };
+            jobs.push((index, pages, files));
+        }
+        let start = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(if s.format == ExportFormat::Pdf { "Documents" } else { "Pictures" }));
+        self.pick(crate::dialogs::Pick::Folder, &tr!("export-choose-folder"), start, move |app, dir| {
+            let Some(dir) = dir else { return };
+            let jobs: Vec<(usize, usize, Vec<PathBuf>)> = jobs.into_iter().map(|(i, n, files)| (i, n, files.into_iter().map(|f| dir.join(f)).collect())).collect();
+            let existing = jobs.iter().flat_map(|j| &j.2).filter(|p| p.exists()).count();
+            if existing == 0 {
+                app.run_item_export(s, jobs);
+                return;
+            }
+            let buttons = [tr!("export-replace"), tr!("button-cancel")];
+            app.ask(&tr!("export-title"), &tr!("ask-export-replace", count = existing), &buttons, move |app, answer| {
+                if answer == Some(0) {
+                    app.run_item_export(s, jobs);
+                }
+            });
+        });
+    }
+
+    fn run_item_export(&mut self, s: ExportSettings, jobs: Vec<(usize, usize, Vec<PathBuf>)>) {
+        let mut doc = self.session.doc.saved_form().into_owned();
+        let title = self.session.name().to_string();
+        let proxy = self.dialogs.proxy.clone();
+        let (tx, rx) = channel();
+        self.right.export.job = Some(rx);
+        let when = editor::clock::local_now();
+        std::thread::spawn(move || {
+            let count: usize = jobs.iter().map(|j| j.2.len()).sum();
+            let folder = jobs[0].2[0].parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let result = jobs.iter().try_for_each(|(item, pages, paths)| export_item(&mut doc, *item, *pages, paths, &s, &title, &when));
+            let _ = tx.send(result.map(|()| tr!("export-done-many", count = count, folder = folder)));
+            if let Some(p) = proxy {
+                p.wake_up();
+            }
+        });
+        self.redraw();
+    }
+
     /// "Bleed: 3 mm" (as set in the page settings; "none" when zero).
     fn bleed_note(&self) -> String {
         let doc = &self.session.doc;
@@ -416,7 +521,20 @@ impl App {
                 s.page_info = !s.page_info;
                 self.set_export(s);
             }
+            EXPORT if self.many_ticked() => self.export_ticked(s),
             EXPORT => self.start_export(),
+            _ if (ITEMS..ITEMS + MOST_ITEMS as u32).contains(&id) => {
+                if let Some((_, item)) = self.item_choices().get((id - ITEMS) as usize).copied() {
+                    let mut ticked = self.ticked_items();
+                    match ticked.iter().position(|t| *t == item) {
+                        Some(i) => {
+                            ticked.remove(i);
+                        }
+                        None => ticked.push(item),
+                    }
+                    self.right.export.ticked = Some(ticked);
+                }
+            }
             _ => {}
         }
         self.redraw();
@@ -631,6 +749,25 @@ impl App {
     }
 }
 
+/// One item exported whole: a PDF, one TIFF, or a picture of every page.
+fn export_item(doc: &mut document::model::Document, item: usize, pages: usize, paths: &[PathBuf], s: &ExportSettings, title: &str, when: &str) -> Result<(), String> {
+    doc.activate(item);
+    let see_through = s.see_through && s.format.has_see_through();
+    let all: Vec<usize> = (0..pages).collect();
+    let items: Vec<Item> = all.iter().copied().map(Item::Page).collect();
+    if s.format == ExportFormat::Pdf {
+        let file = paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let info = s.page_info.then(|| all.iter().map(|p| page_info_line(&file, p + 1, pages, when)).collect());
+        let options = document::pdf::PrintOptions { crop_marks: s.crop_marks, info, title: title.to_string(), page_only: false, paper: None, picture_ppi: s.picture_ppi, picture_packing: (s.picture_packing, s.quality), cut_pictures: s.cut_pictures };
+        export_print_pdf(doc, &all, &options, &paths[0])?;
+    } else if pages > 1 && paths.len() == 1 {
+        export_one_tiff(doc, &items, &paths[0], s.ppi, see_through)?;
+    } else {
+        export_all(doc, &items, paths, s.format, s.ppi, s.quality, see_through)?;
+    }
+    Ok(())
+}
+
 /// "Poster.pdf   Page 2 of 4   2026-12-08 14:30".
 fn page_info_line(file: &str, page: usize, count: usize, when: &str) -> String {
     format!("{file}     {}     {when}", tr!("export-info-page", page = page, count = count))
@@ -710,6 +847,31 @@ fn write_streamed(path: &Path, write: impl FnOnce(&mut dyn std::io::Write) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_item_is_exported_to_its_own_file() {
+        use document::units::Length;
+        let mut doc = document::model::Document::sample();
+        let (c, _) = document::items::new_item(&mut doc);
+        c.apply(&mut doc).unwrap();
+        doc.activate(1);
+        let size = document::model::Size { width: Length::from_mm(100.0), height: Length::from_mm(50.0) };
+        Command::SetDocumentPageSize { size }.apply(&mut doc).unwrap();
+        doc.activate(0);
+        let dir = std::env::temp_dir().join(format!("designapp-items-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = ExportSettings { format: ExportFormat::Pdf, ..Default::default() };
+        for (item, wide) in [(0, 210.0), (1, 100.0)] {
+            let path = dir.join(format!("{item}.pdf"));
+            export_item(&mut doc, item, 1, std::slice::from_ref(&path), &s, "T", "now").unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            let at = text.find("/TrimBox").unwrap();
+            let numbers: Vec<f64> = text[at + 8..].trim_start_matches([' ', '[']).split([' ', ']']).take(4).filter_map(|n| n.parse().ok()).collect();
+            assert!((numbers[2] - numbers[0] - Length::from_mm(wide).to_pt()).abs() < 0.01, "{numbers:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn pages_and_selections_are_written_as_picture_files() {

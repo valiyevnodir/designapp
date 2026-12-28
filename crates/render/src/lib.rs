@@ -364,6 +364,46 @@ impl Renderer {
             return &[];
         }
         let view = view.in_real_pixels(pixel_factor);
+        self.start(width, height);
+        let context = self.context.as_mut().expect("just started");
+        fill_background(context);
+        draw_active_item(context, doc, current, overlay, &view, pixel_factor);
+        draw_over(context, doc, current, overlay, &view, pixel_factor);
+        self.finish()
+    }
+
+    /// `render_document` with every item of the file (`document::items`): the
+    /// others below the active one, loose objects over all pages. (Each is
+    /// made active for a moment; the document is the same afterwards.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_project(&mut self, doc: &mut Document, current: usize, overlay: &Overlay, view: View, pixel_factor: f64, width: u16, height: u16) -> &[u8] {
+        if width == 0 || height == 0 || doc.item_count() == 1 || doc.editing.is_some() {
+            return self.render_document(doc, current, overlay, view, pixel_factor, width, height);
+        }
+        let view = view.in_real_pixels(pixel_factor);
+        self.start(width, height);
+        let context = self.context.as_mut().expect("just started");
+        fill_background(context);
+        let home = doc.place;
+        let plain = Overlay { aids: overlay.aids, clip_content: overlay.clip_content, ..Overlay::default() };
+        let loose = document::items::loose_index(doc).filter(|&i| i != home);
+        for item in (0..doc.item_count()).filter(|&i| i != home && Some(i) != loose) {
+            doc.activate(item);
+            draw_active_item(context, doc, usize::MAX, &plain, &view, pixel_factor);
+        }
+        doc.activate(home);
+        draw_active_item(context, doc, current, overlay, &view, pixel_factor);
+        if let Some(item) = loose {
+            doc.activate(item);
+            draw_active_item(context, doc, usize::MAX, &plain, &view, pixel_factor);
+            doc.activate(home);
+        }
+        draw_over(context, doc, current, overlay, &view, pixel_factor);
+        self.finish()
+    }
+
+    /// Ready for a picture of this size (working memory is reused).
+    fn start(&mut self, width: u16, height: u16) {
 
         // Reuse the working memory if the picture size is unchanged.
         if let Some(c) = &mut self.context {
@@ -376,12 +416,42 @@ impl Renderer {
         if self.pixmap.as_ref().is_some_and(|p| p.width() != width || p.height() != height) {
             self.pixmap = None;
         }
-        let context = self
-            .context
-            .get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
-        draw_pages(context, doc, current, overlay, &view);
-        draw_page_edges(context, doc, current, &view, pixel_factor);
-        draw_aids(context, doc, overlay.aids, overlay.moving_guide, &view, pixel_factor);
+        self.context.get_or_insert_with(|| RenderContext::new_with(width, height, RenderSettings::default()));
+    }
+
+    /// The pixels of what was drawn.
+    fn finish(&mut self) -> &[u8] {
+        let context = self.context.as_mut().expect("started");
+        context.flush();
+        let (width, height) = (context.width(), context.height());
+        let pixmap = self.pixmap.get_or_insert_with(|| Pixmap::new(width, height));
+        let resources = self.resources.get_or_insert_with(Resources::new);
+        context.render(&mut *pixmap, resources);
+        pixmap.data_as_u8_slice()
+    }
+}
+
+fn fill_background(ctx: &mut RenderContext) {
+    ctx.set_paint(BACKGROUND);
+    ctx.fill_rect(&Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64));
+}
+
+/// The active item's pages with their edges and layout aids (loose objects:
+/// just the objects, and not at all while only what prints is shown).
+fn draw_active_item(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: &Overlay, view: &View, pixel_factor: f64) {
+    if doc.item.loose && overlay.clip_content {
+        return;
+    }
+    draw_pages(ctx, doc, current, overlay, view);
+    if !doc.item.loose {
+        draw_page_edges(ctx, doc, current, view, pixel_factor);
+        draw_aids(ctx, doc, overlay.aids, overlay.moving_guide, view, pixel_factor);
+    }
+}
+
+/// Everything over the pages: previews, marks, rulers, the window's controls.
+fn draw_over(context: &mut RenderContext, doc: &Document, current: usize, overlay: &Overlay, view: &View, pixel_factor: f64) {
+        let (view, width, height) = (*view, context.width(), context.height());
         let positions = document::pages::canvas_positions(doc);
         let page_view = positions
             .get(current)
@@ -401,13 +471,6 @@ impl Renderer {
             draw_rulers(context, doc, &page_view, overlay.pointer, (overlay.ruler_left * pixel_factor, overlay.ruler_top * pixel_factor), (back, ink), pixel_factor);
         }
         ui::draw(context, doc, &overlay.ui, pixel_factor);
-        context.flush();
-
-        let pixmap = self.pixmap.get_or_insert_with(|| Pixmap::new(width, height));
-        let resources = self.resources.get_or_insert_with(Resources::new);
-        context.render(&mut *pixmap, resources);
-        pixmap.data_as_u8_slice()
-    }
 }
 
 /// Objects on their own (no paper, no aids), for the clipboard picture:
@@ -587,9 +650,6 @@ fn window_rect(view: &View, b: [f64; 4]) -> Rect {
 /// (only the spread's own pages print them).
 fn draw_pages(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: &Overlay, view: &View) {
     let screen = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
-    ctx.set_paint(BACKGROUND);
-    ctx.fill_rect(&screen);
-
     let positions = document::pages::canvas_positions(doc);
     let page_box = |i: usize| {
         let (x, y) = positions[i];
@@ -638,11 +698,13 @@ fn draw_pages(ctx: &mut RenderContext, doc: &Document, current: usize, overlay: 
         for &i in &spread {
             add_rect(&mut paper_path, window_rect(view, page_box(i)), false);
         }
-        ctx.set_fill_rule(Fill::NonZero);
-        ctx.set_paint(PAPER);
-        ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
-        ctx.fill_path(&paper_path);
-        ctx.set_aliasing_threshold(None);
+        if !doc.item.loose {
+            ctx.set_fill_rule(Fill::NonZero);
+            ctx.set_paint(PAPER);
+            ctx.set_aliasing_threshold(WHOLE_PIXEL_RULE);
+            ctx.fill_path(&paper_path);
+            ctx.set_aliasing_threshold(None);
+        }
         draw_spread_masters(ctx, doc, &spread, &positions, view, &paper_path);
         let sticks_out = extent != paper;
         for &i in &spread {
@@ -2380,6 +2442,33 @@ mod tests {
         let px = Renderer::new().render(&page, &Overlay::default(), view, 2.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 19, 19), RED_PX);
         assert_eq!(pixel(&px, 21, 21), WHITE);
+    }
+
+    #[test]
+    fn every_item_and_loose_objects_are_drawn_in_their_places() {
+        use document::edit::{Command, Parent};
+        let mut doc = two_pages(10.0, false);
+        doc.pages.truncate(1);
+        doc.pages[0].objects.clear();
+        let (c, _) = document::items::new_item(&mut doc);
+        c.apply(&mut doc).unwrap();
+        // The second item stands right of the first, with a gap of 50 mm.
+        let left = doc.waiting[0].area().unwrap().left.to_pt();
+        let id = doc.new_id();
+        let shape = BoxShape { turn: Default::default(), x: Length::from_pt(120.0), y: Length::from_pt(10.0), width: Length::from_pt(20.0), height: Length::from_pt(20.0), corner: Default::default(), style: Style::fill(RED) };
+        let parent = Parent::Page(doc.pages[0].id);
+        Command::Insert { parent, index: 0, object: Object::new(id, ObjectKind::Rect(shape)) }.apply(&mut doc).unwrap();
+        let (c, ..) = document::items::rehome(&mut doc, 0, &[id]).unwrap();
+        c.apply(&mut doc).unwrap();
+        let before = doc.clone();
+        let view = View { scale: 1.0, left: 60.0, top: 10.0 };
+        let px = Renderer::new().render_project(&mut doc, 0, &Overlay::default(), view, 1.0, 400, 130).to_vec();
+        let at = |x: f64, y: usize| { let i = (y * 400 + x as usize) * 4; [px[i], px[i + 1], px[i + 2]] };
+        assert_eq!(at(60.0, 60), [255; 3], "the first page");
+        assert_eq!(at(60.0 + left + 50.0, 60), [255; 3], "the second item's page");
+        assert_ne!(at(60.0 + left - 20.0, 100), [255; 3], "canvas between them");
+        assert_eq!(at(60.0 - 50.0 + 130.0, 30), [RED.r, RED.g, RED.b], "the loose object");
+        assert_eq!(doc, before);
     }
 
     #[test]

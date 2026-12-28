@@ -66,7 +66,7 @@ fn size_text_frames(doc: &mut Document) {
     // Room for every text's layout (a master's text with page numbers is
     // laid out once for each page).
     let (mut texts, mut letters) = (doc.pages.len(), 0);
-    for list in doc.object_lists() {
+    for list in doc.every_list() {
         crate::model::for_each_object(list, &mut |o| {
             if let ObjectKind::Text(t) = &o.kind {
                 texts += 1;

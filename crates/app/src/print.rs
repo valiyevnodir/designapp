@@ -44,7 +44,10 @@ impl App {
         // Pictures as the Export section says for this page (Step 20d).
         let chosen_export = doc.pages[current].export.as_ref().unwrap_or(&self.settings.last_export);
         let pictures: Pictures = (chosen_export.picture_ppi, (chosen_export.picture_packing, chosen_export.quality), chosen_export.cut_pictures);
-        let title = self.session.name().to_string();
+        let mut title = self.session.name().to_string();
+        if doc.items().filter(|(i, ..)| !i.loose).count() > 1 {
+            title = format!("{title} - {}", self.item_name(doc.place));
+        }
         // "Print to file" starts in the last folder used, named after the
         // document (unless the last print went to a printer).
         let start_file = (!self.settings.printed_on_printer).then(|| {

@@ -348,6 +348,7 @@ impl App {
             _ if crate::find_bar::is_find_button(id) => self.find_button(id),
             crate::story_panel::CLOSE => self.toggle_story_editor(),
             crate::masters_panel::MASTER_ADD_BUTTON => self.add_master(),
+            crate::items::ITEM_ADD_BUTTON => self.add_item(),
             _ if (REFERENCE..REFERENCE + 9).contains(&id) => {
                 let point = REF_POINTS[(id - REFERENCE) as usize];
                 self.canvas.tool.reference = point;

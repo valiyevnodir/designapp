@@ -282,7 +282,7 @@ impl Document {
     pub fn is_detached(&self, what: &Shared) -> bool {
         if let (Shared::Master(id), true) = (what, self.editing.is_some()) {
             // (Its sides are the pages now.)
-            return self.is_being_edited(*id) && self.saved_form_here().is_detached(what);
+            return self.is_being_edited(*id) && self.own.masters.iter().any(|m| m.id == *id) && self.saved_form_here().is_detached(what);
         }
         self.is_detached_in(&self.own, what)
     }

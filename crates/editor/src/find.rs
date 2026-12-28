@@ -28,9 +28,11 @@ pub struct Search {
     patterns: bool,
 }
 
-/// One match: the page, the text frame and the bytes of its story.
+/// One match: the item and its page, the text frame and the bytes of its story.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
+    /// The place of the item (`document::items`) it is in.
+    pub item: usize,
     pub page: usize,
     pub id: Id,
     pub range: Range<usize>,
@@ -87,8 +89,21 @@ impl Search {
 /// The visible text frames in search order: page by page, the frames of a
 /// page from the top down (left to right when level).
 pub fn frames_in_order(doc: &Document) -> Vec<(usize, Id)> {
+    frames_on(&doc.pages)
+}
+
+/// The same for every item, one after the other (while a master is edited:
+/// only what is shown).
+pub fn all_frames_in_order(doc: &Document) -> Vec<Id> {
+    if doc.editing.is_some() {
+        return frames_on(&doc.pages).into_iter().map(|(_, id)| id).collect();
+    }
+    doc.items().flat_map(|(_, pages, _)| frames_on(pages)).map(|(_, id)| id).collect()
+}
+
+fn frames_on(pages: &[document::model::Page]) -> Vec<(usize, Id)> {
     let mut out = Vec::new();
-    for (page, p) in doc.pages.iter().enumerate() {
+    for (page, p) in pages.iter().enumerate() {
         let mut frames: Vec<&Object> = Vec::new();
         text_frames(&p.objects, &mut frames);
         frames.sort_by_key(|o| match &o.kind {
@@ -100,9 +115,23 @@ pub fn frames_in_order(doc: &Document) -> Vec<(usize, Id)> {
     out
 }
 
-/// Every match in the document, in search order (each frame's matches
-/// from its start).
+/// Every match in the file, item by item, in search order (each frame's
+/// matches from its start).
 pub fn find_all(doc: &Document, search: &Search) -> Vec<Found> {
+    if doc.waiting.is_empty() || doc.editing.is_some() {
+        return find_in_item(doc, search);
+    }
+    let mut all = doc.clone();
+    let mut out = Vec::new();
+    for item in 0..doc.item_count() {
+        all.activate(item);
+        out.extend(find_in_item(&all, search));
+    }
+    out
+}
+
+fn find_in_item(doc: &Document, search: &Search) -> Vec<Found> {
+    let item = doc.place;
     let mut out = Vec::new();
     for (page, id) in frames_in_order(doc) {
         let Some(ObjectKind::Text(t)) = doc.find_object(id).map(|o| &o.kind) else { continue };
@@ -111,7 +140,7 @@ pub fn find_all(doc: &Document, search: &Search) -> Vec<Found> {
         let places = if linked { pages_of(doc, id) } else { Vec::new() };
         out.extend(search.matches(&t.story.text).into_iter().map(|range| {
             let page = places.iter().rev().find(|p| p.0 <= range.start).map_or(page, |p| p.1);
-            Found { page, id, range }
+            Found { item, page, id, range }
         }));
     }
     out
@@ -147,6 +176,32 @@ fn text_frames<'a>(objects: &'a [Object], out: &mut Vec<&'a Object>) {
 /// the style of the first letter it replaces. Returns how many were
 /// replaced (0: nothing changed).
 pub fn replace(doc: &mut Document, history: &mut History, search: &Search, found: &[Found], with: &str) -> usize {
+    let mut items: Vec<usize> = found.iter().map(|f| f.item).collect();
+    items.sort();
+    items.dedup();
+    let (home, mut commands, mut count) = (doc.place, Vec::new(), 0);
+    for item in items {
+        if !doc.activate(item) {
+            continue;
+        }
+        let here: Vec<Found> = found.iter().filter(|f| f.item == item).cloned().collect();
+        let (list, n) = replacements(doc, search, &here, with);
+        count += n;
+        if item == home {
+            commands.extend(list);
+        } else if !list.is_empty() {
+            commands.push(Command::InItem { item: doc.item.id, command: Box::new(Command::Batch(list)) });
+        }
+    }
+    doc.activate(home);
+    if commands.is_empty() || history.execute(doc, Command::Batch(commands)).is_err() {
+        return 0;
+    }
+    count
+}
+
+/// The commands for the matches in the active item, and how many there are.
+fn replacements(doc: &Document, search: &Search, found: &[Found], with: &str) -> (Vec<Command>, usize) {
     let mut ids: Vec<Id> = found.iter().map(|f| f.id).collect();
     ids.dedup();
     ids.sort();
@@ -180,10 +235,7 @@ pub fn replace(doc: &mut Document, history: &mut History, search: &Search, found
             commands.push(Command::Replace { object: changed });
         }
     }
-    if commands.is_empty() || history.execute(doc, Command::Batch(commands)).is_err() {
-        return 0;
-    }
-    count
+    (commands, count)
 }
 
 #[cfg(test)]

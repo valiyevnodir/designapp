@@ -577,6 +577,11 @@ fn locate_in(objects: &[Object], parent: Parent, id: Id) -> Option<(Parent, usiz
     None
 }
 
+/// Is this object among these (at any depth)?
+pub fn locate_among(objects: &[Object], id: Id) -> bool {
+    locate_in(objects, Parent::Page(id), id).is_some()
+}
+
 /// The list of objects of a page or a group.
 fn children_mut(doc: &mut Document, parent: Parent) -> Option<&mut Vec<Object>> {
     match parent {

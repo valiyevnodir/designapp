@@ -7,7 +7,7 @@
 
 use document::model::{Document, Id, ObjectKind};
 use document::text::Caret;
-use editor::find::{find_all, frames_in_order, Found, Query, Search};
+use editor::find::{all_frames_in_order, find_all, Found, Query, Search};
 use render::ui::Rgba;
 use ui::tr;
 use ui::{icon, Button, FieldKey, Icon, Label, TextField, Widgets};
@@ -281,8 +281,8 @@ impl App {
     /// Where searching goes on from: the match shown, else the cursor in
     /// the frame being typed in. (frame's place in the search order, byte)
     fn find_from(&self) -> Option<(usize, usize)> {
-        let order = frames_in_order(&self.session.doc);
-        let place = |id: Id| order.iter().position(|(_, i)| *i == id);
+        let order = all_frames_in_order(&self.session.doc);
+        let place = |id: Id| order.iter().position(|i| *i == id);
         if let Some(c) = &self.find.current {
             return place(c.id).map(|i| (i, c.range.start));
         }
@@ -299,8 +299,8 @@ impl App {
 
     fn find_step(&mut self, forward: bool, from: Option<(usize, usize)>, inclusive: bool) {
         let list = self.find_matches();
-        let order = frames_in_order(&self.session.doc);
-        let key = |f: &Found| (order.iter().position(|(_, i)| *i == f.id).unwrap_or(0), f.range.start);
+        let order = all_frames_in_order(&self.session.doc);
+        let key = |f: &Found| (order.iter().position(|i| *i == f.id).unwrap_or(0), f.range.start);
         let next = match from {
             None => if forward { list.first() } else { list.last() },
             Some(at) if forward => list.iter().find(|f| if inclusive { key(f) >= at } else { key(f) > at }).or(list.first()),
@@ -317,6 +317,9 @@ impl App {
     fn show_match(&mut self, f: &Found) {
         if self.typing.edit.as_ref().is_some_and(|e| e.id != f.id) {
             self.finish_text_edit();
+        }
+        if f.item != self.session.doc.place {
+            self.enter_item(f.item);
         }
         self.viewport.set_page(&self.session.doc, f.page);
         if self.typing.edit.is_none() {
@@ -383,7 +386,7 @@ impl App {
         self.changed();
         // Going on after the new text (never inside it).
         self.find.current = None;
-        let from = frames_in_order(&self.session.doc).iter().position(|(_, i)| *i == current.id).map(|i| (i, end));
+        let from = all_frames_in_order(&self.session.doc).iter().position(|i| *i == current.id).map(|i| (i, end));
         self.find_step(true, from, true);
     }
 

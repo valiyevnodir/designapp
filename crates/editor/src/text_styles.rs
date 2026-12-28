@@ -95,8 +95,12 @@ fn words_selected(doc: &Document, edit: Option<&TextEdit>) -> Option<std::ops::R
 /// Every text frame whose text follows the styles changing from `old` to
 /// `new` (paragraphs keep their own changes), as Replace commands.
 fn follow(doc: &Document, old: &[TextStyle], new: &[TextStyle]) -> Vec<Command> {
+    follow_pages(doc.all_pages(), old, new)
+}
+
+fn follow_pages<'a>(pages: impl Iterator<Item = &'a document::model::Page>, old: &[TextStyle], new: &[TextStyle]) -> Vec<Command> {
     let mut out = Vec::new();
-    for page in doc.all_pages() {
+    for page in pages {
         for_each_object(&page.objects, &mut |o: &Object| {
             let ObjectKind::Text(t) = &o.kind else { return };
             let story = styles::follow_story(&t.story, old, new);
@@ -368,6 +372,91 @@ pub fn set_based_on(doc: &mut Document, history: &mut History, id: &str, parent:
     set_styles(doc, history, new, Vec::new())
 }
 
+/// "Apply to all items" (`all`) or "Back to shared" for a style this item
+/// has its own version of; the text that uses it follows, everywhere it
+/// changes (also on masters). One step.
+pub fn share(doc: &mut Document, history: &mut History, id: &str, all: bool) -> bool {
+    use document::items::{self, Shared};
+    let what = Shared::Style(id.to_string());
+    if !all {
+        let Some(command) = items::back_to_shared(doc, &what) else { return false };
+        let mut copy = doc.clone();
+        if command.clone().apply(&mut copy).is_err() {
+            return false;
+        }
+        let follows = follow(doc, &doc.text_styles, &copy.text_styles);
+        return history.execute(doc, Command::Batch(std::iter::once(command).chain(follows).collect())).is_ok();
+    }
+    let Some(command) = items::apply_to_all(doc, &what) else { return false };
+    let home = doc.place;
+    let mut after = doc.clone();
+    if command.clone().apply(&mut after).is_err() {
+        return false;
+    }
+    let mut before = doc.clone();
+    let mut commands = vec![command];
+    // The shared versions of masters this item has its own of.
+    let mut shared_before = doc.text_styles.clone();
+    for own in &doc.own.styles {
+        if let Some(s) = shared_before.iter_mut().find(|s| s.id == own.id) {
+            *s = own.clone();
+        }
+    }
+    let mut own = after.own.clone();
+    let shared_after: Vec<TextStyle> = shared_before.iter().map(|s| if s.id == id { styles::find(&doc.text_styles, id).cloned().unwrap_or_else(|| s.clone()) } else { s.clone() }).collect();
+    if follow_masters(&mut own.masters, &shared_before, &shared_after) {
+        commands.push(Command::SetOwn { item: doc.item.id, own: Box::new(own) });
+    }
+    for item in (0..doc.item_count()).filter(|&i| i != home) {
+        before.activate(item);
+        after.activate(item);
+        let follows: Vec<Command> = follow_pages(before.pages.iter(), &before.text_styles, &after.text_styles);
+        if !follows.is_empty() {
+            commands.push(Command::InItem { item: before.item.id, command: Box::new(Command::Batch(follows)) });
+        }
+        // Its own versions of masters: they wait with it.
+        let (old, new) = (before.text_styles.clone(), after.text_styles.clone());
+        after.activate(home);
+        if let Some(waiting) = after.waiting.iter().find(|i| i.info.id == before.item.id) {
+            let mut own = waiting.own.clone();
+            if follow_masters(&mut own.masters, &old, &new) {
+                commands.push(Command::SetOwn { item: before.item.id, own: Box::new(own) });
+            }
+        }
+    }
+    history.execute(doc, Command::Batch(commands)).is_ok()
+}
+
+/// The text on masters follows changed styles; true when any did.
+fn follow_masters(masters: &mut [document::model::Master], old: &[TextStyle], new: &[TextStyle]) -> bool {
+    let mut any = false;
+    for m in masters {
+        for side in [&mut m.left, &mut m.right] {
+            for command in follow_pages(std::iter::once(&side.clone()), old, new) {
+                let Command::Replace { object } = command else { continue };
+                any |= put_back(&mut side.objects, object);
+            }
+        }
+    }
+    any
+}
+
+/// Puts a changed object where the one with its ID is.
+fn put_back(list: &mut [Object], object: Object) -> bool {
+    for o in list {
+        if o.id == object.id {
+            *o = object;
+            return true;
+        }
+        if let Some(children) = o.children_mut() {
+            if document::edit::locate_among(children, object.id) {
+                return put_back(children, object);
+            }
+        }
+    }
+    false
+}
+
 /// Delete a style (never Normal): its text gets the style it was based on
 /// and keeps its look (so it shows "+" where they differ); styles built on
 /// it are built on that one instead, keeping their looks. One step.
@@ -556,5 +645,41 @@ mod tests {
         // Deleting the style: the master's paragraph names Normal again.
         assert!(delete(&mut doc, &mut h, "heading-1"));
         assert_eq!(story(&doc, on_master).paragraphs[0].style, None);
+    }
+
+    #[test]
+    fn a_style_changed_in_one_item_can_go_to_all_or_back() {
+        use document::text::{CharStyle, ParagraphStyle, TextFrame, TextSizing};
+        let mm = Length::from_mm;
+        let frame = |doc: &mut Document| {
+            let id = doc.new_id();
+            Object::new(id, ObjectKind::Text(TextFrame { flow: Default::default(), turn: Default::default(), x: mm(10.0), y: mm(10.0), width: mm(80.0), height: mm(20.0), sizing: TextSizing::Fixed, valign: Default::default(), trim: Default::default(), story: Story::plain("Hello", CharStyle::standard(), ParagraphStyle::standard()) }))
+        };
+        let mut doc = Document::sample_pages(1);
+        let (a, b) = (frame(&mut doc), frame(&mut doc));
+        let (ia, ib) = (a.id, b.id);
+        doc.pages[0].objects = vec![a];
+        let (c, _) = document::items::new_item(&mut doc);
+        c.apply(&mut doc).unwrap();
+        doc.waiting[0].pages[0].objects = vec![b];
+        let size = |doc: &Document, id: Id| match &doc.find_object(id).unwrap().kind { ObjectKind::Text(t) => t.story.runs[0].style.size, _ => panic!() };
+        let mut h = History::new();
+        let mut new = doc.text_styles.clone();
+        let look = Look { chars: CharStyle { size: Length::from_pt(30.0), ..styles::look(&doc, NORMAL).chars }, ..styles::look(&doc, NORMAL) };
+        new[0].settings = settings_for(&doc.text_styles, None, &look);
+        assert!(set_styles(&mut doc, &mut h, new, Vec::new()));
+        assert_eq!(size(&doc, ia), Length::from_pt(30.0));
+        doc.activate(1);
+        assert_eq!(size(&doc, ib), Length::from_pt(12.0), "only the item it was changed in");
+        doc.activate(0);
+        assert!(share(&mut doc, &mut h, NORMAL, true));
+        doc.activate(1);
+        assert_eq!(size(&doc, ib), Length::from_pt(30.0));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc.place, 0);
+        assert!(share(&mut doc, &mut h, NORMAL, false));
+        assert_eq!(size(&doc, ia), Length::from_pt(12.0));
+        doc.activate(1);
+        assert_eq!(size(&doc, ib), Length::from_pt(12.0));
     }
 }

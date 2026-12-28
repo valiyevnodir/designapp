@@ -250,7 +250,7 @@ impl App {
                 c.push(Control::Button { id: PSTYLE, rect: [r[0], r[1], r[2] - FIELD_H - 6.0, r[3]], text: format!("{name}{plus} \u{25BE}") });
             }
             c.push(Control::IconButton { id: PSTYLE_MORE, rect: [r[2] - FIELD_H, r[1], r[2], r[3]], icon: icon(Icon::Ellipsis), active: false, tip: tr!("style-more-tip") });
-            y += ROW;
+            y = self.detached_rows(c, crate::items::OF_STYLE, y + ROW, left, right);
         }
         // The font and its style.
         let family = match &p.family {

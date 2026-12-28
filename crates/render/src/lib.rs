@@ -2,6 +2,7 @@
 //! No window code here: the window only shows the finished picture, so the
 //! window toolkit can be replaced without touching the drawing.
 
+mod small_text;
 pub mod ui;
 pub mod viewport;
 pub use viewport::Viewport;
@@ -377,8 +378,15 @@ impl Renderer {
     /// made active for a moment; the document is the same afterwards.)
     #[allow(clippy::too_many_arguments)]
     pub fn render_project(&mut self, doc: &mut Document, current: usize, overlay: &Overlay, view: View, pixel_factor: f64, width: u16, height: u16) -> &[u8] {
+        small_text::for_the_window(|| self.draw_project(doc, current, overlay, view, pixel_factor, width, height));
+        self.pixmap.as_ref().filter(|_| width > 0 && height > 0).map_or(&[], |p| p.data_as_u8_slice())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_project(&mut self, doc: &mut Document, current: usize, overlay: &Overlay, view: View, pixel_factor: f64, width: u16, height: u16) {
         if width == 0 || height == 0 || doc.item_count() == 1 || doc.editing.is_some() {
-            return self.render_document(doc, current, overlay, view, pixel_factor, width, height);
+            self.render_document(doc, current, overlay, view, pixel_factor, width, height);
+            return;
         }
         let view = view.in_real_pixels(pixel_factor);
         self.start(width, height);
@@ -399,7 +407,7 @@ impl Renderer {
             doc.activate(home);
         }
         draw_over(context, doc, current, overlay, &view, pixel_factor);
-        self.finish()
+        self.finish();
     }
 
     /// Ready for a picture of this size (working memory is reused).
@@ -1382,7 +1390,16 @@ fn glyph_outline(bytes: &[u8], run: &document::text::GlyphRun, glyph: u32) -> Op
 /// A text frame: every glyph of its laid-out story, filled from its outline.
 fn draw_text(ctx: &mut RenderContext, doc: &Document, frame: &document::text::TextFrame, view: &View) {
     let layout = document::text::layout(doc, frame);
-    let (fx, fy) = (frame.x.to_pt(), frame.y.to_pt());
+    let at = (frame.x.to_pt(), frame.y.to_pt());
+    if small_text::draw(ctx, &layout, at, view, |ctx, view| draw_letters(ctx, doc, &layout, (0.0, 0.0), view)) {
+        return;
+    }
+    draw_letters(ctx, doc, &layout, at, view);
+}
+
+/// The letters and lines of a text laid out, its frame's corner at (fx, fy)
+/// points.
+fn draw_letters(ctx: &mut RenderContext, doc: &Document, layout: &document::text::TextLayout, (fx, fy): (f64, f64), view: &View) {
     // Lines above or below the picture are left out: a very long text can
     // spill far out of its frame. (A turned one is drawn whole.)
     let (upright, picture) = (*ctx.transform() == kurbo::Affine::IDENTITY, ctx.height() as f64);
@@ -2442,6 +2459,29 @@ mod tests {
         let px = Renderer::new().render(&page, &Overlay::default(), view, 2.0, 120, 220).to_vec();
         assert_eq!(pixel(&px, 19, 19), RED_PX);
         assert_eq!(pixel(&px, 21, 21), WHITE);
+    }
+
+    #[test]
+    fn small_text_from_its_kept_picture_looks_the_same() {
+        let mut doc = Document::new();
+        doc.add_page(Length::from_mm(210.0), Length::from_mm(297.0));
+        let story = document::text::Story::plain(&"Some words in a long paragraph. ".repeat(120), document::text::CharStyle::standard(), document::text::ParagraphStyle::standard());
+        let mm = Length::from_mm;
+        let frame = document::text::TextFrame { flow: Default::default(), turn: Default::default(), x: mm(20.0), y: mm(20.0), width: mm(170.0), height: mm(250.0), sizing: document::text::TextSizing::Fixed, valign: Default::default(), trim: Default::default(), story };
+        let id = doc.new_id();
+        doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));
+        for scale in [0.5, 0.3, 0.11] {
+            let view = View { scale, left: 200.0, top: 10.3 };
+            let exact = Renderer::new().render_document(&doc, 0, &Overlay::default(), view, 1.0, 400, 440).to_vec();
+            // (The second time from the kept picture.)
+            let mut r = Renderer::new();
+            r.render_project(&mut doc, 0, &Overlay::default(), view, 1.0, 400, 440);
+            let kept = r.render_project(&mut doc, 0, &Overlay::default(), view, 1.0, 400, 440).to_vec();
+            // As dark in every 8 x 8 field (a letter may be softer, never elsewhere).
+            let dark = |px: &[u8], bx: usize, by: usize| -> i32 { (0..64).map(|i| 255 - px[((by * 8 + i / 8) * 400 + bx * 8 + i % 8) * 4] as i32).sum::<i32>() / 64 };
+            let worst = (0..50 * 55).map(|k| (dark(&exact, k % 50, k / 50) - dark(&kept, k % 50, k / 50)).abs()).max().unwrap();
+            assert!(worst <= 14, "{worst} at {scale}");
+        }
     }
 
     #[test]

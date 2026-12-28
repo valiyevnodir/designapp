@@ -12,7 +12,7 @@ use vello_cpu::peniko::Fill;
 use vello_cpu::RenderContext;
 
 /// A color with transparency (0 = invisible, 255 = solid).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
 
 impl Rgba {
@@ -127,6 +127,8 @@ pub fn set_interface_font(family: &str, files: Vec<Vec<u8>>) {
         }
     });
     UI_FAMILY.with(|f| *f.borrow_mut() = Some(family.to_string()));
+    STAMPS.with(|l| l.borrow_mut().clear());
+    WIDTHS.with(|w| w.borrow_mut().clear());
 }
 
 fn ui_frame(text: &str, size: f64, weight: u16) -> TextFrame {
@@ -146,13 +148,116 @@ fn ui_frame(text: &str, size: f64, weight: u16) -> TextFrame {
     }
 }
 
+/// A line of interface text: what was asked for (text, size, weight and
+/// pixel factor).
+type LineKey = (String, u64, u16, u64);
+/// The same in a color (an icon: its character, and its font's address as
+/// the weight's place taker).
+type StampKey = (LineKey, Rgba, usize);
+/// A small picture, and where its corner lies from the text's (real pixels).
+type Stamp = Option<(std::sync::Arc<vello_cpu::Pixmap>, (f64, f64))>;
+
+thread_local! {
+    /// The interface's lines of text and icons as small pictures, and the
+    /// lines' widths: the same few hundred are drawn in every frame, and
+    /// filling their outlines each time took 10 ms.
+    static STAMPS: std::cell::RefCell<std::collections::HashMap<StampKey, Stamp>> = Default::default();
+    static NUMBERS: std::cell::RefCell<std::collections::HashMap<LineKey, BezPath>> = Default::default();
+    static WIDTHS: std::cell::RefCell<std::collections::HashMap<LineKey, f64>> = Default::default();
+}
+
+/// Draws a line or icon from its small picture with its corner at `at`
+/// (real pixels, whole ones); `outline` makes its path the first time.
+fn stamp(ctx: &mut RenderContext, key: StampKey, at: (f64, f64), outline: impl FnOnce() -> BezPath) {
+    let found = STAMPS.with(|s| s.borrow().get(&key).cloned());
+    let made = found.unwrap_or_else(|| {
+        let path = outline();
+        let b = path.bounding_box().expand();
+        let (w, h) = (b.width(), b.height());
+        let made = (!path.is_empty() && (1.0..4000.0).contains(&w) && (1.0..1000.0).contains(&h)).then(|| {
+            let settings = vello_cpu::RenderSettings { num_threads: 0, ..Default::default() };
+            let mut own = RenderContext::new_with(w as u16, h as u16, settings);
+            own.set_paint(key.1.paint());
+            own.fill_path(&(Affine::translate((-b.x0, -b.y0)) * path));
+            own.flush();
+            let mut pixmap = vello_cpu::Pixmap::new(w as u16, h as u16);
+            own.render(&mut pixmap, &mut vello_cpu::Resources::new());
+            (std::sync::Arc::new(pixmap), (b.x0, b.y0))
+        });
+        STAMPS.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() > 4000 {
+                s.clear();
+            }
+            s.insert(key, made.clone());
+        });
+        made
+    });
+    let Some((pixmap, (dx, dy))) = made else { return };
+    let (x, y) = (at.0 + dx, at.1 + dy);
+    let r = kurbo::Rect::new(x, y, x + pixmap.width() as f64, y + pixmap.height() as f64);
+    ctx.set_fill_rule(Fill::NonZero);
+    ctx.set_paint_transform(Affine::translate((x, y)));
+    ctx.set_paint(vello_cpu::Image {
+        image: vello_cpu::ImageSource::Pixmap(pixmap),
+        sampler: vello_cpu::peniko::ImageSampler { quality: vello_cpu::peniko::ImageQuality::Low, ..Default::default() },
+    });
+    ctx.fill_rect(&r);
+    ctx.reset_paint_transform();
+}
+
+/// A line's filled outline in real pixels, from its top-left corner.
+fn line_path(text: &str, size: f64, weight: u16, factor: f64) -> BezPath {
+    UI_DOC.with(|doc| {
+        let doc = &*doc.borrow();
+        let layout = document::text::layout(doc, &ui_frame(text, size, weight));
+        let mut path = BezPath::new();
+        for run in &layout.runs {
+            path.extend(run_path(doc, run, (0.0, 0.0), factor));
+        }
+        // The hair of outline (`fill_text`) made part of the letters.
+        let hair = kurbo::stroke(path.iter(), &kurbo::Stroke::new(UI_TEXT_BOLDEN * factor), &kurbo::StrokeOpts::default(), 0.05);
+        path.extend(hair);
+        path
+    })
+}
+
+/// A run's letters from a top-left corner (window pixels), in real pixels.
+/// Hinted at the real pixel size, the baseline and each letter's start on
+/// whole pixels: sharp like the desktop's own text.
+fn run_path(doc: &Document, run: &document::text::GlyphRun, at: (f64, f64), factor: f64) -> BezPath {
+    let mut path = BezPath::new();
+    let Some(bytes) = document::text::font_bytes(doc, &run.font_key) else { return path };
+    let ppem = run.size * factor as f32;
+    for &(glyph, gx, gy) in &run.glyphs {
+        let base = ((at.1 + gy as f64) * factor).round();
+        let left = ((at.0 + gx as f64) * factor).round();
+        if let Some(outline) = document::text::hinted_glyph_outline(&bytes, run, glyph, ppem) {
+            path.extend(Affine::translate((left, base)) * outline);
+        }
+    }
+    path
+}
+
 /// Interface text is thickened by this much (window pixels, both sides
 /// together) to keep its weight at small sizes.
 const UI_TEXT_BOLDEN: f64 = 0.35;
 
 /// How wide a line of UI text is (window pixels).
 pub fn text_width(text: &str, size: f64, weight: u16) -> f64 {
-    UI_DOC.with(|doc| document::text::layout(&doc.borrow(), &ui_frame(text, size, weight)).width as f64)
+    let key = (text.to_string(), size.to_bits(), weight, 0);
+    if let Some(w) = WIDTHS.with(|c| c.borrow().get(&key).copied()) {
+        return w;
+    }
+    let width = UI_DOC.with(|doc| document::text::layout(&doc.borrow(), &ui_frame(text, size, weight)).width as f64);
+    WIDTHS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 8000 {
+            c.clear();
+        }
+        c.insert(key, width);
+    });
+    width
 }
 
 /// Draw the window's controls; `factor` = real pixels per window pixel.
@@ -256,12 +361,9 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                 }
             }
             UiItem::Text { x, y, size, weight, color, text } => {
-                UI_DOC.with(|doc| {
-                    let doc = &*doc.borrow();
-                    let frame = ui_frame(text, *size, *weight);
-                    let layout = document::text::layout(doc, &frame);
-                    draw_runs(ctx, doc, &layout.runs, (*x, *y), *color, factor);
-                });
+                // (On whole pixels: the letters stay as sharp as they were made.)
+                let key = ((text.clone(), size.to_bits(), *weight, factor.to_bits()), *color, 0);
+                stamp(ctx, key, ((x * factor).round(), (y * factor).round()), || line_path(text, *size, *weight, factor));
             }
             UiItem::Laid { x, y, clip, color, layout } => {
                 let cut = *y < clip[1] || y + layout.0.height as f64 > clip[3];
@@ -292,13 +394,17 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
                 }
             }
             UiItem::Icon { x, y, size, color, ch, font } => {
-                let Some(outline) = document::text::char_outline(font, *ch, *size) else { continue };
-                let b = outline.bounding_box();
-                // Centered in its square box (icon fonts sit on a baseline).
-                let (cx, cy) = (x + size / 2.0 - b.center().x, y + size / 2.0 - b.center().y);
-                ctx.set_fill_rule(Fill::NonZero);
-                ctx.set_paint(color.paint());
-                ctx.fill_path(&(Affine::scale(factor) * Affine::translate((cx, cy)) * outline));
+                // Centered in its square box (icon fonts sit on a baseline),
+                // at the same part of a pixel as asked for.
+                let (left, top) = ((x * factor).floor(), (y * factor).floor());
+                let rest = (((x * factor - left) * 64.0).round(), ((y * factor - top) * 64.0).round());
+                let key = ((format!("{ch}{rest:?}"), size.to_bits(), 0, factor.to_bits()), *color, font.as_ptr() as usize);
+                stamp(ctx, key, (left, top), || {
+                    let Some(outline) = document::text::char_outline(font, *ch, *size) else { return BezPath::new() };
+                    let b = outline.bounding_box();
+                    let place = Affine::translate((size / 2.0 - b.center().x, size / 2.0 - b.center().y));
+                    Affine::translate((rest.0 / 64.0, rest.1 / 64.0)) * Affine::scale(factor) * place * outline
+                });
             }
         }
     }
@@ -307,20 +413,7 @@ pub(crate) fn draw(ctx: &mut RenderContext, doc: &Document, items: &[UiItem], fa
 /// Runs of letters from a top-left corner (window pixels), in one color.
 fn draw_runs<'a>(ctx: &mut RenderContext, doc: &Document, runs: impl IntoIterator<Item = &'a document::text::GlyphRun>, at: (f64, f64), color: Rgba, factor: f64) {
     for run in runs {
-        let Some(bytes) = document::text::font_bytes(doc, &run.font_key) else { continue };
-        let mut path = BezPath::new();
-        // Hinted at the real pixel size, the baseline on a
-        // whole pixel: sharp like the desktop's own text.
-        let ppem = run.size * factor as f32;
-        for &(glyph, gx, gy) in &run.glyphs {
-            let base = ((at.1 + gy as f64) * factor).round();
-            // Each letter starts on a whole pixel, so its
-            // upright strokes land on whole pixels too.
-            let left = ((at.0 + gx as f64) * factor).round();
-            if let Some(outline) = document::text::hinted_glyph_outline(&bytes, run, glyph, ppem) {
-                path.extend(Affine::translate((left, base)) * outline);
-            }
-        }
+        let path = run_path(doc, run, at, factor);
         ctx.set_paint(color.paint());
         // Stem darkening (as desktop text does): a hair of
         // outline thickens small letters so they keep their
@@ -333,7 +426,11 @@ fn draw_runs<'a>(ctx: &mut RenderContext, doc: &Document, runs: impl IntoIterato
 /// Sans 3, whatever the interface's font is: its outline in real pixels, from
 /// its baseline's start.
 pub(crate) fn number_path(text: &str, size: f64, weight: u16, factor: f64) -> BezPath {
-    UI_DOC.with(|doc| {
+    let key = (text.to_string(), size.to_bits(), weight, factor.to_bits());
+    if let Some(path) = NUMBERS.with(|n| n.borrow().get(&key).cloned()) {
+        return path;
+    }
+    let path = UI_DOC.with(|doc| {
         let doc = &*doc.borrow();
         let mut frame = ui_frame("", size, weight);
         let style = CharStyle { size: Length::from_pt(size), weight, ..CharStyle::standard() };
@@ -348,7 +445,15 @@ pub(crate) fn number_path(text: &str, size: f64, weight: u16, factor: f64) -> Be
             }
         }
         path
-    })
+    });
+    NUMBERS.with(|n| {
+        let mut n = n.borrow_mut();
+        if n.len() > 2000 {
+            n.clear();
+        }
+        n.insert(key, path.clone());
+    });
+    path
 }
 
 /// Fill letters in the current color, thickened like all interface text.

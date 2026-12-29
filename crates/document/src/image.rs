@@ -422,6 +422,15 @@ fn look_hash(mut h: u64, look: &Look) -> u64 {
 }
 
 impl ImageData {
+    /// About how many bytes it takes in the working file.
+    pub fn size_in_file(&self) -> u64 {
+        match self {
+            ImageData::InFile(f) => f.main.len + f.mask.map_or(0, |m| m.len),
+            ImageData::Jpeg { bytes, .. } | ImageData::Packed { bytes, .. } => bytes.len() as u64,
+            ImageData::Pixels { data, alpha, .. } => (data.len() + alpha.as_ref().map_or(0, Vec::len)) as u64,
+        }
+    }
+
     /// The picture's key: a hash of what is stored plus its length (like
     /// fonts), so the same picture placed twice is stored once, and a file
     /// read back is checked against it.

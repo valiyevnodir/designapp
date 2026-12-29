@@ -66,6 +66,9 @@ pub struct Loaded {
     /// The file, kept open: its pictures are read from it when needed
     /// (only when it was opened from disk).
     pub file: Option<std::sync::Arc<crate::image::OpenFile>>,
+    /// The version history in the file (None: there is none, or it is
+    /// damaged; the document itself does not need it).
+    pub history: Option<crate::versions::InFile>,
 }
 
 /// Follow a reference if needed, then expect a dictionary.
@@ -267,29 +270,9 @@ fn places_of(pdf: &PdfDoc, bytes: &[u8]) -> Places {
     }
 }
 
-fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, light: Option<&Places>) -> Result<Loaded, LoadError> {
-    let pdf = PdfDoc::load_mem(bytes).map_err(|e| LoadError::NotAPdf(e.to_string()))?;
-    let whole;
-    let places = match light {
-        Some(p) => p,
-        None => {
-            whole = places_of(&pdf, bytes);
-            &whole
-        }
-    };
-    let json = find_embedded(&pdf).ok_or(LoadError::NotAppFile)?;
-
-    let mut envelope: serde_json::Value =
-        serde_json::from_slice(&json).map_err(|e| LoadError::BadData(e.to_string()))?;
-    let stored_fingerprint = envelope
-        .get("fingerprint")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let doc_value = envelope
-        .get_mut("document")
-        .map(|v| v.take())
-        .ok_or_else(|| LoadError::BadData("it was probably saved by an older test version of DesignApp; please create it again".to_string()))?;
-
+/// The document in its stored data, checked. (Its pictures' and fonts' bytes
+/// are read on their own; then `get_ready`.)
+pub(crate) fn document_from_value(doc_value: serde_json::Value) -> Result<Document, LoadError> {
     // Check the version first, so a newer file gives a clear message
     // instead of a confusing parse error.
     let version = doc_value
@@ -326,6 +309,44 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, ligh
     document.fix_master_sides();
     document.check_ids().map_err(LoadError::BadData)?;
     document.fix_page_sizes();
+    Ok(document)
+}
+
+/// What is worked out after reading a document, never saved.
+pub(crate) fn get_ready(document: &mut Document) {
+    crate::wrap::take_over_white(document);
+    crate::items::name_all(document);
+    // What each frame of a flowing text shows.
+    for item in (0..document.item_count()).rev() {
+        document.activate(item);
+        crate::flow::place(document);
+    }
+}
+
+fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, light: Option<&Places>) -> Result<Loaded, LoadError> {
+    let pdf = PdfDoc::load_mem(bytes).map_err(|e| LoadError::NotAPdf(e.to_string()))?;
+    let whole;
+    let places = match light {
+        Some(p) => p,
+        None => {
+            whole = places_of(&pdf, bytes);
+            &whole
+        }
+    };
+    let json = find_embedded(&pdf).ok_or(LoadError::NotAppFile)?;
+
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&json).map_err(|e| LoadError::BadData(e.to_string()))?;
+    let stored_fingerprint = envelope
+        .get("fingerprint")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let doc_value = envelope
+        .get_mut("document")
+        .map(|v| v.take())
+        .ok_or_else(|| LoadError::BadData("it was probably saved by an older test version of DesignApp; please create it again".to_string()))?;
+
+    let mut document = document_from_value(doc_value)?;
     // The stored fonts: any attached file whose bytes are exactly a font the
     // data lists (found by content, whatever the file is called).
     let mut font_files = std::collections::BTreeMap::new();
@@ -375,6 +396,26 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, ligh
             document.originals.insert(key, std::sync::Arc::new(original));
         }
     }
+    // The version history: its packs stay in the file like pictures.
+    let (history_in, packs) = history_packs(&pdf);
+    let mut history = history_in.map(|h| crate::versions::InFile { paused: h.paused, ..Default::default() });
+    if let Some(h) = &mut history {
+        for &id in &packs {
+            let Ok(stream) = pdf.get_object(id).and_then(|o| o.as_stream()) else { continue };
+            let data = match &file {
+                Some(f) => stream_span(&pdf, bytes, places, id, &stream.content).map(|span| crate::versions::PackBytes::InFile(f.clone(), span)),
+                None => Some(crate::versions::PackBytes::Memory(std::sync::Arc::new(stream.content.clone()))),
+            };
+            h.packs.extend(data.map(|bytes| crate::versions::Found { bytes }));
+            let fonts = stream.dict.get(b"Fonts").ok().and_then(|f| f.as_array().ok()).into_iter().flatten();
+            for id in fonts.filter_map(|f| f.as_reference().ok()) {
+                let Some(content) = pdf.get_object(id).ok().and_then(|o| o.as_stream().ok()).map(|s| s.decompressed_content().unwrap_or_else(|_| s.content.clone())) else { continue };
+                let key = crate::fonts::font_key(&content);
+                font_files.entry(key.clone()).or_insert(id);
+                h.fonts.entry(key).or_insert_with(|| std::sync::Arc::new(content));
+            }
+        }
+    }
     let status = if content_unchanged(&pdf, &document, stored_fingerprint.as_deref()) {
         ContentStatus::Unchanged
     } else {
@@ -384,16 +425,27 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, ligh
         // Only files ending in a classic table (files saved before Step 15d-1
         // used the newer stream form): the first save writes those anew.
         let classic = light.is_some() || bytes.get(places.xref as usize..).is_some_and(|b| b.starts_with(b"xref"));
-        classic.then(|| crate::update::layout_of(&pdf, places, font_files))
+        classic.then(|| crate::update::layout_of(&pdf, places, font_files, &packs, history_in))
     };
-    crate::wrap::take_over_white(&mut document);
-    // What each frame of a flowing text shows is worked out, never saved.
-    crate::items::name_all(&mut document);
-    for item in (0..document.item_count()).rev() {
-        document.activate(item);
-        crate::flow::place(&mut document);
+    get_ready(&mut document);
+    Ok(Loaded { document, status, layout, recovered: false, file, history })
+}
+
+/// The version history the catalog names, and its packs, oldest first.
+fn history_packs(pdf: &PdfDoc) -> (Option<crate::update::HistoryIn>, Vec<ObjectId>) {
+    let found = || {
+        let h = dict(pdf, pdf.catalog().ok()?.get(b"DesignAppHistory").ok()?)?;
+        let newest = h.get(b"Newest").ok()?.as_reference().ok()?;
+        Some(crate::update::HistoryIn { newest, paused: h.get(b"Paused").ok().and_then(|p| p.as_bool().ok()).unwrap_or(false) })
+    };
+    let Some(h) = found() else { return (None, Vec::new()) };
+    let (mut packs, mut seen, mut next) = (Vec::new(), std::collections::HashSet::new(), Some(h.newest));
+    while let Some(id) = next.filter(|id| seen.insert(*id)) {
+        packs.push(id);
+        next = pdf.get_object(id).ok().and_then(|o| o.as_stream().ok()?.dict.get(b"Before").ok()?.as_reference().ok());
     }
-    Ok(Loaded { document, status, layout, recovered: false, file })
+    packs.reverse();
+    (Some(h), packs)
 }
 
 /// How a keyed page picture is stored.

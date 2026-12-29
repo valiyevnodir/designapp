@@ -300,7 +300,8 @@ fn entry<'a>(dict: &'a str, name: &str) -> Option<&'a str> {
     Some(value[..end].trim_end())
 }
 
-/// Is this the start of a picture (or a picture's original file) with its
+/// Is this the start of a picture (or a picture's original file, or a pack
+/// of the version history) with its
 /// length written in it? Where that number is, where the stream's bytes
 /// start (both counted from the object's start), and the length.
 fn picture_stream(head: &[u8]) -> Option<(std::ops::Range<usize>, usize, u64)> {
@@ -310,7 +311,8 @@ fn picture_stream(head: &[u8]) -> Option<(std::ops::Range<usize>, usize, u64)> {
         dict.windows(name.len() + 1).enumerate().filter(|(_, w)| &w[..name.len()] == name && !w[name.len()].is_ascii_alphanumeric()).map(|(i, _)| i + name.len()).collect::<Vec<_>>()
     };
     let is_picture = find(b"/Subtype").iter().any(|&i| dict[i..].trim_ascii_start().starts_with(b"/Image"));
-    if !is_picture && find(b"/DesignAppOriginal").is_empty() {
+    let is_pack = find(b"/Type").iter().any(|&i| dict[i..].trim_ascii_start().starts_with(b"/DesignAppVersions"));
+    if !is_picture && !is_pack && find(b"/DesignAppOriginal").is_empty() {
         return None;
     }
     // Exactly one length, a plain number (not a reference "12 0 R").

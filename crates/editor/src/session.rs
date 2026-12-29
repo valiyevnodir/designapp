@@ -3,11 +3,12 @@
 //! been written, forced to disk, read back and found identical.
 
 use crate::library::{self, NameError};
-use document::file::{append_and_check, open_checked_from_path, replace_with, save_whole_with_layout, OpenError};
+use document::file::{append_and_check, open_checked_from_path, replace_with, save_whole_with_history, OpenError};
+use document::versions::{Carry, Head, InFile, PackBytes, Pieces, State};
 use document::image::OpenFile;
 use document::update::FileLayout;
-use std::sync::Arc;
-use document::history::History;
+use std::sync::{Arc, Mutex};
+use document::history::{History, Unstored, Version};
 use document::load::ContentStatus;
 use document::model::Document;
 use std::fmt;
@@ -90,6 +91,87 @@ pub struct Session {
     /// The save running in the background (the only writer of the file:
     /// everything else that touches the file waits for it).
     saving: Option<std::thread::JoinHandle<SaveDone>>,
+    /// Where the states of the version history are stored.
+    pieces: Arc<Mutex<Pieces>>,
+    keeping: Keeping,
+    /// The version the file's history was at last (see `History::from_file`).
+    file_at: u64,
+    /// Something was cleared: the file is written anew without it.
+    rewrite: bool,
+    /// The history in the file could not be read any more (the window says
+    /// so and clears it).
+    pub history_lost: bool,
+}
+
+/// Is the version history written into the file (the document's switch)?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keeping {
+    /// No: it is forgotten when the document is closed.
+    No,
+    /// With every save.
+    Yes,
+    /// The file has one, but nothing is added to it.
+    Paused,
+}
+
+/// A save in the background stores about this long at most; the rest
+/// follows with the next one.
+const STORE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What one save adds to the history in the file.
+struct Batch {
+    unstored: Option<Unstored>,
+    /// All versions the file does not list as they are.
+    versions: Vec<Version>,
+    at: u64,
+    changes: u64,
+    pieces: Arc<Mutex<Pieces>>,
+}
+
+/// What was stored and written of a `Batch`.
+#[derive(Default)]
+struct BatchDone {
+    stored: Vec<(u64, State)>,
+    changes: u64,
+    written: Vec<Version>,
+    at: u64,
+}
+
+impl Batch {
+    /// Stores the states and makes the pack for the file.
+    fn carry(self, limit: Option<std::time::Duration>) -> Option<(Carry, BatchDone)> {
+        let stored = self.unstored.map(|u| u.store(&self.pieces, limit)).unwrap_or_default();
+        let mut written = self.versions;
+        for (id, state) in &stored {
+            if let Some(v) = written.iter_mut().find(|v| v.id == *id) {
+                v.state = Some(state.clone());
+            }
+        }
+        written.retain(|v| v.state.is_some());
+        let mut pieces = self.pieces.lock().ok()?;
+        let (pictures, fonts) = pieces.needs(written.iter().filter_map(|v| v.state.as_ref()))?;
+        let pack = pieces.new_pack(&Head { at: self.at, versions: written.clone() });
+        Some((Carry { packs: vec![pack], pictures, fonts, paused: false }, BatchDone { stored, changes: self.changes, written, at: self.at }))
+    }
+}
+
+/// The whole history for a file written anew.
+#[derive(Clone)]
+struct Whole {
+    head: Head,
+    paused: bool,
+    pieces: Arc<Mutex<Pieces>>,
+}
+
+impl Whole {
+    fn carry(&self) -> Result<Carry, SaveProblem> {
+        let make = || {
+            let mut pieces = self.pieces.lock().ok()?;
+            let (pictures, fonts) = pieces.needs(self.head.versions.iter().filter_map(|v| v.state.as_ref()))?;
+            Some(Carry { packs: pieces.all_packs(&self.head)?, pictures, fonts, paused: self.paused })
+        };
+        make().ok_or_else(|| SaveProblem::NotConfirmed("the version history could not be read".to_string()))
+    }
 }
 
 type Streams = std::collections::BTreeMap<document::update::ObjectId, document::image::Span>;
@@ -100,8 +182,16 @@ struct SaveDone {
     target: PathBuf,
     changes: u64,
     before: FileLayout,
-    result: Result<(FileLayout, Streams), SaveProblem>,
+    result: Result<Added, SaveProblem>,
     stamp: Option<Stamp>,
+    batch: BatchDone,
+}
+
+/// What adding to the end of the file gave.
+struct Added {
+    layout: FileLayout,
+    streams: Streams,
+    packs: Vec<document::update::ObjectId>,
 }
 
 /// A file just written and read back in full: its pictures (as places in
@@ -110,6 +200,8 @@ struct Checked {
     images: std::collections::BTreeMap<String, document::image::ImageBytes>,
     originals: std::collections::BTreeMap<String, Arc<document::image::Original>>,
     file: Option<Arc<OpenFile>>,
+    /// The history read back, when one was written.
+    pieces: Option<Pieces>,
 }
 
 /// A tidy-up to run in the background: the whole file written anew, without
@@ -118,6 +210,7 @@ pub struct TidyJob {
     doc: Document,
     target: PathBuf,
     saves: u64,
+    history: Option<Whole>,
 }
 
 /// A finished tidy-up, to hand back to `Session::finish_tidy`.
@@ -136,9 +229,7 @@ impl TidyJob {
         name.push(self.target.file_name().unwrap_or_default());
         name.push(".tidy");
         let ready = self.target.with_file_name(name);
-        let result = save_whole_with_layout(&self.doc, &ready)
-            .map_err(|e| SaveProblem::Disk(e.to_string()))
-            .and_then(|layout| confirm(&ready, &self.doc).map(|checked| (layout, checked)));
+        let result = write_whole(&self.doc, self.history.as_ref(), &ready);
         if result.is_err() {
             let _ = fs::remove_file(&ready);
         }
@@ -178,6 +269,11 @@ impl Session {
             changes: 0,
             saving: None,
             open_file: None,
+            pieces: Arc::default(),
+            keeping: Keeping::No,
+            file_at: 0,
+            rewrite: false,
+            history_lost: false,
         }
     }
 
@@ -198,6 +294,7 @@ impl Session {
     pub fn mark_changed(&mut self) {
         self.changes += 1;
         self.state = SaveState::Pending;
+        self.history.note(&self.doc);
     }
 
     /// Does the document have changes that are not safely on disk?
@@ -266,9 +363,11 @@ impl Session {
         let own = self.file.as_deref().is_some_and(|f| same_file(f, &target));
         let Some(before) = self.layout.clone().filter(|_| own && self.stamp.is_some() && Stamp::of(&target) == self.stamp) else { return false };
         let (saved, changes) = (self.doc.saved_form().into_owned(), self.changes);
+        let batch = self.batch();
         let job = move || {
-            let result = add_to_end(&saved, &target, &before);
-            SaveDone { stamp: Stamp::of(&target), target, changes, before, result }
+            let (carry, batch) = batch.and_then(|b| b.carry(Some(STORE_FOR))).unzip();
+            let result = add_to_end(&saved, carry.as_ref(), &target, &before);
+            SaveDone { stamp: Stamp::of(&target), target, changes, before, result, batch: batch.unwrap_or_default() }
         };
         self.saving = std::thread::Builder::new().name("save".into()).spawn(job).ok();
         self.saving.is_some()
@@ -296,16 +395,20 @@ impl Session {
             self.layout = None;
             return;
         };
+        self.history.now_stored(done.batch.stored.clone(), done.batch.changes);
         if self.file.as_deref() != Some(done.target.as_path()) {
             return;
         }
         match done.result {
-            Ok((layout, streams)) => {
-                self.release_added(&done.before, &layout, &streams);
-                self.layout = Some(layout);
+            Ok(added) => {
+                self.release_added(&done.before, &added.layout, &added.streams);
+                self.history_added(&added, done.batch);
+                self.layout = Some(added.layout);
                 self.stamp = done.stamp;
                 self.saves += 1;
-                if self.changes == done.changes && self.state == SaveState::Pending {
+                // (Older versions still to be stored: another save follows.)
+                let all = self.keeping != Keeping::Yes || self.history.versions().values().all(|v| v.state.is_some());
+                if all && self.changes == done.changes && self.state == SaveState::Pending {
                     self.state = SaveState::Saved;
                 }
             }
@@ -333,9 +436,13 @@ impl Session {
         // to its end (if that fails, the whole file is written instead).
         let same = renaming.is_none() && self.file.is_some() && self.stamp.is_some() && Stamp::of(&target) == self.stamp;
         if let Some(layout) = self.layout.clone().filter(|_| same) {
-            if let Ok((new_layout, streams)) = add_to_end(&self.doc.saved_form(), &target, &layout) {
-                self.release_added(&layout, &new_layout, &streams);
-                self.layout = Some(new_layout);
+            let (carry, batch) = self.batch().and_then(|b| b.carry(None)).unzip();
+            let batch: BatchDone = batch.unwrap_or_default();
+            self.history.now_stored(batch.stored.clone(), batch.changes);
+            if let Ok(added) = add_to_end(&self.doc.saved_form(), carry.as_ref(), &target, &layout) {
+                self.release_added(&layout, &added.layout, &added.streams);
+                self.history_added(&added, batch);
+                self.layout = Some(added.layout);
                 self.stamp = Stamp::of(&target);
                 self.saves += 1;
                 return Ok(());
@@ -343,12 +450,17 @@ impl Session {
         }
         self.layout = None;
         // Saved with the pages shown, also while a master is edited.
-        let (layout, checked) = {
-            let saved = self.doc.saved_form();
-            let layout = save_whole_with_layout(&saved, &target).map_err(|e| SaveProblem::Disk(e.to_string()))?;
-            (layout, confirm(&target, &saved)?)
-        };
+        let mut history = self.whole_history();
+        if history.as_ref().is_some_and(|h| h.carry().is_err()) {
+            // The history cannot be read any more: the document itself is
+            // saved all the same.
+            history = None;
+            self.keeping = Keeping::No;
+            self.history_lost = true;
+        }
+        let (layout, checked) = write_whole(&self.doc.saved_form(), history.as_ref(), &target)?;
         self.layout = Some(layout);
+        self.whole_written(history);
         self.use_file(checked);
         self.saves += 1;
 
@@ -401,6 +513,175 @@ impl Session {
             }
         }
         self.open_file = checked.file;
+        if let Some(pieces) = checked.pieces {
+            self.pieces = Arc::new(Mutex::new(pieces));
+        }
+    }
+
+    // --- Version history ---------------------------------------------------
+
+    /// What the next save adds to the history in the file.
+    fn batch(&self) -> Option<Batch> {
+        (self.keeping == Keeping::Yes).then(|| Batch {
+            unstored: self.history.unstored(&self.doc),
+            versions: self.history.unwritten(),
+            at: self.history.here(),
+            changes: self.history.changes,
+            pieces: self.pieces.clone(),
+        })
+    }
+
+    /// A batch is safely in the file: its pieces are read from there.
+    fn history_added(&mut self, added: &Added, batch: BatchDone) {
+        let (Some(file), Some(span)) = (&self.open_file, added.packs.last().and_then(|id| added.streams.get(id))) else { return };
+        if self.pieces.lock().is_ok_and(|mut p| p.written(PackBytes::InFile(file.clone(), *span))) {
+            self.history.written(&batch.written);
+            self.file_at = batch.at;
+        }
+    }
+
+    /// The history as a file written whole holds it (None: it has none).
+    fn whole_history(&mut self) -> Option<Whole> {
+        let at = match self.keeping {
+            Keeping::No => return None,
+            Keeping::Yes => {
+                let changes = self.history.changes;
+                let done = self.history.unstored(&self.doc).map(|u| u.store(&self.pieces, None)).unwrap_or_default();
+                self.history.now_stored(done, changes);
+                self.history.here()
+            }
+            Keeping::Paused => self.file_at,
+        };
+        let new: std::collections::HashSet<u64> = if self.keeping == Keeping::Paused { self.history.unwritten().iter().map(|v| v.id).collect() } else { Default::default() };
+        let versions = self.history.versions().values().filter(|v| v.state.is_some() && !new.contains(&v.id)).cloned().collect();
+        Some(Whole { head: Head { at, versions }, paused: self.keeping == Keeping::Paused, pieces: self.pieces.clone() })
+    }
+
+    fn whole_written(&mut self, history: Option<Whole>) {
+        self.rewrite = false;
+        if let Some(h) = history {
+            self.history.written(&h.head.versions);
+            self.file_at = h.head.at;
+        }
+    }
+
+    /// The history found in the file this document was read from.
+    fn take_history(&mut self, found: Option<InFile>) {
+        let Some(found) = found else { return };
+        let Some((pieces, heads)) = Pieces::read(&found.packs) else { return };
+        let Some(at) = heads.last().map(|h| h.at) else { return };
+        // (Listed again with a new name: the newest counts.)
+        let versions: std::collections::BTreeMap<u64, Version> = heads.into_iter().flat_map(|h| h.versions).map(|v| (v.id, v)).collect();
+        self.history = History::from_file(versions.into_values().collect(), (!found.paused).then_some(at), at);
+        self.history.thin(document::history::now());
+        self.pieces = Arc::new(Mutex::new(pieces));
+        self.keeping = if found.paused { Keeping::Paused } else { Keeping::Yes };
+        self.file_at = at;
+        for (key, bytes) in found.fonts {
+            self.doc.font_data.entry(key).or_insert(bytes);
+        }
+    }
+
+    pub fn keeping(&self) -> Keeping {
+        self.keeping
+    }
+
+    /// The document's switch. Off with `forget`: the file loses what it has
+    /// of the history (this window still knows it until it is closed).
+    pub fn keep_history(&mut self, on: bool, forget: bool) {
+        self.finish_saving();
+        let before = self.keeping;
+        self.keeping = match (on, before) {
+            (true, _) => Keeping::Yes,
+            (false, Keeping::No) => Keeping::No,
+            (false, _) if forget => Keeping::No,
+            (false, _) => Keeping::Paused,
+        };
+        if self.keeping == before {
+            return;
+        }
+        if before == Keeping::No && self.pieces.lock().is_ok_and(|p| p.has_packs()) {
+            // (Pieces of an earlier file: written whole, with all of them.)
+            self.layout = None;
+        }
+        match (self.keeping, self.layout.as_mut()) {
+            (Keeping::No, layout) => {
+                if let Ok(mut p) = self.pieces.lock() {
+                    p.into_memory();
+                }
+                self.history.nothing_written();
+                // The next save no longer names it; then the file is
+                // written anew without it.
+                if let Some(l) = layout {
+                    l.history = None;
+                }
+                self.rewrite = true;
+            }
+            (Keeping::Paused, Some(l)) => {
+                if let Some(h) = &mut l.history {
+                    h.paused = true;
+                }
+            }
+            _ => {}
+        }
+        self.mark_changed();
+    }
+
+    /// Goes to another version of the document (one undo step).
+    pub fn go_to_version(&mut self, id: u64) -> bool {
+        let Ok(mut pieces) = self.pieces.lock() else { return false };
+        self.history.go_to(&mut self.doc, id, &mut pieces)
+    }
+
+    /// The document as it was at a version.
+    pub fn document_at(&self, id: u64) -> Option<Document> {
+        self.history.document_at(&self.doc, id, &mut *self.pieces.lock().ok()?)
+    }
+
+    /// Names a version (None or empty: no name).
+    pub fn name_version(&mut self, id: u64, name: &str) -> bool {
+        let name = Some(name.trim()).filter(|n| !n.is_empty()).map(str::to_string);
+        let done = self.history.set_name(id, name);
+        if done && self.keeping == Keeping::Yes {
+            self.mark_changed();
+        }
+        done
+    }
+
+    /// How many versions "Clear old versions" takes away, and about how
+    /// many bytes smaller the file gets.
+    pub fn old_versions(&self) -> (usize, u64) {
+        let here = self.history.here();
+        let stays = |v: &&Version| v.id == here || v.name.is_some();
+        let versions = self.history.versions();
+        let count = versions.values().filter(|v| !stays(v)).count();
+        if self.keeping == Keeping::No {
+            return (count, 0);
+        }
+        let Ok(mut pieces) = self.pieces.lock() else { return (count, 0) };
+        let Some((all, _)) = pieces.needs(versions.values().filter_map(|v| v.state.as_ref())) else { return (count, 0) };
+        let Some((kept, _)) = pieces.needs(versions.values().filter(stays).filter_map(|v| v.state.as_ref())) else { return (count, 0) };
+        let kept: std::collections::HashSet<String> = kept.into_iter().chain(document::image::used_images(&self.doc)).collect();
+        let pictures: u64 = all.iter().filter(|k| !kept.contains(*k)).filter_map(|k| self.doc.image_data.get(k)).map(|d| d.size_in_file()).sum();
+        // (Of the states themselves, those that stay take their share.)
+        let states = pieces.bytes_in_file() * count as u64 / versions.len().max(1) as u64;
+        (count, pictures + states)
+    }
+
+    /// Clears all versions but the current one and the named ones, for good.
+    pub fn clear_versions(&mut self) {
+        self.finish_saving();
+        if self.history.clear() && self.keeping != Keeping::No {
+            self.rewrite = true;
+            self.mark_changed();
+        }
+    }
+
+    /// Writes a copy of the document to `path`, with its history or without.
+    pub fn save_copy(&mut self, path: &Path, with_history: bool) -> Result<(), SaveProblem> {
+        self.finish_saving();
+        let history = if with_history { self.whole_history() } else { None };
+        write_whole(&self.doc.saved_form(), history.as_ref(), path).map(|_| ())
     }
 
     /// How many pictures are kept in memory (not read from the file).
@@ -410,11 +691,11 @@ impl Session {
 
     /// A tidy-up to run in the background, when the replaced parts in the
     /// file have added up (`FileLayout::tidy_due`) and everything is saved.
-    pub fn tidy_job(&self) -> Option<TidyJob> {
-        if self.state != SaveState::Saved || !self.layout.as_ref().is_some_and(FileLayout::tidy_due) {
+    pub fn tidy_job(&mut self) -> Option<TidyJob> {
+        if self.state != SaveState::Saved || !self.layout.as_ref().is_some_and(|l| self.rewrite || l.tidy_due()) {
             return None;
         }
-        Some(TidyJob { doc: self.doc.saved_form().into_owned(), target: self.file.clone()?, saves: self.saves })
+        Some(TidyJob { doc: self.doc.saved_form().into_owned(), target: self.file.clone()?, saves: self.saves, history: self.whole_history() })
     }
 
     /// A background tidy-up finished: its file replaces the library file if
@@ -432,6 +713,7 @@ impl Session {
                 }
                 self.layout = Some(layout);
                 self.use_file(checked);
+                self.rewrite = false;
                 self.stamp = Stamp::of(&done.target);
             }
             _ => {
@@ -450,14 +732,20 @@ impl Session {
     /// is (it is complete either way).
     pub fn tidy_now(&mut self) {
         let Some(layout) = &self.layout else { return };
-        let used: std::collections::HashSet<String> = document::image::used_images(&self.doc).into_iter().collect();
+        let mut used: std::collections::HashSet<String> = document::image::used_images(&self.doc).into_iter().collect();
+        if self.keeping != Keeping::No {
+            let states = self.history.versions().values().filter_map(|v| v.state.as_ref());
+            let Some((older, _)) = self.pieces.lock().ok().and_then(|mut p| p.needs(states)) else { return };
+            used.extend(older);
+        }
         let clear: Vec<String> = document::clear::used(&self.doc).iter().map(|(k, c)| c.key(k)).collect();
         let unused = layout.images.keys().any(|k| !used.contains(k) && !clear.contains(k));
-        if self.state != SaveState::Saved || (!layout.tidy_due_on_close() && !unused) {
+        if self.state != SaveState::Saved || (!layout.tidy_due_on_close() && !unused && !self.rewrite) {
             return;
         }
         let Some(target) = self.file.clone() else { return };
-        let done = TidyJob { doc: self.doc.saved_form().into_owned(), target, saves: self.saves }.run();
+        let history = self.whole_history();
+        let done = TidyJob { doc: self.doc.saved_form().into_owned(), target, saves: self.saves, history }.run();
         self.finish_tidy(done);
     }
 
@@ -505,8 +793,8 @@ impl Session {
 /// added bytes read back from the disk are exactly the ones written, and
 /// the editable data in them is exactly this document. (The whole file is
 /// read back and checked at each tidy-up.)
-fn add_to_end(saved: &Document, target: &Path, layout: &FileLayout) -> Result<(FileLayout, Streams), SaveProblem> {
-    let update = document::update::Prepared::update(saved, layout).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+fn add_to_end(saved: &Document, carry: Option<&Carry>, target: &Path, layout: &FileLayout) -> Result<Added, SaveProblem> {
+    let update = document::update::Prepared::update_with(saved, layout, carry).map_err(|e| SaveProblem::Disk(e.to_string()))?;
     let written = append_and_check(target, layout.len, &update).map_err(|e| SaveProblem::Disk(e.to_string()))?;
     let envelope: serde_json::Value =
         serde_json::from_slice(update.json()).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
@@ -518,11 +806,18 @@ fn add_to_end(saved: &Document, target: &Path, layout: &FileLayout) -> Result<(F
     if data != without_bytes(saved) {
         return Err(SaveProblem::NotConfirmed("the document data differs".to_string()));
     }
-    Ok((written.layout, written.streams))
+    Ok(Added { layout: written.layout, streams: written.streams, packs: written.packs })
+}
+
+/// Writes a whole file and reads all of it back.
+fn write_whole(saved: &Document, history: Option<&Whole>, target: &Path) -> Result<(FileLayout, Checked), SaveProblem> {
+    let carry = history.map(Whole::carry).transpose()?;
+    let layout = save_whole_with_history(saved, carry.as_ref(), target).map_err(|e| SaveProblem::Disk(e.to_string()))?;
+    Ok((layout, confirm(target, saved, history.zip(carry.as_ref()))?))
 }
 
 /// Read the file back and check that it holds exactly this document.
-fn confirm(path: &Path, doc: &Document) -> Result<Checked, SaveProblem> {
+fn confirm(path: &Path, doc: &Document, history: Option<(&Whole, &Carry)>) -> Result<Checked, SaveProblem> {
     let loaded =
         open_checked_from_path(path).map_err(|e| SaveProblem::NotConfirmed(e.to_string()))?;
     if loaded.status != ContentStatus::Unchanged {
@@ -548,7 +843,9 @@ fn confirm(path: &Path, doc: &Document) -> Result<Checked, SaveProblem> {
     }
     // Every picture a shape uses came back exactly: read from the file and
     // checked against its key (which covers every byte).
-    for key in document::image::used_images(doc) {
+    let older = history.map_or(&[][..], |(_, c)| &c.pictures);
+    let shown = document::image::used_images(doc);
+    for key in shown.iter().chain(older.iter().filter(|k| !shown.contains(k))).cloned() {
         if doc.image_data.contains_key(&key) && !loaded_images.get(&key).is_some_and(|d| d.in_memory().is_some_and(|m| m.key() == key)) {
             return Err(SaveProblem::NotConfirmed("a picture did not come back exactly".to_string()));
         }
@@ -560,7 +857,20 @@ fn confirm(path: &Path, doc: &Document) -> Result<Checked, SaveProblem> {
             }
         }
     }
-    Ok(Checked { images: loaded_images, originals: loaded_originals, file: loaded.file })
+    // The history: the same versions, and every piece they need.
+    let pieces = match (history, &loaded.history) {
+        (None, None) => None,
+        (Some((whole, _)), Some(found)) => {
+            let differs = || SaveProblem::NotConfirmed("the version history differs".to_string());
+            let (mut pieces, heads) = Pieces::read(&found.packs).ok_or_else(differs)?;
+            if heads.last() != Some(&whole.head) || pieces.all_packs(&whole.head).is_none() {
+                return Err(differs());
+            }
+            Some(pieces)
+        }
+        _ => return Err(SaveProblem::NotConfirmed("the version history differs".to_string())),
+    };
+    Ok(Checked { images: loaded_images, originals: loaded_originals, file: loaded.file, pieces })
 }
 
 /// The document without its font and picture bytes (which are not part of
@@ -602,7 +912,7 @@ pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
 fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
     let loaded = open_checked_from_path(path)?;
     let changed_outside = loaded.status == ContentStatus::ChangedOutside;
-    let (recovered, layout, open_file) = (loaded.recovered, loaded.layout, loaded.file);
+    let (recovered, layout, open_file, history) = (loaded.recovered, loaded.layout, loaded.file, loaded.history);
     let doc = loaded.document;
 
     if let Some(lib) = library.filter(|lib| library::is_in_library(lib, path)) {
@@ -610,7 +920,7 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| library::new_document_name(Some(lib)));
-        let session = Session {
+        let mut session = Session {
             doc,
             history: History::new(),
             name,
@@ -629,7 +939,13 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
             changes: 0,
             saving: None,
             open_file,
+            pieces: Arc::default(),
+            keeping: Keeping::No,
+            file_at: 0,
+            rewrite: false,
+            history_lost: false,
         };
+        session.take_history(history);
         return Ok(Opened {
             session,
             changed_outside,
@@ -648,7 +964,7 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
         let existing = library::file_for(lib, &stem);
         if let Ok(copy) = open_checked_from_path(&existing) {
             if copy.document == doc && copy.status == ContentStatus::Unchanged {
-                let session = Session {
+                let mut session = Session {
                     doc,
                     history: History::new(),
                     name: stem,
@@ -660,7 +976,13 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
                     changes: 0,
                     saving: None,
                     open_file: copy.file,
+                    pieces: Arc::default(),
+                    keeping: Keeping::No,
+                    file_at: 0,
+                    rewrite: false,
+            history_lost: false,
                 };
+                session.take_history(copy.history);
                 return Ok(Opened {
                     session,
                     changed_outside,
@@ -670,7 +992,7 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
         }
     }
 
-    let session = Session {
+    let mut session = Session {
         doc,
         history: History::new(),
         name: library::unique_name(library, &stem),
@@ -682,7 +1004,13 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
         changes: 0,
         saving: None,
         open_file: None,
+        pieces: Arc::default(),
+        keeping: Keeping::No,
+        file_at: 0,
+        rewrite: false,
+            history_lost: false,
     };
+    session.take_history(history);
     Ok(Opened {
         session,
         changed_outside,
@@ -844,7 +1172,7 @@ mod tests {
         assert!(s.dead_bytes() > 0);
         assert_eq!(document::file::open_from_path(&file).unwrap(), s.doc);
         // Tidying up: the whole file anew, as small as the first time.
-        let job = TidyJob { doc: s.doc.clone(), target: file.clone(), saves: s.saves };
+        let job = TidyJob { doc: s.doc.clone(), target: file.clone(), saves: s.saves, history: None };
         s.finish_tidy(job.run());
         assert_eq!(s.dead_bytes(), 0);
         assert!(fs::metadata(&file).unwrap().len() <= first + 64);
@@ -1025,7 +1353,7 @@ mod tests {
         let mut s = Session::new(picture_doc(), Some(&lib));
         s.mark_changed();
         s.save_now(Some(&lib));
-        let job = TidyJob { doc: s.doc.clone(), target: s.file().unwrap().to_path_buf(), saves: s.saves };
+        let job = TidyJob { doc: s.doc.clone(), target: s.file().unwrap().to_path_buf(), saves: s.saves, history: None };
         move_first(&mut s, 30.0);
         s.save_now(Some(&lib));
         s.finish_tidy(job.run());
@@ -1258,5 +1586,185 @@ mod tests {
         // ...until the user chooses to save over it.
         assert_eq!(s.overwrite_changed_file(Some(&lib)), &SaveState::Saved);
         assert_eq!(document::file::open_from_path(&file).unwrap(), s.doc);
+    }
+
+    // --- Version history ---
+
+    fn step(s: &mut Session, mm: f64) {
+        let id = s.doc.pages[0].objects[0].id;
+        let c = document::edit::Command::Move { ids: vec![id], dx: Length::from_mm(mm), dy: Length::from_mm(0.0) };
+        s.history.execute(&mut s.doc, c).unwrap();
+        s.mark_changed();
+    }
+
+    fn reopened(s: &Session, lib: &Path) -> Session {
+        let opened = open(s.file().unwrap(), Some(lib)).unwrap();
+        assert!(!opened.changed_outside);
+        opened.session
+    }
+
+    /// Goes to every version and compares it with what it was.
+    fn check_all(s: &mut Session, states: &[(u64, Document)]) {
+        let home = s.history.here();
+        for (id, was) in states {
+            let there = s.document_at(*id).unwrap_or_else(|| panic!("version {id}"));
+            assert_eq!(without_bytes(&there.saved_form()).pages, was.pages, "version {id}");
+            if *id != s.history.here() {
+                assert!(s.go_to_version(*id));
+            }
+            assert_eq!(s.doc.pages, was.pages);
+        }
+        if home != s.history.here() {
+            s.go_to_version(home);
+        }
+    }
+
+    #[test]
+    fn the_history_is_in_the_file_only_when_it_is_switched_on() {
+        let lib = test_dir::fresh("history-switch");
+        let mut s = Session::new(Document::sample_pages(2), Some(&lib));
+        let mut states = vec![(s.history.here(), s.doc.clone())];
+        for k in 0..6 {
+            step(&mut s, 1.0 + k as f64);
+            states.push((s.history.here(), s.doc.clone()));
+            if k % 2 == 1 {
+                s.history.undo(&mut s.doc).unwrap();
+                s.mark_changed();
+            }
+            s.save_now(Some(&lib));
+        }
+        // Off (as a new document is): the file knows nothing, the window all.
+        assert_eq!((s.keeping(), reopened(&s, &lib).history.versions().len()), (Keeping::No, 1));
+        check_all(&mut s, &states);
+        // On: everything done in this window is kept, side lines too.
+        s.keep_history(true, false);
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let mut again = reopened(&s, &lib);
+        assert_eq!((again.keeping(), again.history.here()), (Keeping::Yes, s.history.here()));
+        assert_eq!(again.history.versions(), s.history.versions());
+        check_all(&mut again, &states);
+        // Going on after opening, with saves in the background.
+        for k in 0..3 {
+            step(&mut again, 20.0 + k as f64);
+            states.push((again.history.here(), again.doc.clone()));
+            assert!(again.save_in_background(Some(&lib)));
+            wait_saved(&mut again);
+            assert_eq!(again.state(), &SaveState::Saved);
+        }
+        // Written whole (a new name): still all there.
+        again.rename("Other", Some(&lib)).unwrap();
+        assert_eq!(again.save_now(Some(&lib)), &SaveState::Saved);
+        let mut third = reopened(&again, &lib);
+        check_all(&mut third, &states);
+        // Paused: what is there stays, nothing is added.
+        let n = third.history.versions().len();
+        third.keep_history(false, false);
+        step(&mut third, 3.0);
+        assert_eq!(third.save_now(Some(&lib)), &SaveState::Saved);
+        let paused = reopened(&third, &lib);
+        assert_eq!((paused.keeping(), paused.history.versions().len()), (Keeping::Paused, n + 1), "and the document as it is now");
+        assert_eq!(paused.doc.pages, third.doc.pages);
+        third.rename("Third", Some(&lib)).unwrap();
+        assert_eq!(third.save_now(Some(&lib)), &SaveState::Saved);
+        check_all(&mut reopened(&third, &lib), &states);
+        // On again: the steps made meanwhile are written too.
+        third.keep_history(true, false);
+        assert_eq!(third.save_now(Some(&lib)), &SaveState::Saved);
+        assert_eq!(reopened(&third, &lib).history.versions(), third.history.versions());
+        // Off and forgotten: gone from the file, but not from this window.
+        third.keep_history(false, true);
+        assert_eq!(third.save_now(Some(&lib)), &SaveState::Saved);
+        assert_eq!(reopened(&third, &lib).keeping(), Keeping::No);
+        let job = third.tidy_job().expect("written anew").run();
+        third.finish_tidy(job);
+        assert!(third.tidy_job().is_none());
+        let bytes = fs::read(third.file().unwrap()).unwrap();
+        assert!(!bytes.windows(17).any(|w| w == b"DesignAppVersions"), "nothing of it is left");
+        check_all(&mut third, &states);
+        // And on once more.
+        third.keep_history(true, false);
+        assert_eq!(third.save_now(Some(&lib)), &SaveState::Saved);
+        check_all(&mut reopened(&third, &lib), &states);
+    }
+
+    #[test]
+    fn old_versions_keep_their_pictures_until_they_are_cleared() {
+        let lib = test_dir::fresh("history-pictures");
+        let mut doc = Document::sample_pages(1);
+        // (Noise: it cannot be packed smaller.)
+        let mut x: u32 = 2463534242;
+        let noise = |_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        };
+        let data = (0..200 * 200 * 3u32).map(noise).collect();
+        let picture = document::image::ImageData::Pixels { width: 200, height: 200, look: document::image::Look::plain(3), data, alpha: None };
+        let key = picture.key();
+        let object = crate::images::placed(&mut doc, 0, picture, None, None, None);
+        let photo = object.id;
+        doc.pages[0].objects.push(object);
+        let mut s = Session::new(doc, Some(&lib));
+        s.keep_history(true, false);
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let with_photo = (s.history.here(), s.doc.clone());
+        s.history.execute(&mut s.doc, document::edit::Command::Delete { id: photo }).unwrap();
+        s.mark_changed();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        s.tidy_now();
+        // Written whole without the photo on any page: it is still there.
+        let mut s = reopened(&s, &lib);
+        s.rename("Moved", Some(&lib)).unwrap();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let mut s = reopened(&s, &lib);
+        assert_eq!(s.keeping(), Keeping::Yes);
+        assert!(s.go_to_version(with_photo.0));
+        assert_eq!(s.doc.pages, with_photo.1.pages);
+        assert_eq!(s.doc.image_data[&key].in_memory().expect("readable").key(), key);
+        s.history.undo(&mut s.doc).unwrap();
+        // A copy without the history does not hold it; one with it does.
+        let copy = lib.join("copy of it.pdf");
+        for with in [false, true] {
+            s.save_copy(&copy, with).unwrap();
+            let loaded = open_checked_from_path(&copy).unwrap();
+            assert_eq!((loaded.history.is_some(), loaded.document.image_data.contains_key(&key)), (with, with));
+        }
+        // A copy with it opened from elsewhere brings the history along.
+        let other = test_dir::fresh("history-other-library");
+        let mut opened = open(&copy, Some(&other)).unwrap().session;
+        assert_eq!(opened.save_now(Some(&other)), &SaveState::Saved);
+        assert_eq!(reopened(&opened, &other).history.versions().len(), 2);
+        // Cleared: the file gets smaller.
+        let (count, bytes) = s.old_versions();
+        assert!(count == 1 && bytes > 100_000, "{count} {bytes}");
+        let before = fs::metadata(s.file().unwrap()).unwrap().len();
+        s.clear_versions();
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        s.tidy_now();
+        assert!(fs::metadata(s.file().unwrap()).unwrap().len() + 100_000 < before);
+        assert_eq!(reopened(&s, &lib).history.versions().len(), 1);
+    }
+
+    #[test]
+    fn named_versions_stay_when_the_others_are_cleared() {
+        let lib = test_dir::fresh("history-names");
+        let mut s = Session::new(Document::sample_pages(1), Some(&lib));
+        s.keep_history(true, false);
+        for k in 0..4 {
+            step(&mut s, 1.0 + k as f64);
+            s.save_now(Some(&lib));
+        }
+        let named = (s.history.here() - 2, s.document_at(s.history.here() - 2).unwrap());
+        assert!(s.name_version(named.0, " Sent to the printer "));
+        s.save_now(Some(&lib));
+        let mut s = reopened(&s, &lib);
+        assert_eq!(s.history.versions()[&named.0].name.as_deref(), Some("Sent to the printer"));
+        s.clear_versions();
+        s.save_now(Some(&lib));
+        s.tidy_now();
+        let mut s = reopened(&s, &lib);
+        assert_eq!(s.history.versions().len(), 2);
+        check_all(&mut s, &[named]);
     }
 }

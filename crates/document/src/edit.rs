@@ -104,6 +104,10 @@ pub enum Command {
     SetItem { info: crate::items::ItemInfo },
     /// The settings an item does not share.
     SetOwn { item: Id, own: Box<crate::items::Own> },
+    /// The whole document as it was at another time (version history). The
+    /// bytes of pictures and fonts stay with the document; no ID is ever
+    /// handed out again.
+    SetWhole { doc: Box<Document> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +267,20 @@ impl Command {
             Command::SetScaled { state } => {
                 let old = state.swap_into(doc);
                 Ok(Command::SetScaled { state: Box::new(old) })
+            }
+            Command::SetWhole { doc: mut new } => {
+                new.next_id = new.next_id.max(doc.next_id);
+                // (What the document holds now counts: a picture may have
+                // been written to the file since.)
+                fn hand_over<V>(from: &mut std::collections::BTreeMap<String, V>, to: &mut std::collections::BTreeMap<String, V>) {
+                    to.append(from);
+                }
+                hand_over(&mut doc.image_data, &mut new.image_data);
+                hand_over(&mut doc.font_data, &mut new.font_data);
+                hand_over(&mut doc.originals, &mut new.originals);
+                hand_over(&mut doc.picture_kinds, &mut new.picture_kinds);
+                let old = std::mem::replace(doc, *new);
+                Ok(Command::SetWhole { doc: Box::new(old) })
             }
             Command::SetPpi { ppi } => {
                 let old = std::mem::replace(&mut doc.ppi, ppi);

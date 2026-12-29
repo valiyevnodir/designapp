@@ -325,7 +325,7 @@ impl Document {
     pub(crate) fn before_change(&self, command: &Command) -> Option<Before> {
         fn sets_own(c: &Command) -> bool {
             match c {
-                Command::SetOwn { .. } => true,
+                Command::SetOwn { .. } | Command::SetWhole { .. } => true,
                 Command::Batch(all) => all.iter().any(sets_own),
                 _ => false,
             }

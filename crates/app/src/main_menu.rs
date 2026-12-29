@@ -125,6 +125,7 @@ impl App {
     fn menu_entries(&self) -> Vec<MenuEntry> {
         use MenuEntry as E;
         let selected = !self.canvas.tool.selection.ids.is_empty();
+        let whole = self.whole_item_selected();
         let typing = self.is_editing_text();
         let text = typing || editor::text_style::read(&self.session.doc, &self.canvas.tool.selection.ids, None).is_some();
         let history = &self.session.history;
@@ -153,10 +154,10 @@ impl App {
                     E::action(UNDO, &tr!("menu-undo"), "Ctrl+Z", history.can_undo()),
                     E::action(REDO, &tr!("menu-redo"), "Ctrl+Shift+Z", history.can_redo()),
                     E::action(CUT, &tr!("menu-cut"), "Ctrl+X", selected || typing).line(),
-                    E::action(COPY, &tr!("menu-copy"), "Ctrl+C", selected || typing),
+                    E::action(COPY, &tr!("menu-copy"), "Ctrl+C", selected || typing || whole),
                     E::action(PASTE, &tr!("menu-paste"), "Ctrl+V", true),
-                    E::action(DUPLICATE, &tr!("menu-duplicate"), "Ctrl+D", selected && !typing),
-                    E::action(DELETE, &tr!("menu-delete"), &tr!("key-delete"), selected && !typing),
+                    E::action(DUPLICATE, &tr!("menu-duplicate"), "Ctrl+D", (selected && !typing) || whole),
+                    E::action(DELETE, &tr!("menu-delete"), &tr!("key-delete"), (selected && !typing) || whole),
                     E::action(SELECT_ALL, &tr!("menu-select-all"), "Ctrl+A", true).line(),
                     E::action(FIND, &tr!("menu-find"), "Ctrl+F", true),
                 ],
@@ -426,14 +427,15 @@ impl App {
     pub fn context_entries(&self) -> Vec<MenuEntry> {
         type E = MenuEntry;
         let selected = !self.canvas.tool.selection.ids.is_empty();
+        let whole = self.whole_item_selected();
         let typing = self.is_editing_text();
         let edit = selected && !typing;
         let mut out = vec![
             E::action(CUT, &tr!("menu-cut"), "Ctrl+X", selected || typing),
-            E::action(COPY, &tr!("menu-copy"), "Ctrl+C", selected || typing),
+            E::action(COPY, &tr!("menu-copy"), "Ctrl+C", selected || typing || whole),
             E::action(PASTE, &tr!("menu-paste"), "Ctrl+V", true),
-            E::action(DUPLICATE, &tr!("menu-duplicate"), "Ctrl+D", edit),
-            E::action(DELETE, &tr!("menu-delete"), &tr!("key-delete"), edit),
+            E::action(DUPLICATE, &tr!("menu-duplicate"), "Ctrl+D", edit || whole),
+            E::action(DELETE, &tr!("menu-delete"), &tr!("key-delete"), edit || whole),
         ];
         if typing {
             out.push(E::group(&tr!("menu-insert"), self.insert_entries()).line());
@@ -602,11 +604,12 @@ impl App {
             }
             PASTE => self.paste_clipboard(),
             DUPLICATE => self.press_shortcut(true, false, false, 'd'),
+            DELETE if self.whole_item_selected() => self.delete_item(),
             DELETE => self.delete_selection(),
             SELECT_ALL => self.press_shortcut(true, false, false, 'a'),
             FIND => self.open_find(false),
             FIT => {
-                self.viewport.fit();
+                self.fit_view();
                 self.update_overlay();
             }
             ZOOM_IN => self.zoom_step(true),

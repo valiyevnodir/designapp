@@ -492,16 +492,15 @@ pub fn new_item(doc: &mut Document) -> (Command, Id) {
     (insert_right(doc, item, None), id)
 }
 
-/// A copy of the active item with new IDs, to its right (or the nearest
-/// free place).
-pub fn duplicate(doc: &mut Document) -> Option<(Command, Id)> {
+/// The active item as it would wait: for the clipboard, or to copy it.
+pub fn snapshot(doc: &Document) -> Option<Item> {
     if doc.item.loose || doc.editing.is_some() {
         return None;
     }
     let mut waiting = doc.clone();
     waiting.forget_equal();
     waiting.swap_own();
-    let mut item = Item {
+    Some(Item {
         info: waiting.item,
         page_size: doc.page_size,
         facing_pages: doc.facing_pages,
@@ -511,12 +510,29 @@ pub fn duplicate(doc: &mut Document) -> Option<(Command, Id)> {
         pages: waiting.pages,
         own: waiting.own,
         text_use: TextUse::default(),
-    };
+    })
+}
+
+/// Where a copied item goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTo {
+    /// Right of the item it was copied from (or the nearest free place).
+    Beside,
+    /// Moved this far from it (Alt+drag), sliding to a free place.
+    Moved(Length, Length),
+}
+
+/// A copy of an item of this file (`snapshot`) with new IDs.
+pub fn insert_copy(doc: &mut Document, mut item: Item, to: CopyTo) -> (Command, Id) {
+    // Masters deleted since it was copied: its pages do without.
+    let known: Vec<Id> = doc.masters.iter().map(|m| m.id).collect();
+    item.own.masters.retain(|m| known.contains(&m.id));
     // (Its own versions of masters keep the shared ones' IDs.) Linked frames
     // keep pointing at each other.
     let mut new_ids = std::collections::HashMap::new();
     for page in &mut item.pages {
         page.id = doc.new_id();
+        page.master = page.master.filter(|m| known.contains(m));
         for o in &mut page.objects {
             let mut old = Vec::new();
             crate::model::for_each_object(std::slice::from_ref(o), &mut |x| old.push(x.id));
@@ -529,13 +545,27 @@ pub fn duplicate(doc: &mut Document) -> Option<(Command, Id)> {
         }
     }
     crate::flow::renamed(&mut item.pages, &new_ids);
+    let from = item.area();
     let id = doc.new_id();
-    item.info.id = id;
-    if is_plain_name(&shown_name(&doc.item)) {
+    if is_plain_name(&shown_name(&item.info)) {
         item.info.name = next_name(doc);
     }
-    let beside = area_of(&doc.item, &doc.pages, doc.facing_pages);
-    Some((insert_right(doc, item, beside), id))
+    item.info.id = id;
+    if let (CopyTo::Moved(dx, dy), Some(a)) = (to, from) {
+        let there = Bounds { left: a.left + dx, right: a.right + dx, top: a.top + dy, bottom: a.bottom + dy };
+        let slide = free_place(&taken_by_others(doc, id), &there, item.pages.len() > 1, -dx);
+        (item.info.x, item.info.y) = (item.info.x + dx + slide, item.info.y + dy);
+        let index = loose_index(doc).unwrap_or(doc.item_count());
+        return (Command::InsertItem { index, item: Box::new(item) }, id);
+    }
+    (insert_right(doc, item, from), id)
+}
+
+/// A copy of the active item with new IDs, to its right (or the nearest
+/// free place).
+pub fn duplicate(doc: &mut Document) -> Option<(Command, Id)> {
+    let item = snapshot(doc)?;
+    Some(insert_copy(doc, item, CopyTo::Beside))
 }
 
 /// Puts an item right of `beside` (else right of everything), sliding to
@@ -549,9 +579,11 @@ fn insert_right(doc: &Document, mut item: Item, beside: Option<Bounds>) -> Comma
     if let Some(own) = item.area() {
         item.info.x = right + gap - own.left;
     }
+    // Always on to the right, until there is room.
     let taken = taken_by_others(doc, item.info.id);
-    if let Some(a) = item.area() {
-        item.info.x = item.info.x + free_place(&taken, &a, item.pages.len() > 1, Length::from_units(0));
+    let strip = item.pages.len() > 1;
+    while let Some((t, a)) = item.area().and_then(|a| Some((taken.iter().find(|t| in_the_way(t, &(a, strip)))?.0, a))) {
+        item.info.x = item.info.x + t.right + gap - a.left;
     }
     let index = loose_index(doc).unwrap_or(doc.item_count());
     Command::InsertItem { index, item: Box::new(item) }
@@ -718,30 +750,38 @@ pub fn rehome(doc: &mut Document, page: usize, ids: &[Id]) -> Option<(Command, I
             touched.first().copied()
         }
     };
+    match target {
+        Some(f) if f.item == doc.place => None,
+        None if doc.item.loose => None,
+        to => hand_over(doc, moving, to, |at, _| (px - at.0, py - at.1)),
+    }
+}
+
+/// The objects taken out of the active item and put on a page of another
+/// item (`to`), or (None) among the loose objects. `shift` says how far they
+/// move, from where that page's corner lies on the canvas and its size.
+fn hand_over(doc: &mut Document, moving: Vec<Object>, to: Option<Found>, shift: impl Fn((Length, Length), Size) -> (Length, Length)) -> Option<(Command, Id, usize)> {
     let mut commands: Vec<Command> = moving.iter().map(|o| Command::Delete { id: o.id }).collect();
     let mut first = Vec::new();
-    let (item, page_id, count, at, index) = match target {
-        Some(f) if f.item == doc.place => return None,
+    let zero = (Length::from_units(0), Length::from_units(0));
+    let (item, page_id, count, at, size, index) = match to {
         Some(f) => {
             let (info, pages, facing) = doc.items().nth(f.item)?;
+            let page = pages.get(f.page)?;
             let (x, y) = crate::pages::column(pages, facing)[f.page];
-            (info.id, pages[f.page].id, pages[f.page].objects.len(), (info.x + x, info.y + y), f.page)
+            (info.id, page.id, page.objects.len(), (info.x + x, info.y + y), page.size(), f.page)
         }
-        None if doc.item.loose => return None,
-        None => {
-            let zero = (Length::from_units(0), Length::from_units(0));
-            match loose_index(doc).and_then(|i| doc.items().nth(i)) {
-                Some((info, pages, _)) => (info.id, pages[0].id, pages[0].objects.len(), zero, 0),
-                None => {
-                    let holder = loose_item(doc);
-                    let found = (holder.info.id, holder.pages[0].id, 0, zero, 0);
-                    first.push(Command::InsertItem { index: doc.item_count(), item: Box::new(holder) });
-                    found
-                }
+        None => match loose_index(doc).and_then(|i| doc.items().nth(i)) {
+            Some((info, pages, _)) => (info.id, pages[0].id, pages[0].objects.len(), zero, pages[0].size(), 0),
+            None => {
+                let holder = loose_item(doc);
+                let found = (holder.info.id, holder.pages[0].id, 0, zero, holder.page_size, 0);
+                first.push(Command::InsertItem { index: doc.item_count(), item: Box::new(holder) });
+                found
             }
-        }
+        },
     };
-    let (dx, dy) = (px - at.0, py - at.1);
+    let (dx, dy) = shift(at, size);
     let there = (count..)
         .zip(moving)
         .map(|(index, mut o)| {
@@ -753,6 +793,56 @@ pub fn rehome(doc: &mut Document, page: usize, ids: &[Id]) -> Option<(Command, I
     commands.push(Command::InItem { item, command: Box::new(Command::Batch(there)) });
     first.append(&mut commands);
     Some((Command::InItem { item: doc.item.id, command: Box::new(Command::Batch(first)) }, item, index))
+}
+
+/// Objects of the active item (at any depth) sent somewhere else from the
+/// layer list: onto a page of another item, or (None) out of every page.
+/// On a page they keep their place on the page; loose ones keep their place
+/// on the canvas if that is on the page, else they go to its middle. Sent
+/// out of the pages they go right of everything. Linked frames stay.
+pub fn send(doc: &mut Document, ids: &[Id], to: Option<Found>) -> Option<(Command, Id, usize)> {
+    if doc.editing.is_some() || to.is_some_and(|f| f.item == doc.place) || (to.is_none() && doc.item.loose) {
+        return None;
+    }
+    fn outermost(list: &[Object], ids: &[Id], out: &mut Vec<Object>) {
+        for o in list {
+            if ids.contains(&o.id) {
+                out.push(o.clone());
+            } else {
+                outermost(o.children(), ids, out);
+            }
+        }
+    }
+    let mut moving = Vec::new();
+    let page = doc.pages.iter().position(|p| {
+        outermost(&p.objects, ids, &mut moving);
+        !moving.is_empty()
+    })?;
+    let mut linked = false;
+    crate::model::for_each_object(&moving, &mut |o| linked |= crate::flow::is_linked(doc, o.id));
+    if linked {
+        return None;
+    }
+    let b = bounds_of_all(moving.iter())?;
+    let (px, py) = crate::pages::canvas_positions(doc)[page];
+    let half = |v: Length| Length::from_units(v.units() / 2);
+    if to.is_none() {
+        let right = doc.items().filter_map(|(i, p, f)| area_of(i, p, f)).map(|a| a.right).max().unwrap_or_default();
+        let x = right + Length::from_mm(20.0);
+        return hand_over(doc, moving, None, |_, _| (x - b.left, py));
+    }
+    let loose = doc.item.loose;
+    hand_over(doc, moving, to, |at, size| {
+        if !loose {
+            return (Length::from_units(0), Length::from_units(0));
+        }
+        let (dx, dy) = (px - at.0, py - at.1);
+        let on = |lo: Length, hi: Length, end: Length| hi > Length::from_units(0) && lo < end;
+        if on(b.left + dx, b.right + dx, size.width) && on(b.top + dy, b.bottom + dy, size.height) {
+            return (dx, dy);
+        }
+        (half(size.width) - half(b.left + b.right), half(size.height) - half(b.top + b.bottom))
+    })
 }
 
 /// Remove an item. It must not be the active one, nor the last with pages.
@@ -964,5 +1054,58 @@ mod tests {
         c.apply(&mut doc).unwrap();
         assert_eq!(left(&doc), mm(5.0));
         let _ = undo;
+    }
+
+    #[test]
+    fn objects_are_sent_between_items_from_the_list() {
+        let (mut doc, mut h, other) = two();
+        let id = doc.pages[0].objects[0].id;
+        let left = |doc: &Document| crate::bounds::bounds(doc.find_object(id).unwrap()).unwrap().left;
+        let was = left(&doc);
+        let (c, item, _) = send(&mut doc, &[id], Some(Found { item: 1, page: 0 })).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        assert_eq!(item, other);
+        doc.activate(1);
+        h.work_in(doc.item.id);
+        assert_eq!(left(&doc), was, "the same place on the page");
+        // Out of the pages: right of everything; and back, to the middle.
+        let (c, ..) = send(&mut doc, &[id], None).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        doc.activate(2);
+        h.work_in(doc.item.id);
+        assert_eq!(left(&doc), mm(365.0 + 20.0));
+        assert!(send(&mut doc, &[id], None).is_none());
+        let (c, ..) = send(&mut doc, &[id], Some(Found { item: 0, page: 0 })).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        doc.activate(0);
+        assert_eq!(left(&doc), mm(105.0 - 50.0), "100 mm wide, in the middle");
+        for _ in 0..3 {
+            h.undo(&mut doc).unwrap();
+        }
+        doc.activate(0);
+        assert_eq!(left(&doc), was);
+    }
+
+    #[test]
+    fn a_copied_item_can_come_back_after_it_was_deleted() {
+        let (mut doc, mut h, _) = two();
+        let copied = snapshot(&doc).unwrap();
+        doc.activate(1);
+        h.work_in(doc.item.id);
+        let c = delete(&doc, Id::default()).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        let (c, id) = insert_copy(&mut doc, copied.clone(), CopyTo::Beside);
+        h.execute(&mut doc, c).unwrap();
+        let i = doc.item_index(id).unwrap();
+        doc.activate(i);
+        assert_eq!((shown_name(&doc.item), doc.pages[0].objects.len()), ("Canvas 3".into(), copied.pages[0].objects.len()));
+        doc.check_ids().unwrap();
+        // Alt+drag: this far from the original, sliding when it is taken.
+        let copied = snapshot(&doc).unwrap();
+        let (x, y) = (copied.info.x, copied.info.y);
+        let (c, id) = insert_copy(&mut doc, copied, CopyTo::Moved(mm(0.0), mm(400.0)));
+        h.execute(&mut doc, c).unwrap();
+        let info = doc.items().find(|(i, ..)| i.id == id).unwrap().0.clone();
+        assert_eq!((info.x, info.y), (x, y + mm(400.0)));
     }
 }

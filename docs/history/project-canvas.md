@@ -40,3 +40,10 @@ Trap: the first test (27 Dec) said they were dropped. That was wrong: Scribus's 
 - **Guides across the file:** `Document::canvas_guides` (canvas positions, straight only). Dropped outside every page = such a guide; onto a page = that page's. `editor::guides::{Home, put}`. A guide let go on a ruler OR anywhere past it (menus, left panel) is deleted.
 - **Canvases line up** with each other, loose objects and canvas guides while dragged (red lines, pink equal gaps; `snap::{canvas_targets, move_item}`); loose objects line up with the canvases' pages. Canvases may touch.
 - **Speed of long texts:** it was the drawing, not the text engine (laying out 1.1 million letters takes 0.1 s). See `big-documents.md`.
+
+## After the owner's second test (29 Dec)
+
+- **List:** canvases, pages and groups that opened by themselves close again when something else is worked in; what was opened with its arrow stays open (`PagesPanel::by_hand`). A scrollbar. Dragged layers can go onto another canvas's row or page, from the loose objects onto a page, and out of every page (dropped on the "Canvas" title, a loose object or below the list): `items::send`. Linked text stays.
+- **A canvas selected by its name or row** (`App::whole_item_selected`; a click on its page does NOT select it): Delete / Backspace, Ctrl+C / X / V, Ctrl+D, Alt+drag (`items::{snapshot, insert_copy}`), and Alt shows the space to the canvas or loose object under the mouse. A copied canvas can only be pasted in the same window: only a number goes on the clipboard. The view does not jump for copies and deleting.
+- **"0" / Ctrl+0** among loose objects fits the selected ones (`App::fit_view`); the holder's own page is 1 mm large.
+- **Guides:** a click selects one (blue), Delete / Backspace takes it away. (It never worked before; only dragging onto the ruler.)

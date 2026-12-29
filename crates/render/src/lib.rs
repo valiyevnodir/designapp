@@ -91,6 +91,10 @@ pub struct Overlay {
     /// the canvas), and the place in the list of the one being moved.
     pub canvas_guide_preview: Option<document::model::Guide>,
     pub moving_canvas_guide: Option<usize>,
+    /// The selected guide (blue): on the canvas (its position there), or on
+    /// a page (the current page's positions).
+    pub marked_canvas_guide: Option<document::model::Guide>,
+    pub marked_guide: Option<document::model::Guide>,
     /// Nothing is selected, not even an item: no page has the blue edge.
     pub nothing_current: bool,
     /// Where the mouse is (window pixels), marked on the rulers.
@@ -495,7 +499,10 @@ fn draw_over(context: &mut RenderContext, doc: &Document, current: usize, overla
         let on_canvas = doc.canvas_guides.iter().enumerate().filter(|(i, _)| overlay.aids.guides && Some(*i) != overlay.moving_canvas_guide).map(|(_, g)| g);
         let across = pixel_factor.round().max(1.0);
         context.set_paint(GUIDE_COLOR);
-        for g in on_canvas.chain(&overlay.canvas_guide_preview) {
+        for g in on_canvas.chain(&overlay.canvas_guide_preview).chain(&overlay.marked_canvas_guide) {
+            if Some(g) == overlay.marked_canvas_guide.as_ref() {
+                context.set_paint(SELECTION_BLUE);
+            }
             let r = if g.vertical {
                 let x = (view.left + g.at.to_pt() * view.scale).round();
                 Rect::new(x, 0.0, x + across, height as f64)
@@ -515,7 +522,10 @@ fn draw_over(context: &mut RenderContext, doc: &Document, current: usize, overla
             draw_picture_ghost(context, doc, kind, &page_view, (width as f64, height as f64));
         }
         if let Some(guide) = overlay.guide_preview {
-            draw_guide_preview(context, doc, current, &guide, &page_view, pixel_factor);
+            draw_guide_preview(context, doc, current, &guide, &page_view, GUIDE_COLOR, pixel_factor);
+        }
+        if let Some(guide) = overlay.marked_guide {
+            draw_guide_preview(context, doc, current, &guide, &page_view, SELECTION_BLUE, pixel_factor);
         }
         draw_overlay(context, overlay, &page_view, pixel_factor);
         if overlay.rulers {
@@ -1008,10 +1018,10 @@ fn stroke_guide(ctx: &mut RenderContext, view: &View, seg: ((f64, f64), (f64, f6
 
 /// A guide being placed or moved (`guide` in the current page's positions):
 /// cyan, across the page or spread, like the guides.
-fn draw_guide_preview(ctx: &mut RenderContext, doc: &Document, current: usize, guide: &document::model::Guide, view: &View, pixel_factor: f64) {
+fn draw_guide_preview(ctx: &mut RenderContext, doc: &Document, current: usize, guide: &document::model::Guide, view: &View, color: AlphaColor<Srgb>, pixel_factor: f64) {
     let Some(seg) = document::aids::guide_segment(doc, current, guide) else { return };
     let width = pixel_factor.round().max(1.0);
-    ctx.set_paint(GUIDE_COLOR.multiply_alpha(line_strength(view.scale, width)));
+    ctx.set_paint(color.multiply_alpha(line_strength(view.scale, width)));
     stroke_guide(ctx, view, seg, pixel_factor);
 }
 

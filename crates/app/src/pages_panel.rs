@@ -130,12 +130,17 @@ pub struct PagesPanel {
     pub(crate) open_pages: HashSet<Id>,
     /// Canvases whose pages are listed.
     pub(crate) open_items: HashSet<Id>,
+    /// What was opened with its arrow: it stays open until it is closed
+    /// that way. Everything else opens and closes with the selection.
+    by_hand: HashSet<Id>,
     last_place: Option<usize>,
+    /// The scrollbar is dragged: the mouse and the scroll at the press.
+    bar_drag: Option<(f64, f64)>,
     /// The loose object the list last scrolled to.
     shown_loose: Option<Id>,
     open_groups: HashSet<Id>,
     /// The selection and current page the open state last followed.
-    last_selection: Vec<Id>,
+    pub(crate) last_selection: Vec<Id>,
     layers_current: Option<usize>,
     /// The last click on a layer row (for double-clicks).
     pub(crate) last_row_click: Option<(Instant, Id)>,
@@ -249,6 +254,17 @@ fn switch_rects(rect: &[f64; 4], width: f64) -> [(editor::layers::Switch, [f64; 
         (editor::layers::Switch::Hidden, [r - SWITCH_W, rect[1], r, rect[3]]),
         (editor::layers::Switch::Locked, [r - 2.0 * SWITCH_W, rect[1], r - SWITCH_W, rect[3]]),
     ]
+}
+
+/// An arrow was clicked: what was open closes, what was closed opens and
+/// stays open.
+fn toggle_by_hand(open: &mut HashSet<Id>, by_hand: &mut HashSet<Id>, id: Id) {
+    if open.remove(&id) {
+        by_hand.remove(&id);
+    } else {
+        open.insert(id);
+        by_hand.insert(id);
+    }
 }
 
 fn inside(r: &[f64; 4], p: (f64, f64)) -> bool {
@@ -441,6 +457,7 @@ impl App {
         use document::items::Top;
         for entry in document::items::top_level(doc) {
             let index = match entry {
+                Top::Item(index) if self.copying_item() && index + 1 == doc.item_count() => continue,
                 Top::Item(index) => index,
                 Top::Loose(id) => {
                     let object = doc.items().filter(|(i, ..)| i.loose).flat_map(|(_, pages, _)| &pages[0].objects).find(|o| o.id == id);
@@ -615,7 +632,7 @@ impl App {
 
     /// Something holds the panel (a page or layer drag, the width handle).
     pub fn panel_holding(&self) -> bool {
-        if self.pages.master_press.is_some() {
+        if self.pages.master_press.is_some() || self.pages.bar_drag.is_some() {
             return true;
         }
         self.pages.press.is_some() || self.pages.layer_press.is_some() || self.pages.resizing.is_some()
@@ -646,22 +663,26 @@ impl App {
         let selected = self.canvas.tool.selection.ids.clone();
         let current = self.viewport.page;
         let p = &mut self.pages;
-        if p.open_items.is_empty() && p.last_place.is_none() {
+        if p.last_place != Some(doc.place) {
+            p.last_place = Some(doc.place);
+            // The canvas worked in opens; the others close again.
+            p.open_items.retain(|id| p.by_hand.contains(id));
             p.open_items.insert(doc.item.id);
         }
-        p.last_place = Some(doc.place);
         let selection_changed = p.last_selection != selected;
         if p.layers_current != Some(current) {
             p.layers_current = Some(current);
             let current_id = doc.pages.get(current).map(|pg| pg.id);
             if selection_changed || selected.is_empty() {
-                p.open_pages.retain(|id| Some(*id) == current_id);
+                p.open_pages.retain(|id| Some(*id) == current_id || p.by_hand.contains(id));
             } else {
                 p.open_pages.extend(current_id);
             }
         }
         if selection_changed {
             p.last_selection = selected.clone();
+            // Groups and frames opened for an earlier selection close.
+            p.open_groups.retain(|id| p.by_hand.contains(id));
             if let Some(page) = selected.first().and_then(|id| document::pages::page_of_object(doc, *id)) {
                 p.open_pages.insert(doc.pages[page].id);
                 for id in &selected {
@@ -678,6 +699,19 @@ impl App {
         self.finish_text_edit();
         if !right && self.on_width_handle(p) {
             self.pages.resizing = Some((p.0, self.left_width()));
+            return;
+        }
+        // The scrollbar: its thumb is dragged; a click beside it goes there.
+        if let Some((track, thumb)) = self.scrollbar().filter(|(t, _)| !right && p.0 >= t[0] - 2.0 && p.0 <= t[2] + 1.0) {
+            if !(p.1 >= thumb[1] && p.1 < thumb[3]) {
+                let total = self.list_layout().total;
+                let middle = (thumb[3] - thumb[1]) / 2.0;
+                let room = (track[3] - track[1] - 2.0 * middle).max(1.0);
+                self.pages.scroll = (p.1 - track[1] - middle) / room * (total - (track[3] - track[1]));
+                self.clamp_page_scroll();
+            }
+            self.pages.bar_drag = Some((p.1, self.pages.scroll));
+            self.redraw();
             return;
         }
         // A rename in progress: a click in its field places the cursor; a
@@ -750,9 +784,7 @@ impl App {
             Some(Hit::ItemToggle(index)) if !right => {
                 let id = self.session.doc.items().nth(index).map(|(i, ..)| i.id);
                 if let Some(id) = id {
-                    if !self.pages.open_items.remove(&id) {
-                        self.pages.open_items.insert(id);
-                    }
+                    toggle_by_hand(&mut self.pages.open_items, &mut self.pages.by_hand, id);
                     self.clamp_page_scroll();
                 }
             }
@@ -769,20 +801,23 @@ impl App {
                 self.pages.focused = false;
                 let twice = self.second_click(id);
                 let shift = self.canvas.shift;
-                self.select_loose(id, shift);
+                let was_selected = self.canvas.tool.selection.ids.contains(&id);
+                if !was_selected {
+                    self.select_loose(id, shift);
+                }
                 if twice {
                     self.start_rename(id);
                     return;
                 }
+                let ids = if self.canvas.tool.selection.ids.contains(&id) { self.canvas.tool.selection.ids.clone() } else { vec![id] };
+                self.pages.layer_press = Some(LayerPress { page: 0, id, start: p, dragging: false, ids, was_selected, shift });
             }
             Some(Hit::ItemAdd) if !right => self.add_item(),
             _ if right => {}
             Some(Hit::Toggle(page)) => {
                 self.pages.focused = true;
                 if let Some(id) = self.session.doc.pages.get(page).map(|pg| pg.id) {
-                    if !self.pages.open_pages.remove(&id) {
-                        self.pages.open_pages.insert(id);
-                    }
+                    toggle_by_hand(&mut self.pages.open_pages, &mut self.pages.by_hand, id);
                 }
             }
             Some(Hit::Page(page)) => {
@@ -799,9 +834,7 @@ impl App {
                 self.toggle_layers(&[id], switch);
             }
             Some(Hit::Chevron(id)) => {
-                if !self.pages.open_groups.remove(&id) {
-                    self.pages.open_groups.insert(id);
-                }
+                toggle_by_hand(&mut self.pages.open_groups, &mut self.pages.by_hand, id);
             }
             Some(Hit::Layer(page, id)) => {
                 self.pages.focused = false;
@@ -869,6 +902,10 @@ impl App {
             self.canvas_area_changed();
             return;
         }
+        if self.pages.bar_drag.is_some() {
+            self.drag_scrollbar(p.1);
+            return;
+        }
         if self.pages.master_press.is_some() {
             self.masters_moved(p);
             return;
@@ -930,6 +967,10 @@ impl App {
             }
             return;
         }
+        if self.pages.bar_drag.take().is_some() {
+            self.redraw();
+            return;
+        }
         self.pages.edge_last = None;
         self.pages.spring = None;
         if self.pages.master_press.is_some() {
@@ -940,6 +981,8 @@ impl App {
             if press.dragging {
                 if let Some((drop, _)) = self.drop_at(self.mouse, &press.ids) {
                     self.move_layers(&press.ids, drop);
+                } else if let Some((to, _)) = self.drop_elsewhere(self.mouse) {
+                    self.send_layers(&press.ids, to);
                 }
             } else if press.was_selected {
                 // A click on a selected row: Shift takes it out, otherwise
@@ -1182,6 +1225,71 @@ impl App {
         }
         let index = rows.iter().position(|r| inside(&r.page_area, p))?;
         Some((Drop::OntoPage(self.session.doc.pages.get(index)?.id), Mark::Page(index)))
+    }
+
+    /// Dragged layers over another canvas (its row, its "Pages" line or a
+    /// page's picture), or over the "Canvas" title, a loose object or the
+    /// empty space below the list (out of every page: None). With the box to
+    /// frame.
+    fn drop_elsewhere(&self, p: (f64, f64)) -> Option<(Option<document::items::Found>, [f64; 4])> {
+        use document::items::Found;
+        let doc = &self.session.doc;
+        let (top, bottom) = self.list_area();
+        if p.0 < 0.0 || p.0 >= self.left_width() || p.1 < top || p.1 >= bottom {
+            return None;
+        }
+        let ListLayout { extras, total, .. } = self.list_layout();
+        let mut end = top;
+        for e in &extras {
+            let (to, r) = match *e {
+                Extra::Item { index, row, .. } | Extra::PagesHead { index, row, .. } => {
+                    end = end.max(row[3]);
+                    if index == doc.place {
+                        continue;
+                    }
+                    (Some(Found { item: index, page: 0 }), row)
+                }
+                Extra::ItemPage { index, number, picture, area, .. } => {
+                    if inside(&area, p) {
+                        return Some((Some(Found { item: index, page: number }), picture));
+                    }
+                    continue;
+                }
+                Extra::Loose(ref line) => (None, line.rect),
+                Extra::PagesTitle { row, .. } => (None, row),
+                _ => continue,
+            };
+            if inside(&r, p) {
+                return (to.is_some() || !doc.item.loose).then_some((to, r));
+            }
+        }
+        let list_end = (top - self.pages.scroll + total).max(end);
+        (p.1 > list_end && !doc.item.loose).then_some((None, [0.0, list_end, self.left_width(), bottom]))
+    }
+
+    /// The list's scrollbar: its track and thumb (None: everything fits).
+    fn scrollbar(&self) -> Option<([f64; 4], [f64; 4])> {
+        let (top, bottom) = self.list_area();
+        let height = bottom - top;
+        let total = self.list_layout().total;
+        if total <= height + 1.0 || height <= 0.0 {
+            return None;
+        }
+        let right = self.left_width() - 3.0;
+        let length = (height * height / total).max(28.0);
+        let y = top + (height - length) * (self.pages.scroll / (total - height)).clamp(0.0, 1.0);
+        Some(([right - 6.0, top, right, bottom], [right - 6.0, y, right, y + length]))
+    }
+
+    /// The scrollbar follows the mouse.
+    fn drag_scrollbar(&mut self, y: f64) {
+        let (Some((from, scroll)), Some((track, thumb))) = (self.pages.bar_drag, self.scrollbar()) else { return };
+        let total = self.list_layout().total;
+        let height = track[3] - track[1];
+        let room = (height - (thumb[3] - thumb[1])).max(1.0);
+        self.pages.scroll = scroll + (y - from) * (total - height) / room;
+        self.clamp_page_scroll();
+        self.redraw();
     }
 
     // --- Renaming ------------------------------------------------------------------
@@ -1590,7 +1698,11 @@ impl App {
                         outline([p[0] - 3.0, p[1] - 3.0, p[2] + 3.0, p[3] + 3.0], out);
                     }
                 }
-                None => {}
+                None => {
+                    if let Some((_, r)) = self.drop_elsewhere(self.mouse) {
+                        outline([r[0] + 2.0, r[1], r[2] - 3.0, r[3]], out);
+                    }
+                }
             }
         }
         for (r, _) in &mut out.rects[first_rect..] {
@@ -1598,6 +1710,11 @@ impl App {
             r[3] = r[3].min(bottom);
         }
         out.rects.retain(|(r, _)| r[3] > r[1]);
+        if let Some((_, thumb)) = self.scrollbar() {
+            let held = self.pages.bar_drag.is_some();
+            let over = self.mouse.0 >= thumb[0] - 2.0 && self.mouse.0 <= thumb[2] + 1.0;
+            out.rects.push((thumb, if held || over { theme.dim } else { theme.divider }));
+        }
         // The rename field.
         if let (Some((_, field)), Some(rect)) = (self.pages.rename.as_ref(), self.rename_field_rect()) {
             if rect[1] >= top && rect[3] <= bottom {
@@ -1769,7 +1886,7 @@ impl App {
                     // Marked when the canvas itself is selected (a click on
                     // its name), not when something in it is.
                     let active = *index == doc.place && editing.is_none();
-                    let selected = active && !self.nothing_selected() && self.canvas.tool.selection.ids.is_empty() && self.typing.edit.is_none();
+                    let selected = active && self.whole_item_selected();
                     let r = [row[0], row[1].max(top), width - 1.0, row[3].min(bottom)];
                     if r[3] > r[1] && (selected || inside(row, self.mouse)) {
                         out.rects.push((r, if selected { theme.selection } else { theme.hover }));

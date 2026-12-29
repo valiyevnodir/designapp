@@ -18,6 +18,16 @@ impl Distance {
     pub fn length(&self) -> Length {
         self.to - self.from
     }
+
+    /// The same distance with its line as close to `mouse` (points) as the
+    /// two boxes both reach across (diagonal ones: as it was).
+    pub fn near(mut self, a: &Bounds, b: &Bounds, mouse: (f64, f64)) -> Distance {
+        let (low, high, m) = if self.vertical { (a.left.max(b.left), a.right.min(b.right), mouse.0) } else { (a.top.max(b.top), a.bottom.min(b.bottom), mouse.1) };
+        if low < high {
+            self.at = Length::from_pt(m).max(low).min(high);
+        }
+        self
+    }
 }
 
 fn middle(a: Length, b: Length) -> Length {
@@ -119,6 +129,14 @@ mod tests {
         // Diagonal: both a sideways and an up/down distance.
         let d = distances(&b(0.0, 0.0, 10.0, 10.0), &b(20.0, 30.0, 30.0, 40.0), false);
         assert_eq!(d.iter().map(Distance::length).collect::<Vec<_>>(), vec![mm(10.0), mm(20.0)]);
+    }
+
+    #[test]
+    fn a_line_near_the_mouse_stays_where_both_boxes_are() {
+        let (a, c) = (b(0.0, 0.0, 10.0, 1000.0), b(25.0, 100.0, 35.0, 2000.0));
+        let d = distances(&a, &c, false)[0];
+        let at = |y: f64| d.near(&a, &c, (0.0, mm(y).to_pt())).at;
+        assert_eq!((at(300.0), at(20.0), at(1500.0)), (mm(300.0), mm(100.0), mm(1000.0)));
     }
 
     #[test]

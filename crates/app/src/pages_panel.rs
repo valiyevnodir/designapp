@@ -73,6 +73,8 @@ const SECTION_CONTINUE: u32 = 15;
 
 /// A press on a page picture: maybe the start of a drag.
 struct PagePress {
+    /// The canvas it is in, and its place there.
+    item: usize,
     page: usize,
     start: (f64, f64),
     dragging: bool,
@@ -206,6 +208,15 @@ enum Hit {
     ItemPage(usize, usize),
     /// A loose object's row (or its ▸, or its eye or lock).
     Loose(Id),
+}
+
+/// Where a dragged page would land: before page `at` of a canvas, shown as a
+/// line (at this height) or a box around the canvas's row.
+struct PageDrop {
+    item: usize,
+    at: usize,
+    line: Option<f64>,
+    row: Option<[f64; 4]>,
 }
 
 /// Where a canvas's name starts in its row, and the "Pages" line's text.
@@ -623,11 +634,38 @@ impl App {
         None
     }
 
-    /// The gap a dragged page would land in: the number of pages whose
-    /// picture's middle is above the mouse.
-    fn gap_at(&self, y: f64) -> usize {
-        let (rows, _) = self.page_rows();
-        rows.iter().filter(|r| (r.picture[1] + r.picture[3]) / 2.0 < y).count()
+    /// Where a dragged page would land with the mouse at this height: beside
+    /// the page picture there, or (a canvas's row) after its last page.
+    /// None: where it is already.
+    fn page_drop(&self, press: &PagePress, y: f64) -> Option<PageDrop> {
+        let doc = &self.session.doc;
+        if doc.editing.is_some() {
+            return None;
+        }
+        let ListLayout { rows, extras, .. } = self.list_layout();
+        // Every page in the list: its canvas, place, block and picture.
+        let mut blocks: Vec<(usize, usize, [f64; 4], [f64; 4])> = rows.iter().enumerate().map(|(i, r)| (doc.place, i, r.row, r.picture)).collect();
+        for e in &extras {
+            match *e {
+                Extra::Item { index, row, .. } if index != press.item && y >= row[1] && y < row[3] => {
+                    let at = doc.items().nth(index)?.1.len();
+                    return Some(PageDrop { item: index, at, line: None, row: Some(row) });
+                }
+                Extra::PagesHead { index, row, .. } if y >= row[1] && y < row[3] => {
+                    let stays = index == press.item && press.page == 0;
+                    return (!stays).then_some(PageDrop { item: index, at: 0, line: Some(row[3] + ROW_TOP / 2.0), row: None });
+                }
+                Extra::ItemPage { index, number, picture, area, .. } => blocks.push((index, number, area, picture)),
+                _ => {}
+            }
+        }
+        // The page there, else the last one above.
+        blocks.sort_by(|a, b| a.2[1].total_cmp(&b.2[1]));
+        let &(item, number, row, picture) = blocks.iter().rev().find(|b| b.2[1] <= y).or(blocks.first())?;
+        let below = y > (picture[1] + picture[3]) / 2.0;
+        let at = number + below as usize;
+        let stays = item == press.item && (at == press.page || at == press.page + 1);
+        (!stays).then_some(PageDrop { item, at, line: Some(if below { row[3] } else { row[1] } + ROW_TOP / 2.0), row: None })
     }
 
     /// Something holds the panel (a page or layer drag, the width handle).
@@ -791,11 +829,9 @@ impl App {
             Some(Hit::PageAdd(index)) if !right => {
                 self.add_page_to(index);
             }
-            Some(Hit::ItemPage(index, page)) if !right => {
+            Some(Hit::ItemPage(item, page)) if !right => {
                 self.pages.focused = true;
-                if self.enter_item(index) {
-                    self.go_to_page_from_list(page, true);
-                }
+                self.pages.press = Some(PagePress { item, page, start: p, dragging: false });
             }
             Some(Hit::Loose(id)) if !right => {
                 self.pages.focused = false;
@@ -822,7 +858,7 @@ impl App {
             }
             Some(Hit::Page(page)) => {
                 self.pages.focused = true;
-                self.pages.press = Some(PagePress { page, start: p, dragging: false });
+                self.pages.press = Some(PagePress { item: self.session.doc.place, page, start: p, dragging: false });
             }
             Some(Hit::Switch(id, switch)) => {
                 // Hide/show or lock/unlock that row's object (one undo step).
@@ -994,16 +1030,21 @@ impl App {
         }
         let Some(press) = self.pages.press.take() else { return };
         if !press.dragging {
+            // A page of another canvas: work there, and show it.
+            if press.item != self.session.doc.place {
+                if self.enter_item(press.item) {
+                    self.go_to_page_from_list(press.page, true);
+                }
+                return;
+            }
             if let Some(id) = self.session.doc.pages.get(press.page).map(|pg| pg.id) {
                 self.pages.open_pages.insert(id);
             }
             self.go_to_page_from_list(press.page, true);
             return;
         }
-        let gap = self.gap_at(self.mouse.1);
-        if gap != press.page && gap != press.page + 1 {
-            let to = if gap > press.page { gap - 1 } else { gap };
-            self.move_page(press.page, to);
+        if let Some(drop) = self.page_drop(&press, self.mouse.1) {
+            self.drop_page(document::items::Found { item: press.item, page: press.page }, drop.item, drop.at);
         }
         self.update_overlay();
     }
@@ -1460,7 +1501,7 @@ impl App {
         });
     }
 
-    fn move_page(&mut self, from: usize, to: usize) {
+    pub(crate) fn move_page(&mut self, from: usize, to: usize) {
         self.page_command(|doc| {
             let id = doc.pages.get(from)?.id;
             (to < doc.pages.len() && to != from).then_some((Command::MovePage { id, index: to }, to))
@@ -1632,7 +1673,7 @@ impl App {
         let (top, bottom) = self.list_area();
         let (rows, _) = self.page_rows();
         let current = self.viewport.page;
-        let dragged = self.pages.press.as_ref().filter(|d| d.dragging).map(|d| d.page);
+        let dragged = self.pages.press.as_ref().filter(|d| d.dragging);
         let doc = &self.session.doc;
         // Everything in the list is cut to its visible part (never over the
         // title row or the toolbar).
@@ -1654,7 +1695,7 @@ impl App {
             out.rects.push(([pic[0] - t, pic[3], pic[2] + t, pic[3] + t], color));
             out.rects.push(([pic[0] - t, pic[1], pic[0], pic[3]], color));
             out.rects.push(([pic[2], pic[1], pic[2] + t, pic[3]], color));
-            if dragged == Some(i) {
+            if dragged.is_some_and(|d| d.item == doc.place && d.page == i) {
                 // The page being dragged looks lifted (paler).
                 let mut veil = theme.bar;
                 veil.3 = 150;
@@ -1670,15 +1711,15 @@ impl App {
             self.layer_lines(out, r, top, bottom, width);
         }
         // The blue line where a dragged page would land.
-        if let Some(from) = dragged {
-            let gap = self.gap_at(self.mouse.1);
-            if gap != from && gap != from + 1 {
-                let y = match (rows.get(gap.wrapping_sub(1)), rows.get(gap)) {
-                    (Some(above), _) => above.row[3] + ROW_TOP / 2.0,
-                    (None, Some(below)) => below.row[1] + ROW_TOP / 2.0,
-                    _ => top,
-                };
+        if let Some(drop) = dragged.and_then(|d| self.page_drop(d, self.mouse.1)) {
+            if let Some(y) = drop.line {
                 out.rects.push(([SIDE / 2.0, y - 1.0, width - SIDE / 2.0, y + 1.0], theme.active));
+            }
+            if let Some(r) = drop.row {
+                let r = [r[0] + 2.0, r[1], r[2] - 3.0, r[3]];
+                for edge in [[r[0], r[1], r[2], r[1] + 2.0], [r[0], r[3] - 2.0, r[2], r[3]], [r[0], r[1], r[0] + 2.0, r[3]], [r[2] - 2.0, r[1], r[2], r[3]]] {
+                    out.rects.push((edge, theme.active));
+                }
             }
         }
         // Where dragged layers would land.
@@ -1912,6 +1953,11 @@ impl App {
                 Extra::ItemPage { index, number, page, picture, .. } => {
                     out.page_ids.push((*page, *picture, clip));
                     frame(out, *picture);
+                    if self.pages.press.as_ref().is_some_and(|d| d.dragging && d.item == *index && d.page == *number) {
+                        let mut veil = theme.bar;
+                        veil.3 = 150;
+                        out.rects.push((*picture, veil));
+                    }
                     let pages = doc.items().nth(*index).map_or(&[][..], |(_, p, _)| p);
                     if let Some(m) = pages.get(*number).and_then(|p| p.master) {
                         master_badge(out, theme, doc, m, *picture, top, bottom);

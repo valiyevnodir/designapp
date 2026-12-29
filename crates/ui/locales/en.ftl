@@ -497,6 +497,7 @@ item-duplicate = Duplicate
 item-delete = Delete
 item-last = A file keeps at least one canvas.
 item-paste-elsewhere = A canvas can only be pasted in the window it was copied in.
+page-send-linked = This page stays: its text goes on in other frames of this canvas.
 item-send-linked = This cannot go there. (Linked text stays in its canvas.)
 detached-note = Detached from the other canvases
 detached-apply = Apply to all

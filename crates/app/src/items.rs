@@ -82,6 +82,46 @@ impl App {
         self.canvas.item_selected && !doc.item.loose && doc.editing.is_none() && self.canvas.tool.selection.ids.is_empty() && self.typing.edit.is_none()
     }
 
+    /// Alt shows the space from this canvas to others: it is selected, or
+    /// nothing on it is.
+    pub fn measures_from_item(&self) -> bool {
+        let doc = &self.session.doc;
+        self.whole_item_selected() || (!self.nothing_selected() && !doc.item.loose && doc.editing.is_none() && self.canvas.tool.selection.ids.is_empty() && self.typing.edit.is_none())
+    }
+
+    /// A page picture dropped in the list, before page `at` of canvas `to`.
+    pub fn drop_page(&mut self, from: items::Found, to: usize, at: usize) {
+        if from.item == to {
+            let at = if at > from.page { at - 1 } else { at };
+            if at != from.page && self.enter_item(to) {
+                self.move_page(from.page, at);
+            }
+            return;
+        }
+        self.finish_text_edit();
+        let Some(target) = self.session.doc.items().nth(to).map(|(i, ..)| i.id) else { return };
+        let session = &mut self.session;
+        let command = match items::send_page(&mut session.doc, from, to, at) {
+            Ok(c) => c,
+            Err(items::PageStays::Linked) => return self.toast(&tr!("page-send-linked")),
+            Err(items::PageStays::NotPossible) => return,
+        };
+        // (First there: the canvas it leaves may go away.)
+        if !self.enter_item(to) {
+            return;
+        }
+        let session = &mut self.session;
+        if session.history.execute(&mut session.doc, command).is_err() {
+            return;
+        }
+        if let Some(index) = self.session.doc.item_index(target) {
+            self.enter_item(index);
+            self.viewport.go_to_page(&self.session.doc, at);
+            self.pages.open_items.insert(target);
+        }
+        self.changed();
+    }
+
     /// "0" and Ctrl+0: the page (or spread) fills the view; among loose
     /// objects the selected ones do (or all of them).
     pub fn fit_view(&mut self) {

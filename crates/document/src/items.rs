@@ -845,6 +845,61 @@ pub fn send(doc: &mut Document, ids: &[Id], to: Option<Found>) -> Option<(Comman
     })
 }
 
+/// A copied item came in: its texts go on from frame to frame right away
+/// (else only a later change of that item would place them).
+pub(crate) fn place_text_of(doc: &mut Document, index: usize) {
+    let home = doc.place;
+    if doc.editing.is_some() || !doc.items().nth(index).is_some_and(|(_, pages, _)| crate::flow::unplaced(pages)) {
+        return;
+    }
+    if doc.activate(index) {
+        crate::layout::relayout(doc);
+        doc.activate(home);
+    }
+}
+
+/// Why a page cannot go to another item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageStays {
+    /// Its text goes on in other frames.
+    Linked,
+    NotPossible,
+}
+
+/// A page (of any item) moved into another item, before its page `at`. It
+/// keeps its size and everything on it; what followed its old item (margins,
+/// columns) follows the new one. An item whose only page left goes away.
+/// Works from any active item; the new one is worked in afterwards.
+pub fn send_page(doc: &mut Document, from: Found, to: usize, at: usize) -> Result<Command, PageStays> {
+    let no = PageStays::NotPossible;
+    let home = doc.place;
+    if doc.editing.is_some() || from.item == to {
+        return Err(no);
+    }
+    let (target, count, size) = match doc.items().nth(to) {
+        Some((info, pages, _)) if !info.loose => (info.id, pages.len(), if to == home { doc.page_size } else { doc.waiting[to - (to > home) as usize].page_size }),
+        _ => return Err(no),
+    };
+    if at > count || !doc.activate(from.item) {
+        return Err(no);
+    }
+    let (source, loose, only) = (doc.item.id, doc.item.loose, doc.pages.len() == 1);
+    let page = doc.pages.get(from.page).cloned();
+    let mut linked = false;
+    if let Some(page) = &page {
+        crate::model::for_each_object(&page.objects, &mut |o| linked |= crate::flow::is_linked(doc, o.id));
+    }
+    doc.activate(home);
+    let mut page = page.filter(|_| !loose).ok_or(no)?;
+    if linked {
+        return Err(PageStays::Linked);
+    }
+    page.own_size = page.size() != size;
+    page.added_for = None;
+    let leave = if only { Command::DeleteItem { id: source } } else { Command::InItem { item: source, command: Box::new(Command::DeletePage { id: page.id }) } };
+    Ok(Command::InItem { item: target, command: Box::new(Command::Batch(vec![leave, Command::InsertPage { index: at, page }])) })
+}
+
 /// Remove an item. It must not be the active one, nor the last with pages.
 pub fn delete(doc: &Document, id: Id) -> Option<Command> {
     let left = doc.items().filter(|(i, _, _)| !i.loose && i.id != id).count();
@@ -1084,6 +1139,87 @@ mod tests {
         }
         doc.activate(0);
         assert_eq!(left(&doc), was);
+    }
+
+    #[test]
+    fn a_page_goes_to_another_item_and_back() {
+        let (mut doc, mut h, other) = two();
+        let page = crate::pages::blank_like(&mut doc, 0);
+        h.execute(&mut doc, Command::InsertPage { index: 1, page }).unwrap();
+        let (first, before) = (doc.pages[0].clone(), doc.clone());
+        // The other item is wider: the page keeps its own size there.
+        let c = send_page(&mut doc, Found { item: 0, page: 0 }, 1, 1).unwrap();
+        assert_eq!(doc, before, "asking changes nothing");
+        h.execute(&mut doc, c).unwrap();
+        doc.check_ids().unwrap();
+        assert_eq!((doc.pages.len(), doc.waiting[0].pages.len()), (1, 2));
+        assert_eq!((doc.waiting[0].pages[1].id, &doc.waiting[0].pages[1].objects), (first.id, &first.objects));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(*doc.saved_form(), *before.saved_form());
+        // An only page: its item goes with it.
+        doc.activate(0);
+        let c = send_page(&mut doc, Found { item: 1, page: 0 }, 0, 0).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        doc.check_ids().unwrap();
+        assert_eq!((doc.item_count(), doc.pages.len()), (1, 3));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(*doc.saved_form(), *before.saved_form());
+        // From the item worked in, its only page.
+        let i = doc.item_index(other).unwrap();
+        doc.activate(i);
+        let c = send_page(&mut doc, Found { item: i, page: 0 }, 0, 2).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        assert_eq!((doc.item_count(), doc.page_total()), (1, 3));
+        h.undo(&mut doc).unwrap();
+        doc.activate(0);
+        assert_eq!(*doc.saved_form(), *before.saved_form());
+    }
+
+    #[test]
+    fn a_copied_book_has_its_text_on_all_pages_and_linked_pages_stay() {
+        use crate::flow::Links;
+        let (mut doc, mut h, _) = two();
+        let page = crate::pages::blank_like(&mut doc, 0);
+        h.execute(&mut doc, Command::InsertPage { index: 1, page }).unwrap();
+        let frame = |text: &str| {
+            let f = crate::text::TextFrame {
+                x: mm(10.0),
+                y: mm(10.0),
+                width: mm(60.0),
+                height: mm(30.0),
+                sizing: crate::text::TextSizing::Fixed,
+                valign: Default::default(),
+                trim: Default::default(),
+                story: crate::text::Story::plain(text, crate::text::CharStyle::standard(), crate::text::ParagraphStyle::standard()),
+                flow: Default::default(),
+                turn: Default::default(),
+            };
+            crate::model::ObjectKind::Text(f)
+        };
+        let ids = [doc.new_id(), doc.new_id()];
+        for (i, text) in ["word ".repeat(100), String::new()].iter().enumerate() {
+            let parent = Parent::Page(doc.pages[i].id);
+            h.execute(&mut doc, Command::Insert { parent, index: 0, object: Object::new(ids[i], frame(text)) }).unwrap();
+        }
+        h.execute(&mut doc, Command::SetLinks { id: ids[0], links: Some(Links { frames: vec![ids[1]], add_pages: false }) }).unwrap();
+        let shown = |pages: &[crate::model::Page]| -> Vec<std::ops::Range<usize>> {
+            let mut out = Vec::new();
+            for p in pages {
+                crate::model::for_each_object(&p.objects, &mut |o| {
+                    if let crate::model::ObjectKind::Text(t) = &o.kind {
+                        out.extend(t.flow.placed().map(|p| p.shown.clone()));
+                    }
+                });
+            }
+            out
+        };
+        let original = shown(&doc.pages);
+        assert!(original.len() == 2 && !original[1].is_empty());
+        let (c, id) = duplicate(&mut doc).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        let copy = doc.waiting.iter().find(|i| i.info.id == id).unwrap();
+        assert_eq!(shown(&copy.pages), original);
+        assert_eq!(send_page(&mut doc, Found { item: 0, page: 1 }, 1, 0), Err(PageStays::Linked));
     }
 
     #[test]

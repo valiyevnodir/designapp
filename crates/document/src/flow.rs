@@ -333,6 +333,18 @@ impl Ways {
 }
 
 /// Does any text of the document flow (links, columns, text wrap)?
+/// Do these pages have flowing text nobody placed yet (a copy)?
+pub(crate) fn unplaced(pages: &[crate::model::Page]) -> bool {
+    let (mut flows, mut placed) = (false, false);
+    for page in pages {
+        for_each_object(&page.objects, &mut |o| {
+            flows |= o.wrap.is_some() || text_of(o).is_some_and(|t| t.flow.columns > 1 || t.flow.links.is_some());
+            placed |= text_of(o).is_some_and(|t| t.flow.placed.0.is_some());
+        });
+    }
+    flows && !placed
+}
+
 fn needed(doc: &Document) -> bool {
     let mut found = false;
     for list in doc.object_lists() {

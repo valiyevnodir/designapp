@@ -501,7 +501,11 @@ impl App {
                 } else {
                     match self.hovered_bounds() {
                         Some(b) => Some((b, b.left <= sel.left && b.top <= sel.top && b.right >= sel.right && b.bottom >= sel.bottom)),
-                        None => Some((page_box, true)),
+                        // Another canvas under the mouse: to that one.
+                        None => Some(match (self.canvas_under_mouse(false), document::pages::canvas_positions(doc).get(self.viewport.page)) {
+                            (Some(b), Some(&(x, y))) => (editor::hit::Bounds { left: b.left - x, right: b.right - x, top: b.top - y, bottom: b.bottom - y }, false),
+                            _ => (page_box, true),
+                        }),
                     }
                 };
                 if let Some((other, container)) = other {
@@ -517,14 +521,20 @@ impl App {
                 }
             }
         }
-        // Alt with a canvas selected: the space to the canvas (or loose
+        // Alt with a canvas selected (its name, or just one of its pages and
+        // nothing on it): the space to the canvas (or loose
         // object) under the mouse.
-        if measuring && self.canvas.draw.is_none() && self.whole_item_selected() && self.canvas.item_drag.is_none() {
-            let origin = document::pages::canvas_positions(doc).first().copied();
+        if measuring && self.canvas.draw.is_none() && self.measures_from_item() && self.canvas.item_drag.is_none() {
+            let origin = document::pages::canvas_positions(doc).get(self.viewport.page).copied();
             if let (Some(own), Some(other), Some((x, y))) = (document::items::active_area(doc), self.canvas_under_mouse(true), origin) {
                 let here = |b: editor::hit::Bounds| editor::hit::Bounds { left: b.left - x, right: b.right - x, top: b.top - y, bottom: b.bottom - y };
                 overlay.hover = Some(box_of(here(other)));
-                for d in editor::measure::distances(&here(own), &here(other), false) {
+                let mouse = self.page_point(self.pointer.0, self.pointer.1);
+                let (a, b) = (here(own), here(other));
+                for d in editor::measure::distances(&a, &b, false) {
+                    // The line is where the mouse is: books are long, and
+                    // their middle is mostly out of sight.
+                    let d = mouse.map_or(d, |m| d.near(&a, &b, m));
                     let (at, from, to) = (d.at.to_pt(), d.from.to_pt(), d.to.to_pt());
                     overlay.guides.push((d.vertical, at, from, to));
                     let middle = (from + to) / 2.0;

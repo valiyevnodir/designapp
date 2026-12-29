@@ -518,6 +518,7 @@ impl Command {
                 } else {
                     doc.waiting.insert(index - 1, *item);
                 }
+                crate::items::place_text_of(doc, index);
                 Ok(Command::DeleteItem { id })
             }
             Command::DeleteItem { id } => {

@@ -44,6 +44,23 @@ Trap: the first test (27 Dec) said they were dropped. That was wrong: Scribus's 
 ## After the owner's second test (29 Dec)
 
 - **List:** canvases, pages and groups that opened by themselves close again when something else is worked in; what was opened with its arrow stays open (`PagesPanel::by_hand`). A scrollbar. Dragged layers can go onto another canvas's row or page, from the loose objects onto a page, and out of every page (dropped on the "Canvas" title, a loose object or below the list): `items::send`. Linked text stays.
-- **A canvas selected by its name or row** (`App::whole_item_selected`; a click on its page does NOT select it): Delete / Backspace, Ctrl+C / X / V, Ctrl+D, Alt+drag (`items::{snapshot, insert_copy}`), and Alt shows the space to the canvas or loose object under the mouse. A copied canvas can only be pasted in the same window: only a number goes on the clipboard. The view does not jump for copies and deleting.
+- **A canvas selected by its name or row** (`App::whole_item_selected`; a click on its page does NOT select it, but Alt distances work then too): Delete / Backspace, Ctrl+C / X / V, Ctrl+D, Alt+drag (`items::{snapshot, insert_copy}`), and Alt shows the space to the canvas or loose object under the mouse. A copied canvas can only be pasted in the same window: only a number goes on the clipboard. The view does not jump for copies and deleting.
 - **"0" / Ctrl+0** among loose objects fits the selected ones (`App::fit_view`); the holder's own page is 1 mm large.
 - **Guides:** a click selects one (blue), Delete / Backspace takes it away. (It never worked before; only dragging onto the ruler.)
+
+## After the owner's third test (29 Dec)
+
+- **Copied canvas:** its text is placed on all its pages when it goes in (`items::place_text_of`, from `InsertItem`); before, only the next change of that canvas did it.
+- **Pages between canvases:** a page picture in the list, also one of a canvas not worked in, can be dragged between the pages of any open canvas, or onto a canvas's row (after its last page): `items::send_page`, `PagesPanel::page_drop`. The page keeps its size and objects; margins and columns it did not have itself follow the new canvas. A page with linked text stays (message). A canvas whose only page is dragged away goes away (one undo step brings it back).
+- **Alt distances:** also after a click on a canvas's page (nothing on it selected), and from a selected object to another canvas. The line is drawn at the mouse's height (`measure::Distance::near`); it used to be at the middle of both canvases, out of sight for long ones.
+
+**Precision far away (measured 29 Dec in Scribus 1.6.5: pairs of 20 mm squares 5 mm apart in a hand-made PDF, saved as .sla).** DesignApp counts in whole units and is exact everywhere. Other programs often keep positions as short numbers whose steps get coarser with the distance from the page's corner, and each edge is rounded on its own, so sizes and gaps change too:
+
+| Distance from the page | Size of 20 mm | Gap of 5 mm |
+| --- | --- | --- |
+| 1 m | 19.999-20.003 | 4.999 |
+| 4-30 m | 20.003 | 4.974-5.009 |
+| 100 m | 19.756 | 5.292 |
+| 1 km | 21.167 | 3.528 |
+
+It concerns only loose objects, in the working PDF, opened in another program: every canvas's page is written from its own corner, wherever it stands. **Limit of the canvas: not decided** (recommended: 1 x 1 km).

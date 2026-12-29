@@ -432,8 +432,9 @@ impl App {
                 let Some(&canvas) = canvases.get((choice - if beside { BESIDE } else { ONLY }) as usize) else { return };
                 let time = self.session.history.versions().get(&id).map_or(0, |v| v.time);
                 let name = beside.then(|| format!("{} · {}", self.canvas_name(canvas, id), clock(time)));
+                let home = self.session.doc.item.id;
                 self.change_state(|app| Ok(app.session.bring_back_canvas(id, canvas, name)));
-                if beside {
+                if self.session.doc.item.id != home {
                     self.fit_view();
                 }
             }

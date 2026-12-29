@@ -125,6 +125,10 @@ pub struct Piece {
     pub head: Id,
     /// Names exactly this look (for keeping its layout).
     pub(crate) stamp: u64,
+    /// The same without where in the whole text its paragraphs start: a
+    /// letter typed before them changes only the stamp (for the PDF, which
+    /// draws the same either way).
+    pub(crate) drawn: u64,
     pub(crate) paragraphs: Vec<PieceParagraph>,
     /// The frame's columns: their numbers along the text start here, and
     /// each one's left and right edge.
@@ -433,15 +437,18 @@ fn put(list: &mut [Object], done: &mut HashMap<Id, (Option<Arc<Piece>>, Option<L
 fn pieces(master: bool, frames: &Frames, chain: &[Id], head: Id, slots: &[Slot], ends: &[f32], placed: Vec<PlacedPara>, linked: bool) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::with_capacity(chain.len());
     let mut hashers: Vec<std::hash::DefaultHasher> = Vec::with_capacity(chain.len());
+    let mut drawn: Vec<std::hash::DefaultHasher> = Vec::with_capacity(chain.len());
     for (i, id) in chain.iter().enumerate() {
         let first = slots.iter().position(|s| s.frame == i).unwrap_or(0);
         let columns: Vec<(f32, f32)> = slots.iter().filter(|s| s.frame == i).map(|s| (s.x, s.x + s.width)).collect();
         let mut h = std::hash::DefaultHasher::new();
         (id.get(), first, columns.len()).hash(&mut h);
+        drawn.push(h.clone());
         hashers.push(h);
         out.push(Piece {
             head,
             stamp: 0,
+            drawn: 0,
             paragraphs: Vec::new(),
             first_column: first as u32,
             columns,
@@ -477,6 +484,7 @@ fn pieces(master: bool, frames: &Frames, chain: &[Id], head: Id, slots: &[Slot],
                 }
                 piece.paragraphs.push(PieceParagraph { start: p.start, story: p.story.clone(), marker: p.marker.clone(), fields: p.fields.clone(), spots: spots.clone(), look: p.look });
                 (p.start, hash).hash(&mut hashers[k]);
+                (hash, from).hash(&mut drawn[k]);
                 last = Some(k);
             }
             piece.shown.end = p.start + s.end as usize;
@@ -487,12 +495,13 @@ fn pieces(master: bool, frames: &Frames, chain: &[Id], head: Id, slots: &[Slot],
         }
     }
     let mut at = 0;
-    for (piece, h) in out.iter_mut().zip(hashers) {
+    for ((piece, h), d) in out.iter_mut().zip(hashers).zip(drawn) {
         if piece.paragraphs.is_empty() {
             piece.shown = at..at;
         }
         at = piece.shown.end;
         piece.stamp = h.finish();
+        piece.drawn = d.finish();
     }
     out
 }

@@ -323,6 +323,10 @@ pub struct Renderer {
     context: Option<RenderContext>,
     resources: Option<Resources>,
     pixmap: Option<Pixmap>,
+    /// The view of the window's last picture, and whether it had moved.
+    last_view: Option<View>,
+    moving: bool,
+    unfinished: bool,
 }
 
 impl Renderer {
@@ -384,7 +388,15 @@ impl Renderer {
     /// made active for a moment; the document is the same afterwards.)
     #[allow(clippy::too_many_arguments)]
     pub fn render_project(&mut self, doc: &mut Document, current: usize, overlay: &Overlay, view: View, pixel_factor: f64, width: u16, height: u16) -> &[u8] {
-        small_text::for_the_window(|| self.draw_project(doc, current, overlay, view, pixel_factor, width, height));
+        let motion = match self.last_view {
+            Some(v) if v.scale != view.scale => small_text::Motion::Zoom,
+            Some(v) if v != view => small_text::Motion::Scroll,
+            _ => small_text::Motion::Still,
+        };
+        self.last_view = Some(view);
+        small_text::for_the_window(motion, || self.draw_project(doc, current, overlay, view, pixel_factor, width, height));
+        self.moving = motion != small_text::Motion::Still;
+        self.unfinished = small_text::waiting();
         self.pixmap.as_ref().filter(|_| width > 0 && height > 0).map_or(&[], |p| p.data_as_u8_slice())
     }
 
@@ -414,6 +426,18 @@ impl Renderer {
         }
         draw_over(context, doc, current, overlay, &view, pixel_factor);
         self.finish();
+    }
+
+    /// Some small text of the last picture still waits (it shows as gray
+    /// boxes): draw the next picture right away.
+    pub fn unfinished(&self) -> bool {
+        self.unfinished
+    }
+
+    /// The last picture was drawn quickly because the view was moving: draw
+    /// it once more when it has come to rest.
+    pub fn moving(&self) -> bool {
+        self.moving
     }
 
     /// Ready for a picture of this size (working memory is reused).
@@ -1409,6 +1433,9 @@ fn glyph_outline(bytes: &[u8], run: &document::text::GlyphRun, glyph: u32) -> Op
 
 /// A text frame: every glyph of its laid-out story, filled from its outline.
 fn draw_text(ctx: &mut RenderContext, doc: &Document, frame: &document::text::TextFrame, view: &View) {
+    if small_text::must_wait(ctx, doc, frame, view) {
+        return;
+    }
     let layout = document::text::layout(doc, frame);
     let at = (frame.x.to_pt(), frame.y.to_pt());
     if small_text::draw(ctx, &layout, at, view, |ctx, view| draw_letters(ctx, doc, &layout, (0.0, 0.0), view)) {

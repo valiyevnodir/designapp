@@ -539,7 +539,11 @@ impl Command {
             Command::SetOwn { item, own } => {
                 let slot = if doc.item.id == item { Some(&mut doc.own) } else { doc.waiting.iter_mut().find(|i| i.info.id == item).map(|i| &mut i.own) };
                 let slot = slot.ok_or(EditError::NoSuchItem(item))?;
-                Ok(Command::SetOwn { item, own: Box::new(std::mem::replace(slot, *own)) })
+                let old = std::mem::replace(slot, *own);
+                if let Some(i) = doc.waiting.iter_mut().find(|i| i.info.id == item) {
+                    i.text_use = Default::default();
+                }
+                Ok(Command::SetOwn { item, own: Box::new(old) })
             }
             Command::Batch(commands) => {
                 // Apply in order; the reverse undoes them in the opposite order.

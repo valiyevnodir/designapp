@@ -25,6 +25,7 @@ use subsetter::{GlyphRemapper, Tag};
 /// One face at one variable setting: (font key, face in the file, settings).
 type FaceKey = (String, u32, Vec<i16>);
 
+#[derive(Clone)]
 struct PdfFont {
     /// The resource name used in the pages (F1, F2, ...).
     name: String,
@@ -61,6 +62,40 @@ pub(crate) enum FaceUse {
 /// the side holds page numbers).
 pub(crate) type MasterKey = (crate::model::Id, bool, i64, Vec<crate::model::Id>, Option<usize>);
 
+/// What is kept from one save to the next (Dec 2026): the fonts with their
+/// letters' numbers, and the finished drawing of every flowing text frame
+/// (packed). Working them out for a book of 400 pages took 2 seconds at
+/// every save. The numbers never change while the file is only added to, so
+/// a drawing stays right; a letter no longer used stays in the font until the
+/// file is written anew.
+#[derive(Default)]
+pub(crate) struct Kept {
+    fonts: Vec<PdfFont>,
+    by_face: HashMap<FaceKey, usize>,
+    pub(crate) texts: HashMap<TextKey, Vec<u8>>,
+}
+
+/// Packs many pieces on several cores (up to 4), quickly rather than small.
+pub(crate) fn packed_at_once(pieces: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    use std::io::Write;
+    let pack = |bytes: &Vec<u8>| {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::with_capacity(bytes.len() / 3), flate2::Compression::fast());
+        // (Writing into memory cannot fail.)
+        let _ = e.write_all(bytes);
+        e.finish().unwrap_or_default()
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+    let part = pieces.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = pieces.chunks(part).map(|c| s.spawn(move || c.iter().map(pack).collect::<Vec<_>>())).collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+    })
+}
+
+/// A frame's drawing: `Piece::drawn`, its place and its page's height
+/// (length units).
+pub(crate) type TextKey = (u64, i64, i64, i64);
+
 /// All fonts used by a document's pages, collected while the pages are
 /// written, then added to the PDF once.
 #[derive(Default)]
@@ -89,9 +124,49 @@ pub(crate) struct FontSet {
     /// Master sides already written as a group (Step 21): (master, left
     /// side?, height of the page it is drawn on in length units) -> n of `/GrN`.
     pub(crate) masters: HashMap<MasterKey, usize>,
+    /// The drawings of the save before, and those of this one.
+    before: HashMap<TextKey, Vec<u8>>,
+    now: HashMap<TextKey, Vec<u8>>,
+    /// New ones, packed all together at the end.
+    raw: Vec<(TextKey, Vec<u8>)>,
+    /// Keep them (the working file; a PDF for print is made once).
+    keeps: bool,
 }
 
 impl FontSet {
+    /// Goes on from the save before.
+    pub(crate) fn going_on(kept: Kept) -> FontSet {
+        FontSet { fonts: kept.fonts, by_face: kept.by_face, before: kept.texts, keeps: true, ..FontSet::default() }
+    }
+
+    /// What the next save goes on from.
+    pub(crate) fn to_keep(&mut self) -> Kept {
+        let (keys, raw): (Vec<TextKey>, Vec<Vec<u8>>) = std::mem::take(&mut self.raw).into_iter().unzip();
+        self.now.extend(keys.into_iter().zip(packed_at_once(&raw)));
+        Kept { fonts: self.fonts.clone(), by_face: self.by_face.clone(), texts: std::mem::take(&mut self.now) }
+    }
+
+    /// A frame's drawing from the save before (or from earlier in this one).
+    pub(crate) fn drawing(&mut self, key: &TextKey) -> Option<String> {
+        use std::io::Read;
+        let packed = match self.before.remove(key) {
+            Some(p) => {
+                self.now.insert(*key, p);
+                &self.now[key]
+            }
+            None => self.now.get(key)?,
+        };
+        let mut out = String::new();
+        flate2::read::DeflateDecoder::new(&packed[..]).read_to_string(&mut out).ok()?;
+        Some(out)
+    }
+
+    pub(crate) fn keep_drawing(&mut self, key: TextKey, drawing: &str) {
+        if self.keeps {
+            self.raw.push((key, drawing.as_bytes().to_vec()));
+        }
+    }
+
     /// The number n of the graphics state `/GSn` with this opacity.
     pub(crate) fn alpha(&mut self, opacity: u16) -> usize {
         match self.alphas.iter().position(|a| *a == opacity) {

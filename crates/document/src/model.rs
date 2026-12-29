@@ -107,6 +107,9 @@ pub struct Document {
     /// ones only), the same for every item.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub canvas_guides: Vec<Guide>,
+    /// What the active item's text uses, as last worked out.
+    #[serde(skip)]
+    pub text_use: crate::items::TextUse,
     /// The active item's place among all items (0 in saved files).
     #[serde(skip)]
     pub place: usize,
@@ -1447,6 +1450,7 @@ impl Document {
             own: Default::default(),
             waiting: Vec::new(),
             canvas_guides: Vec::new(),
+            text_use: Default::default(),
             place: 0,
         }
     }

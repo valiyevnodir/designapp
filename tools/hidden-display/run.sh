@@ -7,7 +7,7 @@ env -u WAYLAND_DISPLAY -u DISPLAY kwin_wayland --virtual --xwayland --socket wl-
 for i in $(seq 40); do sleep .25; [ -e /tmp/.X11-unix/X1 ] && break; done
 export DISPLAY=:1; unset XAUTHORITY
 env -u WAYLAND_DISPLAY XDG_CONFIG_HOME=$S/cfg HOME=$S/lib DESIGNAPP_CPU=1 DESIGNAPP_FPS=1 target/debug/designapp $3 >>$S/app.log 2>&1 & P=$!
-timeout 45 python3 tools/hidden-display/drive.py $S $S/$2 2>&1 | grep -v xauth; kill $P $K; wait $P $K 2>/dev/null
+timeout 80 python3 tools/hidden-display/drive.py $S $S/$2 2>&1 | grep -v xauth; kill $P $K; wait $P $K 2>/dev/null
 python3 - $S <<'P'
 import glob,struct,sys
 from PIL import Image

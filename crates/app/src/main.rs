@@ -385,6 +385,12 @@ impl App {
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
         let t3 = std::time::Instant::now();
         self.meter.frame(ms(t0, t1), ms(t1, t2), ms(t2, t3));
+        // Drawn quickly while the view moved: once more, exactly, when it
+        // rests. Text that still waits fills in with the next pictures.
+        self.canvas.still_at = self.renderer.moving().then(|| t3 + std::time::Duration::from_millis(90));
+        if self.renderer.unfinished() {
+            self.redraw();
+        }
         if let Some(at) = self.resized_at.take().filter(|_| measuring()) {
             eprintln!("new size {}x{}: shown {:.1} ms after the size changed", size.width, size.height, ms(at, t3));
         }

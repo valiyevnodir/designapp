@@ -783,16 +783,15 @@ fn builtin_keys() -> &'static [(&'static str, String)] {
     KEYS.get_or_init(|| crate::fonts::builtin_fonts().iter().map(|(name, b)| (*name, crate::fonts::font_key(b))).collect())
 }
 
-/// Keeps the document's font list (`Document::fonts`) in step with its text:
-/// every font file the text uses is listed, together with the other files of
-/// its family that belong with it (a variable font's italic file, a static
-/// weight's italic; for the built-in Source Sans 3 both files). Families no
-/// longer used leave the list. Runs after every change (`layout::relayout`).
-pub fn sync_fonts(doc: &mut Document) {
-    let mut used: Vec<String> = Vec::new();
-    for list in doc.every_list() {
+/// The font files the text in some lists uses, how many text frames there
+/// are and their bytes of text.
+fn text_use<'a>(doc: &Document, lists: impl Iterator<Item = &'a Vec<crate::model::Object>>) -> (Vec<String>, usize, usize) {
+    let (mut used, mut texts, mut letters): (Vec<String>, usize, usize) = (Vec::new(), 0, 0);
+    for list in lists {
         crate::model::for_each_object(list, &mut |o| {
             if let crate::model::ObjectKind::Text(t) = &o.kind {
+                texts += 1;
+                letters += t.story.text.len();
                 let mut add = |key: &String| {
                     if !used.contains(key) {
                         used.push(key.clone());
@@ -805,6 +804,31 @@ pub fn sync_fonts(doc: &mut Document) {
                 }
             }
         });
+    }
+    (used, texts, letters)
+}
+
+/// Keeps the document's font list (`Document::fonts`) in step with its text:
+/// every font file the text uses is listed, together with the other files of
+/// its family that belong with it (a variable font's italic file, a static
+/// weight's italic; for the built-in Source Sans 3 both files). Families no
+/// longer used leave the list. Runs after every change (`layout::relayout`).
+pub fn sync_fonts(doc: &mut Document) {
+    // The active item (and the masters) each time; the waiting ones once.
+    let own = text_use(doc, doc.object_lists().chain(doc.own.masters.iter().flat_map(|m| [&m.left.objects, &m.right.objects])));
+    let mut used = own.0.clone();
+    doc.text_use = crate::items::TextUse(Some(Arc::new(own)));
+    for i in 0..doc.waiting.len() {
+        let known = doc.waiting[i].text_use.0.clone().unwrap_or_else(|| {
+            let item = &doc.waiting[i];
+            Arc::new(text_use(doc, item.pages.iter().map(|p| &p.objects).chain(item.own.masters.iter().flat_map(|m| [&m.left.objects, &m.right.objects]))))
+        });
+        for key in &known.0 {
+            if !used.contains(key) {
+                used.push(key.clone());
+            }
+        }
+        doc.waiting[i].text_use = crate::items::TextUse(Some(known));
     }
     let builtin = builtin_keys();
     let mut wanted: Vec<(String, String)> = Vec::new(); // (key, file name)
@@ -1702,6 +1726,12 @@ pub fn text_area(frame: &TextFrame) -> (f64, f64, f64, f64) {
         bottom = bottom.max(y + (l.top + l.height) as f64);
     }
     (x, y, right, bottom)
+}
+
+/// Is this frame's text laid out already (so `layout` answers at once)?
+pub fn is_laid_out(doc: &Document, frame: &TextFrame) -> bool {
+    let asked = Asked::of(doc, frame);
+    ENGINE.with(|cell| cell.borrow().as_ref().is_some_and(|e| e.cache.contains_key(&asked.key)))
 }
 
 /// Lay out a frame's story with the document's fonts. Cached: the same

@@ -85,6 +85,18 @@ pub enum Shared {
     Master(Id),
 }
 
+/// The font files an item's text uses, and how much text it has: known while
+/// it waits, so a letter typed elsewhere does not go through it again.
+/// (Worked out, never saved; any two count as the same.)
+#[derive(Debug, Clone, Default)]
+pub struct TextUse(pub(crate) Option<std::sync::Arc<(Vec<String>, usize, usize)>>);
+
+impl PartialEq for TextUse {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// An item that waits while another one is worked in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Item {
@@ -99,6 +111,8 @@ pub struct Item {
     pub pages: Vec<Page>,
     #[serde(default, skip_serializing_if = "Own::is_empty")]
     pub own: Own,
+    #[serde(skip)]
+    pub text_use: TextUse,
 }
 
 impl Item {
@@ -202,6 +216,7 @@ impl Document {
             bleed: self.bleed,
             pages: std::mem::take(&mut self.pages),
             own: std::mem::take(&mut self.own),
+            text_use: std::mem::take(&mut self.text_use),
         };
         self.waiting.insert(self.place, me);
         let next = self.waiting.remove(index);
@@ -214,6 +229,7 @@ impl Document {
         self.bleed = next.bleed;
         self.pages = next.pages;
         self.own = next.own;
+        self.text_use = next.text_use;
         self.swap_own();
         // Master sides are as big as the active item's pages.
         for m in &mut self.masters {
@@ -453,6 +469,7 @@ pub fn loose_item(doc: &mut Document) -> Item {
         bleed: none,
         pages: vec![page],
         own: Own::default(),
+        text_use: TextUse::default(),
     }
 }
 
@@ -471,7 +488,7 @@ pub fn new_item(doc: &mut Document) -> (Command, Id) {
     let id = doc.new_id();
     let page = Page::blank(doc.new_id(), page_size, Vec::new());
     let name = next_name(doc);
-    let item = Item { info: ItemInfo { id, name, ..ItemInfo::default() }, page_size, facing_pages: false, margins, grid, bleed, pages: vec![page], own: Own::default() };
+    let item = Item { info: ItemInfo { id, name, ..ItemInfo::default() }, page_size, facing_pages: false, margins, grid, bleed, pages: vec![page], own: Own::default(), text_use: TextUse::default() };
     (insert_right(doc, item, None), id)
 }
 
@@ -493,6 +510,7 @@ pub fn duplicate(doc: &mut Document) -> Option<(Command, Id)> {
         bleed: doc.bleed,
         pages: waiting.pages,
         own: waiting.own,
+        text_use: TextUse::default(),
     };
     // (Its own versions of masters keep the shared ones' IDs.) Linked frames
     // keep pointing at each other.

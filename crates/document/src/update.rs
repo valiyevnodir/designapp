@@ -46,6 +46,9 @@ pub struct FileLayout {
     pub tail: u64,
     /// About how many bytes of replaced parts the file carries.
     pub dead: u64,
+    /// The pages' drawings (written only when they change).
+    pub(crate) pages: PageStreams,
+    pub(crate) kept: KeptDrawings,
 }
 
 impl FileLayout {
@@ -58,6 +61,53 @@ impl FileLayout {
     /// tenth of the file on; writing a big file anew each time wears the disk).
     pub fn tidy_due_on_close(&self) -> bool {
         self.dead > 0 && self.dead >= self.len / 10
+    }
+}
+
+/// The pages' drawings in a file: by what they draw (`page_key`), the
+/// stream and its size.
+pub(crate) type PageStreams = BTreeMap<(u64, u64, u64), (ObjectId, u64)>;
+
+/// Names a page's drawing by its bytes (two sums made differently, and the
+/// length: never the same for two drawings).
+pub(crate) fn page_key(content: &[u8]) -> (u64, u64, u64) {
+    use std::hash::Hasher;
+    let mut a = std::hash::DefaultHasher::new();
+    a.write(content);
+    let mut b = std::hash::DefaultHasher::new();
+    b.write_u64(0x9E37_79B9_7F4A_7C15);
+    b.write(content);
+    (a.finish(), b.finish(), content.len() as u64)
+}
+
+/// What goes on from one save to the next in memory (`pdf_text::Kept`). It
+/// says nothing about the file, so any two are the same.
+#[derive(Clone, Default)]
+pub struct KeptDrawings(std::sync::Arc<std::sync::Mutex<crate::pdf_text::Kept>>);
+
+impl KeptDrawings {
+    pub(crate) fn take(&self) -> crate::pdf_text::Kept {
+        self.0.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default()
+    }
+
+    pub(crate) fn put(&self, kept: crate::pdf_text::Kept) {
+        if let Ok(mut k) = self.0.lock() {
+            *k = kept;
+        }
+    }
+}
+
+impl PartialEq for KeptDrawings {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for KeptDrawings {}
+
+impl std::fmt::Debug for KeptDrawings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeptDrawings")
     }
 }
 
@@ -140,7 +190,9 @@ impl Prepared {
             fonts: built.fonts.clone(),
             originals: built.originals.clone(),
             tail: (len - base).saturating_sub(built.blob_bytes),
-            dead: self.before.as_ref().map_or(0, |l| l.dead + l.tail),
+            dead: self.before.as_ref().map_or(0, |l| l.dead + l.tail) + built.dropped,
+            pages: built.pages.clone(),
+            kept: built.kept.clone(),
         };
         Ok(Written { layout, streams })
     }
@@ -392,6 +444,24 @@ pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTre
             older_blobs += size;
         }
     }
+    // The pages' drawings: those of the newest version, wherever they are.
+    let mut pages = PageStreams::new();
+    for page in pdf.get_pages().values() {
+        let id = pdf.get_dictionary(*page).ok().and_then(|p| p.get(b"Contents").ok()?.as_reference().ok());
+        let Some((id, stream)) = id.and_then(|id| Some((id, pdf.get_object(id).ok()?.as_stream().ok()?))) else { continue };
+        let size = stream.content.len() as u64;
+        let key = match stream.dict.has(b"Filter") {
+            true => stream.decompressed_content().map(|c| page_key(&c)),
+            false => Ok(page_key(&stream.content)),
+        };
+        let Ok(key) = key else { continue };
+        if pages.insert(key, (id, size)).is_none() {
+            blob_bytes += size;
+            if places.objects.get(&id.0).is_some_and(|&at| at < places.before) {
+                older_blobs += size;
+            }
+        }
+    }
     let dead = places.before.saturating_sub(older_blobs);
     let max_id = pdf.max_id.max(pdf.trailer.get(b"Size").ok().and_then(|s| s.as_i64().ok()).unwrap_or(0).saturating_sub(1) as u32);
     FileLayout {
@@ -403,6 +473,8 @@ pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTre
         originals,
         tail: places.len.saturating_sub(blob_bytes + dead),
         dead,
+        pages,
+        kept: KeptDrawings::default(),
     }
 }
 
@@ -542,5 +614,26 @@ mod tests {
             assert!(back.recovered && back.layout.is_none() && back.document == versions[0].0);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_writes_only_the_pages_that_changed() {
+        use crate::edit::Command;
+        let mut doc = Document::sample_pages(6);
+        let (mut file, layout) = crate::pdf::to_pdf_with_layout(&doc).unwrap();
+        let first: Vec<_> = layout.pages.values().map(|v| v.0).collect();
+        let page = doc.pages[3].objects[0].id;
+        Command::Move { ids: vec![page], dx: crate::units::Length::from_mm(1.0), dy: crate::units::Length::from_mm(0.0) }.apply(&mut doc).unwrap();
+        let update = update_bytes(&doc, &layout).unwrap();
+        file.extend(&update.bytes);
+        assert_eq!(update.layout.pages.values().filter(|v| first.contains(&v.0)).count(), 5, "one of six is new");
+        let back = crate::load::from_pdf_bytes_checked(&file).unwrap();
+        assert_eq!(back.status, crate::load::ContentStatus::Unchanged);
+        // Opened again it knows the drawings, so nothing is written twice.
+        let layout = back.layout.unwrap();
+        assert_eq!(layout.pages, update.layout.pages);
+        let again = update_bytes(&back.document, &layout).unwrap();
+        assert_eq!(again.layout.pages, layout.pages);
+        assert!(again.layout.dead >= layout.dead);
     }
 }

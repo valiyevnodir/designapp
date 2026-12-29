@@ -95,6 +95,8 @@ pub struct CanvasState {
     edge_last: Option<Instant>,
     /// When to save next (None: nothing waiting).
     pub save_at: Option<Instant>,
+    /// The view moved: when to draw it once more, exactly.
+    pub still_at: Option<Instant>,
     /// The window title shown now (only sent again when it changes).
     title: String,
     pub next_disk_check: Option<Instant>,
@@ -291,6 +293,11 @@ impl App {
                 self.apply_memory();
             }
         }
+        // The view came to rest: drawn once more, exactly.
+        if self.canvas.still_at.is_some_and(|t| t <= now) {
+            self.canvas.still_at = None;
+            self.redraw();
+        }
         let blink = self.blink();
         // A tooltip comes due: draw it.
         if let Some((_, since)) = self.widget_state.hot {
@@ -303,7 +310,7 @@ impl App {
         let spring = self.panel_timers();
         let tidy = self.tidy_timer(now);
         let toast = self.toast_timer(now);
-        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring, tidy, toast, saving].into_iter().flatten().min()
+        [self.canvas.save_at, self.canvas.still_at, self.canvas.next_disk_check, blink, tip, spring, tidy, toast, saving].into_iter().flatten().min()
     }
 
     /// Tidying up the library file (the whole file written anew without the

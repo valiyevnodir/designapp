@@ -153,7 +153,7 @@ impl App {
         let Some(drag) = self.canvas.gap.take() else { return false };
         if drag.live {
             let session = &mut self.session;
-            let _ = session.history.undo(&mut session.doc);
+            let _ = session.history.take_back(&mut session.doc);
             session.mark_changed();
         }
         self.canvas.held = None;
@@ -166,7 +166,7 @@ impl App {
     pub fn set_gap_live(&mut self, sp: &Spacing, kind: GapKind, axis: Axis, size: Length, live: &mut bool) {
         let session = &mut self.session;
         if *live {
-            let _ = session.history.undo(&mut session.doc);
+            let _ = session.history.take_back(&mut session.doc);
             *live = false;
         }
         let done = match (sp.frame, kind) {

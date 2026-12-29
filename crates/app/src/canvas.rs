@@ -259,6 +259,9 @@ impl App {
         if self.canvas.save_at.is_none() && !self.session.is_saving() && matches!(self.session.state(), SaveState::Pending) {
             self.canvas.save_at = Some(now + SAVE_DELAY);
         }
+        if std::mem::take(&mut self.session.history_lost) {
+            self.toast(&ui::tr!("history-lost"));
+        }
         // A save made in the background has ended.
         if self.session.is_saving() && self.session.take_saved() {
             render::give_back_memory();
@@ -1537,11 +1540,18 @@ impl App {
             return;
         }
         self.canvas.tool.forget_whole_angle();
+        self.change_state(|app| {
+            let session = &mut app.session;
+            if redo { session.history.redo(&mut session.doc) } else { session.history.undo(&mut session.doc) }
+        });
+    }
+
+    /// Something that puts the document in another state as a whole (undo,
+    /// redo, going to another version); the window follows it.
+    pub fn change_state(&mut self, change: impl FnOnce(&mut App) -> Result<bool, document::edit::EditError>) {
         let before = (self.session.doc.place, self.session.doc.item.id);
         let view = self.viewport.canvas_view(&self.session.doc);
-        let session = &mut self.session;
-        let result = if redo { session.history.redo(&mut session.doc) } else { session.history.undo(&mut session.doc) };
-        match result {
+        match change(self) {
             Ok(true) => {
                 // The change was in another item: the window goes there.
                 if (self.session.doc.place, self.session.doc.item.id) != before {

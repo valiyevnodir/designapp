@@ -33,6 +33,7 @@ const SAVE: u32 = 10;
 const UNDO: u32 = 11;
 const REDO: u32 = 12;
 const ZOOM: u32 = 13;
+const HISTORY: u32 = 14;
 /// The reference point's nine squares: 20 .. 28, row by row.
 const REFERENCE: u32 = 20;
 
@@ -104,6 +105,8 @@ impl App {
         let zoom_w = ui::label_width(&zoom) + 16.0;
         let mut right = w - 8.0 - zoom_w;
         out.buttons.push(Button { id: ZOOM, rect: [right, top, right + zoom_w, top + BUTTON], icon: None, label: Some(zoom), active: false, tip: tr!("bar-zoom") });
+        right -= GAP + BUTTON;
+        out.buttons.push(button(HISTORY, right, icon(Icon::History), &tr!("bar-history"), self.history_open()));
         right -= GAP + BUTTON;
         out.buttons.push(button(REDO, right, icon(Icon::Redo2), &tr!("bar-redo"), false));
         right -= GAP + BUTTON;
@@ -342,6 +345,7 @@ impl App {
             CLOSE => self.quit_requested = true,
             UNDO => self.undo(false),
             REDO => self.undo(true),
+            HISTORY => self.toggle_history(),
             ZOOM => {
                 if let Some(rect) = self.widgets.buttons.iter().find(|b| b.id == ZOOM).map(|b| b.rect) {
                     self.open_zoom_menu(rect);

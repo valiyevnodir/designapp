@@ -97,16 +97,21 @@ fn kind_of(o: &Object) -> Kind {
 pub fn describe(reverse: &Command, doc: &Document) -> What {
     let mut all = Vec::new();
     flat(reverse, &mut all);
-    let (mut added, mut deleted, mut moved, mut replaced) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // Objects put in or taken out: was each there before? (The last word in
+    // the way back says so.)
+    let mut there: Vec<(Id, Option<&Object>)> = Vec::new();
+    let (mut moved, mut replaced) = (Vec::new(), Vec::new());
     let mut other = None;
     for c in all {
         let did = match c {
             Command::Delete { id } => {
-                added.push(*id);
+                there.retain(|t| t.0 != *id);
+                there.push((*id, None));
                 continue;
             }
             Command::Insert { object, .. } => {
-                deleted.push(object);
+                there.retain(|t| t.0 != object.id);
+                there.push((object.id, Some(object)));
                 continue;
             }
             Command::Move { ids, .. } => {
@@ -123,6 +128,9 @@ pub fn describe(reverse: &Command, doc: &Document) -> What {
             Command::SetTextStyles { .. } => Did::TextStyles,
             Command::InsertMaster { .. } | Command::DeleteMaster { .. } | Command::RenameMaster { .. } | Command::SetMasterSides { .. } | Command::SetMaster { .. } | Command::SetPageMaster { .. } | Command::SetDetached { .. } => Did::Masters,
             Command::SetGuides { .. } | Command::SetCanvasGuides { .. } | Command::SetGuideGrid { .. } => Did::Guides,
+            // (The holder of loose objects comes with the first of them.)
+            Command::DeleteItem { id } if doc.items().any(|(i, _, _)| i.id == *id && i.loose) => continue,
+            Command::InsertItem { item, .. } if item.info.loose => continue,
             Command::DeleteItem { .. } => Did::CanvasAdded,
             Command::InsertItem { .. } => Did::CanvasDeleted,
             Command::SetItem { info } => {
@@ -137,11 +145,15 @@ pub fn describe(reverse: &Command, doc: &Document) -> What {
             other = Some(did);
         }
     }
-    // (Taken out and put in elsewhere: moved.)
-    let back: Vec<Id> = deleted.iter().map(|o| o.id).filter(|id| added.contains(id)).collect();
-    added.retain(|id| !back.contains(id));
-    deleted.retain(|o| !back.contains(&o.id));
-    moved.extend(back);
+    let (mut added, mut deleted) = (Vec::new(), Vec::new());
+    for (id, before) in there {
+        match (before, find(doc, id).is_some()) {
+            (Some(_), true) => moved.push(id),
+            (None, true) => added.push(id),
+            (Some(o), false) => deleted.push(o),
+            (None, false) => {}
+        }
+    }
     if matches!(other, Some(Did::PageAdded | Did::PageDeleted | Did::CanvasAdded | Did::CanvasDeleted)) {
         return other.unwrap_or_default().into();
     }
@@ -150,7 +162,7 @@ pub fn describe(reverse: &Command, doc: &Document) -> What {
         let first = kinds.next();
         What { did, kind: first.filter(|k| kinds.all(|other| other == *k)), count: objects.len() as u32 }
     };
-    let found = |ids: &[Id]| ids.iter().filter_map(|id| doc.find_object(*id)).collect::<Vec<_>>();
+    let found = |ids: &[Id]| ids.iter().filter_map(|id| find(doc, *id)).collect::<Vec<_>>();
     if !added.is_empty() {
         return about(Did::Added, found(&added));
     }
@@ -166,6 +178,14 @@ pub fn describe(reverse: &Command, doc: &Document) -> What {
         return about(Did::Moved, found(&moved));
     }
     other.unwrap_or_default().into()
+}
+
+/// An object on any canvas.
+fn find(doc: &Document, id: Id) -> Option<&Object> {
+    fn look(list: &[Object], id: Id) -> Option<&Object> {
+        list.iter().find_map(|o| if o.id == id { Some(o) } else { look(o.children(), id) })
+    }
+    doc.find_object(id).or_else(|| doc.every_list().find_map(|l| look(l, id)))
 }
 
 fn flat<'a>(c: &'a Command, out: &mut Vec<&'a Command>) {

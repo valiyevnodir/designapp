@@ -542,7 +542,11 @@ impl Session {
 
     /// The history as a file written whole holds it (None: it has none).
     fn whole_history(&mut self) -> Option<Whole> {
-        let at = match self.keeping {
+        self.whole_history_as(self.keeping)
+    }
+
+    fn whole_history_as(&mut self, keeping: Keeping) -> Option<Whole> {
+        let at = match keeping {
             Keeping::No => return None,
             Keeping::Yes => {
                 let changes = self.history.changes;
@@ -552,9 +556,9 @@ impl Session {
             }
             Keeping::Paused => self.file_at,
         };
-        let new: std::collections::HashSet<u64> = if self.keeping == Keeping::Paused { self.history.unwritten().iter().map(|v| v.id).collect() } else { Default::default() };
+        let new: std::collections::HashSet<u64> = if keeping == Keeping::Paused { self.history.unwritten().iter().map(|v| v.id).collect() } else { Default::default() };
         let versions = self.history.versions().values().filter(|v| v.state.is_some() && !new.contains(&v.id)).cloned().collect();
-        Some(Whole { head: Head { at, versions }, paused: self.keeping == Keeping::Paused, pieces: self.pieces.clone() })
+        Some(Whole { head: Head { at, versions }, paused: keeping == Keeping::Paused, pieces: self.pieces.clone() })
     }
 
     fn whole_written(&mut self, history: Option<Whole>) {
@@ -638,6 +642,19 @@ impl Session {
         self.history.document_at(&self.doc, id, &mut *self.pieces.lock().ok()?)
     }
 
+    /// Puts one canvas back as it was at a version (`beside`: as a new
+    /// canvas with this name, right of the one it is now). One undo step.
+    pub fn bring_back_canvas(&mut self, id: u64, canvas: document::model::Id, beside: Option<String>) -> bool {
+        let new = self.document_at(id).and_then(|then| document::items::with_item_from(&self.doc, &then, canvas, beside));
+        let Some(new) = new else { return false };
+        let done = self.history.execute(&mut self.doc, document::edit::Command::SetWhole { doc: Box::new(new) }).is_ok();
+        if done {
+            self.history.work_in(self.doc.item.id);
+            self.history.note_canvas_back();
+        }
+        done
+    }
+
     /// Names a version (None or empty: no name).
     pub fn name_version(&mut self, id: u64, name: &str) -> bool {
         let name = Some(name.trim()).filter(|n| !n.is_empty()).map(str::to_string);
@@ -680,7 +697,9 @@ impl Session {
     /// Writes a copy of the document to `path`, with its history or without.
     pub fn save_copy(&mut self, path: &Path, with_history: bool) -> Result<(), SaveProblem> {
         self.finish_saving();
-        let history = if with_history { self.whole_history() } else { None };
+        // (Asked for: also when the switch is off.)
+        let keeping = if self.keeping == Keeping::No { Keeping::Yes } else { self.keeping };
+        let history = if with_history { self.whole_history_as(keeping) } else { None };
         write_whole(&self.doc.saved_form(), history.as_ref(), path).map(|_| ())
     }
 
@@ -1766,5 +1785,51 @@ mod tests {
         let mut s = reopened(&s, &lib);
         assert_eq!(s.history.versions().len(), 2);
         check_all(&mut s, &[named]);
+    }
+
+    #[test]
+    fn one_canvas_comes_back_without_the_others() {
+        use document::items;
+        let lib = test_dir::fresh("history-canvas");
+        let mut s = Session::new(Document::sample_pages(1), Some(&lib));
+        let one = s.doc.item.id;
+        let (c, two) = items::new_item(&mut s.doc);
+        s.history.execute(&mut s.doc, c).unwrap();
+        let before = (s.history.here(), s.doc.clone());
+        // Both canvases change (the second gets a square), and a style.
+        step(&mut s, 30.0);
+        let moved = s.doc.pages.clone();
+        s.doc.activate(1);
+        s.history.work_in(two);
+        let square = {
+            let mut o = before.1.pages[0].objects[0].clone();
+            s.doc.renumber(&mut o);
+            o
+        };
+        let page = s.doc.pages[0].id;
+        s.history.execute(&mut s.doc, document::edit::Command::Insert { parent: document::edit::Parent::Page(page), index: 0, object: square }).unwrap();
+        // The first one goes back; the second keeps its square.
+        let n = s.history.versions().len();
+        assert!(s.bring_back_canvas(before.0, one, None));
+        s.doc.check_ids().unwrap();
+        assert_eq!((s.doc.item.id, s.doc.item_count(), s.history.versions().len()), (one, 2, n + 1));
+        assert_eq!(s.doc.pages, before.1.pages);
+        s.doc.activate(1);
+        assert_eq!(s.doc.pages[0].objects.len(), 1);
+        s.history.undo(&mut s.doc).unwrap();
+        s.doc.activate(0);
+        assert_eq!(s.doc.pages, moved);
+        // Beside: both are there, with IDs of their own.
+        assert!(s.bring_back_canvas(before.0, one, Some("Before".into())));
+        s.doc.check_ids().unwrap();
+        assert_eq!((s.doc.item_count(), s.doc.item.name.as_str()), (3, "Before"));
+        assert_eq!(s.doc.pages[0].objects.len(), before.1.pages[0].objects.len());
+        let first = s.doc.item_index(one).unwrap();
+        s.doc.activate(first);
+        assert_eq!(s.doc.pages, moved);
+        // It is saved and comes back.
+        s.keep_history(true, false);
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        assert_eq!(reopened(&s, &lib).doc.item_count(), 3);
     }
 }

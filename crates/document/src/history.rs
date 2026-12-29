@@ -379,8 +379,10 @@ impl History {
             return false;
         }
         let Some(mut there) = self.document_at(doc, id, pieces) else { return false };
-        // The same canvas stays the one worked in, when it was there.
-        if let Some(i) = there.item_index(doc.item.id) {
+        // Worked in then: the canvas that version changed (as undo does), or
+        // else the same one as now.
+        let changed = self.versions[&id].canvas.as_ref().map(|c| c.0);
+        if let Some(i) = changed.and_then(|c| there.item_index(c)).or_else(|| there.item_index(doc.item.id)) {
             there.activate(i);
         }
         let Ok(back) = (Command::SetWhole { doc: Box::new(there) }).apply(doc) else { return false };
@@ -980,6 +982,17 @@ mod tests {
         assert_eq!(what(&h), What { did: Did::Moved, kind: Some(Kind::Rect), count: 1 });
         h.execute(&mut doc, Command::Delete { id: rect }).unwrap();
         assert_eq!(what(&h).did, Did::Deleted);
+        h.undo(&mut doc).unwrap();
+        // Drawn on the page and joined by its way onto the empty canvas: added.
+        let mut o = doc.find_object(rect).unwrap().clone();
+        doc.renumber(&mut o);
+        let id = o.id;
+        crate::edit::translate(&mut o, Length::from_mm(900.0), Length::from_mm(0.0));
+        let parent = crate::edit::Parent::Page(doc.pages[0].id);
+        h.execute(&mut doc, Command::Insert { parent, index: 0, object: o }).unwrap();
+        let (command, _, _) = crate::items::rehome(&mut doc, 0, &[id]).expect("it lies on no page");
+        h.execute_joined(&mut doc, command).unwrap();
+        assert_eq!(what(&h), What { did: Did::Added, kind: Some(Kind::Rect), count: 1 });
         let (command, _) = crate::items::new_item(&mut doc);
         h.execute(&mut doc, command).unwrap();
         assert_eq!(what(&h).did, Did::CanvasAdded);

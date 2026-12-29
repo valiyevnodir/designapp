@@ -12,6 +12,7 @@ pub mod flow;
 pub mod font_library;
 pub mod group;
 pub mod guides;
+pub mod history_view;
 pub mod hit;
 pub mod images;
 pub mod memory;

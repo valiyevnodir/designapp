@@ -22,6 +22,7 @@ const SEARCH: u32 = 3007;
 const NEW_WINDOW: u32 = 3008;
 const EXPORT: u32 = 3009;
 const PRINT: u32 = 3091;
+const HISTORY: u32 = 3092;
 const UNDO: u32 = 3010;
 const REDO: u32 = 3011;
 const CUT: u32 = 3012;
@@ -142,6 +143,7 @@ impl App {
                     E::action(PLACE_IMAGE, &tr!("menu-place-image"), "Ctrl+Shift+K", true).line(),
                     E::action(SAVE, &tr!("menu-save-now"), "Ctrl+S", true).line(),
                     E::action(SAVE_COPY, &tr!("menu-save-a-copy"), "Ctrl+Shift+S", true),
+                    E::switch(HISTORY, &tr!("menu-history"), "", self.history_open()),
                     E::action(EXPORT, &tr!("menu-export"), "Ctrl+Shift+E", true),
                     E::action(PRINT, &tr!("menu-print"), "Ctrl+P", true),
                     E::action(LIBRARY, &tr!("menu-choose-library-folder"), "", true),
@@ -592,6 +594,7 @@ impl App {
             OPEN => self.open_document(),
             PLACE_IMAGE => self.place_image(),
             SAVE_COPY => self.save_copy(),
+            HISTORY => self.toggle_history(),
             EXPORT => self.open_export(),
             PRINT => self.print(),
             LIBRARY => self.choose_library(|_, _| {}),

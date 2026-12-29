@@ -491,6 +491,13 @@ impl App {
                         acts.insert(cid, Act::Panel(center(r)));
                         n
                     }
+                    Control::Row { text, note, current, .. } => {
+                        let mut n = node(Role::Button, &format!("{text}, {note}"), r, f);
+                        n.set_selected(*current);
+                        n.add_action(Action::Click);
+                        acts.insert(cid, Act::Panel(center(r)));
+                        n
+                    }
                     Control::Button { text, .. } => {
                         let mut n = node(Role::Button, text, r, f);
                         n.add_action(Action::Click);

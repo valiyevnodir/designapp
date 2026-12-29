@@ -195,6 +195,10 @@ impl App {
     /// One step along the area's list (wrapping round).
     fn focus_step(&mut self, by: i64) {
         let n = self.targets(self.focus.area).len() as i64;
+        if self.focus.area == Area::Panel && self.history_step(by, self.focus.index, n as usize) {
+            self.focus.visible = true;
+            return;
+        }
         if n > 0 {
             let i = (self.focus.index.min(n as usize - 1) as i64 + by).rem_euclid(n);
             self.focus.index = i as usize;
@@ -205,7 +209,7 @@ impl App {
 
     /// The focused control is scrolled into view (the right panel).
     fn focus_shown(&mut self) {
-        if let Some(Target::Control(_, r)) = self.focus_target() {
+        if let Some(Target::Control(_, r)) = self.focus_target().filter(|_| !self.history_open()) {
             let (_, h) = self.window_size();
             let top = crate::bars::TOOLBAR_H + 8.0;
             if r[1] < top {

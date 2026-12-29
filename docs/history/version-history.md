@@ -1,0 +1,32 @@
+# Version history (owner's answers, 29 Dec 2026)
+
+1. **B:** the switch "Keep in the file" is per document and off at first. Off: everything is remembered until the document is closed.
+2. **B:** a clock button in the toolbar opens the list; no message when something undone is kept.
+3. **B:** a click on a version goes there at once. Doing something there starts a new line; nothing is ever lost.
+4. **A:** for one canvas: "Bring back only ..." and "Put ... beside as a new canvas" in the row's menu (right click or the three dots). The list can show one canvas's changes only.
+5. **A:** in the file, everything for 30 days, then the last version of each hour worked, plus the end of every line. Deleted photos stay while a kept version uses them.
+6. **A:** versions can be named; named ones are never removed automatically or by clearing.
+7. **A:** Ctrl+Shift+S first asks "With history / Without history" (our own box: the desktop's file window has no place for choices).
+8. No limit on the number of lines; only age (answer 5) and storage count. So the list shows ONE line, and a row "N other lines" where others start, which unfolds.
+
+Claude's own choices (no objection): going to a version is one step, Ctrl+Z comes back; "Clear old versions..." says how much smaller the file gets; switching off asks whether to keep or delete what is in the file; quick steps of the same kind share a row; older files open, their history starts then.
+
+## Storage (measured 29 Dec on about 60 of the owner's files, `cargo run --release -p document --example history_size -- files`)
+
+- One step: 0.2-2.4 KB, also in books of 1,000 pages. 1,000 steps: about 1-2.5 MB.
+- The first version: 1-9 KB for normal documents, about 260 KB for a text of 165 pages, 1.1 MB for 1,033 pages.
+- Storing one step takes 1-6 ms, in the 1,033-page book about 0.25 s (in the background).
+- Photos are stored once; a deleted one stays as long as a kept version uses it.
+
+## How it is built
+
+- **The tree** (`document/src/history.rs`): undo and redo work as before; every state is also a `Version` with the one it was made from. Steps that a new step pushes out of the redo list become `Edge`s, so the way to them is known without storing anything. `go_to` swaps the whole document (`Command::SetWhole`).
+- **Drags that change the document live** must use `History::take_back` to replace their own step, not `undo`: else every mouse movement would leave a line.
+- **`execute_joined`** makes a step of its own when another line starts at the latest step, or after a minute of typing once that text was stored.
+- **Stored states** (`versions.rs`): the document's JSON cut into pieces of about 1 KB, named by their content (FNV-1a, 128 bits), each kept once. Lists and long texts are cut where their content says so, so typing in a long text adds only a few pieces. Every state is read back when it is stored.
+- **In the file** (`pdf.rs`, `load.rs`): the catalog's `/DesignAppHistory << /Newest pack /Paused bool >>`; packs are compressed streams (`/Type /DesignAppVersions`), one more with each save, each naming the one before (`/Before`) and the pictures and fonts that came with it. The document itself does not need them. A pack's text: a first line `{"at", "versions"}`, then one line per piece: key, space, JSON.
+- **Saving** (`editor/src/session.rs`): `Keeping::{No, Yes, Paused}`. The background save stores the new states and writes a pack; whole files (`Whole`) hold only what kept versions need and are read back and compared. If the history cannot be read any more, the document is saved all the same and a message says so.
+- **One canvas** (`items::with_item_from`): settings, styles and masters that differ from the shared ones now become the canvas's own ("detached").
+- **The list**: rows in `editor/src/history_view.rs`, drawn in the right panel's place by `app/src/history_panel.rs`; only the rows in view are made.
+
+**Not done:** two lines cannot be merged (copy and paste between them works); on Windows the times will be world time until `history_view::local` gets its own call there.

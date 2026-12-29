@@ -53,6 +53,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 - **Items (project canvas):** a file holds several items (books or pages) and loose objects; `Document`'s own fields are the ACTIVE item's, the others wait in `Document::waiting` (`document::items`).
 - **Working file:** a normal PDF with the editable JSON `designapp-document.json` embedded, plus a fingerprint of the pages. Pictures and shareable fonts are stored once in the same file, never linked. New fields are left out of the JSON when they hold the default. `format_version` stays 1 until the first public release.
 - **Saving:** auto-save into the library folder; later saves add to the end of the file, a tidy-up rewrites it whole; whole saves use a temporary file and a rename.
+- **Version history:** every state stays reachable. A live drag replaces its own step with `History::take_back`, never `undo` (else each mouse movement leaves a side line).
 - **Every new model feature** needs: screen, PDF, print PDF, measuring (`bounds`), hits, clipboard SVG, scaling (`scale.rs`), masters, and a save-and-reload test.
 - **Non-destructive (owner, 26 Dec):** a tool keeps the original and stores a setting that can be changed or switched off later.
 - **Every new control** needs: text in `en.ftl`, keyboard focus and a screen-reader name, one undo step per drag. Interface English only until shortly before the first release.
@@ -77,6 +78,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 | `step-22.md` | Linked frames, columns, automatic pages, text wrap, story editor |
 | `small-fixes-grid-gaps.md` | The 3x3 grid while resizing, equal gaps in pink |
 | `project-canvas.md` | Several frames and books in one file: items, loose objects, shared and detached settings |
+| `version-history.md` | Going back to any version: the tree of steps, how it is stored in the file, storage per step |
 | `big-documents.md` | Speed and memory with hundreds of pages; what is still open |
 | `old-rules-and-layout.md` | The earlier rules and a longer code map |
 
@@ -90,7 +92,7 @@ ROADMAP number 1 (small fixes) is done and merged (pull request 2, 27 Dec 2026, 
 
 ROADMAP number 2 (project canvas: several frames and books in one file) is done and merged (pull request 3, 29 Dec 2026, see `project-canvas.md`).
 
-**Now: version history.** Its questions come first: seven were asked on 27 Dec and not answered; ask them again.
+**Now: version history** (ROADMAP number 3) is built on `feature/version-history`, waiting for the owner's test (see `version-history.md`).
 
 **What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 

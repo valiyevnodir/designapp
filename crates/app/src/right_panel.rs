@@ -278,6 +278,13 @@ impl App {
             return Panel { controls: c };
         };
 
+        if document::items::far_from_pages(&self.session.doc, &self.canvas.tool.selection.ids) {
+            for line in crate::text_panel::wrap(&tr!("far-note"), right - left) {
+                c.push(Control::Note { rect: [left, y, right, y + 20.0], text: line, dim: true });
+                y += 20.0;
+            }
+            y += 8.0;
+        }
         heading(&tr!("panel-position-size"), y, &mut c);
         y += ROW;
         pair((X, &tr!("size-x"), fmt(p.x)), (Y, &tr!("size-y"), fmt(p.y)), y, 0.0, &mut c);

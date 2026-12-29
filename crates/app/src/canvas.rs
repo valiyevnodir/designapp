@@ -245,6 +245,9 @@ impl App {
             self.canvas.tool.forget_missing(&self.session.doc);
         }
         self.canvas.save_at = Some(Instant::now() + SAVE_DELAY);
+        if std::mem::take(&mut self.session.history.at_edge) {
+            self.toast(&ui::tr!("canvas-ends"));
+        }
         self.update_overlay();
     }
 

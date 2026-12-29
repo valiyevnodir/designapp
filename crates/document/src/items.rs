@@ -585,6 +585,14 @@ fn insert_right(doc: &Document, mut item: Item, beside: Option<Bounds>) -> Comma
     while let Some((t, a)) = item.area().and_then(|a| Some((taken.iter().find(|t| in_the_way(t, &(a, strip)))?.0, a))) {
         item.info.x = item.info.x + t.right + gap - a.left;
     }
+    // No room before the canvas ends: the nearest free place instead.
+    if let Some(a) = item.area() {
+        let (dx, _) = into_canvas(&a);
+        if dx != Length::default() {
+            let there = Bounds { left: a.left + dx, right: a.right + dx, ..a };
+            item.info.x = item.info.x + dx + free_place(&taken, &there, strip, Length::default());
+        }
+    }
     let index = loose_index(doc).unwrap_or(doc.item_count());
     Command::InsertItem { index, item: Box::new(item) }
 }
@@ -609,7 +617,7 @@ fn in_the_way(a: &Taken, b: &Taken) -> bool {
 /// that of two places equally near the one on that side wins.
 fn free_place(taken: &[Taken], area: &Bounds, strip: bool, lean: Length) -> Length {
     let moved = |dx: Length| Bounds { left: area.left + dx, right: area.right + dx, ..*area };
-    let free = |dx: Length| !taken.iter().any(|t| in_the_way(t, &(moved(dx), strip)));
+    let free = |dx: Length| into_canvas(&moved(dx)).0 == Length::default() && !taken.iter().any(|t| in_the_way(t, &(moved(dx), strip)));
     let zero = Length::from_units(0);
     if free(zero) {
         return zero;
@@ -623,11 +631,115 @@ fn free_place(taken: &[Taken], area: &Bounds, strip: bool, lean: Length) -> Leng
         .unwrap_or(zero)
 }
 
+/// The canvas ends this far from its middle, each way: 1 x 1 km (owner,
+/// 29 Dec 2026).
+pub const CANVAS_HALF_MM: f64 = 500_000.0;
+/// Farther than this from every page, a loose object's size can be visibly
+/// off in other programs that open the file.
+pub const FAR_MM: f64 = 30_000.0;
+
+/// How far a box has to move to be on the canvas (one larger than the
+/// canvas: its left and top edge are).
+pub fn into_canvas(b: &Bounds) -> (Length, Length) {
+    let end = Length::from_mm(CANVAS_HALF_MM);
+    let zero = Length::default();
+    let axis = |lo: Length, hi: Length| {
+        let back = (end - hi).min(zero);
+        back + (-end - (lo + back)).max(zero)
+    };
+    (axis(b.left, b.right), axis(b.top, b.bottom))
+}
+
+/// What of the canvas can be looked at: all of it, and the books that go on
+/// below its end.
+pub fn canvas_limits(doc: &Document) -> Bounds {
+    let end = Length::from_mm(CANVAS_HALF_MM);
+    let all = Bounds { left: -end, top: -end, right: end, bottom: end };
+    doc.items().filter_map(|(i, p, f)| area_of(i, p, f)).fold(all, Bounds::union)
+}
+
+/// The objects a change was about, from its reverse.
+pub(crate) fn touched(undo: &Command, out: &mut Vec<Id>) {
+    match undo {
+        Command::Move { ids, .. } => out.extend(ids),
+        Command::Delete { id } => out.push(*id),
+        Command::Replace { object } => out.push(object.id),
+        Command::InItem { command, .. } => touched(command, out),
+        Command::Batch(all) => all.iter().for_each(|c| touched(c, out)),
+        _ => {}
+    }
+}
+
+/// What went past the end of the canvas comes back to its edge: items (their
+/// first pages; a long book may go on below) and objects on no page. Those
+/// of `together` keep their places to each other.
+pub fn keep_inside(doc: &Document, together: &[Id]) -> Option<Command> {
+    if doc.editing.is_some() {
+        return None;
+    }
+    let zero = Length::default();
+    let mut commands = Vec::new();
+    for (info, pages, facing) in doc.items() {
+        if !info.loose {
+            let Some(mut a) = area_of(info, pages, facing) else { continue };
+            a.bottom = a.bottom.min(a.top + pages[0].height);
+            let (dx, dy) = into_canvas(&a);
+            if (dx, dy) != (zero, zero) {
+                let there = Bounds { left: a.left + dx, right: a.right + dx, top: a.top + dy, bottom: a.bottom + dy };
+                let slide = free_place(&taken_by_others(doc, info.id), &there, pages.len() > 1, zero);
+                commands.push(Command::SetItem { info: ItemInfo { x: info.x + dx + slide, y: info.y + dy, ..info.clone() } });
+            }
+        }
+        if !info.loose && info.id != doc.item.id {
+            continue;
+        }
+        // Objects on no page: loose ones, and those beside their page.
+        let places = if info.loose { vec![(zero, zero)] } else { crate::pages::column(pages, facing) };
+        let mut moves = Vec::new();
+        for (page, (x, y)) in pages.iter().zip(places) {
+            let (left, top) = (info.x + x, info.y + y);
+            let paper = Bounds { left: zero, top: zero, right: page.width, bottom: page.height };
+            let out: Vec<(Id, Bounds)> = page
+                .objects
+                .iter()
+                .filter_map(|o| Some((o.id, crate::bounds::bounds(o)?)))
+                .filter(|(_, b)| info.loose || !crate::pdf::overlaps(b, &paper))
+                .map(|(id, b)| (id, Bounds { left: b.left + left, right: b.right + left, top: b.top + top, bottom: b.bottom + top }))
+                .collect();
+            let (group, single): (Vec<_>, Vec<_>) = out.into_iter().partition(|(id, _)| together.contains(id));
+            for set in std::iter::once(group).chain(single.into_iter().map(|s| vec![s])) {
+                let Some(b) = set.iter().map(|s| s.1).reduce(Bounds::union) else { continue };
+                let (dx, dy) = into_canvas(&b);
+                if (dx, dy) != (zero, zero) {
+                    moves.push(Command::Move { ids: set.iter().map(|s| s.0).collect(), dx, dy });
+                }
+            }
+        }
+        if !moves.is_empty() {
+            commands.push(Command::InItem { item: info.id, command: Box::new(Command::Batch(moves)) });
+        }
+    }
+    (!commands.is_empty()).then_some(Command::Batch(commands))
+}
+
+/// Are any of these loose objects farther than `FAR_MM` from every page?
+pub fn far_from_pages(doc: &Document, ids: &[Id]) -> bool {
+    let far = Length::from_mm(FAR_MM);
+    doc.item.loose
+        && doc.pages[0].objects.iter().filter(|o| ids.contains(&o.id)).filter_map(crate::bounds::bounds).any(|b| {
+            nearest_page(doc, &b).is_some_and(|(_, a)| (a.left - b.right).max(b.left - a.right).max(a.top - b.bottom).max(b.top - a.bottom) > far)
+        })
+}
+
 /// The active item moved by a distance, sliding to the nearest free place.
 pub fn move_item(doc: &Document, dx: Length, dy: Length) -> Option<Command> {
     let info = &doc.item;
     let a = area_of(info, doc.real_pages(), doc.facing_pages)?;
     let there = Bounds { left: a.left + dx, right: a.right + dx, top: a.top + dy, bottom: a.bottom + dy };
+    let first = Bounds { bottom: there.top + doc.real_pages()[0].height, ..there };
+    let (back, up) = into_canvas(&first);
+    let (dx, dy) = (dx + back, dy + up);
+    let there = Bounds { left: there.left + back, right: there.right + back, top: there.top + up, bottom: there.bottom + up };
     let slide = free_place(&taken_by_others(doc, info.id), &there, doc.real_pages().len() > 1, -dx);
     let new = ItemInfo { x: info.x + dx + slide, y: info.y + dy, ..info.clone() };
     (new != *info).then_some(Command::SetItem { info: new })
@@ -1139,6 +1251,48 @@ mod tests {
         }
         doc.activate(0);
         assert_eq!(left(&doc), was);
+    }
+
+    #[test]
+    fn nothing_leaves_the_canvas() {
+        let (mut doc, mut h, _) = two();
+        let end = mm(CANVAS_HALF_MM);
+        // A canvas dragged far away stops at the edge; one undo step.
+        let mut start = doc.clone();
+        let c = move_item(&doc, mm(9e8), mm(-9e8)).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        let a = active_area(&doc).unwrap();
+        assert_eq!((a.right, a.top), (end, -end));
+        // A new one has no room to its right and stands elsewhere, free.
+        let (c, id) = new_item(&mut doc);
+        h.execute(&mut doc, c).unwrap();
+        let b = doc.waiting.iter().find(|i| i.info.id == id).unwrap().area().unwrap();
+        assert!(into_canvas(&b) == Default::default() && !crate::pdf::overlaps(&a, &b));
+        h.undo(&mut doc).unwrap();
+        h.undo(&mut doc).unwrap();
+        // (IDs are never given twice.)
+        start.next_id = doc.next_id;
+        assert_eq!(doc, start);
+        // Two loose objects sent past the edge keep their distance.
+        let (o, p) = (rect(&mut doc, 900.0), rect(&mut doc, 960.0));
+        let ids = [o.id, p.id];
+        let parent = Parent::Page(doc.pages[0].id);
+        for object in [o, p] {
+            h.execute(&mut doc, Command::Insert { parent, index: 0, object }).unwrap();
+        }
+        let (c, holder, _) = rehome(&mut doc, 0, &ids).unwrap();
+        h.execute(&mut doc, c).unwrap();
+        let i = doc.item_index(holder).unwrap();
+        doc.activate(i);
+        h.work_in(holder);
+        assert!(!far_from_pages(&doc, &ids));
+        let before = doc.clone();
+        h.execute(&mut doc, Command::Move { ids: ids.to_vec(), dx: end - mm(810.0), dy: mm(0.0) }).unwrap();
+        let at = |doc: &Document, i: usize| crate::bounds::bounds(doc.find_object(ids[i]).unwrap()).unwrap();
+        assert_eq!((at(&doc, 1).right, at(&doc, 1).left - at(&doc, 0).left), (end, mm(60.0)));
+        assert!(far_from_pages(&doc, &ids));
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc, before);
     }
 
     #[test]

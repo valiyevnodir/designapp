@@ -63,4 +63,6 @@ Trap: the first test (27 Dec) said they were dropped. That was wrong: Scribus's 
 | 100 m | 19.756 | 5.292 |
 | 1 km | 21.167 | 3.528 |
 
-It concerns only loose objects, in the working PDF, opened in another program: every canvas's page is written from its own corner, wherever it stands. **Limit of the canvas: not decided** (recommended: 1 x 1 km).
+It concerns only loose objects, in the working PDF, opened in another program: every canvas's page is written from its own corner, wherever it stands. 
+
+**The canvas is 1 x 1 km** (owner, 29 Dec 2026): 500 m each way from its middle (`items::CANVAS_HALF_MM`). `items::keep_inside` runs after every change (`history::settled`, and after a drag in `App::settle_on_item`): a canvas or an object on no page that went past the edge comes back to it, in the same undo step; objects moved together keep their places to each other; a short message says why. A long book may go on below the edge: only its first page has to be on the canvas. Scrolling stops when the middle of the window reaches the edge. A selected loose object more than 30 m from every page (`FAR_MM`) shows a note in the right panel. The file format did not change.

@@ -88,7 +88,7 @@ Steps 1-22 are done and merged into `main` (Step 22: pull request 1, 27 Dec 2026
 
 ROADMAP number 1 (small fixes) is done and merged (pull request 2, 27 Dec 2026, see `small-fixes-grid-gaps.md`).
 
-**Now: ROADMAP number 2, project canvas** (several frames and books in one file; owner, 27 Dec 2026): built on the branch `feature/project-canvas` (see `project-canvas.md`); waiting for the owner's test, then a pull request when the owner says so. Version history comes after it; ask its questions again then (seven were asked on 27 Dec, not answered).
+**Now: ROADMAP number 2, project canvas** (several frames and books in one file; owner, 27 Dec 2026): built and tested by the owner on the branch `feature/project-canvas` (see `project-canvas.md`); pull request opened 29 Dec 2026, merged only when the owner confirms. Version history comes after it; ask its questions again then (seven were asked on 27 Dec, not answered).
 
 **What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 

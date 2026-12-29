@@ -407,6 +407,13 @@ impl App {
             return;
         }
         if drag.moved && !cancel {
+            if let (Some(a), Some(p)) = (items::active_area(&session.doc), session.doc.pages.first()) {
+                let there = editor::hit::Bounds { left: a.left + dx, right: a.right + dx, top: a.top + dy, bottom: a.top + dy + p.height };
+                if items::into_canvas(&there) != Default::default() {
+                    self.toast(&tr!("canvas-ends"));
+                }
+            }
+            let session = &mut self.session;
             if let Some(c) = items::move_item(&session.doc, dx, dy) {
                 if session.history.execute(&mut session.doc, c).is_ok() {
                     self.changed();
@@ -421,6 +428,13 @@ impl App {
     /// same undo step, and stay selected.
     pub fn settle_on_item(&mut self) {
         let ids = self.canvas.tool.selection.ids.clone();
+        let session = &mut self.session;
+        // (A drag records its own step: the end of the canvas comes here.)
+        if let Some(back) = items::keep_inside(&session.doc, &ids) {
+            if session.history.execute_joined(&mut session.doc, back).is_ok() {
+                self.toast(&tr!("canvas-ends"));
+            }
+        }
         let from = self.viewport.page;
         let session = &mut self.session;
         let Some((command, item, page)) = items::rehome(&mut session.doc, from, &ids) else { return };

@@ -3,6 +3,7 @@
 //! window toolkit can be replaced without touching the drawing.
 
 mod small_text;
+pub use small_text::prepare as prepare_text;
 pub mod ui;
 pub mod viewport;
 pub use viewport::Viewport;
@@ -330,7 +331,6 @@ pub struct Renderer {
     /// The view of the window's last picture, and whether it had moved.
     last_view: Option<View>,
     moving: bool,
-    unfinished: bool,
 }
 
 impl Renderer {
@@ -400,7 +400,6 @@ impl Renderer {
         self.last_view = Some(view);
         small_text::for_the_window(motion, || self.draw_project(doc, current, overlay, view, pixel_factor, width, height));
         self.moving = motion != small_text::Motion::Still;
-        self.unfinished = small_text::waiting();
         self.pixmap.as_ref().filter(|_| width > 0 && height > 0).map_or(&[], |p| p.data_as_u8_slice())
     }
 
@@ -430,12 +429,6 @@ impl Renderer {
         }
         draw_over(context, doc, current, overlay, &view, pixel_factor);
         self.finish();
-    }
-
-    /// Some small text of the last picture still waits (it shows as gray
-    /// boxes): draw the next picture right away.
-    pub fn unfinished(&self) -> bool {
-        self.unfinished
     }
 
     /// The last picture was drawn quickly because the view was moving: draw
@@ -1443,15 +1436,11 @@ fn glyph_outline(bytes: &[u8], run: &document::text::GlyphRun, glyph: u32) -> Op
 
 /// A text frame: every glyph of its laid-out story, filled from its outline.
 fn draw_text(ctx: &mut RenderContext, doc: &Document, frame: &document::text::TextFrame, view: &View) {
-    if small_text::must_wait(ctx, doc, frame, view) {
+    if small_text::draw(ctx, doc, frame, view) {
         return;
     }
     let layout = document::text::layout(doc, frame);
-    let at = (frame.x.to_pt(), frame.y.to_pt());
-    if small_text::draw(ctx, &layout, at, view, |ctx, view| draw_letters(ctx, doc, &layout, (0.0, 0.0), view)) {
-        return;
-    }
-    draw_letters(ctx, doc, &layout, at, view);
+    draw_letters(ctx, doc, &layout, (frame.x.to_pt(), frame.y.to_pt()), view);
 }
 
 /// The letters and lines of a text laid out, its frame's corner at (fx, fy)
@@ -1767,6 +1756,13 @@ fn one_copy() -> bool {
 /// The window asks to be told when a picture is ready (to draw again).
 pub fn on_pictures_ready(f: impl Fn() + Send + Sync + 'static) {
     let _ = ON_READY.set(Box::new(f));
+}
+
+/// Tells the window that something it waits for is ready.
+fn tell_ready() {
+    if let Some(f) = ON_READY.get() {
+        f();
+    }
 }
 
 fn with_pictures<T>(f: impl FnOnce(&mut Pictures) -> T) -> T {
@@ -2527,6 +2523,15 @@ mod tests {
         let frame = document::text::TextFrame { flow: Default::default(), turn: Default::default(), x: mm(20.0), y: mm(20.0), width: mm(170.0), height: mm(250.0), sizing: document::text::TextSizing::Fixed, valign: Default::default(), trim: Default::default(), story };
         let id = doc.new_id();
         doc.pages[0].objects.push(Object::new(id, ObjectKind::Text(frame)));
+        // Big letters at rest: the same to the pixel.
+        let view = View { scale: 1.3, left: 60.37, top: -140.62 };
+        let exact = Renderer::new().render_document(&doc, 0, &Overlay::default(), view, 1.0, 400, 440).to_vec();
+        let mut r = Renderer::new();
+        for _ in 0..2 {
+            let kept = r.render_project(&mut doc, 0, &Overlay::default(), view, 1.0, 400, 440).to_vec();
+            let worst = exact.iter().zip(&kept).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 2, "{worst}");
+        }
         for scale in [0.5, 0.3, 0.11] {
             let view = View { scale, left: 200.0, top: 10.3 };
             let exact = Renderer::new().render_document(&doc, 0, &Overlay::default(), view, 1.0, 400, 440).to_vec();

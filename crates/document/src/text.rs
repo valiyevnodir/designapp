@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod done;
+#[cfg(test)]
+pub(crate) use flow::forget_placed;
 pub use flow::keep_shaped;
 pub(crate) mod flow;
 
@@ -1728,10 +1730,39 @@ pub fn text_area(frame: &TextFrame) -> (f64, f64, f64, f64) {
     (x, y, right, bottom)
 }
 
-/// Is this frame's text laid out already (so `layout` answers at once)?
-pub fn is_laid_out(doc: &Document, frame: &TextFrame) -> bool {
-    let asked = Asked::of(doc, frame);
-    ENGINE.with(|cell| cell.borrow().as_ref().is_some_and(|e| e.cache.contains_key(&asked.key)))
+/// Names what a frame's text looks like (not where it is, nor where in a
+/// long text it stands): two frames with the same number look the same.
+pub fn look_number(doc: &Document, frame: &TextFrame) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    match frame.flow.placed() {
+        Some(piece) if !piece.master => {
+            piece.drawn.hash(&mut h);
+            doc.font_data.keys().for_each(|k| k.hash(&mut h));
+        }
+        _ => Asked::of(doc, frame).key.hash(&mut h),
+    }
+    h.finish()
+}
+
+/// Names a frame of a flowing text whatever it shows now (None: another
+/// kind of text).
+pub fn frame_number(frame: &TextFrame) -> Option<u64> {
+    frame.flow.placed().map(|p| p.head.get().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ p.first_column() as u64)
+}
+
+/// The biggest letters of what the frame shows, in points.
+pub fn biggest_letters(frame: &TextFrame) -> f64 {
+    let of = |story: &Story| story.runs.iter().map(|r| r.style.size.to_pt()).fold(0.0, f64::max);
+    match frame.flow.placed() {
+        Some(piece) => piece.paragraphs.iter().map(|p| of(&p.story)).fold(0.0, f64::max),
+        None => of(&frame.story),
+    }
+}
+
+/// Does its look depend on the page it is on (page numbers, masters)?
+pub fn depends_on_page(frame: &TextFrame) -> bool {
+    frame.flow.placed().is_some_and(|p| p.master) || has_fields(&frame.story.text)
 }
 
 /// Lay out a frame's story with the document's fonts. Cached: the same

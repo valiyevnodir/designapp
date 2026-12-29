@@ -386,10 +386,10 @@ impl App {
         let t3 = std::time::Instant::now();
         self.meter.frame(ms(t0, t1), ms(t1, t2), ms(t2, t3));
         // Drawn quickly while the view moved: once more, exactly, when it
-        // rests. Text that still waits fills in with the next pictures.
+        // rests; then small pictures of the pages are made ahead of time.
         self.canvas.still_at = self.renderer.moving().then(|| t3 + std::time::Duration::from_millis(90));
-        if self.renderer.unfinished() {
-            self.redraw();
+        if !self.renderer.moving() {
+            render::prepare_text(&self.session.doc);
         }
         if let Some(at) = self.resized_at.take().filter(|_| measuring()) {
             eprintln!("new size {}x{}: shown {:.1} ms after the size changed", size.width, size.height, ms(at, t3));

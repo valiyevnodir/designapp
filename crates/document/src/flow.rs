@@ -150,6 +150,12 @@ pub struct Piece {
     pub linked: bool,
 }
 
+impl Piece {
+    pub(crate) fn first_column(&self) -> u32 {
+        self.first_column
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PieceParagraph {
     /// Where it starts in the whole text.
@@ -465,7 +471,7 @@ fn pieces(master: bool, frames: &Frames, chain: &[Id], head: Id, slots: &[Slot],
         if p.wants_next {
             out.iter_mut().for_each(|x| x.wants_next = true);
         }
-        let spots = Arc::new(p.spots);
+        let spots = p.spots;
         let mut from = 0;
         let mut last: Option<usize> = None;
         let mut hash = std::hash::DefaultHasher::new();
@@ -767,7 +773,7 @@ fn pages_needed(doc: &mut Document, head: Id, chain: &[Id]) -> Option<Command> {
         // Pages with no room for text (tiny margins box, something over all
         // of it): adding more would never end.
         let used: std::collections::HashSet<usize> =
-            placed.iter().flat_map(|p| &p.spots).map(|s| slots.ready[s.slot as usize].frame).filter(|f| *f >= first).collect();
+            placed.iter().flat_map(|p| p.spots.iter()).map(|s| slots.ready[s.slot as usize].frame).filter(|f| *f >= first).collect();
         if used.len() * 2 < count || count >= MOST_PAGES {
             return None;
         }
@@ -1303,5 +1309,57 @@ mod tests {
         assert_eq!(doc.pages.len(), 2);
         let chain = chain_of(&doc, id);
         assert_eq!((drawn(&doc, chain[0]).as_str(), drawn(&doc, chain[1]).as_str()), ("one", "twothree"));
+    }
+
+    #[test]
+    fn a_changed_long_text_lands_exactly_as_if_placed_for_the_first_time() {
+        let mut doc = one_page();
+        for _ in 0..5 {
+            let page = crate::pages::blank_like(&mut doc, 0);
+            Command::InsertPage { index: 1, page }.apply(&mut doc).unwrap();
+        }
+        // 90 paragraphs of 1 to 60 words; some are headings, some start a
+        // column, some have space around them.
+        let text = (0..90).map(|i| words(1 + (i * 37) % 60)).collect::<Vec<_>>().join("\n");
+        let mut first = frame(10.0, 10.0, 120.0, 180.0, &text);
+        for (i, p) in first.story.paragraphs.iter_mut().enumerate() {
+            p.keep_next = i % 9 == 3 || i % 27 == 4;
+            p.starts = (i % 31 == 30).then_some(StartsIn::Column);
+            p.space_after = mm((i % 3) as f64);
+        }
+        first.flow.columns = 2;
+        let head = add(&mut doc, 0, ObjectKind::Text(first));
+        let rest: Vec<Id> = (1..6).map(|page| add(&mut doc, page, ObjectKind::Text(frame(10.0, 10.0, 60.0 + 10.0 * page as f64, 150.0, "")))).collect();
+        Command::SetLinks { id: head, links: Some(Links { frames: rest, add_pages: false }) }.apply(&mut doc).unwrap();
+        let shown = |doc: &Document| -> Vec<(u64, u64, std::ops::Range<usize>, u32)> {
+            chain_of(doc, head).iter().filter_map(|id| text_frame(doc, *id)?.flow.placed()).map(|p| (p.stamp, p.drawn, p.shown.clone(), p.bottom.to_bits())).collect()
+        };
+        let mut x = 7u64;
+        let mut random = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n.max(1) as u64) as usize
+        };
+        for round in 0..160 {
+            let mut o = doc.find_object(head).unwrap().clone();
+            let ObjectKind::Text(t) = &mut o.kind else { panic!() };
+            let len = t.story.text.len();
+            let a = random(len);
+            let b = (a + [0, 0, 1, 40, 300][random(5)]).min(len);
+            let new = ["x", "\n", " and more words", "", "one\ntwo\nthree"][random(5)];
+            let style = t.story.style_at(a).cloned().unwrap_or_else(CharStyle::standard);
+            t.story = t.story.replace(a..b, new, &style);
+            if round % 10 == 9 {
+                let k = random(t.story.paragraphs.len());
+                t.story.paragraphs[k].keep_next ^= true;
+            }
+            Command::Replace { object: o }.apply(&mut doc).unwrap();
+            let quick = shown(&doc);
+            let mut fresh = doc.clone();
+            crate::text::forget_placed();
+            place(&mut fresh);
+            assert_eq!(quick, shown(&fresh), "round {round}");
+        }
     }
 }

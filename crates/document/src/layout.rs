@@ -74,6 +74,10 @@ fn size_text_frames(doc: &mut Document) {
             }
         });
     }
+    for used in doc.waiting.iter().filter_map(|i| i.text_use.0.as_ref()) {
+        texts += used.1;
+        letters += used.2;
+    }
     crate::text::keep_layouts(texts, letters);
     // A page's text is measured with its page's number (masters with "#").
     let pages = doc.pages.len();

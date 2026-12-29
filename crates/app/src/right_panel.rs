@@ -268,7 +268,7 @@ impl App {
         c.push(Control::Note { rect: [left, y, left + 50.0, y + ROW], text: tr!("panel-units"), dim: true });
         let r = row(y);
         c.push(Control::Choice { id: UNITS, rect: [left + 56.0, r[1], right, r[3]], options: units, selected: Unit::ALL.iter().position(|u| u.same_kind(unit)) });
-        y += ROW + 8.0;
+        y = self.detached_rows(&mut c, crate::items::OF_UNIT, y + ROW, left, right) + 8.0;
 
         let Some(p) = self.selected_props() else {
             // Nothing selected: the page settings.
@@ -278,6 +278,13 @@ impl App {
             return Panel { controls: c };
         };
 
+        if document::items::far_from_pages(&self.session.doc, &self.canvas.tool.selection.ids) {
+            for line in crate::text_panel::wrap(&tr!("far-note"), right - left) {
+                c.push(Control::Note { rect: [left, y, right, y + 20.0], text: line, dim: true });
+                y += 20.0;
+            }
+            y += 8.0;
+        }
         heading(&tr!("panel-position-size"), y, &mut c);
         y += ROW;
         pair((X, &tr!("size-x"), fmt(p.x)), (Y, &tr!("size-y"), fmt(p.y)), y, 0.0, &mut c);
@@ -848,6 +855,7 @@ impl App {
                 }
                 PanelEvent::Click(id) if crate::layout_panel::is_layout_id(id) => self.layout_click(id),
                 PanelEvent::Choose(id, i) if crate::layout_panel::is_layout_id(id) => self.layout_choose(id, i),
+                PanelEvent::Click(id) if crate::items::is_detached_id(id) => self.detached_click(id),
                 PanelEvent::Click(id) if crate::page_panel::is_page_id(id) => self.page_click(id),
                 PanelEvent::Choose(id, i) if crate::page_panel::is_page_id(id) => self.page_choose(id, i),
                 PanelEvent::Commit(OPACITY, text) => {

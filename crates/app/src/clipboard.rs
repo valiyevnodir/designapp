@@ -213,10 +213,22 @@ fn offer_pictures(generation: u64, base: Vec<(Option<&'static str>, Vec<u8>)>, d
     }
 }
 
+/// A copied canvas (its number; the canvas itself stays in the window it was
+/// copied in, with its pictures and styles).
+const CANVAS_MIME: &str = "application/x-designapp-canvas";
+
 impl App {
     /// Ctrl+C: the selected text (while typing) or the selected objects.
     /// False if there was nothing to copy.
     pub fn copy_selection(&mut self) -> bool {
+        // A whole canvas: kept here, only its number goes on the clipboard.
+        if self.whole_item_selected() {
+            let Some(item) = document::items::snapshot(&self.session.doc) else { return false };
+            let number = COPY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let text = format!("{}-{number}", std::process::id());
+            self.canvas.copied_item = Some((number, item));
+            return put(vec![(Some(CANVAS_MIME), text.into_bytes())]).is_ok();
+        }
         let items = if let Some(edit) = &self.typing.edit {
             let Some((plain, json)) = edit.copy(&self.session.doc) else { return false };
             // Page numbers go to other programs as the numbers they show.
@@ -273,6 +285,8 @@ impl App {
         }
         if self.typing.edit.is_some() {
             self.text_backspace();
+        } else if self.whole_item_selected() {
+            self.delete_item();
         } else {
             self.delete_selection();
         }
@@ -295,6 +309,13 @@ impl App {
             }
             // (A long text may end pages further on.)
             self.show_caret();
+            return;
+        }
+        if types.contains(CANVAS_MIME) {
+            let text = read(Some(CANVAS_MIME)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+            // (From this window: another one's number means nothing here.)
+            let number = text.strip_prefix(&format!("{}-", std::process::id())).and_then(|n| n.parse().ok()).unwrap_or(0);
+            self.paste_item(number);
             return;
         }
         if types.contains(clip::MIME) {

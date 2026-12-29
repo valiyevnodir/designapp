@@ -243,6 +243,22 @@ impl App {
             c.push(Control::Choice { id, rect: r, options, selected: Some(pagesize::is_sideways(size) as usize) });
         };
 
+        y = self.detached_rows(c, crate::items::OF_MASTER, y, left, right);
+        if self.nothing_selected() {
+            for line in crate::text_panel::wrap(&tr!("nothing-selected-hint"), right - left) {
+                c.push(Control::Note { rect: [left, y, right, y + 20.0], text: line, dim: true });
+                y += 20.0;
+            }
+            return;
+        }
+        if doc.item.loose {
+            // Loose objects have no page to set up.
+            for line in crate::text_panel::wrap(&tr!("item-loose-hint"), right - left) {
+                c.push(Control::Note { rect: [left, y, right, y + 20.0], text: line, dim: true });
+                y += 20.0;
+            }
+            return;
+        }
         // Page numbers of the master being edited.
         if doc.editing.is_some() && section(SEC_NUMBERS, tr!("page-numbers"), "page-numbers", &mut y, c) {
             let choice = |id: u32, texts: Vec<String>, selected: Option<usize>, y: f64, c: &mut Vec<Control>| {
@@ -288,7 +304,7 @@ impl App {
                 let names: Vec<ChoiceOption> = PPI_PRESETS.iter().map(|v| ChoiceOption { icon: None, text: Some(format!("{v}")), tip: format_ppi(*v) }).collect();
                 let selected = PPI_PRESETS.iter().position(|v| (v - density.ppi()).abs() < 1e-9);
                 c.push(Control::Choice { id: PPI_PRESET, rect: [r[0] + label_w, *y + (ROW - FIELD_H) / 2.0, r[2], *y + (ROW + FIELD_H) / 2.0], options: names, selected });
-                *y += ROW;
+                *y = self.detached_rows(c, crate::items::OF_PPI, *y + ROW, left, right);
             };
             if unit.is_px() {
                 let open = self.folded(PIXELS_OPEN);

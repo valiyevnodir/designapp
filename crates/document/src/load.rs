@@ -207,11 +207,12 @@ fn content_unchanged(pdf: &PdfDoc, doc: &Document, stored: Option<&str>) -> bool
         return false;
     };
     let pages = pdf.get_pages();
-    if pages.len() != doc.pages.len() {
+    let own: Vec<&Page> = doc.items().filter(|(i, ..)| !i.loose).flat_map(|(_, p, _)| p).collect();
+    if pages.len() != own.len() {
         return false;
     }
     let mut contents: Vec<Vec<u8>> = Vec::new();
-    for (page_id, page) in pages.values().zip(&doc.pages) {
+    for (page_id, page) in pages.values().zip(own) {
         if !media_box_matches(pdf, *page_id, page) {
             return false;
         }
@@ -387,7 +388,11 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, ligh
     };
     crate::wrap::take_over_white(&mut document);
     // What each frame of a flowing text shows is worked out, never saved.
-    crate::flow::place(&mut document);
+    crate::items::name_all(&mut document);
+    for item in (0..document.item_count()).rev() {
+        document.activate(item);
+        crate::flow::place(&mut document);
+    }
     Ok(Loaded { document, status, layout, recovered: false, file })
 }
 

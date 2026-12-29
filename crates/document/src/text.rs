@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod done;
+#[cfg(test)]
+pub(crate) use flow::forget_placed;
 pub use flow::keep_shaped;
 pub(crate) mod flow;
 
@@ -755,7 +757,7 @@ pub fn sample_document() -> crate::model::Document {
 /// in it nor built in (they are shown in Source Sans 3 until they are there).
 pub fn missing_families(doc: &Document) -> Vec<String> {
     let mut wanted: Vec<String> = Vec::new();
-    for list in doc.object_lists() {
+    for list in doc.every_list() {
         crate::model::for_each_object(list, &mut |o| {
             if let crate::model::ObjectKind::Text(t) = &o.kind {
                 for run in &t.story.runs {
@@ -783,16 +785,15 @@ fn builtin_keys() -> &'static [(&'static str, String)] {
     KEYS.get_or_init(|| crate::fonts::builtin_fonts().iter().map(|(name, b)| (*name, crate::fonts::font_key(b))).collect())
 }
 
-/// Keeps the document's font list (`Document::fonts`) in step with its text:
-/// every font file the text uses is listed, together with the other files of
-/// its family that belong with it (a variable font's italic file, a static
-/// weight's italic; for the built-in Source Sans 3 both files). Families no
-/// longer used leave the list. Runs after every change (`layout::relayout`).
-pub fn sync_fonts(doc: &mut Document) {
-    let mut used: Vec<String> = Vec::new();
-    for list in doc.object_lists() {
+/// The font files the text in some lists uses, how many text frames there
+/// are and their bytes of text.
+fn text_use<'a>(doc: &Document, lists: impl Iterator<Item = &'a Vec<crate::model::Object>>) -> (Vec<String>, usize, usize) {
+    let (mut used, mut texts, mut letters): (Vec<String>, usize, usize) = (Vec::new(), 0, 0);
+    for list in lists {
         crate::model::for_each_object(list, &mut |o| {
             if let crate::model::ObjectKind::Text(t) = &o.kind {
+                texts += 1;
+                letters += t.story.text.len();
                 let mut add = |key: &String| {
                     if !used.contains(key) {
                         used.push(key.clone());
@@ -805,6 +806,31 @@ pub fn sync_fonts(doc: &mut Document) {
                 }
             }
         });
+    }
+    (used, texts, letters)
+}
+
+/// Keeps the document's font list (`Document::fonts`) in step with its text:
+/// every font file the text uses is listed, together with the other files of
+/// its family that belong with it (a variable font's italic file, a static
+/// weight's italic; for the built-in Source Sans 3 both files). Families no
+/// longer used leave the list. Runs after every change (`layout::relayout`).
+pub fn sync_fonts(doc: &mut Document) {
+    // The active item (and the masters) each time; the waiting ones once.
+    let own = text_use(doc, doc.object_lists().chain(doc.own.masters.iter().flat_map(|m| [&m.left.objects, &m.right.objects])));
+    let mut used = own.0.clone();
+    doc.text_use = crate::items::TextUse(Some(Arc::new(own)));
+    for i in 0..doc.waiting.len() {
+        let known = doc.waiting[i].text_use.0.clone().unwrap_or_else(|| {
+            let item = &doc.waiting[i];
+            Arc::new(text_use(doc, item.pages.iter().map(|p| &p.objects).chain(item.own.masters.iter().flat_map(|m| [&m.left.objects, &m.right.objects]))))
+        });
+        for key in &known.0 {
+            if !used.contains(key) {
+                used.push(key.clone());
+            }
+        }
+        doc.waiting[i].text_use = crate::items::TextUse(Some(known));
     }
     let builtin = builtin_keys();
     let mut wanted: Vec<(String, String)> = Vec::new(); // (key, file name)
@@ -1702,6 +1728,41 @@ pub fn text_area(frame: &TextFrame) -> (f64, f64, f64, f64) {
         bottom = bottom.max(y + (l.top + l.height) as f64);
     }
     (x, y, right, bottom)
+}
+
+/// Names what a frame's text looks like (not where it is, nor where in a
+/// long text it stands): two frames with the same number look the same.
+pub fn look_number(doc: &Document, frame: &TextFrame) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    match frame.flow.placed() {
+        Some(piece) if !piece.master => {
+            piece.drawn.hash(&mut h);
+            doc.font_data.keys().for_each(|k| k.hash(&mut h));
+        }
+        _ => Asked::of(doc, frame).key.hash(&mut h),
+    }
+    h.finish()
+}
+
+/// Names a frame of a flowing text whatever it shows now (None: another
+/// kind of text).
+pub fn frame_number(frame: &TextFrame) -> Option<u64> {
+    frame.flow.placed().map(|p| p.head.get().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ p.first_column() as u64)
+}
+
+/// The biggest letters of what the frame shows, in points.
+pub fn biggest_letters(frame: &TextFrame) -> f64 {
+    let of = |story: &Story| story.runs.iter().map(|r| r.style.size.to_pt()).fold(0.0, f64::max);
+    match frame.flow.placed() {
+        Some(piece) => piece.paragraphs.iter().map(|p| of(&p.story)).fold(0.0, f64::max),
+        None => of(&frame.story),
+    }
+}
+
+/// Does its look depend on the page it is on (page numbers, masters)?
+pub fn depends_on_page(frame: &TextFrame) -> bool {
+    frame.flow.placed().is_some_and(|p| p.master) || has_fields(&frame.story.text)
 }
 
 /// Lay out a frame's story with the document's fonts. Cached: the same

@@ -176,13 +176,29 @@ pub fn targets_with(doc: &Document, index: usize, moving: &[Id], aids: AidSnap) 
         return t;
     };
     let zero = Length::from_units(0);
-    t.add_box(&Bounds {
-        left: zero,
-        top: zero,
-        right: page.width,
-        bottom: page.height,
-    });
-    add_aids(doc, index, aids, &mut t);
+    if doc.item.loose {
+        // Loose objects lie among the pages of every item.
+        t = canvas_targets(doc, None);
+    } else {
+        t.add_box(&Bounds {
+            left: zero,
+            top: zero,
+            right: page.width,
+            bottom: page.height,
+        });
+        add_aids(doc, index, aids, &mut t);
+    }
+    if aids.guides {
+        // The guides across the whole canvas.
+        let (px, py) = document::pages::canvas_positions(doc)[index];
+        for g in &doc.canvas_guides {
+            if g.vertical {
+                t.xs.push(Line { at: g.at - px, from: zero, to: page.height });
+            } else {
+                t.ys.push(Line { at: g.at - py, from: zero, to: page.width });
+            }
+        }
+    }
     let moving_set: HashSet<Id> = moving.iter().copied().collect();
     collect(&page.objects, &moving_set, &mut t);
     // Facing pages: the other page of the spread too (its edges, so also the
@@ -206,13 +222,61 @@ pub fn targets_with(doc: &Document, index: usize, moving: &[Id], aids: AidSnap) 
         _ => Some(&page.objects[..]),
     };
     if let Some(objects) = level {
-        t.siblings = objects
-            .iter()
-            .filter(|o| !moving_set.contains(&o.id))
-            .filter_map(hit::bounds)
-            .collect();
+        t.siblings.extend(objects.iter().filter(|o| !moving_set.contains(&o.id)).filter_map(hit::bounds));
     }
     t
+}
+
+/// What something on the canvas itself can line up with (canvas positions):
+/// the pages of every item but `except` (by its place), and the loose
+/// objects when an item is moving. The items count for equal gaps.
+pub fn canvas_targets(doc: &Document, except: Option<usize>) -> Targets {
+    let mut t = Targets::default();
+    for (found, area) in document::items::page_areas(doc) {
+        if Some(found.item) != except {
+            t.add_box(&area);
+            t.siblings.push(area);
+        }
+    }
+    if except.is_some() {
+        for (_, pages, _) in doc.items().filter(|(i, ..)| i.loose) {
+            for b in pages[0].objects.iter().filter_map(hit::bounds) {
+                t.add_box(&b);
+                t.siblings.push(b);
+            }
+        }
+    }
+    for (vertical, at) in doc.canvas_guides.iter().map(|g| (g.vertical, g.at)) {
+        let line = Line { at, from: at, to: at };
+        if except.is_some() && vertical {
+            t.xs.push(line);
+        } else if except.is_some() {
+            t.ys.push(line);
+        }
+    }
+    t
+}
+
+/// The active item dragged by (`dx`, `dy`) on the canvas: how far it goes
+/// (its edges and middle line up with the other items, loose objects, canvas
+/// guides and equal gaps within `distance`, else whole steps), the red lines
+/// and the equal gaps (canvas positions).
+pub fn move_item(start: &Bounds, targets: &Targets, dx: Length, dy: Length, distance: Length, step: Step, snapping: bool) -> ((Length, Length), Vec<Guide>, Vec<EqualGap>) {
+    let at = |dx: Length, dy: Length| Bounds { left: start.left + dx, right: start.right + dx, top: start.top + dy, bottom: start.bottom + dy };
+    let zero = Length::from_units(0);
+    let along = |horizontal: bool, raw: Length| {
+        let (lo, hi) = if horizontal { (start.left, start.right) } else { (start.top, start.bottom) };
+        let low_edges = spacing_positions(&if horizontal { at(zero, dy) } else { at(dx, zero) }, &targets.siblings, horizontal);
+        let lines = if horizontal { &targets.xs } else { &targets.ys };
+        // (Whole steps of the distance: `reference` 0.)
+        move_along(Axis { lines: [lo, middle(lo, hi), hi], reference: zero, targets: lines, step, low_edges: &low_edges }, raw, false, snapping, distance)
+    };
+    let to = (along(true, dx), along(false, dy));
+    if !snapping {
+        return (to, Vec::new(), Vec::new());
+    }
+    let now = at(to.0, to.1);
+    (to, guides(&now, targets), equal_gaps(&now, &targets.siblings))
 }
 
 /// The layout aids of the page at `index` as snap lines.
@@ -710,6 +774,27 @@ mod tests {
         assert!(marks.iter().all(|g| g.size == mm(10.0) && g.area.width() == mm(10.0) && g.area.height() == mm(10.0)));
         // Somewhere else: no marks.
         assert!(equal_gaps(&b(65.0, 85.0), &siblings).is_empty());
+    }
+
+    #[test]
+    fn items_and_loose_objects_line_up_with_each_other() {
+        let mut doc = Document::sample();
+        let (c, _) = document::items::new_item(&mut doc);
+        c.apply(&mut doc).unwrap();
+        // The second (155..365) dragged 0.6 mm down and 49.4 mm left: beside
+        // the first one, tops level.
+        doc.activate(1);
+        let start = document::items::active_area(&doc).unwrap();
+        let t = canvas_targets(&doc, Some(1));
+        let (to, lines, _) = move_item(&start, &t, mm(-49.4), mm(0.6), mm(1.0), mm(1.0).into(), true);
+        assert_eq!(to, (mm(-50.0), mm(0.0)));
+        assert!(lines.iter().any(|g| g.vertical && g.at == mm(105.0)) && lines.iter().any(|g| !g.vertical && g.at == mm(0.0)));
+        // A loose object finds the pages' edges.
+        let holder = document::items::loose_item(&mut doc);
+        document::edit::Command::InsertItem { index: 2, item: Box::new(holder) }.apply(&mut doc).unwrap();
+        doc.activate(2);
+        let t = targets(&doc, 0, &[]);
+        assert!(t.xs.iter().any(|l| l.at == mm(155.0)) && t.xs.iter().any(|l| l.at == mm(-105.0)));
     }
 
     #[test]

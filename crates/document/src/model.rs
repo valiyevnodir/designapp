@@ -12,7 +12,7 @@ pub const FORMAT_VERSION: u32 = 1;
 
 /// A permanent ID, unique within one document (pages and objects share the same counter).
 /// Shown to the user nowhere; page numbers come from the page's place in the document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Id(u64);
 
@@ -92,6 +92,27 @@ pub struct Document {
     /// A master being edited (Step 21b; never saved).
     #[serde(skip)]
     pub editing: Option<Editing>,
+    /// The item being worked in (see `crate::items`): its pages, sizes and
+    /// margins are the fields above.
+    #[serde(default, skip_serializing_if = "crate::items::ItemInfo::is_plain")]
+    pub item: crate::items::ItemInfo,
+    /// Settings this item does not share (while it is active: the shared
+    /// versions of them).
+    #[serde(default, skip_serializing_if = "crate::items::Own::is_empty")]
+    pub own: crate::items::Own,
+    /// The other items, in order.
+    #[serde(default, rename = "items", skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<crate::items::Item>,
+    /// Guides across the whole canvas (positions on the canvas; straight
+    /// ones only), the same for every item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canvas_guides: Vec<Guide>,
+    /// What the active item's text uses, as last worked out.
+    #[serde(skip)]
+    pub text_use: crate::items::TextUse,
+    /// The active item's place among all items (0 in saved files).
+    #[serde(skip)]
+    pub place: usize,
 }
 
 /// A font used in a document. Its details are always kept (so the document
@@ -1425,6 +1446,12 @@ impl Document {
             text_styles: crate::styles::ready_set(),
             masters: Vec::new(),
             editing: None,
+            item: Default::default(),
+            own: Default::default(),
+            waiting: Vec::new(),
+            canvas_guides: Vec::new(),
+            text_use: Default::default(),
+            place: 0,
         }
     }
 
@@ -1546,6 +1573,11 @@ impl Document {
     /// Pages that follow the document size but have another size get their
     /// own size (for files from before page sizes were shared, or edited by hand).
     pub fn fix_page_sizes(&mut self) {
+        for item in &mut self.waiting {
+            for page in &mut item.pages {
+                page.own_size |= page.size() != item.page_size;
+            }
+        }
         let size = self.page_size;
         for page in &mut self.pages {
             if !page.own_size && page.size() != size {
@@ -1616,6 +1648,19 @@ impl Document {
                 return Some((page, objects));
             }
         }
+        for item in &self.waiting {
+            let Some(j) = item.pages.iter().position(|p| p.id == id) else { continue };
+            let page = &item.pages[j];
+            let side = crate::pages::side_among(item.facing_pages, j);
+            // Its own version of the master, else the shared one (which the
+            // active item may have put aside).
+            let version = |m: Id| {
+                let own = item.own.masters.iter().chain(&self.own.masters).find(|v| v.id == m);
+                own.or_else(|| self.master(m))
+            };
+            let objects = page.master.and_then(version).map_or(Cow::Borrowed(&[][..]), |m| self.shown_from(m, m.side_page(side), side, &page.detached));
+            return Some((page, objects));
+        }
         self.masters.iter().flat_map(|m| [&m.left, &m.right]).find(|p| p.id == id).map(|p| (p, std::borrow::Cow::Borrowed(&[][..])))
     }
 
@@ -1666,16 +1711,6 @@ impl Document {
         Some(e.master)
     }
 
-    /// The document as it is saved: with the pages shown, not a master.
-    pub fn saved_form(&self) -> std::borrow::Cow<'_, Document> {
-        if self.editing.is_none() {
-            return std::borrow::Cow::Borrowed(self);
-        }
-        let mut doc = self.clone();
-        doc.leave_editing();
-        std::borrow::Cow::Owned(doc)
-    }
-
     /// Master sides read from a Step 21a file (objects only) get their own
     /// page ID and the document page size.
     pub fn fix_master_sides(&mut self) {
@@ -1718,9 +1753,14 @@ impl Document {
         for m in &self.masters {
             check(m.id);
         }
-        for page in self.all_pages() {
+        for page in self.all_pages().chain(self.waiting.iter().flat_map(|i| &i.pages)) {
             check(page.id);
             for_each_object(&page.objects, &mut |o| check(o.id));
+        }
+        // (The first item has no ID of its own; an item's own version of a
+        // master keeps the shared one's IDs.)
+        for (info, ..) in self.items().filter(|(i, ..)| i.id.0 != 0) {
+            check(info.id);
         }
         match problem {
             Some(p) => Err(p),

@@ -259,7 +259,7 @@ impl App {
     fn ask_delete_master(&mut self, master: Id) {
         self.end_master_edit();
         let Some(name) = self.session.doc.master(master).map(|m| m.name.clone()) else { return };
-        let count = editor::masters::users(&self.session.doc, master).len();
+        let count = editor::masters::users_everywhere(&self.session.doc, master);
         if count == 0 {
             self.delete_master(master, false);
             return;

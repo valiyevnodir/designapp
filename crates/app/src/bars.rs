@@ -145,7 +145,9 @@ impl App {
             let many = if count > 1 { format!("{}   ", tr!("bar-objects", count = count)) } else { String::new() };
             numbers.push((format!("{many}{}", tr!("bar-selection", x = fmt(rx), y = fmt(ry), w = fmt(w), h = fmt(h))), false));
         }
-        numbers.push((tr!("bar-page-of", page = self.viewport.page + 1, pages = doc.pages.len()), true));
+        if !self.session.doc.item.loose && !self.nothing_selected() {
+            numbers.push((tr!("bar-page-of", page = self.viewport.page + 1, pages = doc.pages.len()), true));
+        }
         if let Some((px, py)) = self.page_point_of_mouse() {
             numbers.push((tr!("bar-mouse", x = fmt(Length::from_pt(px)), y = fmt(Length::from_pt(py))), true));
         }
@@ -348,6 +350,8 @@ impl App {
             _ if crate::find_bar::is_find_button(id) => self.find_button(id),
             crate::story_panel::CLOSE => self.toggle_story_editor(),
             crate::masters_panel::MASTER_ADD_BUTTON => self.add_master(),
+            crate::items::ITEM_ADD_BUTTON => self.add_item(),
+            _ if (crate::items::PAGE_ADD..crate::items::PAGE_ADD + 10_000).contains(&id) => self.add_page_to((id - crate::items::PAGE_ADD) as usize),
             _ if (REFERENCE..REFERENCE + 9).contains(&id) => {
                 let point = REF_POINTS[(id - REFERENCE) as usize];
                 self.canvas.tool.reference = point;

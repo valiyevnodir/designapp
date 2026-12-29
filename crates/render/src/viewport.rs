@@ -4,6 +4,7 @@
 
 use crate::View;
 use document::model::Document;
+use document::units::Length;
 
 /// Zoom limits, in window pixels per PDF point.
 pub const MIN_SCALE: f64 = 0.05;
@@ -58,7 +59,14 @@ impl Viewport {
 
     fn set_page_view(&mut self, doc: &Document, v: View) {
         if let Some((x, y)) = self.page_origin(doc) {
-            self.user_view = Some(v.shifted(-x, -y));
+            let v = v.shifted(-x, -y);
+            // The middle of the window stays on the canvas.
+            let b = document::items::canvas_limits(doc);
+            let keep = |start: f64, half: f64, lo: Length, hi: Length| half - ((half - start) / v.scale).clamp(lo.to_pt(), hi.to_pt()) * v.scale;
+            let (left, top) = (keep(v.left, self.width / 2.0, b.left, b.right), keep(v.top, self.height / 2.0, b.top, b.bottom));
+            // (Not a rounding error's worth of movement otherwise.)
+            let near = |a: f64, b: f64| if (a - b).abs() < 1e-6 { a } else { b };
+            self.user_view = Some(View { left: near(v.left, left), top: near(v.top, top), ..v });
         }
     }
 

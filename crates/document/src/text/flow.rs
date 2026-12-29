@@ -17,7 +17,7 @@ use crate::wrap::{Area, WrapSide};
 use std::hash::{Hash, Hasher};
 
 /// A column text can go into.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Slot {
     /// The frame it is in (counted along the linked frames) and its page.
     pub frame: usize,
@@ -33,7 +33,7 @@ pub(crate) struct Slot {
 }
 
 /// An object pushing the text, in the frame's own positions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Block {
     pub area: Area,
     /// The area's box (asked for every line of a text: not measured anew).
@@ -128,13 +128,14 @@ pub(super) struct Para {
 }
 
 /// A placed paragraph.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlacedPara {
     pub start: usize,
     pub story: Arc<Story>,
     pub marker: Option<String>,
     pub fields: (String, String),
     pub look: u64,
-    pub spots: Vec<Spot>,
+    pub spots: Arc<Vec<Spot>>,
     /// It must start in the next column (or frame, page): there is none.
     pub wants_next: bool,
 }
@@ -192,7 +193,9 @@ fn paragraphs_again(story: &Story, fonts: &str) -> Arc<Vec<Para>> {
         if let Some(found) = s.iter().find(|e| e.0 == *story && e.1 == fonts) {
             return found.2.clone();
         }
-        let made = Arc::new(paragraphs(story, fonts));
+        // After a typed letter nearly all of them are the same as before.
+        let before = s.iter().rev().find(|e| e.1 == fonts).map(|e| e.2.clone());
+        let made = Arc::new(paragraphs_like(story, fonts, before.as_deref().map_or(&[], |b| &b[..])));
         if s.len() >= 2 {
             s.remove(0);
         }
@@ -203,16 +206,26 @@ fn paragraphs_again(story: &Story, fonts: &str) -> Arc<Vec<Para>> {
 
 /// The paragraphs of a story, each as a story of its own.
 pub(super) fn paragraphs(story: &Story, fonts: &str) -> Vec<Para> {
+    paragraphs_like(story, fonts, &[])
+}
+
+/// `paragraphs`, taking over those of `before` (an earlier version of the
+/// text) that did not change: counted from the start, or from the end.
+fn paragraphs_like(story: &Story, fonts: &str, before: &[Para]) -> Vec<Para> {
     let mut out: Vec<Para> = Vec::new();
     let numbers = list_numbers(&story.paragraphs);
-    let looks: Vec<u64> = story.runs.iter().map(|r| hash_of(&format!("{:?}", r.style))).collect();
+    // (Neighbours mostly look the same: written out only when they differ.)
+    let mut looks: Vec<u64> = Vec::with_capacity(story.runs.len());
+    for (i, r) in story.runs.iter().enumerate() {
+        looks.push(if i > 0 && story.runs[i - 1].style == r.style { looks[i - 1] } else { hash_of(&format!("{:?}", r.style)) });
+    }
+    let mut last_style: Option<(ParagraphStyle, String)> = None;
+    let count = story.text.split('\n').count();
     let (mut run, mut run_start) = (0usize, 0usize);
     let mut start = 0;
     for (i, text) in story.text.split('\n').enumerate() {
         let end = start + text.len();
         let style = story.paragraphs.get(i).cloned().unwrap_or_else(ParagraphStyle::standard);
-        let mut h = std::hash::DefaultHasher::new();
-        (text, format!("{style:?}"), fonts).hash(&mut h);
         // The runs from the one holding the paragraph's start.
         while run + 1 < story.runs.len() && run_start + story.runs[run].len <= start {
             run_start += story.runs[run].len;
@@ -224,14 +237,36 @@ pub(super) fn paragraphs(story: &Story, fonts: &str) -> Vec<Para> {
             let r = &story.runs[k];
             let len = (at + r.len).min(end).saturating_sub(at.max(start));
             if len > 0 || text.is_empty() {
-                runs.push(Run { len, style: r.style.clone() });
-                (len, looks[k]).hash(&mut h);
+                runs.push((len, k));
             }
             at += r.len;
             k += 1;
         }
         let marker = (!style.list.is_none()).then(|| list_marker(style.list, numbers[i]));
+        let same = |old: &&Para| {
+            let s = &old.story;
+            s.text == text
+                && old.marker == marker
+                && s.paragraphs[0] == style
+                && s.runs.len() == runs.len()
+                && s.runs.iter().zip(&runs).all(|(a, (len, k))| a.len == *len && a.style == story.runs[*k].style)
+        };
+        let from_end = (before.len() + i).checked_sub(count).and_then(|k| before.get(k));
+        if let Some(old) = before.get(i).filter(same).or(from_end.filter(same)) {
+            out.push(Para { start, has_fields: old.has_fields, story: old.story.clone(), marker, look: old.look });
+            start = end + 1;
+            continue;
+        }
+        if last_style.as_ref().is_none_or(|(s, _)| *s != style) {
+            last_style = Some((style.clone(), format!("{style:?}")));
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        (text, last_style.as_ref().map(|(_, t)| t.as_str()), fonts).hash(&mut h);
+        for (len, k) in &runs {
+            (len, looks[*k]).hash(&mut h);
+        }
         marker.hash(&mut h);
+        let runs = runs.into_iter().map(|(len, k)| Run { len, style: story.runs[k].style.clone() }).collect();
         out.push(Para {
             start,
             has_fields: has_fields(text),
@@ -608,18 +643,99 @@ pub(crate) fn place_story(doc: &Document, story: &Story, slots: &mut Slots, trim
     })
 }
 
+/// A long text as it was placed last: a typed letter changes one paragraph,
+/// and what follows mostly lands where it was.
+struct LastPlaced {
+    trim: bool,
+    slots: Vec<Slot>,
+    starts: Vec<Place>,
+    out: Vec<PlacedPara>,
+}
+
+thread_local! {
+    static LAST_PLACED: RefCell<Vec<LastPlaced>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Texts with at least so many paragraphs are remembered.
+const LONG: usize = 40;
+
+#[cfg(test)]
+pub(crate) fn forget_placed() {
+    LAST_PLACED.with(|l| l.borrow_mut().clear());
+}
+
 fn place_in(engine: &mut Engine, paras: &[Para], slots: &mut Slots, trim: bool) -> Vec<PlacedPara> {
+    if paras.len() < LONG {
+        return place_from(engine, paras, slots, trim, None).0;
+    }
+    let had = slots.ready.len();
+    let last = LAST_PLACED.with(|l| {
+        let mut l = l.borrow_mut();
+        l.iter().position(|e| e.trim == trim && e.slots == slots.ready).map(|i| l.remove(i))
+    });
+    let (out, starts) = place_from(engine, paras, slots, trim, last.as_ref());
+    // (Not with columns added on trial.)
+    if slots.ready.len() == had {
+        LAST_PLACED.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.len() >= 2 {
+                l.remove(0);
+            }
+            l.push(LastPlaced { trim, slots: slots.ready.clone(), starts, out: out.clone() });
+        });
+    }
+    out
+}
+
+/// Places the paragraphs one after the other; also where each was started.
+/// With `last` (the same columns), what cannot have changed is taken over.
+fn place_from(engine: &mut Engine, paras: &[Para], slots: &mut Slots, trim: bool, last: Option<&LastPlaced>) -> (Vec<PlacedPara>, Vec<Place>) {
     let mut out: Vec<PlacedPara> = Vec::with_capacity(paras.len());
     // Where each paragraph was started, and the ones sent to the next column.
     let mut starts: Vec<Place> = Vec::with_capacity(paras.len());
     let mut sent = vec![false; paras.len()];
     let mut at = Place { slot: 0, y: 0.0, top: true };
+    let again = |old: &PlacedPara, new: &Para| PlacedPara { start: new.start, ..old.clone() };
+    // The paragraphs at the end that are the same as before, and how much
+    // further on they stand now.
+    let (mut same_end, mut shift) = (paras.len(), 0isize);
+    let mut from_start = 0;
+    if let Some(last) = last.filter(|l| l.out.len() == l.starts.len()) {
+        let old = &last.out;
+        let ends = old.iter().rev().zip(paras.iter().rev()).take_while(|(a, b)| a.look == b.look).count();
+        (same_end, shift) = (paras.len() - ends, old.len() as isize - paras.len() as isize);
+        // Everything before the first change; but a heading goes along with
+        // the text after it, which may have changed.
+        let mut i = old.iter().zip(paras).take_while(|(a, b)| a.look == b.look).count().min(old.len().saturating_sub(1));
+        while i > 0 && paras[i - 1].style().keep_next {
+            i -= 1;
+        }
+        // (The first paragraph is placed anew: with it all begins.)
+        if i > 0 {
+            out.extend(old[..i].iter().zip(paras).map(|(o, n)| again(o, n)));
+            starts.extend(&last.starts[..i]);
+            at = last.starts[i];
+            from_start = i;
+        }
+    }
     slots.has(0);
     if let Some(first) = slots.ready.first() {
         measure_new(engine, paras, first.width);
     }
-    let mut i = 0;
+    let mut i = from_start;
     while i < paras.len() {
+        // Unchanged from here on, and starting where it did: so does all
+        // the rest. (Not right after a heading, which could still move.)
+        if let Some(last) = last.filter(|_| i > 0 && i > same_end && !sent[i] && !paras[i - 1].style().keep_next) {
+            let k = (i as isize + shift) as usize;
+            let column = |p: &PlacedPara| p.spots.last().map(|s| s.slot);
+            if last.starts[k] == at && column(&last.out[k - 1]) == column(&out[i - 1]) {
+                out.extend(last.out[k..].iter().zip(&paras[i..]).map(|(o, n)| again(o, n)));
+                starts.truncate(i);
+                starts.extend(&last.starts[k..]);
+                return (out, starts);
+            }
+        }
         let para = &paras[i];
         let style = para.style();
         let s = para.setting(engine);
@@ -706,12 +822,12 @@ fn place_in(engine: &mut Engine, paras: &[Para], slots: &mut Slots, trim: bool) 
             marker: para.marker.clone(),
             fields: if para.has_fields { engine.fields.clone() } else { Default::default() },
             look: para.look,
-            spots,
+            spots: Arc::new(spots),
             wants_next,
         });
         i += 1;
     }
-    out
+    (out, starts)
 }
 
 /// The last line's baseline, above the text's bottom (for vertical trim).
@@ -956,5 +1072,29 @@ impl EditLayout {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_text_is_split_as_if_for_the_first_time() {
+        let style = CharStyle::standard();
+        let mut story = Story::plain("One\ntwo two\n\nfour\nfive five five\nsix", style.clone(), ParagraphStyle::standard());
+        let bold = CharStyle { weight: 700, ..style.clone() };
+        let mut before = paragraphs(&story, "f");
+        let edits: [(std::ops::Range<usize>, &str, &CharStyle); 6] = [(0..0, "a", &style), (4..4, "new\n", &bold), (9..16, "", &style), (2..3, "x\ny", &bold), (12..12, "\n", &style), (0..5, "", &style)];
+        for (range, text, style) in edits {
+            story = story.replace(range, text, style);
+            let again = paragraphs_like(&story, "f", &before);
+            let fresh = paragraphs(&story, "f");
+            assert_eq!(again.len(), fresh.len());
+            for (a, b) in again.iter().zip(&fresh) {
+                assert_eq!((a.start, a.look, &a.marker, a.has_fields, &a.story), (b.start, b.look, &b.marker, b.has_fields, &b.story), "{:?}", story.text);
+            }
+            before = again;
+        }
     }
 }

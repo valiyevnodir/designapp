@@ -14,6 +14,7 @@ mod guides;
 mod image_adjust;
 mod image_panel;
 mod images;
+mod items;
 mod dialogs;
 mod drop;
 mod export;
@@ -325,7 +326,7 @@ impl App {
             self.overlay.slides = self.canvas_slides();
         }
         // Half-typed letters are shown in a copy of the document.
-        let shown = self.preedit_document();
+        let mut shown = self.preedit_document();
         // The toolbar, built for every picture so it always shows the
         // current zoom, save state, selection and mouse position.
         self.update_hundred();
@@ -333,7 +334,9 @@ impl App {
         self.widgets = self.build_widgets();
         // Screen readers get the description of what this picture shows.
         self.access_update();
-        self.overlay.ui = self.widgets.draw(&self.theme, &self.widget_state, self.window_size());
+        // (The items' names lie on the canvas, under the panels.)
+        self.overlay.ui = self.item_name_pieces();
+        self.overlay.ui.extend(self.widgets.draw(&self.theme, &self.widget_state, self.window_size()));
         // The mouse's place on the rulers (window pixels), over the canvas only.
         let (mx, my) = self.mouse;
         self.overlay.pointer = (my >= bars::TOOLBAR_H && !self.widgets.on_bar(self.mouse)).then_some((mx, my));
@@ -341,7 +344,7 @@ impl App {
         let (Some(window), Some(screen)) = (self.window.as_ref(), self.screen.as_mut()) else { return };
         let size = window.surface_size();
         let factor = window.scale_factor();
-        let doc = shown.as_ref().unwrap_or(&self.session.doc);
+        let doc = shown.as_mut().unwrap_or(&mut self.session.doc);
         let (Some(view), false) = (self.viewport.canvas_view(doc), doc.pages.is_empty()) else { return };
         // The canvas starts below the toolbar, right of the left panel.
         let view = render::View { left: view.left + ox, top: view.top + oy, ..view };
@@ -350,7 +353,7 @@ impl App {
         let (pw, ph) = (round_up(size.width), round_up(size.height));
         let page = self.viewport.page.min(doc.pages.len() - 1);
         let t0 = std::time::Instant::now();
-        let pixels = self.renderer.render_document(doc, page, &self.overlay, view, factor, pw, ph);
+        let pixels = self.renderer.render_project(doc, page, &self.overlay, view, factor, pw, ph);
         render::end_frame();
         let t1 = std::time::Instant::now();
         window.pre_present_notify();
@@ -382,6 +385,12 @@ impl App {
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
         let t3 = std::time::Instant::now();
         self.meter.frame(ms(t0, t1), ms(t1, t2), ms(t2, t3));
+        // Drawn quickly while the view moved: once more, exactly, when it
+        // rests; then small pictures of the pages are made ahead of time.
+        self.canvas.still_at = self.renderer.moving().then(|| t3 + std::time::Duration::from_millis(90));
+        if !self.renderer.moving() {
+            render::prepare_text(&self.session.doc);
+        }
         if let Some(at) = self.resized_at.take().filter(|_| measuring()) {
             eprintln!("new size {}x{}: shown {:.1} ms after the size changed", size.width, size.height, ms(at, t3));
         }

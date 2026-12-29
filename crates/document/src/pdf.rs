@@ -1059,6 +1059,25 @@ impl PageWriter<'_> {
     /// A text frame: every glyph at its exact place, as text in an embedded
     /// font (or as filled shapes when the font may not be embedded).
     fn text(&mut self, frame: &TextFrame) {
+        // A frame of a long text that looks as it did at the last save.
+        let key = frame.flow.placed().filter(|p| !p.master).map(|p| (p.drawn, frame.x.units(), frame.y.units(), self.page.height.units()));
+        if let Some(drawing) = key.and_then(|k| self.fonts.drawing(&k)) {
+            self.out.push_str(&drawing);
+            self.line_start = None;
+            return;
+        }
+        let from = self.out.len();
+        if self.text_drawn(frame) {
+            if let Some(key) = key {
+                self.fonts.keep_drawing(key, &self.out[from..]);
+            }
+        }
+        self.line_start = None;
+    }
+
+    /// Draws the text; false when a font file is missing.
+    fn text_drawn(&mut self, frame: &TextFrame) -> bool {
+        let mut complete = true;
         let layout = crate::text::layout(self.doc, frame);
         // The whole frame is one PDF text block (BT ... ET), with the font,
         // size and color switched inside it, so importers see one piece of
@@ -1074,7 +1093,7 @@ impl PageWriter<'_> {
                 (frame.x + Length::from_pt(gx as f64), frame.y + Length::from_pt(gy as f64))
             };
             match self.fonts.face(self.doc, run) {
-                FaceUse::Missing => {}
+                FaceUse::Missing => complete = false,
                 FaceUse::Text(font) => {
                     if !open {
                         self.out.push_str("q\nBT\n");
@@ -1123,6 +1142,7 @@ impl PageWriter<'_> {
             self.color(*c, "rg");
             self.out.push_str(&format!("{} {} {} {} re f\nQ\n", fmt_pt(left), fmt_pt(bottom), fmt_pt(w), fmt_pt(h)));
         }
+        complete
     }
 
     /// One run's glyphs: one TJ per line (a new one where a glyph sits higher
@@ -1446,6 +1466,61 @@ pub fn to_pdf_with_layout(doc: &Document) -> Result<(Vec<u8>, crate::update::Fil
     Ok((out, written.layout))
 }
 
+/// The pages' drawings packed, on several cores (None: `skip`ped ones).
+fn packed_pages(contents: &[Vec<u8>], skip: impl Fn(usize) -> bool + Sync) -> Vec<Option<Stream>> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+    let part = contents.len().div_ceil(threads).max(1);
+    let skip = &skip;
+    std::thread::scope(|s| {
+        let work = |(k, pages): (usize, &[Vec<u8>])| {
+            let one = |(i, content): (usize, &Vec<u8>)| {
+                (!skip(k * part + i)).then(|| {
+                    let mut stream = Stream::new(dictionary! {}, content.clone());
+                    pack_pixels(&mut stream);
+                    stream
+                })
+            };
+            pages.iter().enumerate().map(one).collect::<Vec<_>>()
+        };
+        let jobs: Vec<_> = contents.chunks(part).enumerate().map(|c| (c.1.len(), s.spawn(move || work(c)))).collect();
+        jobs.into_iter().flat_map(|(n, j)| j.join().unwrap_or_else(|_| vec![None; n])).collect()
+    })
+}
+
+/// Every item's pages, one after the other (`crate::items`): their sizes and
+/// drawing instructions. Loose objects are drawn on the page closest to each,
+/// outside its edges, so that programs opening the file get them too
+/// (viewers do not show them).
+fn all_contents(doc: &Document, fonts: &mut FontSet) -> (Vec<crate::model::Size>, Vec<Vec<u8>>) {
+    if doc.waiting.is_empty() {
+        let contents = (0..doc.pages.len()).map(|index| page_content(doc, index, fonts).into_bytes()).collect();
+        return (doc.pages.iter().map(Page::size).collect(), contents);
+    }
+    let mut all = doc.clone();
+    let (mut sizes, mut contents) = (Vec::new(), Vec::new());
+    for item in 0..all.item_count() {
+        all.activate(item);
+        // (Items can have their own version of a master.)
+        fonts.masters.clear();
+        if !all.item.loose {
+            sizes.extend(all.pages.iter().map(Page::size));
+            contents.extend((0..all.pages.len()).map(|index| page_content(&all, index, fonts).into_bytes()));
+            continue;
+        }
+        let areas = crate::items::page_areas(&all);
+        for o in &all.pages[0].objects {
+            let Some(b) = painted_extent(o) else { continue };
+            let Some((found, area)) = crate::items::nearest_page(&all, &b) else { continue };
+            let Some(place) = areas.iter().position(|(f, _)| *f == found) else { continue };
+            let mut there = o.clone();
+            crate::edit::translate(&mut there, -area.left, -area.top);
+            let on = Page { width: area.width(), height: area.height(), objects: vec![there], ..all.pages[0].clone() };
+            contents[place].extend(format!("q\n1 0 0 1 0 0 cm\n{}Q\n", objects_content(&all, &on, fonts)).into_bytes());
+        }
+    }
+    (sizes, contents)
+}
+
 /// A document's PDF objects, before they are written out.
 pub(crate) struct Built {
     pub pdf: PdfDoc,
@@ -1461,6 +1536,19 @@ pub(crate) struct Built {
     pub blob_bytes: u64,
     /// The streams whose bytes are copied while writing.
     pub later: LaterStreams,
+    /// The pages' drawings in the file afterwards, and about how many bytes
+    /// of earlier ones are not used any more.
+    pub pages: crate::update::PageStreams,
+    pub dropped: u64,
+    pub kept: crate::update::KeptDrawings,
+}
+
+/// The editable data as it is stored.
+#[derive(serde::Serialize)]
+struct Envelope<'a> {
+    generator: &'static str,
+    fingerprint: String,
+    document: &'a Document,
 }
 
 /// Builds the PDF objects. With `reuse` (a file already on disk), pictures
@@ -1477,26 +1565,39 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     let pages_id = pdf.new_object_id();
 
     // The pages' drawing instructions first: they collect the fonts used.
-    let mut fonts = FontSet::default();
-    let contents: Vec<Vec<u8>> =
-        (0..doc.pages.len()).map(|index| page_content(doc, index, &mut fonts).into_bytes()).collect();
+    let kept = reuse.map(|r| r.kept.clone()).unwrap_or_default();
+    let mut fonts = FontSet::going_on(kept.take());
+    let (sizes, contents) = all_contents(doc, &mut fonts);
+    kept.put(fonts.to_keep());
     let groups = fonts.groups.clone();
     let mut later = LaterStreams::new();
     let (resources_id, more) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later, None)?;
     blob_bytes += more;
 
     // One PDF page per document page, all sharing one resource list.
+    // A page that looks as it did is not written again.
     let mut kids: Vec<Object> = Vec::new();
-    for (page, content) in doc.pages.iter().zip(&contents) {
-        let content_id = pdf.add_object(Stream::new(dictionary! {}, content.clone()));
+    let mut page_streams = crate::update::PageStreams::new();
+    let keys: Vec<_> = contents.iter().map(|c| crate::update::page_key(c)).collect();
+    let mut packed = packed_pages(&contents, |i| reuse.is_some_and(|r| r.pages.contains_key(&keys[i])));
+    for (i, size) in sizes.iter().enumerate() {
+        let key = keys[i];
+        let had = page_streams.get(&key).or_else(|| reuse.and_then(|r| r.pages.get(&key))).copied();
+        let (content_id, bytes) = had.unwrap_or_else(|| {
+            let stream = packed[i].take().unwrap_or_else(|| Stream::new(dictionary! {}, contents[i].clone()));
+            let bytes = stream.content.len() as u64;
+            blob_bytes += bytes;
+            (pdf.add_object(stream), bytes)
+        });
+        page_streams.insert(key, (content_id, bytes));
         let page_id = pdf.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
             "MediaBox" => vec![
                 Object::Integer(0),
                 Object::Integer(0),
-                real(page.width.to_pt()),
-                real(page.height.to_pt()),
+                real(size.width.to_pt()),
+                real(size.height.to_pt()),
             ],
             "Contents" => content_id,
             "Resources" => resources_id,
@@ -1515,12 +1616,9 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     );
 
     // The editable data, wrapped with the fingerprint of the pages as saved.
-    let envelope = serde_json::json!({
-        "generator": "DesignApp",
-        "fingerprint": fingerprint(&with_groups(&contents, &groups)),
-        "document": doc,
-    });
-    let json = serde_json::to_vec_pretty(&envelope)?;
+    let envelope = Envelope { generator: "DesignApp", fingerprint: fingerprint(&with_groups(&contents, &groups)), document: doc };
+    let json = serde_json::to_vec(&envelope)?;
+    let dropped = reuse.map_or(0, |r| r.pages.iter().filter(|(k, _)| !page_streams.contains_key(*k)).map(|(_, (_, n))| n).sum());
 
     let mut data = Stream::new(
         dictionary! {
@@ -1623,7 +1721,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
         },
     });
     pdf.trailer.set("Root", catalog_id);
-    Ok(Built { pdf, json, images, fonts: font_files, originals: original_files, blob_bytes, later })
+    Ok(Built { pdf, json, images, fonts: font_files, originals: original_files, blob_bytes, later, pages: page_streams, dropped, kept })
 }
 
 /// The resources every page shares (fonts, opacities, pictures, the groups'

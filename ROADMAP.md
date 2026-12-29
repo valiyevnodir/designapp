@@ -5,17 +5,18 @@ What comes next is in "The order of work" (owner, 24-26 Dec 2026). The rest is t
 ## The order of work (rest of the DTP version)
 Each step starts with its own questions to the owner.
 
-1. **Small fixes:** the 3x3 reference grid applies to resizing, moving, rotating and typed numbers; equal gaps between objects shown like in Figma, not as red lines.
-2. **Version history** (added 26 Dec): go back to any earlier state of a document, also after closing it.
-3. **Hyphenation** (questions among others: which languages), with the **baseline grid** (added 26 Dec).
-4. **Two-language books** (added 26 Dec): two texts side by side, one on the left pages and one on the right pages (or in two columns), that add pages together; optionally with paragraphs starting at the same height.
-5. **Attachment grid** (3x3, right panel, like Figma's constraints): each object remembers the side it holds on to when its frame or page is resized.
-6. **Tables.**
-7. **Masking,** with **turning a photo inside its frame** (straightening, added 26 Dec).
-8. **Colour:** CMYK, a global colour-mode switch, **named colours** that change everywhere at once; with **object styles** (fill, outline, corners and wrap under one name, like text styles; both added 26 Dec).
-9. **Small books on larger paper** (with vertical spreads), with the **check before printing** (added 26 Dec).
-10. **Fonts:** Google Fonts, then other free libraries; "Noto Fallback" as ONE entry in the font list that picks the installed Noto font needed.
-11. **Files, in rounds** (each reader's licence checked first):
+1. **Small fixes** (done, 27 Dec): the 3x3 reference grid applies to resizing, moving, rotating and typed numbers; equal gaps between objects shown like in Figma, not as red lines.
+2. **Project canvas** (added 27 Dec): several frames and books in one file, on an endless canvas; answers in `docs/history/project-canvas.md`.
+3. **Version history** (added 26 Dec): go back to any earlier state of a document, also after closing it.
+4. **Hyphenation** (questions among others: which languages), with the **baseline grid** (added 26 Dec).
+5. **Two-language books** (added 26 Dec): two texts side by side, one on the left pages and one on the right pages (or in two columns), that add pages together; optionally with paragraphs starting at the same height.
+6. **Attachment grid** (3x3, right panel, like Figma's constraints): each object remembers the side it holds on to when its frame or page is resized.
+7. **Tables.**
+8. **Masking,** with **turning a photo inside its frame** (straightening, added 26 Dec).
+9. **Colour:** CMYK, a global colour-mode switch, **named colours** that change everywhere at once; with **object styles** (fill, outline, corners and wrap under one name, like text styles; both added 26 Dec).
+10. **Small books on larger paper** (with vertical spreads), with the **check before printing** (added 26 Dec).
+11. **Fonts:** Google Fonts, then other free libraries; "Noto Fallback" as ONE entry in the font list that picks the installed Noto font needed.
+12. **Files, in rounds** (each reader's licence checked first):
    - a. BMP, AVIF, JPEG XL
    - b. TXT, MD, CSV, TSV
    - c. SVG, Inkscape SVG
@@ -26,9 +27,9 @@ Each step starts with its own questions to the owner.
    - h. ORA, KRA, XCF
    - i. DXF, HTML
    - j. after legal checks: DWG, CDR, AF, FIG, EPS
-12. **MCP** (lets AI assistants work with the app).
-13. **Plugins** (other apps add functions).
-14. **KDE .colors themes,** with the final redesign.
+13. **MCP** (lets AI assistants work with the app).
+14. **Plugins** (other apps add functions).
+15. **KDE .colors themes,** with the final redesign.
 
 The places of the tools added on 26 Dec were chosen by Claude (owner: "add the missing features"); the owner can move them.
 

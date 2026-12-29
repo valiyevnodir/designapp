@@ -54,6 +54,8 @@ pub enum Held {
     Gap,
     /// Moving or scaling a picture inside its shape (after a double-click).
     Picture,
+    /// Dragging an item of the canvas by its name.
+    Item,
 }
 
 /// The canvas state of the window.
@@ -77,7 +79,18 @@ pub struct CanvasState {
     /// The last left press (time, place, how many in a row).
     pub(crate) last_click: Option<(Instant, (f64, f64), u32)>,
     /// The copies of the last Ctrl+D and how far they were moved since.
-    duplicate_memory: Option<(Vec<Id>, Length, Length)>,
+    pub(crate) duplicate_memory: Option<(Vec<Id>, Length, Length)>,
+    pub item_drag: Option<crate::items::ItemDrag>,
+    /// A click on the empty canvas let go of everything, also the item and
+    /// page being worked in (`App::nothing_selected`).
+    pub nothing: bool,
+    /// The item itself is selected (its name or row was clicked), not just
+    /// something on it: Delete, copying and Ctrl+D mean the whole canvas.
+    pub item_selected: bool,
+    /// The copied canvas, and its number on the clipboard.
+    pub copied_item: Option<(u64, document::items::Item)>,
+    /// The object of ANOTHER item under the mouse: its box on the canvas.
+    pub hover_elsewhere: Option<editor::hit::Bounds>,
     /// The last paste (a repeated paste after a move repeats the move).
     pub paste_memory: Option<crate::clipboard::PasteMemory>,
     /// Auto layout items sliding to their new place.
@@ -87,6 +100,8 @@ pub struct CanvasState {
     edge_last: Option<Instant>,
     /// When to save next (None: nothing waiting).
     pub save_at: Option<Instant>,
+    /// The view moved: when to draw it once more, exactly.
+    pub still_at: Option<Instant>,
     /// The window title shown now (only sent again when it changes).
     title: String,
     pub next_disk_check: Option<Instant>,
@@ -230,6 +245,9 @@ impl App {
             self.canvas.tool.forget_missing(&self.session.doc);
         }
         self.canvas.save_at = Some(Instant::now() + SAVE_DELAY);
+        if std::mem::take(&mut self.session.history.at_edge) {
+            self.toast(&ui::tr!("canvas-ends"));
+        }
         self.update_overlay();
     }
 
@@ -283,6 +301,11 @@ impl App {
                 self.apply_memory();
             }
         }
+        // The view came to rest: drawn once more, exactly.
+        if self.canvas.still_at.is_some_and(|t| t <= now) {
+            self.canvas.still_at = None;
+            self.redraw();
+        }
         let blink = self.blink();
         // A tooltip comes due: draw it.
         if let Some((_, since)) = self.widget_state.hot {
@@ -295,7 +318,7 @@ impl App {
         let spring = self.panel_timers();
         let tidy = self.tidy_timer(now);
         let toast = self.toast_timer(now);
-        [self.canvas.save_at, self.canvas.next_disk_check, blink, tip, spring, tidy, toast, saving].into_iter().flatten().min()
+        [self.canvas.save_at, self.canvas.still_at, self.canvas.next_disk_check, blink, tip, spring, tidy, toast, saving].into_iter().flatten().min()
     }
 
     /// Tidying up the library file (the whole file written anew without the
@@ -387,6 +410,11 @@ impl App {
             ruler_left: self.left_width(),
             ruler_colors: Some((self.theme.bar, self.theme.dim)),
             guide_preview: self.guide_preview(),
+            canvas_guide_preview: self.canvas_guide_preview(),
+            moving_canvas_guide: self.moving_canvas_guide(),
+            nothing_current: self.nothing_selected(),
+            marked_guide: self.marked_guides().0,
+            marked_canvas_guide: self.marked_guides().1,
             moving_guide: self.moving_guide(),
             slant_marks: tool
                 .slant_guide()
@@ -398,11 +426,28 @@ impl App {
                 .collect(),
             ..render::Overlay::default()
         };
+        // An item dragged by its name: what it lines up with.
+        if let (Some(drag), Some((x, y))) = (&self.canvas.item_drag, document::pages::canvas_positions(doc).get(self.viewport.page)) {
+            let (x, y) = (x.to_pt(), y.to_pt());
+            overlay.guides = drag.lines.iter().map(|g| {
+                let (at, along) = if g.vertical { (x, y) } else { (y, x) };
+                (g.vertical, g.at.to_pt() - at, g.from.to_pt() - along, g.to.to_pt() - along)
+            }).collect();
+            overlay.equal_gaps = drag.gaps.iter().map(|g| {
+                let [l, t, r, b] = box_of(g.area);
+                ([l - x, t - y, r - x, b - y], unit.format(g.size))
+            }).collect();
+        }
         // ONE turned object: its blue box and handles turn with it.
         if let Some(corners) = tool.turned_box(doc) {
             overlay.selected.clear();
             overlay.turned_selected.push(corners);
             overlay.handle_angle = tool.handle_angle(doc);
+        }
+        if let (Some(b), None) = (self.canvas.hover_elsewhere, overlay.hover) {
+            if let Some((x, y)) = document::pages::canvas_positions(doc).get(self.viewport.page) {
+                overlay.hover = Some(box_of(editor::hit::Bounds { left: b.left - *x, right: b.right - *x, top: b.top - *y, bottom: b.bottom - *y }));
+            }
         }
         if let Some(corners) = self.hovered_turned() {
             overlay.hover = None;
@@ -453,10 +498,17 @@ impl App {
                 let page_box = editor::hit::Bounds { left: Length::default(), top: Length::default(), right: page.width, bottom: page.height };
                 let other = if inside {
                     None
+                } else if doc.item.loose {
+                    // A loose object: to another one, or the canvas there.
+                    self.hovered_bounds().or_else(|| self.canvas_under_mouse(false)).map(|b| (b, false))
                 } else {
                     match self.hovered_bounds() {
                         Some(b) => Some((b, b.left <= sel.left && b.top <= sel.top && b.right >= sel.right && b.bottom >= sel.bottom)),
-                        None => Some((page_box, true)),
+                        // Another canvas under the mouse: to that one.
+                        None => Some(match (self.canvas_under_mouse(false), document::pages::canvas_positions(doc).get(self.viewport.page)) {
+                            (Some(b), Some(&(x, y))) => (editor::hit::Bounds { left: b.left - x, right: b.right - x, top: b.top - y, bottom: b.bottom - y }, false),
+                            _ => (page_box, true),
+                        }),
                     }
                 };
                 if let Some((other, container)) = other {
@@ -469,6 +521,27 @@ impl App {
                         let (x, y) = if d.vertical { (at, middle) } else { (middle, at) };
                         overlay.labels.push((x, y, unit.format(d.length())));
                     }
+                }
+            }
+        }
+        // Alt with a canvas selected (its name, or just one of its pages and
+        // nothing on it): the space to the canvas (or loose
+        // object) under the mouse.
+        if measuring && self.canvas.draw.is_none() && self.measures_from_item() && self.canvas.item_drag.is_none() {
+            let origin = document::pages::canvas_positions(doc).get(self.viewport.page).copied();
+            if let (Some(own), Some(other), Some((x, y))) = (document::items::active_area(doc), self.canvas_under_mouse(true), origin) {
+                let here = |b: editor::hit::Bounds| editor::hit::Bounds { left: b.left - x, right: b.right - x, top: b.top - y, bottom: b.bottom - y };
+                overlay.hover = Some(box_of(here(other)));
+                let mouse = self.page_point(self.pointer.0, self.pointer.1);
+                let (a, b) = (here(own), here(other));
+                for d in editor::measure::distances(&a, &b, false) {
+                    // The line is where the mouse is: books are long, and
+                    // their middle is mostly out of sight.
+                    let d = mouse.map_or(d, |m| d.near(&a, &b, m));
+                    let (at, from, to) = (d.at.to_pt(), d.from.to_pt(), d.to.to_pt());
+                    overlay.guides.push((d.vertical, at, from, to));
+                    let middle = (from + to) / 2.0;
+                    overlay.labels.push(if d.vertical { (at, middle, unit.format(d.length())) } else { (middle, at, unit.format(d.length())) });
                 }
             }
         }
@@ -621,6 +694,10 @@ impl App {
     /// view take its place (a copy on a page out of view would be hidden
     /// under the pages in view). Returns the part of that page in view.
     pub fn paste_area(&mut self) -> Option<editor::hit::Bounds> {
+        // Loose objects have the whole canvas.
+        if self.session.doc.item.loose {
+            return self.visible_area();
+        }
         if let Some(area) = self.page_part_in_view() {
             return Some(area);
         }
@@ -657,8 +734,9 @@ impl App {
         let session = &mut self.session;
         let moved = document::pages::move_to_page(&session.doc, from, &ids)
             .and_then(|(command, to)| session.history.execute_joined(&mut session.doc, command).ok().map(|_| to));
-        if let Some(to) = moved {
-            self.viewport.set_page(&self.session.doc, to);
+        match moved {
+            Some(to) => self.viewport.set_page(&self.session.doc, to),
+            None => self.settle_on_item(),
         }
     }
 
@@ -679,6 +757,10 @@ impl App {
     pub fn press(&mut self, pan: bool) {
         self.pages.focused = false;
         let (wx, wy) = self.pointer;
+        if !pan && !self.canvas.space {
+            self.canvas.item_selected = false;
+            self.guides.selected = None;
+        }
         if pan || self.canvas.space {
             if let Some(view) = self.viewport.view(&self.session.doc) {
                 self.canvas.held = Some(Held::Pan { start: (wx, wy), view });
@@ -719,13 +801,18 @@ impl App {
         if count == 2 && self.canvas.draw.is_none() && self.guide_edit(wx, wy) {
             return;
         }
+        if self.item_name_press(wx, wy) {
+            return;
+        }
         if self.guide_press(wx, wy) {
             self.canvas.held = Some(Held::Guide);
             self.update_overlay();
             return;
         }
         let step = self.session.doc.unit().step();
+        self.enter_item_at(wx, wy);
         if self.canvas.draw.is_some() {
+            self.canvas.nothing = false;
             if let Some(page) = self.page_for_press(wx, wy) {
                 self.switch_page(page);
             }
@@ -775,6 +862,7 @@ impl App {
             let (shift, ctrl) = (self.canvas.shift, self.canvas.ctrl);
             self.canvas.tool.press(&self.session.doc, page, at, tol, shift, ctrl);
         }
+        self.note_empty_press(wx, wy);
         self.canvas.held = Some(Held::Select);
         self.canvas.frame_before = self.frame_before();
         self.update_overlay();
@@ -815,6 +903,7 @@ impl App {
                 self.draw_drag(wx, wy);
                 self.start_edge_scroll();
             }
+            Some(Held::Item) => self.item_drag_to(wx, wy),
             Some(Held::Guide) => self.guide_drag_to(wx, wy),
             Some(Held::Picture) => {
                 if let Some(at) = self.page_point(wx, wy) {
@@ -865,6 +954,7 @@ impl App {
         match held {
             Some(Held::Pan { .. }) => self.set_cursor(CursorIcon::Default),
             Some(Held::Draw) => self.draw_release(),
+            Some(Held::Item) => self.item_drag_end(false),
             Some(Held::Guide) => self.guide_release(),
             Some(Held::Gap) => self.gap_release(),
             Some(Held::Picture) => self.adjust_release(),
@@ -1014,7 +1104,10 @@ impl App {
                 editor::select::SelectTool::new().hover(doc, page, at, self.tolerance())
             }
         });
-        if self.canvas.hovered != found || self.canvas.alt || self.canvas.measure_locked {
+        let elsewhere = self.other_item_at(wx, wy).and_then(|(_, _, b)| b);
+        let found = if elsewhere.is_some() { None } else { found };
+        if self.canvas.hovered != found || self.canvas.hover_elsewhere != elsewhere || self.canvas.alt || self.canvas.measure_locked {
+            self.canvas.hover_elsewhere = elsewhere;
             self.canvas.hovered = found;
             self.update_overlay();
         }
@@ -1022,7 +1115,7 @@ impl App {
 
     /// The mouse left the window.
     pub fn unhover(&mut self) {
-        if self.canvas.hovered.take().is_some() {
+        if self.canvas.hover_elsewhere.take().is_some() | self.canvas.hovered.take().is_some() {
             self.update_overlay();
         }
     }
@@ -1057,7 +1150,7 @@ impl App {
     pub fn edge_scroll_step(&mut self) {
         let Some(last) = self.canvas.edge_last else { return };
         let (vx, vy) = self.edge_speed();
-        if (vx, vy) == (0.0, 0.0) || matches!(self.canvas.held, None | Some(Held::Pan { .. } | Held::Guide | Held::Gap)) {
+        if (vx, vy) == (0.0, 0.0) || matches!(self.canvas.held, None | Some(Held::Pan { .. } | Held::Guide | Held::Gap | Held::Item)) {
             self.canvas.edge_last = None;
             return;
         }
@@ -1181,7 +1274,7 @@ impl App {
         }
         // Ctrl+0 fits the page, like 0.
         if ctrl && !shift && !alt && letter == Some('0') {
-            self.viewport.fit();
+            self.fit_view();
             self.update_overlay();
             return true;
         }
@@ -1261,6 +1354,8 @@ impl App {
                 self.edit_selected_text();
             }
             // In the page list, Delete deletes the current page.
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) if self.guides.selected.is_some() => self.delete_selected_guide(),
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) if self.whole_item_selected() => self.delete_item(),
             Key::Named(NamedKey::Delete | NamedKey::Backspace) if self.pages.focused => self.delete_page(),
             Key::Named(NamedKey::Delete | NamedKey::Backspace) => self.delete_selection(),
             Key::Character(" ") => self.canvas.space = true,
@@ -1269,7 +1364,7 @@ impl App {
             Key::Named(NamedKey::Home) => self.viewport.go_to_page(doc, 0),
             Key::Named(NamedKey::End) => self.viewport.go_to_page(doc, last),
             _ => match letter {
-                Some('0') => self.viewport.fit(),
+                Some('0') => self.fit_view(),
                 // + and - zoom (Figma), also with Ctrl.
                 Some('=' | '+') if !alt => self.zoom_step(true),
                 Some('-') if !alt => self.zoom_step(false),
@@ -1327,6 +1422,11 @@ impl App {
         if self.panel_cancel() {
             return;
         }
+        if self.canvas.item_drag.is_some() {
+            self.item_drag_end(true);
+            self.canvas.held = None;
+            return;
+        }
         if self.guide_cancel() {
             self.canvas.held = None;
             return;
@@ -1382,6 +1482,10 @@ impl App {
     /// Ctrl+D: a copy right above; if the last copies were moved, the new
     /// ones move the same way (like Figma).
     fn duplicate(&mut self) {
+        if self.whole_item_selected() {
+            self.duplicate_item();
+            return;
+        }
         let ids = self.canvas.tool.selection.ids.clone();
         if ids.is_empty() {
             return;
@@ -1433,10 +1537,17 @@ impl App {
             return;
         }
         self.canvas.tool.forget_whole_angle();
+        let before = (self.session.doc.place, self.session.doc.item.id);
+        let view = self.viewport.canvas_view(&self.session.doc);
         let session = &mut self.session;
         let result = if redo { session.history.redo(&mut session.doc) } else { session.history.undo(&mut session.doc) };
         match result {
             Ok(true) => {
+                // The change was in another item: the window goes there.
+                if (self.session.doc.place, self.session.doc.item.id) != before {
+                    self.viewport.user_view = view;
+                    self.arrived_in_item(self.viewport.page);
+                }
                 let gone = self.typing.edit.as_mut().is_some_and(|e| !e.refresh(&self.session.doc));
                 if gone {
                     self.typing.edit = None;

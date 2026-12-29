@@ -594,6 +594,12 @@ pub struct Opened {
 /// becomes a copy in the library (named after it), unless the library already
 /// has an identical copy under that name, which is then opened instead.
 pub fn open(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
+    let mut opened = open_file(path, library)?;
+    opened.session.history.work_in(opened.session.doc.item.id);
+    Ok(opened)
+}
+
+fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
     let loaded = open_checked_from_path(path)?;
     let changed_outside = loaded.status == ContentStatus::ChangedOutside;
     let (recovered, layout, open_file) = (loaded.recovered, loaded.layout, loaded.file);

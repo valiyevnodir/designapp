@@ -21,7 +21,17 @@ pub struct GuideDrag {
     /// The page it goes on, and where (page position).
     page: usize,
     at: Length,
-    /// Over a ruler: letting go deletes it (or places nothing).
+    /// Where the mouse went down (window pixels), and whether it moved since.
+    pressed: (f64, f64),
+    moved: bool,
+    /// It belongs to the whole canvas: `at` is a position there, and
+    /// `canvas_index` its place in that list (None: not from there).
+    on_canvas: bool,
+    canvas_index: Option<usize>,
+    /// The item the page is in, when it is not the active one.
+    other_item: Option<usize>,
+    /// Over a ruler or past it (the menus, the left panel): letting go
+    /// deletes it (or places nothing).
     over_ruler: bool,
     /// A diagonal guide: its line now (through the held point).
     slant: Option<Slant>,
@@ -55,6 +65,8 @@ pub struct GuideBox {
 pub struct GuideState {
     pub drag: Option<GuideDrag>,
     pub edit: Option<GuideBox>,
+    /// The guide last clicked (blue): Delete or Backspace takes it away.
+    pub selected: Option<(editor::guides::Home, usize)>,
 }
 
 const ROW_H: f64 = 30.0;
@@ -106,12 +118,30 @@ impl App {
         if self.settings.lock_guides || self.canvas.draw.is_some() {
             return None;
         }
-        let g = self.guide_under(wx, wy)?.guide;
+        let on_canvas = || self.canvas_guide_under(wx, wy).and_then(|i| self.session.doc.canvas_guides.get(i).copied());
+        let g = self.guide_under(wx, wy).map(|f| f.guide).or_else(on_canvas)?;
         Some(match (g.slant, g.vertical) {
             (Some(_), _) => CursorIcon::Move,
             (None, true) => CursorIcon::ColResize,
             (None, false) => CursorIcon::RowResize,
         })
+    }
+
+    /// Over a ruler, or dragged on beyond it (over the menus or the left
+    /// panel): a guide let go there is deleted.
+    fn past_ruler(&self, wx: f64, wy: f64) -> bool {
+        let r = if self.settings.show_rulers { render::RULER_PX } else { 0.0 };
+        wx < r || wy < r
+    }
+
+    /// The canvas guide under the mouse (its place in the list).
+    fn canvas_guide_under(&self, wx: f64, wy: f64) -> Option<usize> {
+        if !self.settings.show_guides || self.ruler_at(wx, wy).is_some() {
+            return None;
+        }
+        let doc = &self.session.doc;
+        let (cx, cy) = self.viewport.canvas_view(doc)?.to_page(wx, wy);
+        editor::guides::canvas_guide_at(doc, cx, cy, self.px_to_pt(3.0))
     }
 
     /// A press on a ruler starts a new guide; a press on a guide (not
@@ -124,6 +154,11 @@ impl App {
                 spread: false,
                 page: self.viewport.page,
                 at: Length::from_units(0),
+                pressed: (wx, wy),
+                moved: false,
+                on_canvas: false,
+                canvas_index: None,
+                other_item: None,
                 over_ruler: true,
                 slant: None,
                 grab: (0.0, 0.0),
@@ -133,7 +168,26 @@ impl App {
         if self.settings.lock_guides || self.canvas.draw.is_some() {
             return false;
         }
-        let Some(found) = self.guide_under(wx, wy) else { return false };
+        let Some(found) = self.guide_under(wx, wy) else {
+            let Some(index) = self.canvas_guide_under(wx, wy) else { return false };
+            let g = self.session.doc.canvas_guides[index];
+            self.guides.drag = Some(GuideDrag {
+                existing: None,
+                vertical: g.vertical,
+                spread: false,
+                page: self.viewport.page,
+                at: g.at,
+                pressed: (wx, wy),
+                moved: false,
+                on_canvas: true,
+                canvas_index: Some(index),
+                other_item: None,
+                over_ruler: false,
+                slant: None,
+                grab: (0.0, 0.0),
+            });
+            return true;
+        };
         let grab = match (found.guide.slant, self.point_on_page(wx, wy, found.page)) {
             (Some(s), Some((x, y))) => {
                 let m = (x.to_pt(), y.to_pt());
@@ -148,6 +202,11 @@ impl App {
             spread: found.guide.spread,
             page: found.page,
             at: found.guide.at,
+            pressed: (wx, wy),
+            moved: false,
+            on_canvas: false,
+            canvas_index: None,
+            other_item: None,
             over_ruler: false,
             slant: found.guide.slant,
             grab,
@@ -159,14 +218,42 @@ impl App {
     /// and objects nearby, otherwise whole steps of the unit; it goes on the
     /// page nearest to the mouse; Ctrl makes a new one a spread guide.
     pub fn guide_drag_to(&mut self, wx: f64, wy: f64) {
-        let over_ruler = self.ruler_at(wx, wy).is_some();
+        let over_ruler = self.past_ruler(wx, wy);
         let Some(mut drag) = self.guides.drag.take() else { return };
+        if !drag.moved && (wx - drag.pressed.0).hypot(wy - drag.pressed.1) < 3.0 {
+            self.guides.drag = Some(drag);
+            return;
+        }
+        drag.moved = true;
         let doc = &self.session.doc;
         if let Some(view) = self.viewport.canvas_view(doc) {
             let (cx, cy) = view.to_page(wx, wy);
             drag.page = document::pages::nearest_page(doc, cx, cy).unwrap_or(drag.page);
+            // Over a page: that page's guide. Outside every page: across the
+            // whole canvas. (Diagonal and spread guides keep to pages.)
+            let home = editor::guides::home_at(doc, cx, cy);
+            let keeps = drag.slant.is_some() || (drag.existing.is_some() && drag.spread);
+            drag.on_canvas = home == editor::guides::Home::Canvas && !keeps;
+            drag.other_item = match home {
+                editor::guides::Home::Page { item, page } if item != doc.place && !keeps => {
+                    drag.page = page;
+                    Some(item)
+                }
+                _ => None,
+            };
+            if drag.on_canvas || drag.other_item.is_some() {
+                let raw = if drag.vertical { cx } else { cy };
+                let (x, y) = document::pages::canvas_positions(doc).get(self.viewport.page).copied().unwrap_or_default();
+                let origin = if drag.vertical { x } else { y };
+                // (A canvas position, until it is let go.)
+                drag.at = editor::guides::place_on_canvas(doc, drag.vertical, raw, self.snap_distance(), doc.unit().step(), origin, drag.canvas_index);
+                drag.over_ruler = over_ruler;
+                self.guides.drag = Some(drag);
+                self.update_overlay();
+                return;
+            }
         }
-        if drag.existing.is_none() {
+        if drag.existing.is_none() && drag.canvas_index.is_none() {
             drag.spread = self.canvas.ctrl;
         }
         let (snap, step, aids) = (self.snap_distance(), doc.unit().step(), self.canvas.tool.aids);
@@ -193,14 +280,32 @@ impl App {
     /// to its new place, or is deleted when dropped on a ruler. One undo step.
     pub fn guide_release(&mut self) {
         let Some(drag) = self.guides.drag.take() else { return };
+        if !drag.moved {
+            // Just clicked: selected.
+            let page = drag.existing.map(|(page, index)| (editor::guides::Home::Page { item: self.session.doc.place, page }, index));
+            self.guides.selected = page.or(drag.canvas_index.map(|i| (editor::guides::Home::Canvas, i)));
+            if self.guides.selected.is_some() {
+                self.canvas.tool.clear();
+            }
+            self.update_overlay();
+            return;
+        }
         let session = &mut self.session;
         let doc = &session.doc;
-        let command = match (drag.existing, drag.over_ruler) {
-            (None, true) => None,
-            (None, false) => editor::guides::add(doc, drag.page, drag.guide()),
-            (Some((page, index)), true) => editor::guides::removed(doc, page, index),
-            (Some((page, index)), false) => editor::guides::replace(doc, page, index, drag.page, drag.guide()),
+        use editor::guides::Home;
+        let from = drag.existing.map(|(page, index)| (Home::Page { item: doc.place, page }, index)).or(drag.canvas_index.map(|i| (Home::Canvas, i)));
+        let to = if drag.on_canvas {
+            Some((Home::Canvas, Guide::straight(drag.vertical, drag.at)))
+        } else if let Some(item) = drag.other_item {
+            // From the canvas position to that page's.
+            doc.items().nth(item).and_then(|(info, pages, facing)| document::pages::column(pages, facing).get(drag.page).map(|(x, y)| (info.x + *x, info.y + *y))).map(|(x, y)| {
+                let at = drag.at - if drag.vertical { x } else { y };
+                (Home::Page { item, page: drag.page }, Guide::straight(drag.vertical, at))
+            })
+        } else {
+            Some((Home::Page { item: doc.place, page: drag.page }, drag.guide()))
         };
+        let command = editor::guides::put(doc, from, to.filter(|_| !drag.over_ruler));
         if command.is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok()) {
             self.changed();
         }
@@ -209,7 +314,7 @@ impl App {
 
     /// Esc while placing or moving a guide: nothing changes.
     pub fn guide_cancel(&mut self) -> bool {
-        let had = self.guides.drag.take().is_some();
+        let had = self.guides.drag.take().is_some() | self.guides.selected.take().is_some();
         if had {
             self.update_overlay();
         }
@@ -218,7 +323,7 @@ impl App {
 
     /// The guide being dragged, for drawing: in the current page's positions.
     pub fn guide_preview(&self) -> Option<Guide> {
-        let drag = self.guides.drag.as_ref().filter(|d| !d.over_ruler)?;
+        let drag = self.guides.drag.as_ref().filter(|d| !d.over_ruler && !d.on_canvas && d.other_item.is_none())?;
         let doc = &self.session.doc;
         let (dx, dy) = document::pages::offset_between(doc, drag.page, self.viewport.page.min(doc.pages.len().saturating_sub(1)));
         let mut g = drag.guide();
@@ -230,6 +335,52 @@ impl App {
             None => g.at = g.at + if g.vertical { dx } else { dy },
         }
         Some(g)
+    }
+
+    /// A guide dragged outside the active item's pages: across the canvas.
+    pub fn canvas_guide_preview(&self) -> Option<Guide> {
+        let drag = self.guides.drag.as_ref().filter(|d| !d.over_ruler && (d.on_canvas || d.other_item.is_some()))?;
+        Some(Guide::straight(drag.vertical, drag.at))
+    }
+
+    /// The selected guide, to draw it blue: on a page (the current page's
+    /// positions), or on the canvas.
+    pub fn marked_guides(&self) -> (Option<Guide>, Option<Guide>) {
+        use editor::guides::Home;
+        if self.guides.drag.as_ref().is_some_and(|d| d.moved) {
+            return (None, None);
+        }
+        let doc = &self.session.doc;
+        match self.guides.selected {
+            Some((Home::Canvas, i)) => (None, doc.canvas_guides.get(i).copied()),
+            Some((Home::Page { item, page }, i)) if item == doc.place => {
+                let current = self.viewport.page.min(doc.pages.len().saturating_sub(1));
+                let g = doc.pages.get(page).and_then(|p| p.guides.get(i)).copied().map(|mut g| {
+                    let (dx, dy) = document::pages::offset_between(doc, page, current);
+                    if let Some(s) = g.slant.as_mut() {
+                        (s.x, s.y) = (s.x + dx, s.y + dy);
+                    } else {
+                        g.at = g.at + if g.vertical { dx } else { dy };
+                    }
+                    g
+                });
+                (g, None)
+            }
+            _ => (None, None),
+        }
+    }
+
+    pub fn delete_selected_guide(&mut self) {
+        let Some(from) = self.guides.selected.take() else { return };
+        let session = &mut self.session;
+        if editor::guides::put(&session.doc, Some(from), None).is_some_and(|c| session.history.execute(&mut session.doc, c).is_ok()) {
+            self.changed();
+        }
+        self.update_overlay();
+    }
+
+    pub fn moving_canvas_guide(&self) -> Option<usize> {
+        self.guides.drag.as_ref().and_then(|d| d.canvas_index)
     }
 
     pub fn moving_guide(&self) -> Option<(usize, usize)> {

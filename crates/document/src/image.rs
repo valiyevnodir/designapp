@@ -1416,7 +1416,7 @@ pub fn used_images(doc: &crate::model::Document) -> Vec<String> {
         }
     }
     let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
-    for list in doc.object_lists() {
+    for list in doc.every_list() {
         walk(list, &mut seen, &mut out);
     }
     out

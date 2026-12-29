@@ -191,7 +191,7 @@ pub fn find_missing(doc: &mut Document, library: &FontLibrary) -> Vec<String> {
     for family in text::missing_families(doc) {
         // Every weight and slant the text uses in this family.
         let mut uses: Vec<(u16, bool)> = Vec::new();
-        for list in doc.object_lists() {
+        for list in doc.every_list() {
             document::model::for_each_object(list, &mut |o| {
                 if let document::model::ObjectKind::Text(t) = &o.kind {
                     for run in t.story.runs.iter().filter(|r| r.style.family == family) {

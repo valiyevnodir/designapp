@@ -264,6 +264,11 @@ pub fn move_layers(doc: &Document, ids: &[Id], drop: Drop) -> Option<Command> {
     (test != *doc).then_some(command)
 }
 
+/// The object with this ID among these (at any depth).
+pub fn object_in(objects: &[Object], id: Id) -> Option<&Object> {
+    objects.iter().find_map(|o| if o.id == id { Some(o) } else { object_in(o.children(), id) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

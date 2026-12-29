@@ -50,6 +50,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 - **Units:** `Length` = whole numbers of 1/360,000 mm (1 mm = 360,000; 1 pt = 127,000; 1 inch = 9,144,000). Default display unit mm. Pixels are an exact ratio (`Density`); always read the unit through `Document::unit()`.
 - **Coordinates:** origin top-left, y downward. The PDF flips y in one place (`page_content` in `pdf.rs`).
 - **Changes** go through `Command`s (applying one returns its exact reverse). One user action or drag = one undo step. `document::layout::relayout` runs after every command.
+- **Items (project canvas):** a file holds several items (books or pages) and loose objects; `Document`'s own fields are the ACTIVE item's, the others wait in `Document::waiting` (`document::items`).
 - **Working file:** a normal PDF with the editable JSON `designapp-document.json` embedded, plus a fingerprint of the pages. Pictures and shareable fonts are stored once in the same file, never linked. New fields are left out of the JSON when they hold the default. `format_version` stays 1 until the first public release.
 - **Saving:** auto-save into the library folder; later saves add to the end of the file, a tidy-up rewrites it whole; whole saves use a temporary file and a rename.
 - **Every new model feature** needs: screen, PDF, print PDF, measuring (`bounds`), hits, clipboard SVG, scaling (`scale.rs`), masters, and a save-and-reload test.
@@ -75,6 +76,7 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 | `step-21.md` | Master pages, page numbers, sections |
 | `step-22.md` | Linked frames, columns, automatic pages, text wrap, story editor |
 | `small-fixes-grid-gaps.md` | The 3x3 grid while resizing, equal gaps in pink |
+| `project-canvas.md` | Several frames and books in one file: items, loose objects, shared and detached settings |
 | `big-documents.md` | Speed and memory with hundreds of pages; what is still open |
 | `old-rules-and-layout.md` | The earlier rules and a longer code map |
 
@@ -84,7 +86,9 @@ New logic goes in `document` or `editor` with tests; `app` stays thin.
 
 Steps 1-22 are done and merged into `main` (Step 22: pull request 1, 27 Dec 2026, see `step-22.md`). Memory for big files: see `big-documents.md`.
 
-**Now: ROADMAP number 1, small fixes,** built on the branch `fix/reference-grid-and-gaps` (see `small-fixes-grid-gaps.md`); waiting for the owner's test, then a pull request when the owner says so. After that: number 2, version history (questions first).
+ROADMAP number 1 (small fixes) is done and merged (pull request 2, 27 Dec 2026, see `small-fixes-grid-gaps.md`).
+
+**Now: ROADMAP number 2, project canvas** (several frames and books in one file; owner, 27 Dec 2026): built and tested by the owner on the branch `feature/project-canvas` (see `project-canvas.md`); pull request opened 29 Dec 2026, merged only when the owner confirms. Version history comes after it; ask its questions again then (seven were asked on 27 Dec, not answered).
 
 **What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 

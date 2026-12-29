@@ -125,6 +125,10 @@ pub struct Piece {
     pub head: Id,
     /// Names exactly this look (for keeping its layout).
     pub(crate) stamp: u64,
+    /// The same without where in the whole text its paragraphs start: a
+    /// letter typed before them changes only the stamp (for the PDF, which
+    /// draws the same either way).
+    pub(crate) drawn: u64,
     pub(crate) paragraphs: Vec<PieceParagraph>,
     /// The frame's columns: their numbers along the text start here, and
     /// each one's left and right edge.
@@ -144,6 +148,12 @@ pub struct Piece {
     pub(crate) master: bool,
     /// Is this text linked (more than one frame, or pages are added)?
     pub linked: bool,
+}
+
+impl Piece {
+    pub(crate) fn first_column(&self) -> u32 {
+        self.first_column
+    }
 }
 
 #[derive(Debug)]
@@ -323,6 +333,18 @@ impl Ways {
 }
 
 /// Does any text of the document flow (links, columns, text wrap)?
+/// Do these pages have flowing text nobody placed yet (a copy)?
+pub(crate) fn unplaced(pages: &[crate::model::Page]) -> bool {
+    let (mut flows, mut placed) = (false, false);
+    for page in pages {
+        for_each_object(&page.objects, &mut |o| {
+            flows |= o.wrap.is_some() || text_of(o).is_some_and(|t| t.flow.columns > 1 || t.flow.links.is_some());
+            placed |= text_of(o).is_some_and(|t| t.flow.placed.0.is_some());
+        });
+    }
+    flows && !placed
+}
+
 fn needed(doc: &Document) -> bool {
     let mut found = false;
     for list in doc.object_lists() {
@@ -433,15 +455,18 @@ fn put(list: &mut [Object], done: &mut HashMap<Id, (Option<Arc<Piece>>, Option<L
 fn pieces(master: bool, frames: &Frames, chain: &[Id], head: Id, slots: &[Slot], ends: &[f32], placed: Vec<PlacedPara>, linked: bool) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::with_capacity(chain.len());
     let mut hashers: Vec<std::hash::DefaultHasher> = Vec::with_capacity(chain.len());
+    let mut drawn: Vec<std::hash::DefaultHasher> = Vec::with_capacity(chain.len());
     for (i, id) in chain.iter().enumerate() {
         let first = slots.iter().position(|s| s.frame == i).unwrap_or(0);
         let columns: Vec<(f32, f32)> = slots.iter().filter(|s| s.frame == i).map(|s| (s.x, s.x + s.width)).collect();
         let mut h = std::hash::DefaultHasher::new();
         (id.get(), first, columns.len()).hash(&mut h);
+        drawn.push(h.clone());
         hashers.push(h);
         out.push(Piece {
             head,
             stamp: 0,
+            drawn: 0,
             paragraphs: Vec::new(),
             first_column: first as u32,
             columns,
@@ -458,7 +483,7 @@ fn pieces(master: bool, frames: &Frames, chain: &[Id], head: Id, slots: &[Slot],
         if p.wants_next {
             out.iter_mut().for_each(|x| x.wants_next = true);
         }
-        let spots = Arc::new(p.spots);
+        let spots = p.spots;
         let mut from = 0;
         let mut last: Option<usize> = None;
         let mut hash = std::hash::DefaultHasher::new();
@@ -477,6 +502,7 @@ fn pieces(master: bool, frames: &Frames, chain: &[Id], head: Id, slots: &[Slot],
                 }
                 piece.paragraphs.push(PieceParagraph { start: p.start, story: p.story.clone(), marker: p.marker.clone(), fields: p.fields.clone(), spots: spots.clone(), look: p.look });
                 (p.start, hash).hash(&mut hashers[k]);
+                (hash, from).hash(&mut drawn[k]);
                 last = Some(k);
             }
             piece.shown.end = p.start + s.end as usize;
@@ -487,12 +513,13 @@ fn pieces(master: bool, frames: &Frames, chain: &[Id], head: Id, slots: &[Slot],
         }
     }
     let mut at = 0;
-    for (piece, h) in out.iter_mut().zip(hashers) {
+    for ((piece, h), d) in out.iter_mut().zip(hashers).zip(drawn) {
         if piece.paragraphs.is_empty() {
             piece.shown = at..at;
         }
         at = piece.shown.end;
         piece.stamp = h.finish();
+        piece.drawn = d.finish();
     }
     out
 }
@@ -592,6 +619,28 @@ pub fn separate(doc: &Document, object: &mut Object) {
         for c in children {
             separate(doc, c);
         }
+    }
+}
+
+/// Pages copied with new IDs (`new_ids`: old to new): their linked frames
+/// point at the copies.
+pub(crate) fn renamed(pages: &mut [crate::model::Page], new_ids: &std::collections::HashMap<Id, Id>) {
+    fn walk(objects: &mut [Object], new_ids: &std::collections::HashMap<Id, Id>) {
+        for o in objects {
+            if let ObjectKind::Text(t) = &mut o.kind {
+                for f in t.flow.links.iter_mut().flat_map(|l| &mut l.frames) {
+                    *f = new_ids.get(f).copied().unwrap_or(*f);
+                }
+                t.flow.placed = Placed(None);
+            }
+            if let Some(children) = o.children_mut() {
+                walk(children, new_ids);
+            }
+        }
+    }
+    for page in pages {
+        page.added_for = page.added_for.and_then(|f| new_ids.get(&f).copied());
+        walk(&mut page.objects, new_ids);
     }
 }
 
@@ -736,7 +785,7 @@ fn pages_needed(doc: &mut Document, head: Id, chain: &[Id]) -> Option<Command> {
         // Pages with no room for text (tiny margins box, something over all
         // of it): adding more would never end.
         let used: std::collections::HashSet<usize> =
-            placed.iter().flat_map(|p| &p.spots).map(|s| slots.ready[s.slot as usize].frame).filter(|f| *f >= first).collect();
+            placed.iter().flat_map(|p| p.spots.iter()).map(|s| slots.ready[s.slot as usize].frame).filter(|f| *f >= first).collect();
         if used.len() * 2 < count || count >= MOST_PAGES {
             return None;
         }
@@ -1272,5 +1321,57 @@ mod tests {
         assert_eq!(doc.pages.len(), 2);
         let chain = chain_of(&doc, id);
         assert_eq!((drawn(&doc, chain[0]).as_str(), drawn(&doc, chain[1]).as_str()), ("one", "twothree"));
+    }
+
+    #[test]
+    fn a_changed_long_text_lands_exactly_as_if_placed_for_the_first_time() {
+        let mut doc = one_page();
+        for _ in 0..5 {
+            let page = crate::pages::blank_like(&mut doc, 0);
+            Command::InsertPage { index: 1, page }.apply(&mut doc).unwrap();
+        }
+        // 90 paragraphs of 1 to 60 words; some are headings, some start a
+        // column, some have space around them.
+        let text = (0..90).map(|i| words(1 + (i * 37) % 60)).collect::<Vec<_>>().join("\n");
+        let mut first = frame(10.0, 10.0, 120.0, 180.0, &text);
+        for (i, p) in first.story.paragraphs.iter_mut().enumerate() {
+            p.keep_next = i % 9 == 3 || i % 27 == 4;
+            p.starts = (i % 31 == 30).then_some(StartsIn::Column);
+            p.space_after = mm((i % 3) as f64);
+        }
+        first.flow.columns = 2;
+        let head = add(&mut doc, 0, ObjectKind::Text(first));
+        let rest: Vec<Id> = (1..6).map(|page| add(&mut doc, page, ObjectKind::Text(frame(10.0, 10.0, 60.0 + 10.0 * page as f64, 150.0, "")))).collect();
+        Command::SetLinks { id: head, links: Some(Links { frames: rest, add_pages: false }) }.apply(&mut doc).unwrap();
+        let shown = |doc: &Document| -> Vec<(u64, u64, std::ops::Range<usize>, u32)> {
+            chain_of(doc, head).iter().filter_map(|id| text_frame(doc, *id)?.flow.placed()).map(|p| (p.stamp, p.drawn, p.shown.clone(), p.bottom.to_bits())).collect()
+        };
+        let mut x = 7u64;
+        let mut random = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n.max(1) as u64) as usize
+        };
+        for round in 0..160 {
+            let mut o = doc.find_object(head).unwrap().clone();
+            let ObjectKind::Text(t) = &mut o.kind else { panic!() };
+            let len = t.story.text.len();
+            let a = random(len);
+            let b = (a + [0, 0, 1, 40, 300][random(5)]).min(len);
+            let new = ["x", "\n", " and more words", "", "one\ntwo\nthree"][random(5)];
+            let style = t.story.style_at(a).cloned().unwrap_or_else(CharStyle::standard);
+            t.story = t.story.replace(a..b, new, &style);
+            if round % 10 == 9 {
+                let k = random(t.story.paragraphs.len());
+                t.story.paragraphs[k].keep_next ^= true;
+            }
+            Command::Replace { object: o }.apply(&mut doc).unwrap();
+            let quick = shown(&doc);
+            let mut fresh = doc.clone();
+            crate::text::forget_placed();
+            place(&mut fresh);
+            assert_eq!(quick, shown(&fresh), "round {round}");
+        }
     }
 }

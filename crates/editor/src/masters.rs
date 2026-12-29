@@ -175,6 +175,11 @@ pub fn users(doc: &Document, id: Id) -> Vec<usize> {
     pages.iter().enumerate().filter(|(_, p)| p.master == Some(id)).map(|(i, _)| i).collect()
 }
 
+/// How many pages of the whole file (every item) use a master.
+pub fn users_everywhere(doc: &Document, id: Id) -> usize {
+    doc.items().flat_map(|(_, pages, _)| pages).filter(|p| p.master == Some(id)).count()
+}
+
 /// Delete a master. `keep` = the pages using it detach first (they keep its
 /// objects as their own); otherwise they simply lose its objects (Ctrl+Z
 /// brings everything back). One undo step.
@@ -193,6 +198,24 @@ pub fn delete(doc: &mut Document, id: Id, keep: bool) -> Option<Command> {
             commands.push(Command::SetPageMaster { page: doc.pages[i].id, master: None });
         }
     }
+    // The pages of the other items using it, the same way.
+    let home = doc.place;
+    for item in (0..doc.item_count()).filter(|&i| i != home) {
+        doc.activate(item);
+        let mut there = Vec::new();
+        for i in users(doc, id) {
+            if keep {
+                there.extend(detach(doc, i));
+            } else {
+                there.extend(clear_detached(&doc.pages[i]));
+                there.push(Command::SetPageMaster { page: doc.pages[i].id, master: None });
+            }
+        }
+        if !there.is_empty() {
+            commands.push(Command::InItem { item: doc.item.id, command: Box::new(Command::Batch(there)) });
+        }
+    }
+    doc.activate(home);
     commands.push(Command::DeleteMaster { id });
     Some(Command::Batch(commands))
 }

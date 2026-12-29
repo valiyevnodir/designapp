@@ -524,6 +524,7 @@ impl App {
     fn install(&mut self, session: Session) {
         self.tidy_on_close();
         self.session = session;
+        self.session.history.work_in(self.session.doc.item.id);
         self.dialogs.asked_about_problem = false;
         self.typing.edit = None;
         self.find.current = None;

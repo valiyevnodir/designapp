@@ -22,3 +22,16 @@
 ## Also fixed on 2 Jan 2027 (`fix/text-grid-names-menus`)
 - With the side panels hidden (Ctrl+\), menus AND message boxes were not drawn: they were drawn with the left panel. Now `App::menu_widgets`.
 - The canvas's name shows above its page also when the file has only one canvas, and fitting a page leaves room for it below the ruler (`Viewport::above`).
+
+## Gaps, selection box, whole fonts (2 Jan 2027, `fix/gaps-selection-fonts`)
+
+**Equal gaps.** When a gap of the moved (resized, drawn) shape equals another, EVERY gap of that size in its row or column is pink, not only the one next to its neighbour. Snapping finds all those gaps too. `snap::gaps_in_row` decides who is a neighbour: two boxes that share some height with nothing between them, so two rows beside a tall shape each have their own gaps.
+
+**Selection box from anywhere** (`editor/src/area.rs`, `App::{box_on_canvas, select_boxed}`). The box works on canvas positions. It selects, in this order: objects of the page it started on; a canvas lying completely in it; such a page; else the objects it touches on the page with most of them (also of another canvas, or the loose ones). Several that fit: the one nearest to its start. While dragging only blue boxes are drawn; the other canvas is entered when the button is let go. Shift, a box inside a group, and editing a master work on the current page only, as before.
+- Claude's choice, like Figma: a box round a whole page or canvas selects the page or canvas itself, not its objects.
+- Not done: objects on several pages, or several canvases, selected at the same time (a selection belongs to one page).
+
+**Whole fonts in the pages** (`document/src/whole_font.rs`). When the license inside the font allows sharing (`fonts::sharing`), the pages' own font holds every glyph plus the tables for typing (characters, ligatures, kerning, names), in the working file and in the PDF for print. Otherwise only the letters used, as before. A variable font is fixed at each setting used, each under its own name; its kerning there is that of the font's default setting.
+- Written once per file: `FileLayout::fonts` has them under "page:..." keys, found again by `/DesignAppFont` in the CID font. A fixed TrueType font uses the attached font file's own stream, so it is not in the file twice.
+- Measured with one page of text (`cargo run -p document --example whole_fonts`): DejaVu Sans 816 KB; Source Sans 3 in five weights 1.3 MB; Noto Sans CJK (font file 19 MB) 29 MB, and its first save takes 4 s in the quick build. Later saves add 5-14 KB.
+- Checked: pdffonts shows "sub no", Ghostscript and Poppler draw the text. Not checked: editing such a PDF in Scribus, Inkscape or Affinity.

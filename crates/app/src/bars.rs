@@ -171,6 +171,7 @@ impl App {
         }
         // The left panel; a guide's position box, over the canvas.
         self.panel_widgets(&mut out);
+        self.menu_widgets(&mut out);
         self.story_widgets(&mut out);
         self.right_widgets(&mut out);
         self.font_list_widgets(&mut out);
@@ -359,6 +360,7 @@ impl App {
             _ if (REFERENCE..REFERENCE + 9).contains(&id) => {
                 let point = REF_POINTS[(id - REFERENCE) as usize];
                 self.canvas.tool.reference = point;
+                self.text_grows_from();
                 self.settings.reference_point = point;
                 if let Err(e) = self.settings.save() {
                     eprintln!("Could not save the settings: {e}");

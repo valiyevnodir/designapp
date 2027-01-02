@@ -13,8 +13,12 @@
 - An auto layout frame whose height (or width) follows its contents always grew down (or right) when a typed or dragged size, gap or padding changed it. Now the chosen point stays (not for a frame placed by another auto layout frame).
 - Turning and X/Y followed the grid in every case.
 
-**Not changed:** a text frame that grows while typing or with a bigger font size still grows right and down.
+**Text that grows by itself** (owner, 2 Jan 2027): auto width and auto height frames keep the chosen grid point still while typing, with another font size, style or line height (`document/src/grow.rs`, a move that joins the same undo step). Before, they always grew right and down. Not for page numbers the app places itself.
 
 **Numbers over the pages (27 Dec, owner's request):** distance labels and ruler numbers are drawn in the built-in Source Sans 3 (`ui::number_path`); the hand-drawn 3 x 5 number font is gone. The rest of the interface keeps the desktop's font.
 
 **Tested by the owner (27 Dec):** the grid and the pink gaps work.
+
+## Also fixed on 2 Jan 2027 (`fix/text-grid-names-menus`)
+- With the side panels hidden (Ctrl+\), menus AND message boxes were not drawn: they were drawn with the left panel. Now `App::menu_widgets`.
+- The canvas's name shows above its page also when the file has only one canvas, and fitting a page leaves room for it below the ruler (`Viewport::above`).

@@ -26,7 +26,7 @@ Trap: the first test (27 Dec) said they were dropped. That was wrong: Scribus's 
 - **Undo:** each step remembers its item (`History::work_in`) and goes there first. Commands for another item: `Command::InItem`.
 - **Places:** `move_item` slides a dropped item sideways to the nearest free place; `make_room` (in `history::settled`) moves the others aside when the active item gets more or wider pages. Only items with several pages keep the strip below them; under a single page another item may stand. At least 10 mm apart; new places are 50 mm away.
 - **Drawing:** `Renderer::render_project` makes each item active for a moment.
-- **App** (`app/src/items.rs`): names above items (only with two or more; click = work there, drag = move), the "Canvas" list, item menu (rename, duplicate, delete), detached rows, export of ticked items.
+- **App** (`app/src/items.rs`): names above items (since 2 Jan 2027 also with only one; click = work there, drag = move), the "Canvas" list, item menu (rename, duplicate, delete), detached rows, export of ticked items.
 
 **Traps:** an ID on another item is not found by `find_object`; use `InItem` or activate first. An item's own version of a master has the SAME IDs as the shared one. After `activate` in the app, call `arrived_in_item`.
 

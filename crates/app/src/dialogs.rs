@@ -525,6 +525,7 @@ impl App {
         self.tidy_on_close();
         self.session = session;
         self.session.history.work_in(self.session.doc.item.id);
+        self.text_grows_from();
         self.dialogs.asked_about_problem = false;
         self.typing.edit = None;
         self.find.current = None;

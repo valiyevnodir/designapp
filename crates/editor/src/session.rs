@@ -91,8 +91,6 @@ pub struct Session {
     /// The save running in the background (the only writer of the file:
     /// everything else that touches the file waits for it).
     saving: Option<std::thread::JoinHandle<SaveDone>>,
-    /// Where the states of the version history are stored.
-    pieces: Arc<Mutex<Pieces>>,
     keeping: Keeping,
     /// The history in the file is never thinned out.
     keep_all: bool,
@@ -100,6 +98,9 @@ pub struct Session {
     file_at: u64,
     /// Something was cleared: the file is written anew without it.
     rewrite: bool,
+    /// Branches were deleted: no longer listed, and written out of the file
+    /// when it is closed at the latest.
+    rewrite_later: bool,
     /// The history in the file could not be read any more (the window says
     /// so and clears it).
     pub history_lost: bool,
@@ -125,6 +126,7 @@ struct Batch {
     unstored: Option<Unstored>,
     /// All versions the file does not list as they are.
     versions: Vec<Version>,
+    gone: Vec<u64>,
     at: u64,
     changes: u64,
     pieces: Arc<Mutex<Pieces>>,
@@ -137,6 +139,7 @@ struct BatchDone {
     stored: Vec<(u64, State)>,
     changes: u64,
     written: Vec<Version>,
+    gone: Vec<u64>,
     at: u64,
 }
 
@@ -153,8 +156,8 @@ impl Batch {
         written.retain(|v| v.state.is_some());
         let mut pieces = self.pieces.lock().ok()?;
         let (pictures, fonts) = pieces.needs(written.iter().filter_map(|v| v.state.as_ref()))?;
-        let pack = pieces.new_pack(&Head { at: self.at, versions: written.clone() });
-        Some((Carry { packs: vec![pack], pictures, fonts, paused: false, keep_all: self.keep_all }, BatchDone { stored, changes: self.changes, written, at: self.at }))
+        let pack = pieces.new_pack(&Head { at: self.at, versions: written.clone(), gone: self.gone.clone() });
+        Some((Carry { packs: vec![pack], pictures, fonts, paused: false, keep_all: self.keep_all }, BatchDone { stored, changes: self.changes, written, gone: self.gone, at: self.at }))
     }
 }
 
@@ -273,11 +276,11 @@ impl Session {
             changes: 0,
             saving: None,
             open_file: None,
-            pieces: Arc::default(),
             keeping: Keeping::No,
             keep_all: false,
             file_at: 0,
             rewrite: false,
+            rewrite_later: false,
             history_lost: false,
         }
     }
@@ -519,7 +522,7 @@ impl Session {
         }
         self.open_file = checked.file;
         if let Some(pieces) = checked.pieces {
-            self.pieces = Arc::new(Mutex::new(pieces));
+            self.history.pieces = Arc::new(Mutex::new(pieces));
         }
     }
 
@@ -530,9 +533,10 @@ impl Session {
         (self.keeping == Keeping::Yes).then(|| Batch {
             unstored: self.history.unstored(&self.doc),
             versions: self.history.unwritten(),
+            gone: self.history.gone(),
             at: self.history.here(),
             changes: self.history.changes,
-            pieces: self.pieces.clone(),
+            pieces: self.history.pieces.clone(),
             keep_all: self.keep_all,
         })
     }
@@ -540,8 +544,8 @@ impl Session {
     /// A batch is safely in the file: its pieces are read from there.
     fn history_added(&mut self, added: &Added, batch: BatchDone) {
         let (Some(file), Some(span)) = (&self.open_file, added.packs.last().and_then(|id| added.streams.get(id))) else { return };
-        if self.pieces.lock().is_ok_and(|mut p| p.written(PackBytes::InFile(file.clone(), *span))) {
-            self.history.written(&batch.written);
+        if self.history.pieces.lock().is_ok_and(|mut p| p.written(PackBytes::InFile(file.clone(), *span))) {
+            self.history.written(&batch.written, &batch.gone);
             self.file_at = batch.at;
         }
     }
@@ -556,21 +560,22 @@ impl Session {
             Keeping::No => return None,
             Keeping::Yes => {
                 let changes = self.history.changes;
-                let done = self.history.unstored(&self.doc).map(|u| u.store(&self.pieces, None)).unwrap_or_default();
+                let done = self.history.unstored(&self.doc).map(|u| u.store(&self.history.pieces, None)).unwrap_or_default();
                 self.history.now_stored(done, changes);
                 self.history.here()
             }
             Keeping::Paused => self.file_at,
         };
-        let new: std::collections::HashSet<u64> = if keeping == Keeping::Paused { self.history.unwritten().iter().map(|v| v.id).collect() } else { Default::default() };
-        let versions = self.history.versions().values().filter(|v| v.state.is_some() && !new.contains(&v.id)).cloned().collect();
-        Some(Whole { head: Head { at, versions }, paused: keeping == Keeping::Paused, keep_all: self.keep_all, pieces: self.pieces.clone() })
+        let versions = self.history.versions().values().filter(|v| v.state.is_some() && (keeping != Keeping::Paused || self.history.is_listed(v.id))).cloned().collect();
+        Some(Whole { head: Head { at, versions, gone: Vec::new() }, paused: keeping == Keeping::Paused, keep_all: self.keep_all, pieces: self.history.pieces.clone() })
     }
 
     fn whole_written(&mut self, history: Option<Whole>) {
         self.rewrite = false;
+        self.rewrite_later = false;
         if let Some(h) = history {
-            self.history.written(&h.head.versions);
+            let gone = self.history.gone();
+            self.history.written(&h.head.versions, &gone);
             self.file_at = h.head.at;
         }
     }
@@ -581,13 +586,13 @@ impl Session {
         let Some((pieces, heads)) = Pieces::read(&found.packs) else { return };
         let Some(at) = heads.last().map(|h| h.at) else { return };
         // (Listed again with a new name: the newest counts.)
-        let versions: std::collections::BTreeMap<u64, Version> = heads.into_iter().flat_map(|h| h.versions).map(|v| (v.id, v)).collect();
+        let versions = document::versions::listed(&heads);
         self.history = History::from_file(versions.into_values().collect(), (!found.paused).then_some(at), at);
         self.keep_all = found.keep_all;
         if !found.keep_all {
             self.history.thin(document::history::now());
         }
-        self.pieces = Arc::new(Mutex::new(pieces));
+        self.history.pieces = Arc::new(Mutex::new(pieces));
         self.keeping = if found.paused { Keeping::Paused } else { Keeping::Yes };
         self.file_at = at;
         for (key, bytes) in found.fonts {
@@ -631,13 +636,13 @@ impl Session {
         if self.keeping == before {
             return;
         }
-        if before == Keeping::No && self.pieces.lock().is_ok_and(|p| p.has_packs()) {
+        if before == Keeping::No && self.history.pieces.lock().is_ok_and(|p| p.has_packs()) {
             // (Pieces of an earlier file: written whole, with all of them.)
             self.layout = None;
         }
         match (self.keeping, self.layout.as_mut()) {
             (Keeping::No, layout) => {
-                if let Ok(mut p) = self.pieces.lock() {
+                if let Ok(mut p) = self.history.pieces.lock() {
                     p.into_memory();
                 }
                 self.history.nothing_written();
@@ -658,15 +663,14 @@ impl Session {
         self.mark_changed();
     }
 
-    /// Goes to another version of the document (one undo step).
+    /// Goes to another version of the document.
     pub fn go_to_version(&mut self, id: u64) -> bool {
-        let Ok(mut pieces) = self.pieces.lock() else { return false };
-        self.history.go_to(&mut self.doc, id, &mut pieces)
+        self.history.go_to(&mut self.doc, id)
     }
 
     /// The document as it was at a version.
     pub fn document_at(&self, id: u64) -> Option<Document> {
-        self.history.document_at(&self.doc, id, &mut *self.pieces.lock().ok()?)
+        self.history.document_at(&self.doc, id)
     }
 
     /// Puts one canvas back as it was at a version (`beside`: as a new
@@ -702,7 +706,7 @@ impl Session {
         if self.keeping == Keeping::No {
             return (count, 0);
         }
-        let Ok(mut pieces) = self.pieces.lock() else { return (count, 0) };
+        let Ok(mut pieces) = self.history.pieces.lock() else { return (count, 0) };
         let Some((all, _)) = pieces.needs(versions.values().filter_map(|v| v.state.as_ref())) else { return (count, 0) };
         let Some((kept, _)) = pieces.needs(versions.values().filter(stays).filter_map(|v| v.state.as_ref())) else { return (count, 0) };
         let kept: std::collections::HashSet<String> = kept.into_iter().chain(document::image::used_images(&self.doc)).collect();
@@ -715,10 +719,31 @@ impl Session {
     /// Clears all versions but the current one and the named ones, for good.
     pub fn clear_versions(&mut self) {
         self.finish_saving();
-        if self.history.clear() && self.keeping != Keeping::No {
+        if self.history.clear(&self.doc) && self.keeping != Keeping::No {
             self.rewrite = true;
             self.mark_changed();
         }
+    }
+
+    /// Deletes a version and everything made from it, for good (see
+    /// `History::delete_from`).
+    pub fn delete_branch(&mut self, id: u64) -> bool {
+        self.finish_saving();
+        if !self.history.delete_from(&mut self.doc, id) {
+            return false;
+        }
+        let versions = self.history.versions();
+        if !versions.contains_key(&self.file_at) {
+            self.file_at = versions.keys().rev().find(|id| self.history.is_listed(**id)).copied().unwrap_or(self.history.here());
+        }
+        match self.keeping {
+            Keeping::No => {}
+            Keeping::Yes => self.rewrite_later = true,
+            // (Nothing is added to it: it can only be written anew.)
+            Keeping::Paused => self.rewrite = true,
+        }
+        self.mark_changed();
+        true
     }
 
     /// Writes a copy of the document to `path`, with its history or without.
@@ -760,6 +785,10 @@ impl Session {
                 self.layout = Some(layout);
                 self.use_file(checked);
                 self.rewrite = false;
+                self.rewrite_later = false;
+                // (Written without them.)
+                let gone = self.history.gone();
+                self.history.written(&[], &gone);
                 self.stamp = Stamp::of(&done.target);
             }
             _ => {
@@ -781,12 +810,12 @@ impl Session {
         let mut used: std::collections::HashSet<String> = document::image::used_images(&self.doc).into_iter().collect();
         if self.keeping != Keeping::No {
             let states = self.history.versions().values().filter_map(|v| v.state.as_ref());
-            let Some((older, _)) = self.pieces.lock().ok().and_then(|mut p| p.needs(states)) else { return };
+            let Some((older, _)) = self.history.pieces.lock().ok().and_then(|mut p| p.needs(states)) else { return };
             used.extend(older);
         }
         let clear: Vec<String> = document::clear::used(&self.doc).iter().map(|(k, c)| c.key(k)).collect();
         let unused = layout.images.keys().any(|k| !used.contains(k) && !clear.contains(k));
-        if self.state != SaveState::Saved || (!layout.tidy_due_on_close() && !unused && !self.rewrite) {
+        if self.state != SaveState::Saved || (!layout.tidy_due_on_close() && !unused && !self.rewrite && !self.rewrite_later) {
             return;
         }
         let Some(target) = self.file.clone() else { return };
@@ -985,11 +1014,11 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
             changes: 0,
             saving: None,
             open_file,
-            pieces: Arc::default(),
             keeping: Keeping::No,
             keep_all: false,
             file_at: 0,
             rewrite: false,
+            rewrite_later: false,
             history_lost: false,
         };
         session.take_history(history);
@@ -1023,11 +1052,11 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
                     changes: 0,
                     saving: None,
                     open_file: copy.file,
-                    pieces: Arc::default(),
                     keeping: Keeping::No,
                     keep_all: false,
                     file_at: 0,
                     rewrite: false,
+                    rewrite_later: false,
             history_lost: false,
                 };
                 session.take_history(copy.history);
@@ -1052,11 +1081,11 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
         changes: 0,
         saving: None,
         open_file: None,
-        pieces: Arc::default(),
         keeping: Keeping::No,
         keep_all: false,
         file_at: 0,
         rewrite: false,
+        rewrite_later: false,
             history_lost: false,
     };
     session.take_history(history);
@@ -1771,7 +1800,8 @@ mod tests {
         assert!(s.go_to_version(with_photo.0));
         assert_eq!(s.doc.pages, with_photo.1.pages);
         assert_eq!(s.doc.image_data[&key].in_memory().expect("readable").key(), key);
-        s.history.undo(&mut s.doc).unwrap();
+        // (Forward again, to where the photo is deleted.)
+        assert!(s.history.redo(&mut s.doc).unwrap());
         // A copy without the history does not hold it; one with it does.
         let copy = lib.join("copy of it.pdf");
         for with in [false, true] {
@@ -1877,7 +1907,9 @@ mod tests {
         s.save_now(Some(&lib));
         let list = s.history.versions().values().cloned().collect::<Vec<_>>();
         let old: Vec<Version> = list.into_iter().map(|v| Version { time: if v.id == 6 { v.time } else { start + v.id }, ..v }).collect();
+        let pieces = s.history.pieces.clone();
         s.history = History::from_file(old, Some(6), 6);
+        s.history.pieces = pieces;
         s.history.nothing_written();
         s.set_keep_all(true);
         assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
@@ -1893,5 +1925,40 @@ mod tests {
         assert_eq!(all.save_now(Some(&lib)), &SaveState::Saved);
         let thinned = reopened(&all, &lib);
         assert_eq!(thinned.history.versions().keys().copied().collect::<Vec<_>>(), [5, 6], "the last of its hour, and now");
+    }
+
+    #[test]
+    fn a_deleted_branch_is_gone_from_the_file() {
+        for paused in [false, true] {
+            let lib = test_dir::fresh(if paused { "history-delete-paused" } else { "history-delete" });
+            let mut s = Session::new(Document::sample_pages(1), Some(&lib));
+            s.keep_history(true, false);
+            let mut states = vec![(s.history.here(), s.doc.clone())];
+            // 1 - 2 - 3, and from 2: 4 - 5.
+            for from in [1, 2, 2, 4] {
+                s.go_to_version(from);
+                step(&mut s, 1.0 + from as f64);
+                states.push((s.history.here(), s.doc.clone()));
+                assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+            }
+            if paused {
+                s.keep_history(false, false);
+                s.save_now(Some(&lib));
+            }
+            assert!(s.delete_branch(4));
+            assert_eq!(s.history.here(), 2);
+            assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+            if !paused {
+                // At once no longer listed, before the file is written anew.
+                assert_eq!(reopened(&s, &lib).history.versions().keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+            }
+            s.tidy_now();
+            assert!(!s.rewrite && !s.rewrite_later);
+            let mut again = reopened(&s, &lib);
+            let kept: Vec<u64> = again.history.versions().keys().copied().filter(|id| *id <= 3).collect();
+            assert_eq!((kept, again.history.versions().len()), (vec![1, 2, 3], if paused { 4 } else { 3 }));
+            states.truncate(3);
+            check_all(&mut again, &states);
+        }
     }
 }

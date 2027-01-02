@@ -215,15 +215,7 @@ fn with_days(out: Vec<Row>, versions: &BTreeMap<u64, Version>) -> Vec<Row> {
     with_days
 }
 
-/// The graph's colours are numbered; the lines take them in turn.
-pub const COLORS: usize = 8;
-
-/// Where a version's dot is: its lane (0 = the leftmost) and colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Dot {
-    pub lane: usize,
-    pub color: usize,
-}
+pub use document::history::{Dot, COLORS};
 
 /// The line from a version down to the one it was made from: it runs in the
 /// version's own lane and bends into the other dot at its end.
@@ -253,35 +245,8 @@ pub struct Graph {
 
 pub fn graph(history: &History) -> Graph {
     let versions = history.versions();
-    let mut dots: BTreeMap<u64, Dot> = BTreeMap::new();
-    // Up to which version each lane is in use.
-    let mut until: Vec<u64> = Vec::new();
-    let mut went_on = HashSet::new();
-    let mut lines = 0;
-    for v in versions.values() {
-        let from = v.from.filter(|f| dots.contains_key(f));
-        let below = from.map(|f| dots[&f]);
-        // The first step made from a version goes on with its line, in its
-        // colour; any other starts a line.
-        let first = from.is_some_and(|f| went_on.insert(f));
-        let start = from.unwrap_or(v.id - 1);
-        // Its own lane, unless another line went through there meanwhile;
-        // else the leftmost one that is free from there on.
-        let own = below.map(|d| d.lane).filter(|&l| first && until[l] <= start);
-        let lane = own.or_else(|| until.iter().position(|&u| u <= start)).unwrap_or_else(|| {
-            until.push(0);
-            until.len() - 1
-        });
-        until[lane] = v.id;
-        let color = match below.filter(|_| first) {
-            Some(d) => d.color,
-            None => {
-                lines += 1;
-                (lines - 1) % COLORS
-            }
-        };
-        dots.insert(v.id, Dot { lane, color });
-    }
+    let dots = history.places();
+    let lanes = dots.values().map(|d| d.lane + 1).max().unwrap_or(0);
     let rows = versions.keys().rev().map(|&id| Row::Version { id, depth: 0, fold: None, more: 0 }).collect();
     let rows = with_days(rows, versions);
     let id_of = |r: &Row| if let Row::Version { id, .. } = r { Some(*id) } else { None };
@@ -293,7 +258,7 @@ pub fn graph(history: &History) -> Graph {
             Some(Edge { at: dots[&v.id], top: at[&v.id], bottom: *at.get(&from)?, to: dots.get(&from)?.lane })
         })
         .collect();
-    Graph { dots: rows.iter().map(|r| id_of(r).map(|id| dots[&id])).collect(), rows, edges, lanes: until.len() }
+    Graph { dots: rows.iter().map(|r| id_of(r).map(|id| dots[&id])).collect(), rows, edges, lanes }
 }
 
 /// A moment on this computer's clock.
@@ -350,7 +315,7 @@ mod tests {
     use document::describe::What;
 
     fn version(id: u64, from: Option<u64>, time: u64, did: Did) -> Version {
-        Version { id, from, time, what: What { did, kind: None, count: 1 }, canvas: None, name: None, state: None }
+        Version { id, from, time, what: What { did, kind: None, count: 1 }, canvas: None, name: None, dot: None, state: None }
     }
 
     fn ids(rows: &[Row]) -> Vec<(u64, usize, usize)> {

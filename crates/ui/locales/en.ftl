@@ -304,6 +304,17 @@ history-only = Bring back only “{ $name }”
 history-beside = Put “{ $name }” beside as a new canvas
 history-set-name = Name this version…
 history-rename = Rename this version…
+history-delete-step = Delete this step…
+history-delete-from = Delete from this step on…
+history-delete-line = Delete this whole branch…
+history-delete-ask = Delete from the history?
+history-delete-text = { $count ->
+    [one] 1 step goes away
+   *[other] { $count } steps go away
+} for good. This cannot be undone.
+history-delete-named = Named versions go too: { $names }.
+history-delete-here = You are on it now, so you go to the step before it.
+history-delete-do = Delete
 history-off = Stop keeping the history in the file?
 history-off-text = The versions already in the file can stay there, or be deleted from it. This window remembers everything until you close the document.
 history-off-keep = Keep them
@@ -312,11 +323,11 @@ history-clear-ask = Clear old versions?
 history-clear-text = { $count ->
     [one] 1 version goes away
    *[other] { $count } versions go away
-} for good, and undo starts afresh. The file gets about { $size } smaller. Named versions and the document as it is now stay.
+} for good. The file gets about { $size } smaller. Named versions and the document as it is now stay.
 history-clear-text-window = { $count ->
     [one] 1 version goes away
    *[other] { $count } versions go away
-} for good, and undo starts afresh. Named versions and the document as it is now stay.
+} for good. Named versions and the document as it is now stay.
 history-clear-do = Clear
 history-nothing-to-clear = There are no old versions to clear.
 history-lost = The version history could not be read any more. The document itself is saved.

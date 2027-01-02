@@ -1,12 +1,12 @@
-//! Undo and redo, and the tree of everything done. The undo and redo steps
-//! keep the command that reverses each; they live only while the app is open.
+//! Undo and redo, and the tree of everything done.
 //!
 //! Every state the document was in is a `Version`, with the version it was
-//! made from: a tree. Undoing and then doing something else starts a new
-//! line; the undone one stays (`Edge`s hold its commands) and can be gone
-//! back to. There is no limit to the number of lines. `versions.rs` stores
-//! states for good; whether they are also written into the file is the
-//! session's choice (the document's own switch).
+//! made from: a tree. Undo goes to the version before, redo to the one
+//! after; going back and then doing something else starts a new line, and
+//! the other one stays. There is no limit to the number of lines. `Link`s
+//! keep the commands between versions while the app is open; `versions.rs`
+//! stores states for good; whether they are also written into the file is
+//! the session's choice (the document's own switch).
 
 use crate::describe::{describe, Did, What};
 use crate::edit::{Command, EditError};
@@ -14,6 +14,7 @@ use crate::model::{Document, Id};
 use crate::versions::{Pieces, State};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 /// A state the document was in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,6 +34,10 @@ pub struct Version {
     /// The user's name for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Its place in the graph, once something else was deleted (so that
+    /// nothing moves); else it follows from the others (`History::places`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot: Option<Dot>,
     /// Where it is stored (None: only the steps lead to it, so far).
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub state: Option<State>,
@@ -51,6 +56,17 @@ pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// A version's place in the graph: its lane (0 = the leftmost) and the
+/// number of its colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dot {
+    pub lane: usize,
+    pub color: usize,
+}
+
+/// The graph's colours are numbered; the lines take them in turn.
+pub const COLORS: usize = 8;
+
 #[derive(Debug)]
 pub struct History {
     /// A change went past the end of the canvas and was brought back (the
@@ -58,8 +74,8 @@ pub struct History {
     pub at_edge: bool,
     /// Where texts grow from (`crate::grow`).
     pub grow: crate::grow::Grow,
-    undo: Vec<Step>,
-    redo: Vec<Step>,
+    /// Where states are stored.
+    pub pieces: Arc<Mutex<Pieces>>,
     /// Every step gets a new serial number, never reused (0 = "no step").
     last_serial: u64,
     /// The serial of the step the saved file matches (0 = the starting state).
@@ -67,59 +83,61 @@ pub struct History {
     /// The item being worked in (`crate::items`): steps belong to it.
     item: Id,
     versions: BTreeMap<u64, Version>,
+    /// The highest number a version had.
+    last_id: u64,
     /// The version the document is at.
     here: u64,
-    /// Undone steps that were followed by something else, by the version
-    /// they lead to.
-    edges: HashMap<u64, Edge>,
+    /// The steps whose commands are known, by the version each leads to.
+    links: HashMap<u64, Link>,
     /// Which way each version was last left forward.
     next: HashMap<u64, u64>,
     /// Versions the file does not list yet, or not as they are now.
     unwritten: BTreeSet<u64>,
+    /// Versions the file lists (perhaps with older details).
+    listed: BTreeSet<u64>,
+    /// Deleted versions the file may still list.
+    gone: BTreeSet<u64>,
     /// When (in `changes`) more joined a version's step.
     joined: HashMap<u64, u64>,
     /// Counts the changes of the tree (for the list drawn from it).
     pub changes: u64,
 }
 
-#[derive(Debug)]
-struct Step {
-    serial: u64,
-    /// The item it was made in; undoing it goes there first.
-    item: Id,
-    /// The command that takes the document to the other side of this step.
-    command: Command,
-    /// The versions before and after it.
+/// A step between a version and the one it was made from. Its command always
+/// leads AWAY from where the document is: going over it turns it round. So
+/// every version that hangs together with the current one can be reached.
+#[derive(Debug, Clone)]
+struct Link {
     from: u64,
-    to: u64,
-    /// Going to another version (not a step of the tree).
-    jump: bool,
+    /// The item it was made in; the command works there.
+    item: Id,
+    command: Command,
+    /// The command leads from `from` to the version (else back).
+    forward: bool,
+    serial: u64,
 }
 
-/// A step kept beside the undo and redo lists: from `from` onwards.
-#[derive(Debug, Clone)]
-struct Edge {
-    from: u64,
-    item: Id,
-    command: Command,
-}
+/// Further than this, a stored state is read instead of walking there.
+const LONG_WAY: usize = 50;
 
 impl Default for History {
     fn default() -> Self {
-        let first = Version { id: 1, from: None, time: now(), what: Did::Start.into(), canvas: None, name: None, state: None };
+        let first = Version { id: 1, from: None, time: now(), what: Did::Start.into(), canvas: None, name: None, dot: None, state: None };
         History {
             at_edge: false,
             grow: Default::default(),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            pieces: Arc::default(),
             last_serial: 0,
             saved: 0,
             item: Id::default(),
             versions: BTreeMap::from([(1, first)]),
+            last_id: 1,
             here: 1,
-            edges: HashMap::new(),
+            links: HashMap::new(),
             next: HashMap::new(),
             unwritten: BTreeSet::from([1]),
+            listed: BTreeSet::new(),
+            gone: BTreeSet::new(),
             joined: HashMap::new(),
             changes: 0,
         }
@@ -135,20 +153,24 @@ impl History {
     /// has changed since the newest one (the history was switched off), so
     /// it becomes a new version after `newest`.
     pub fn from_file(versions: Vec<Version>, at: Option<u64>, newest: u64) -> History {
-        let mut h = History { versions: BTreeMap::new(), unwritten: BTreeSet::new(), ..History::default() };
-        for v in versions {
-            h.versions.insert(v.id, v);
-        }
+        let mut h = History { versions: versions.into_iter().map(|v| (v.id, v)).collect(), unwritten: BTreeSet::new(), ..History::default() };
+        h.last_id = h.versions.keys().last().copied().unwrap_or(0);
+        h.listed = h.versions.keys().copied().collect();
         if let Some(at) = at.filter(|a| h.versions.contains_key(a)) {
             h.here = at;
             return h;
         }
-        let id = h.versions.keys().last().map_or(1, |l| l + 1);
-        let from = Some(newest).filter(|n| h.versions.contains_key(n));
-        h.versions.insert(id, Version { id, from, time: now(), what: Did::Start.into(), canvas: None, name: None, state: None });
-        h.here = id;
-        h.unwritten.insert(id);
+        h.here = h.new_version(Some(newest), Did::Start.into());
         h
+    }
+
+    fn new_version(&mut self, from: Option<u64>, what: What) -> u64 {
+        self.last_id += 1;
+        let id = self.last_id;
+        let from = from.filter(|f| self.versions.contains_key(f));
+        self.versions.insert(id, Version { id, from, time: now(), what, canvas: None, name: None, dot: None, state: None });
+        self.unwritten.insert(id);
+        id
     }
 
     /// From now on steps are made in this item (call it after
@@ -157,7 +179,7 @@ impl History {
         self.item = item;
     }
 
-    /// Apply a command as a new step. Steps that could be redone stay in the
+    /// Apply a command as a new step. Steps that were undone stay in the
     /// tree as a line of their own.
     pub fn execute(&mut self, doc: &mut Document, command: Command) -> Result<(), EditError> {
         let points = self.grow.before(doc, &command);
@@ -173,9 +195,9 @@ impl History {
     /// what follows from it for texts that run through several frames joins
     /// the same step.
     pub fn settle(&mut self, doc: &mut Document) {
-        if let Some(mut last) = self.undo.pop() {
+        if let Some(mut last) = self.links.remove(&self.here) {
             last.command = settled(doc, last.command, &mut self.at_edge);
-            self.undo.push(last);
+            self.links.insert(self.here, last);
         }
         self.note(doc);
     }
@@ -183,19 +205,17 @@ impl History {
     /// Record a change that was already made (for example a whole drag, which
     /// moves the objects live), given the command that reverses it.
     pub fn record_done(&mut self, undo: Command) {
-        self.drop_redo();
         let from = self.here;
-        let to = self.versions.keys().last().map_or(1, |l| l + 1);
-        self.versions.insert(to, Version { id: to, from: Some(from), time: now(), what: What::default(), canvas: None, name: None, state: None });
-        self.arrive(to);
-        self.unwritten.insert(to);
+        let to = self.new_version(Some(from), What::default());
         self.next.insert(from, to);
-        self.push(undo, from, to, false);
+        self.link(to, from, undo);
+        self.arrive(to);
     }
 
-    fn push(&mut self, command: Command, from: u64, to: u64, jump: bool) {
+    /// The step that led here, with the command that reverses it.
+    fn link(&mut self, to: u64, from: u64, command: Command) {
         self.last_serial += 1;
-        self.undo.push(Step { serial: self.last_serial, item: self.item, command, from, to, jump });
+        self.links.insert(to, Link { from, item: self.item, command, forward: false, serial: self.last_serial });
     }
 
     fn arrive(&mut self, id: u64) {
@@ -203,18 +223,11 @@ impl History {
         self.changes += 1;
     }
 
-    /// The steps that could be redone become a line beside the new one.
-    fn drop_redo(&mut self) {
-        for step in self.redo.drain(..).filter(|s| !s.jump) {
-            self.edges.insert(step.to, Edge { from: step.from, item: step.item, command: step.command });
-        }
-    }
-
     /// Writes down what the latest step did and where (the list's words).
     pub fn note(&mut self, doc: &Document) {
-        let Some(step) = self.undo.last().filter(|s| !s.jump && s.to == self.here) else { return };
-        let Some(v) = self.versions.get_mut(&step.to).filter(|v| v.state.is_none() && v.what.did != Did::CanvasBack) else { return };
-        v.what = describe(&step.command, doc);
+        let Some(link) = self.links.get(&self.here) else { return };
+        let Some(v) = self.versions.get_mut(&self.here).filter(|v| v.state.is_none() && v.what.did != Did::CanvasBack) else { return };
+        v.what = describe(&link.command, doc);
         v.canvas = Some((doc.item.id, crate::items::shown_name(&doc.item)));
     }
 
@@ -227,13 +240,10 @@ impl History {
         let undo = command.apply(doc)?;
         let undo = self.grow.hold(doc, undo, points);
         let undo = settled(doc, undo, &mut self.at_edge);
-        let joins = self.redo.is_empty()
-            && self.undo.last().is_some_and(|s| {
-                let v = &self.versions[&s.to];
-                let long = v.state.is_some() && now().saturating_sub(v.time) > LONG_STEP;
-                !s.jump && v.name.is_none() && !long && !self.has_lines(s.to)
-            });
-        let last = if joins { self.undo.pop() } else { None };
+        let v = &self.versions[&self.here];
+        let long = v.state.is_some() && now().saturating_sub(v.time) > LONG_STEP;
+        let joins = v.name.is_none() && !long && !self.has_lines(self.here);
+        let last = if joins { self.links.remove(&self.here) } else { None };
         let Some(last) = last else {
             self.record_done(undo);
             self.note(doc);
@@ -243,13 +253,13 @@ impl History {
         // older reverse alone already brings back the state before the
         // step, so the newer one is not kept (no copy per letter).
         let command = if covered(&undo, &last.command) { last.command } else { Command::Batch(vec![undo, last.command]) };
-        if let Some(v) = self.versions.get_mut(&last.to) {
+        if let Some(v) = self.versions.get_mut(&self.here) {
             v.state = None;
         }
-        self.unwritten.insert(last.to);
+        self.unwritten.insert(self.here);
         self.changes += 1;
-        self.joined.insert(last.to, self.changes);
-        self.push(command, last.from, last.to, false);
+        self.joined.insert(self.here, self.changes);
+        self.link(self.here, last.from, command);
         self.note(doc);
         Ok(())
     }
@@ -260,96 +270,166 @@ impl History {
     }
 
     /// The number of the latest step (to tell whether anything else was
-    /// recorded since), or None with nothing to undo.
+    /// recorded since), or None when there is none.
     pub fn latest_step(&self) -> Option<u64> {
-        self.undo.last().map(|s| s.serial)
+        self.links.get(&self.here).map(|s| s.serial)
+    }
+
+    /// The step before this one on its line; before the line's first step,
+    /// the one it was made from.
+    fn before(&self) -> Option<u64> {
+        self.versions.get(&self.here)?.from.filter(|f| self.versions.contains_key(f))
+    }
+
+    /// The step after this one: where it was last left, else along its line.
+    fn after(&self) -> Option<u64> {
+        let last = self.next.get(&self.here).copied().filter(|n| self.versions.get(n).is_some_and(|v| v.from == Some(self.here)));
+        last.or_else(|| self.versions.range(self.here + 1..).find(|(_, v)| v.from == Some(self.here)).map(|(id, _)| *id))
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.before().is_some()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.after().is_some()
     }
 
-    /// Take back the latest step. Returns false if there was nothing to undo.
+    /// Goes to the step before (see `before`). False: this is the first.
     pub fn undo(&mut self, doc: &mut Document) -> Result<bool, EditError> {
-        self.shift(doc, false)
+        let here = self.here;
+        let Some(before) = self.before() else { return Ok(false) };
+        let done = self.move_to(doc, before)?;
+        if done {
+            self.next.insert(before, here);
+        }
+        Ok(done)
     }
 
-    /// Repeat the latest undone step. Returns false if there was nothing to redo.
+    /// Goes to the step after. False: the line ends here.
     pub fn redo(&mut self, doc: &mut Document) -> Result<bool, EditError> {
-        self.shift(doc, true)
+        let Some(after) = self.after() else { return Ok(false) };
+        self.move_to(doc, after)
     }
 
     /// Takes back the latest step as if it had never been (a drag that
     /// changes the document live replaces its own step again and again):
     /// nothing to redo, and no line in the tree.
     pub fn take_back(&mut self, doc: &mut Document) -> Result<bool, EditError> {
-        let done = self.shift(doc, false)?;
-        if let Some(step) = self.redo.pop().filter(|s| done && !s.jump) {
-            if !self.has_lines(step.to) {
-                self.versions.remove(&step.to);
-                self.unwritten.remove(&step.to);
-                self.next.retain(|_, to| *to != step.to);
+        let step = self.here;
+        let done = self.undo(doc)?;
+        if done && !self.has_lines(step) {
+            self.versions.remove(&step);
+            self.links.remove(&step);
+            self.unwritten.remove(&step);
+            self.next.retain(|_, to| *to != step);
+            if self.last_id == step {
+                self.last_id -= 1;
             }
         }
         Ok(done)
     }
 
-    /// Apply the top step of one list and put its reverse on the other. If it
-    /// cannot be applied, the document is unchanged but no longer matches
-    /// the history, so all steps are forgotten.
-    fn shift(&mut self, doc: &mut Document, forward: bool) -> Result<bool, EditError> {
-        let from = if forward { &mut self.redo } else { &mut self.undo };
-        let Some(step) = from.pop() else {
-            return Ok(false);
-        };
-        let command = match run(doc, step.item, step.command) {
-            Ok(reverse) => reverse,
-            Err(e) => {
-                self.forget_steps();
-                return Err(e);
-            }
-        };
-        self.item = doc.item.id;
-        let (from, to) = (step.from, step.to);
-        self.arrive(if forward { to } else { from });
-        if !step.jump {
-            self.next.insert(from, to);
+    /// The links from here to a version, in order: each leads the way its
+    /// command goes. None: they do not hang together.
+    fn way_to(&self, id: u64) -> Option<Vec<u64>> {
+        let back = |at: u64| self.links.get(&at).filter(|l| !l.forward).map(|l| l.from);
+        // Forward to it from the nearest version on the way back from here.
+        let (mut at, mut forward) = (id, Vec::new());
+        let mut on_the_way = HashMap::from([(self.here, 0usize)]);
+        let (mut k, mut home) = (self.here, Vec::new());
+        while let Some(before) = back(k) {
+            home.push(k);
+            on_the_way.insert(before, home.len());
+            k = before;
         }
-        let to = if forward { &mut self.undo } else { &mut self.redo };
-        to.push(Step { command, ..step });
+        while !on_the_way.contains_key(&at) {
+            forward.push(at);
+            at = self.links.get(&at).filter(|l| l.forward)?.from;
+        }
+        home.truncate(on_the_way[&at]);
+        home.extend(forward.into_iter().rev());
+        Some(home)
+    }
+
+    /// Puts the document in the state of a version. If a step no longer fits
+    /// the document (a bug elsewhere), all steps are forgotten.
+    fn move_to(&mut self, doc: &mut Document, id: u64) -> Result<bool, EditError> {
+        if id == self.here || !self.versions.contains_key(&id) {
+            return Ok(false);
+        }
+        let way = self.way_to(id);
+        let all_stored = || self.versions.values().all(|v| v.state.is_some());
+        if let Some(way) = way.filter(|w| w.len() <= LONG_WAY || !all_stored()) {
+            for step in way {
+                let Some(link) = self.links.get(&step).cloned() else { break };
+                match run(doc, link.item, link.command) {
+                    Ok(command) => {
+                        let to = if link.forward { step } else { link.from };
+                        self.links.insert(step, Link { command, forward: !link.forward, ..link });
+                        self.arrive(to);
+                    }
+                    Err(e) => {
+                        self.forget_steps();
+                        return Err(e);
+                    }
+                }
+            }
+            self.item = doc.item.id;
+            return Ok(true);
+        }
+        // From what is stored. What is not stored yet is, first: no steps
+        // lead to it from there.
+        if self.versions[&id].state.is_none() {
+            return Ok(false);
+        }
+        self.store_all(doc);
+        let Some(there) = self.stored(doc, id) else { return Ok(false) };
+        (Command::SetWhole { doc: Box::new(there) }).apply(doc)?;
+        self.links.clear();
+        self.item = doc.item.id;
+        self.arrive(id);
         Ok(true)
+    }
+
+    fn store_all(&mut self, doc: &Document) {
+        if let Some(u) = self.unstored(doc) {
+            let (done, changes) = (u.store(&self.pieces, None), self.changes);
+            self.now_stored(done, changes);
+        }
+    }
+
+    /// A stored version's document, with the pictures and fonts of `doc`.
+    fn stored(&self, doc: &Document, id: u64) -> Option<Document> {
+        let state = self.versions.get(&id)?.state.as_ref()?;
+        let mut there = self.pieces.lock().ok()?.document(state)?;
+        there.image_data = doc.image_data.clone();
+        there.font_data = doc.font_data.clone();
+        there.originals = doc.originals.clone();
+        there.picture_kinds = doc.picture_kinds.clone();
+        crate::load::get_ready(&mut there);
+        Some(there)
     }
 
     /// The steps no longer fit the document: only what is stored stays, and
     /// the document as it is now is a new version.
     fn forget_steps(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
-        self.edges.clear();
         let from = self.here;
+        self.links.clear();
         self.versions.retain(|_, v| v.state.is_some());
-        let from = Some(from).filter(|f| self.versions.contains_key(f));
-        // (Lines whose start went away hang on the nearest one still there.)
+        // (Lines whose start went away begin where they are.)
         let ids: BTreeSet<u64> = self.versions.keys().copied().collect();
         for v in self.versions.values_mut() {
             v.from = v.from.filter(|f| ids.contains(f));
         }
         self.unwritten.retain(|id| ids.contains(id));
-        let id = ids.last().map_or(1, |l| l + 1).max(self.here + 1);
-        self.versions.insert(id, Version { id, from, time: now(), what: Did::Changed.into(), canvas: None, name: None, state: None });
-        self.unwritten.insert(id);
+        let id = self.new_version(Some(from), Did::Changed.into());
         self.arrive(id);
     }
 
     /// The serial of the step the document is at now.
     fn current(&self) -> u64 {
-        // After undoing step N, the document is at the step before it, which is
-        // the top of the undo list; the step serials make each state unique.
-        self.undo.last().map_or(0, |s| s.serial)
+        self.latest_step().unwrap_or(0)
     }
 
     /// Remember that the document as it is now was saved.
@@ -379,74 +459,41 @@ impl History {
         self.next.get(&id).copied()
     }
 
-    /// Goes to another version: one step (undo comes back). `pieces`: where
-    /// states are stored. False: it is already there, or cannot be reached.
-    pub fn go_to(&mut self, doc: &mut Document, id: u64, pieces: &mut Pieces) -> bool {
-        if id == self.here || !self.versions.contains_key(&id) {
+    /// Goes to another version. It is not a step itself: undo and redo go on
+    /// along the lines from there. False: it is already there, or cannot be
+    /// reached.
+    pub fn go_to(&mut self, doc: &mut Document, id: u64) -> bool {
+        if !self.move_to(doc, id).unwrap_or(false) {
             return false;
         }
-        let Some(mut there) = self.document_at(doc, id, pieces) else { return false };
-        // Worked in then: the canvas that version changed (as undo does), or
-        // else the same one as now.
-        let changed = self.versions[&id].canvas.as_ref().map(|c| c.0);
-        if let Some(i) = changed.and_then(|c| there.item_index(c)).or_else(|| there.item_index(doc.item.id)) {
-            there.activate(i);
+        // Worked in then: the canvas that version changed (as undo does).
+        let changed = self.versions[&id].canvas.as_ref().and_then(|c| doc.item_index(c.0));
+        if let Some(i) = changed.filter(|i| *i != doc.place) {
+            doc.leave_editing();
+            doc.activate(i);
         }
-        let Ok(back) = (Command::SetWhole { doc: Box::new(there) }).apply(doc) else { return false };
-        self.drop_redo();
-        let from = self.here;
         self.item = doc.item.id;
-        self.push(back, from, id, true);
-        // The list goes on showing the line this version is on.
+        // The way here is the way forward again.
         let mut at = id;
         while let Some(before) = self.versions.get(&at).and_then(|v| v.from) {
             self.next.insert(before, at);
             at = before;
         }
-        self.arrive(id);
         true
     }
 
     /// The document as it was at a version.
-    pub fn document_at(&self, doc: &Document, id: u64, pieces: &mut Pieces) -> Option<Document> {
+    pub fn document_at(&self, doc: &Document, id: u64) -> Option<Document> {
         let mut now = doc.clone();
         now.leave_editing();
-        if id == self.here {
-            return Some(now);
-        }
-        if let Some(mut there) = self.versions.get(&id)?.state.as_ref().and_then(|s| pieces.document(s)) {
-            there.image_data = now.image_data;
-            there.font_data = now.font_data;
-            there.originals = now.originals;
-            there.picture_kinds = now.picture_kinds;
-            crate::load::get_ready(&mut there);
+        if let Some(there) = self.stored(doc, id).filter(|_| id != self.here) {
             return Some(there);
         }
-        for (item, command) in self.way_to(id)? {
-            run(&mut now, item, command).ok()?;
+        for step in self.way_to(id)? {
+            let link = &self.links[&step];
+            run(&mut now, link.item, link.command.clone()).ok()?;
         }
         Some(now)
-    }
-
-    /// The commands leading from here to a version.
-    fn way_to(&self, id: u64) -> Option<Vec<(Id, Command)>> {
-        // Forward from the nearest version on the undo list ...
-        let on_the_way: HashMap<u64, usize> = self.undo.iter().enumerate().map(|(i, s)| (s.from, i)).collect();
-        let (mut at, mut forward) = (id, Vec::new());
-        while at != self.here && !on_the_way.contains_key(&at) {
-            let redo = self.redo.iter().find(|s| s.to == at && !s.jump);
-            let (from, item, command) = match (redo, self.edges.get(&at)) {
-                (Some(s), _) => (s.from, s.item, &s.command),
-                (None, Some(e)) => (e.from, e.item, &e.command),
-                (None, None) => return None,
-            };
-            forward.push((item, command.clone()));
-            at = from;
-        }
-        // ... and before that, back to it.
-        let steps = if at == self.here { self.undo.len() } else { on_the_way[&at] };
-        let back = self.undo[steps..].iter().rev().map(|s| (s.item, s.command.clone()));
-        Some(back.chain(forward.into_iter().rev()).collect())
     }
 
     /// Everything not stored yet, with the ways to it, to be stored on
@@ -456,51 +503,38 @@ impl History {
         if wanted.is_empty() {
             return None;
         }
-        // From each state, the steps going on from it (each state once).
-        let mut ways: HashMap<u64, Vec<(u64, Id, &Command)>> = HashMap::new();
-        for s in &self.undo {
-            ways.entry(s.to).or_default().push((s.from, s.item, &s.command));
+        // From each version, the steps leading away from it.
+        let mut ways: HashMap<u64, Vec<(u64, &Link)>> = HashMap::new();
+        for (&to, l) in &self.links {
+            let (near, far) = if l.forward { (l.from, to) } else { (to, l.from) };
+            ways.entry(near).or_default().push((far, l));
         }
-        for s in &self.redo {
-            ways.entry(s.from).or_default().push((s.to, s.item, &s.command));
-        }
-        for (&to, e) in &self.edges {
-            ways.entry(e.from).or_default().push((to, e.item, &e.command));
-        }
-        // (The place in the undo list matters: a version can be on it twice.)
-        let mut plan: Vec<Way> = Vec::new();
         let first = wanted.remove(&self.here);
-        let mut reached = vec![(self.here, 0usize)];
-        let mut seen = BTreeSet::from([self.here]);
-        let mut parents = vec![0usize];
+        // (Found nearest first; `.1`: the one it was reached from.)
+        let mut reached: Vec<(u64, usize, Option<&Link>)> = vec![(self.here, 0, None)];
         let mut k = 0;
-        let mut found: Vec<(u64, Id, &Command, usize)> = Vec::new();
         while k < reached.len() && !wanted.is_empty() {
-            let (at, _) = reached[k];
-            for &(to, item, command) in ways.get(&at).into_iter().flatten() {
-                if seen.insert(to) {
-                    wanted.remove(&to);
-                    reached.push((to, k));
-                    parents.push(k);
-                    found.push((to, item, command, k));
-                }
+            for &(to, link) in ways.get(&reached[k].0).into_iter().flatten() {
+                wanted.remove(&to);
+                reached.push((to, k, Some(link)));
             }
             k += 1;
         }
         // Only the ways that lead to something wanted.
         let stored = |id: u64| self.versions.get(&id).is_none_or(|v| v.state.is_some());
         let mut needed = vec![false; reached.len()];
-        for i in (0..reached.len()).rev() {
-            needed[i] |= i == 0 || !stored(reached[i].0);
+        for i in (1..reached.len()).rev() {
+            needed[i] |= !stored(reached[i].0);
             if needed[i] {
-                needed[parents[i]] = true;
+                needed[reached[i].1] = true;
             }
         }
+        let mut plan: Vec<Way> = Vec::new();
         let mut place = vec![0usize; reached.len()];
-        for (i, (id, item, command, parent)) in found.into_iter().enumerate() {
-            if needed[i + 1] {
-                plan.push(Way { from: place[parent], item, command: command.clone(), id, store: !stored(id) });
-                place[i + 1] = plan.len();
+        for (i, &(id, parent, link)) in reached.iter().enumerate() {
+            if let Some(link) = link.filter(|_| needed[i]) {
+                plan.push(Way { from: place[parent], item: link.item, command: link.command.clone(), id, store: !stored(id) });
+                place[i] = plan.len();
             }
         }
         if !first && plan.is_empty() {
@@ -530,21 +564,38 @@ impl History {
 
     /// Stored versions the file does not list yet.
     pub fn to_write(&self) -> Vec<Version> {
-        self.unwritten.iter().filter_map(|id| self.versions.get(id)).filter(|v| v.state.is_some()).cloned().collect()
+        self.unwritten().into_iter().filter(|v| v.state.is_some()).collect()
     }
 
-    /// These are in the file now.
-    pub fn written(&mut self, list: &[Version]) {
+    /// Does the file list this version?
+    pub fn is_listed(&self, id: u64) -> bool {
+        self.listed.contains(&id)
+    }
+
+    /// Deleted versions the file may still list.
+    pub fn gone(&self) -> Vec<u64> {
+        self.gone.iter().copied().collect()
+    }
+
+    /// These are in the file now, and these no longer.
+    pub fn written(&mut self, list: &[Version], gone: &[u64]) {
         for v in list {
+            self.listed.insert(v.id);
             if self.versions.get(&v.id) == Some(v) {
                 self.unwritten.remove(&v.id);
             }
+        }
+        for id in gone {
+            self.gone.remove(id);
+            self.listed.remove(id);
         }
     }
 
     /// The file holds nothing of the history (any more).
     pub fn nothing_written(&mut self) {
         self.unwritten = self.versions.keys().copied().collect();
+        self.gone.clear();
+        self.listed.clear();
     }
 
     pub fn set_name(&mut self, id: u64, name: Option<String>) -> bool {
@@ -562,6 +613,97 @@ impl History {
         }
     }
 
+    /// Where each version is in the graph. Given in the order things were
+    /// done, depending only on what came before: what is there never moves.
+    pub fn places(&self) -> BTreeMap<u64, Dot> {
+        let mut dots: BTreeMap<u64, Dot> = BTreeMap::new();
+        // Up to which version each lane is in use.
+        let mut until: Vec<u64> = Vec::new();
+        let mut went_on = BTreeSet::new();
+        let mut last_color = None;
+        for v in self.versions.values() {
+            let from = v.from.filter(|f| dots.contains_key(f));
+            let below = from.map(|f| dots[&f]);
+            // The first step made from a version goes on with its line, in
+            // its colour; any other starts a line.
+            let first = from.is_some_and(|f| went_on.insert(f));
+            let start = from.unwrap_or(v.id - 1);
+            let dot = v.dot.unwrap_or_else(|| {
+                // Its own lane, unless another line went through there
+                // meanwhile; else the leftmost one free from there on.
+                let own = below.map(|d| d.lane).filter(|&l| first && until[l] <= start);
+                let lane = own.or_else(|| until.iter().position(|&u| u <= start)).unwrap_or(until.len());
+                let color = below.filter(|_| first).map_or_else(|| last_color.map_or(0, |c| (c + 1) % COLORS), |d| d.color);
+                // (Never the colour of the line it leaves.)
+                let same = !first && below.is_some_and(|d| d.color == color);
+                Dot { lane, color: if same { (color + 1) % COLORS } else { color } }
+            });
+            if until.len() <= dot.lane {
+                until.resize(dot.lane + 1, 0);
+            }
+            until[dot.lane] = v.id;
+            if below.is_none_or(|d| d.color != dot.color) {
+                last_color = Some(dot.color);
+            }
+            dots.insert(v.id, dot);
+        }
+        dots
+    }
+
+    /// Something is about to go: the others keep their places.
+    fn keep_places(&mut self) {
+        for (id, dot) in self.places() {
+            if let Some(v) = self.versions.get_mut(&id).filter(|v| v.dot.is_none()) {
+                v.dot = Some(dot);
+                self.unwritten.insert(id);
+            }
+        }
+    }
+
+    /// The first step of the line a version is on. None: the line begins
+    /// with the document itself.
+    pub fn line_start(&self, id: u64) -> Option<u64> {
+        let mut at = id;
+        loop {
+            let from = self.versions.get(&at)?.from.filter(|f| self.versions.contains_key(f))?;
+            let first = self.versions.range(from + 1..).find(|(_, v)| v.from == Some(from)).map(|(id, _)| *id);
+            if first != Some(at) {
+                return Some(at);
+            }
+            at = from;
+        }
+    }
+
+    /// A version and everything made from it.
+    pub fn with_all_after(&self, id: u64) -> BTreeSet<u64> {
+        let mut all = BTreeSet::from([id]);
+        for v in self.versions.range(id + 1..).map(|(_, v)| v) {
+            if v.from.is_some_and(|f| all.contains(&f)) {
+                all.insert(v.id);
+            }
+        }
+        all
+    }
+
+    /// Deletes a version and everything made from it, for good. When the
+    /// document is in there, it goes to the version before first. False:
+    /// it is the very first one, or that one cannot be reached.
+    pub fn delete_from(&mut self, doc: &mut Document, id: u64) -> bool {
+        let Some(before) = self.versions.get(&id).and_then(|v| v.from).filter(|f| self.versions.contains_key(f)) else { return false };
+        let all = self.with_all_after(id);
+        if all.contains(&self.here) && !self.go_to(doc, before) {
+            return false;
+        }
+        self.keep_places();
+        self.versions.retain(|id, _| !all.contains(id));
+        self.links.retain(|id, _| !all.contains(id));
+        self.next.retain(|from, to| !all.contains(from) && !all.contains(to));
+        self.unwritten.retain(|id| !all.contains(id));
+        self.gone.extend(all);
+        self.changes += 1;
+        true
+    }
+
     /// Leaves out what is older than 30 days, except the last version of
     /// each hour worked, the end of every line, and named ones. True:
     /// something went.
@@ -577,21 +719,21 @@ impl History {
     }
 
     /// Clears all versions but the current one and named ones.
-    pub fn clear(&mut self) -> bool {
-        self.undo.clear();
-        self.redo.clear();
-        self.edges.clear();
+    pub fn clear(&mut self, doc: &Document) -> bool {
+        // (No steps will lead to the named ones.)
+        self.store_all(doc);
+        self.links.clear();
         self.keep_only(|v| v.name.is_some())
     }
 
     fn keep_only(&mut self, keep: impl Fn(&Version) -> bool) -> bool {
-        let mut needed: BTreeSet<u64> = self.undo.iter().chain(&self.redo).flat_map(|s| [s.from, s.to]).collect();
-        needed.extend(self.edges.iter().flat_map(|(to, e)| [*to, e.from]));
+        let mut needed: BTreeSet<u64> = self.links.iter().flat_map(|(to, l)| [*to, l.from]).collect();
         needed.insert(self.here);
         let gone: BTreeMap<u64, Option<u64>> = self.versions.values().filter(|v| !needed.contains(&v.id) && !keep(v)).map(|v| (v.id, v.from)).collect();
         if gone.is_empty() {
             return false;
         }
+        self.keep_places();
         self.versions.retain(|id, _| !gone.contains_key(id));
         for v in self.versions.values_mut() {
             // What was made from one that went hangs on the one before it.
@@ -602,6 +744,7 @@ impl History {
         }
         self.unwritten.retain(|id| !gone.contains_key(id));
         self.next.retain(|from, to| !gone.contains_key(from) && !gone.contains_key(to));
+        self.gone.extend(gone.into_keys());
         self.changes += 1;
         true
     }
@@ -866,9 +1009,9 @@ mod tests {
     }
 
     /// Stores everything, as a save does.
-    fn store(doc: &Document, history: &mut History, pieces: &std::sync::Mutex<Pieces>) {
+    fn store(doc: &Document, history: &mut History) {
         let changes = history.changes;
-        let done = history.unstored(doc).map(|u| u.store(pieces, None)).unwrap_or_default();
+        let done = history.unstored(doc).map(|u| u.store(&history.pieces, None)).unwrap_or_default();
         history.now_stored(done, changes);
     }
 
@@ -876,7 +1019,6 @@ mod tests {
     fn undone_lines_stay_and_can_be_gone_back_to() {
         for stored in [false, true] {
             let (mut doc, rect, mut h) = setup();
-            let pieces = std::sync::Mutex::new(Pieces::default());
             let zero = at(&doc, rect);
             let mut states = vec![(h.here(), doc.clone())];
             // A line of three, then many other lines from its start and middle.
@@ -894,35 +1036,36 @@ mod tests {
                     states.push((h.here(), doc.clone()));
                 }
                 if stored && k == 20 {
-                    store(&doc, &mut h, &pieces);
+                    store(&doc, &mut h);
                 }
             }
             assert_eq!(h.versions().len(), states.len(), "nothing was lost");
             if stored {
-                store(&doc, &mut h, &pieces);
+                store(&doc, &mut h);
                 assert!(h.versions().values().all(|v| v.state.is_some()));
             }
-            let mut last = doc.clone();
             for (id, state) in states.iter().step_by(7).chain(states.iter().rev().step_by(5)) {
                 if *id == h.here() {
                     continue;
                 }
-                assert!(h.go_to(&mut doc, *id, &mut pieces.lock().unwrap()), "{id}");
+                assert!(h.go_to(&mut doc, *id), "{id}");
                 assert_eq!((&doc, h.here()), (state, *id));
-                // Going there is one step.
-                h.undo(&mut doc).unwrap();
-                assert_eq!(doc, last);
-                h.redo(&mut doc).unwrap();
-                assert_eq!(doc, *state);
-                last = doc.clone();
+                // From there undo and redo go along its line.
+                let before = h.versions()[id].from;
+                assert_eq!(h.undo(&mut doc).unwrap(), before.is_some());
+                if let Some(before) = before {
+                    assert_eq!((&doc, h.here()), (&states.iter().find(|s| s.0 == before).unwrap().1, before));
+                    h.redo(&mut doc).unwrap();
+                }
+                assert_eq!((&doc, h.here()), (state, *id));
             }
             // Going on from there is a new line, and the others stay.
-            h.go_to(&mut doc, 1, &mut pieces.lock().unwrap());
+            h.go_to(&mut doc, 1);
             assert_eq!(at(&doc, rect), zero);
             let n = h.versions().len();
             h.execute(&mut doc, move_by(rect, 5.0)).unwrap();
             assert_eq!((h.versions().len(), h.versions()[&h.here()].from), (n + 1, Some(1)));
-            assert!(h.go_to(&mut doc, states[5].0, &mut pieces.lock().unwrap()));
+            assert!(h.go_to(&mut doc, states[5].0));
             assert_eq!(doc, states[5].1);
         }
     }
@@ -937,7 +1080,7 @@ mod tests {
         // Would join the first step; but another line starts there.
         h.execute_joined(&mut doc, move_by(rect, 7.0)).unwrap();
         assert_eq!(h.versions().len(), 4);
-        assert!(h.go_to(&mut doc, one, &mut Pieces::default()));
+        assert!(h.go_to(&mut doc, one));
         assert_eq!(doc, state);
     }
 
@@ -959,12 +1102,12 @@ mod tests {
             h.take_back(&mut doc).unwrap();
         }
         assert_eq!(h.versions().len(), 2);
-        assert!(h.go_to(&mut doc, 2, &mut Pieces::default()));
+        assert!(h.go_to(&mut doc, 2));
     }
 
     #[test]
     fn old_versions_are_thinned_to_one_an_hour_with_ends_and_names_kept() {
-        let version = |id: u64, from: Option<u64>, time: u64| Version { id, from, time, what: What::default(), canvas: None, name: None, state: None };
+        let version = |id: u64, from: Option<u64>, time: u64| Version { id, from, time, what: What::default(), canvas: None, name: None, dot: None, state: None };
         let day = 24 * 3600;
         // Ten versions ten minutes apart, a side line from the second, a name.
         let mut list: Vec<Version> = (1..=10).map(|i| version(i, (i > 1).then(|| i - 1), day + i * 600)).collect();
@@ -976,7 +1119,7 @@ mod tests {
         // 5 = the last before the hour is full; 10 the last of the next.
         assert_eq!(h.versions().keys().copied().collect::<Vec<_>>(), [3, 5, 10, 11]);
         assert_eq!(h.versions().values().map(|v| v.from).collect::<Vec<_>>(), [None, Some(3), Some(5), None]);
-        assert!(h.clear());
+        assert!(h.clear(&Document::sample()));
         assert_eq!(h.versions().keys().copied().collect::<Vec<_>>(), [3, 10]);
     }
 
@@ -1003,5 +1146,103 @@ mod tests {
         let (command, _) = crate::items::new_item(&mut doc);
         h.execute(&mut doc, command).unwrap();
         assert_eq!(what(&h).did, Did::CanvasAdded);
+    }
+
+    #[test]
+    fn undo_follows_the_line_and_then_the_one_it_came_from() {
+        for stored in [false, true] {
+            // 1 - 2 - 3 - 4, and from 2 the line 5 - 6.
+            let (mut doc, rect, mut h) = setup();
+            let mut states = BTreeMap::from([(1, doc.clone())]);
+            for _ in 0..3 {
+                h.execute(&mut doc, move_by(rect, 1.0)).unwrap();
+                states.insert(h.here(), doc.clone());
+            }
+            h.undo(&mut doc).unwrap();
+            h.undo(&mut doc).unwrap();
+            for _ in 0..2 {
+                h.execute(&mut doc, move_by(rect, 10.0)).unwrap();
+                states.insert(h.here(), doc.clone());
+            }
+            if stored {
+                // As after opening the file: no commands, only stored states.
+                store(&doc, &mut h);
+                let pieces = h.pieces.clone();
+                h = History::from_file(h.versions().values().cloned().collect(), Some(6), 6);
+                h.pieces = pieces;
+            }
+            assert!(h.go_to(&mut doc, 4));
+            let walk = |h: &mut History, doc: &mut Document, back: bool| {
+                let mut seen = Vec::new();
+                while if back { h.undo(doc).unwrap() } else { h.redo(doc).unwrap() } {
+                    assert_eq!(doc.pages, states[&h.here()].pages);
+                    seen.push(h.here());
+                }
+                seen
+            };
+            assert_eq!(walk(&mut h, &mut doc, true), [3, 2, 1]);
+            assert_eq!(walk(&mut h, &mut doc, false), [2, 3, 4], "forward the way it came");
+            assert!(h.go_to(&mut doc, 6));
+            assert_eq!(walk(&mut h, &mut doc, true), [5, 2, 1]);
+            assert_eq!(walk(&mut h, &mut doc, false), [2, 5, 6]);
+            // From the middle of a line, redo goes on along it.
+            assert!(h.go_to(&mut doc, 3));
+            assert_eq!(walk(&mut h, &mut doc, false), [4]);
+        }
+    }
+
+    #[test]
+    fn a_long_way_back_works_with_and_without_stored_states() {
+        let (mut doc, rect, mut h) = setup();
+        let start = doc.pages.clone();
+        for _ in 0..3 * LONG_WAY {
+            h.execute(&mut doc, move_by(rect, 1.0)).unwrap();
+        }
+        let (end, last) = (doc.pages.clone(), h.here());
+        for stored in [false, true] {
+            if stored {
+                store(&doc, &mut h);
+            }
+            assert!(h.go_to(&mut doc, 1));
+            assert_eq!(doc.pages, start);
+            assert!(h.go_to(&mut doc, last));
+            assert_eq!(doc.pages, end);
+        }
+        // And new steps after that.
+        h.execute(&mut doc, move_by(rect, 1.0)).unwrap();
+        h.undo(&mut doc).unwrap();
+        assert_eq!(doc.pages, end);
+    }
+
+    #[test]
+    fn deleting_a_branch_takes_it_all_and_moves_nothing_else() {
+        // 1 - 2 - 3; from 2: 4 - 5, from 4: 6; from 1: 7.
+        let (mut doc, rect, mut h) = setup();
+        let mut states = BTreeMap::from([(1, doc.pages.clone())]);
+        for from in [1, 2, 2, 4, 4, 1] {
+            h.go_to(&mut doc, from);
+            h.execute(&mut doc, move_by(rect, 1.0 + h.versions().len() as f64)).unwrap();
+            states.insert(h.here(), doc.pages.clone());
+        }
+        let places = h.places();
+        assert_eq!((h.line_start(3), h.line_start(5), h.line_start(6), h.line_start(7)), (None, Some(4), Some(6), Some(7)));
+        assert_eq!(h.with_all_after(4), BTreeSet::from([4, 5, 6]));
+        // The document is in it: it goes to the step before.
+        h.go_to(&mut doc, 6);
+        assert!(h.delete_from(&mut doc, 4));
+        assert_eq!((h.here(), &doc.pages), (2, &states[&2]));
+        assert_eq!(h.versions().keys().copied().collect::<Vec<_>>(), [1, 2, 3, 7]);
+        assert_eq!(h.gone(), [4, 5, 6]);
+        for (id, dot) in h.places() {
+            assert_eq!(dot, places[&id], "version {id} stays where it was");
+        }
+        for id in [7, 3, 1] {
+            assert!(h.go_to(&mut doc, id));
+            assert_eq!(doc.pages, states[&id]);
+        }
+        assert!(!h.delete_from(&mut doc, 1), "never the very first");
+        h.execute(&mut doc, move_by(rect, 50.0)).unwrap();
+        assert_eq!(h.here(), 8, "no number is used twice");
+        assert_eq!(h.places()[&7], places[&7]);
     }
 }

@@ -34,6 +34,8 @@ const MORE: u32 = 4_000_000;
 /// The row's menu.
 const GO: u32 = 1700;
 const SET_NAME: u32 = 1701;
+const DELETE_FROM: u32 = 1702;
+const DELETE_LINE: u32 = 1703;
 /// Only this canvas / beside, for the canvases offered (two each).
 const ONLY: u32 = 1710;
 const BESIDE: u32 = 1720;
@@ -567,11 +569,27 @@ impl App {
     /// A right click on a row.
     pub fn history_right_click(&mut self, p: (f64, f64)) {
         let id = self.history_controls().controls.iter().find_map(|c| c.id().filter(|id| (ROW..FOLD).contains(id) && c.holds(p)));
-        let row = id.and_then(|id| self.history_rows().rows.get((id - ROW) as usize).copied());
+        let row = id.map(|id| (id - ROW) as usize).or_else(|| self.history_line_at(p));
+        let row = row.and_then(|i| self.history_rows().rows.get(i).copied());
         if let Some(Row::Version { id, .. }) = row {
             self.open_version_menu(id, p);
         }
         self.redraw();
+    }
+
+    /// The line of the graph at a point, between its dots: the row of the
+    /// step above it.
+    fn history_line_at(&self, p: (f64, f64)) -> Option<usize> {
+        let all = self.history_rows();
+        let (top, bottom) = self.history_area();
+        let (lane, fit) = self.history_lanes();
+        let left = self.window_size().0 - self.right_width() + PAD;
+        if all.lanes == 0 || p.1 < top || p.1 >= bottom {
+            return None;
+        }
+        let row = ((p.1 - top) / LINE) as usize + (self.history.scroll / LINE).floor() as usize;
+        let on = |l: usize| l >= lane && l < lane + fit && (lane_x(left, Dot { lane: l, color: 0 }, lane, fit) - p.0).abs() <= LANE / 2.0;
+        all.edges.iter().find(|e| e.top <= row && row < e.bottom && on(e.at.lane)).map(|e| e.top)
     }
 
     fn open_version_menu(&mut self, id: u64, p: (f64, f64)) {
@@ -603,6 +621,19 @@ impl App {
             }
         }
         entries.push(item(SET_NAME, if named { tr!("history-rename") } else { tr!("history-set-name") }));
+        // Deleting: from this step on, or the whole line it is on (the one
+        // the document began with cannot go).
+        let history = &self.session.history;
+        if history.versions().get(&id).is_some_and(|v| v.from.is_some()) {
+            let start = history.line_start(id);
+            if start != Some(id) {
+                let alone = history.with_all_after(id).len() == 1;
+                entries.push(item(DELETE_FROM, if alone { tr!("history-delete-step") } else { tr!("history-delete-from") }));
+            }
+            if start.is_some() {
+                entries.push(item(DELETE_LINE, tr!("history-delete-line")));
+            }
+        }
         self.history.menu_for = Some((id, canvases));
         self.pages.menu = Some(Menu::new(p, entries, self.window_size()));
         self.redraw();
@@ -620,6 +651,12 @@ impl App {
         let Some((id, canvases)) = self.history.menu_for.take() else { return };
         match choice {
             GO => self.go_to_version(id),
+            DELETE_FROM => self.ask_delete_branch(id),
+            DELETE_LINE => {
+                if let Some(start) = self.session.history.line_start(id) {
+                    self.ask_delete_branch(start);
+                }
+            }
             SET_NAME => {
                 self.history.naming = Some(id);
                 let name = self.session.history.versions().get(&id).and_then(|v| v.name.clone()).unwrap_or_default();
@@ -640,6 +677,30 @@ impl App {
             }
         }
         self.redraw();
+    }
+
+    /// Deleting a step and everything after it: asked first, with what goes.
+    fn ask_delete_branch(&mut self, id: u64) {
+        let history = &self.session.history;
+        let all = history.with_all_after(id);
+        let named: Vec<String> = all.iter().filter_map(|id| history.versions().get(id)?.name.clone()).collect();
+        let mut text = tr!("history-delete-text", count = all.len());
+        if !named.is_empty() {
+            text = format!("{text} {}", tr!("history-delete-named", names = named.join(", ")));
+        }
+        if all.contains(&history.here()) {
+            text = format!("{text} {}", tr!("history-delete-here"));
+        }
+        self.ask(&tr!("history-delete-ask"), &text, &[tr!("button-cancel"), tr!("history-delete-do")], move |app, choice| {
+            if choice == Some(1) && !app.canvas.tool.is_moving() {
+                app.finish_text_edit();
+                let canvas = app.session.doc.item.id;
+                app.change_state(|app| Ok(app.session.delete_branch(id)));
+                if app.session.doc.item.id != canvas {
+                    app.fit_view();
+                }
+            }
+        });
     }
 
     fn go_to_version(&mut self, id: u64) {

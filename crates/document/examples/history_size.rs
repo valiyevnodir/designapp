@@ -6,8 +6,8 @@ use document::edit::Command;
 use document::history::History;
 use document::model::{for_each_object, ObjectKind};
 use document::units::Length;
-use document::versions::{Head, PackBytes, Pieces};
-use std::sync::{Arc, Mutex};
+use document::versions::{Head, PackBytes};
+use std::sync::Arc;
 use std::time::Instant;
 
 fn main() {
@@ -19,18 +19,18 @@ fn main() {
         let size = std::fs::metadata(&path).map_or(0, |m| m.len());
         let mut history = History::new();
         history.work_in(doc.item.id);
-        let pieces = Mutex::new(Pieces::default());
         let mut packs = Vec::new();
         let mut save = |history: &mut History, doc: &document::model::Document| {
             let t = Instant::now();
-            let done = history.unstored(doc).map(|u| u.store(&pieces, None)).unwrap_or_default();
+            let done = history.unstored(doc).map(|u| u.store(&history.pieces, None)).unwrap_or_default();
             history.now_stored(done, history.changes);
             let versions = history.to_write();
+            let pieces = history.pieces.clone();
             let mut p = pieces.lock().unwrap();
-            let pack = p.new_pack(&Head { at: history.here(), versions: versions.clone() });
+            let pack = p.new_pack(&Head { at: history.here(), versions: versions.clone(), gone: Vec::new() });
             packs.push(pack.len());
             assert!(p.written(PackBytes::Memory(Arc::new(pack))));
-            history.written(&versions);
+            history.written(&versions, &[]);
             t.elapsed().as_secs_f64() * 1000.0
         };
         let first = save(&mut history, &doc);

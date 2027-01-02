@@ -84,6 +84,19 @@ mod hex_key {
     }
 }
 
+/// The versions a file's packs list (oldest pack first): a later entry
+/// counts, and deleted ones are left out.
+pub fn listed(heads: &[Head]) -> BTreeMap<u64, crate::history::Version> {
+    let mut all = BTreeMap::new();
+    for h in heads {
+        h.gone.iter().for_each(|id| {
+            all.remove(id);
+        });
+        all.extend(h.versions.iter().map(|v| (v.id, v.clone())));
+    }
+    all
+}
+
 /// The first line of a pack.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Head {
@@ -91,6 +104,9 @@ pub struct Head {
     pub at: u64,
     /// Versions added, or changed (a new name): the newest pack counts.
     pub versions: Vec<crate::history::Version>,
+    /// Versions deleted since (before those above were added).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<u64>,
 }
 
 /// Where a pack's compressed bytes are.
@@ -466,7 +482,7 @@ impl Pieces {
                 text.push_str(&raw);
                 text.push('\n');
                 if text.len() >= PACK {
-                    let empty = Head { at: head.at, versions: Vec::new() };
+                    let empty = Head { at: head.at, versions: Vec::new(), gone: Vec::new() };
                     packs.push(packed(&format!("{}\n{text}", serde_json::to_string(&empty).ok()?)));
                     text.clear();
                 }
@@ -551,8 +567,8 @@ mod tests {
         let mut packs = Vec::new();
         for id in 1..=4u64 {
             let state = pieces.put(&long_text(300 * id as usize)).unwrap();
-            let v = Version { id, from: (id > 1).then(|| id - 1), time: id, what: Default::default(), canvas: None, name: None, state: Some(state) };
-            let pack = Arc::new(pieces.new_pack(&Head { at: id, versions: vec![v.clone()] }));
+            let v = Version { id, from: (id > 1).then(|| id - 1), time: id, what: Default::default(), canvas: None, name: None, dot: None, state: Some(state) };
+            let pack = Arc::new(pieces.new_pack(&Head { at: id, versions: vec![v.clone()], gone: Vec::new() }));
             versions.push(v);
             packs.push(Found { bytes: PackBytes::Memory(pack.clone()) });
             assert!(pieces.written(PackBytes::Memory(pack)));
@@ -567,7 +583,7 @@ mod tests {
         versions.iter().for_each(|v| same(&mut again, v));
         // Two of them written anew: the others' pieces go.
         let kept = vec![versions[0].clone(), versions[3].clone()];
-        let anew = again.all_packs(&Head { at: 4, versions: kept.clone() }).unwrap();
+        let anew = again.all_packs(&Head { at: 4, versions: kept.clone(), gone: Vec::new() }).unwrap();
         let found: Vec<Found> = anew.into_iter().map(|b| Found { bytes: PackBytes::Memory(Arc::new(b)) }).collect();
         let (mut fewer, heads) = Pieces::read(&found).unwrap();
         assert_eq!(heads.last().unwrap().versions, kept);
@@ -584,7 +600,7 @@ mod tests {
 
     #[test]
     fn a_history_goes_on_after_reading_it() {
-        let v = |id, from| Version { id, from, time: 5, what: Default::default(), canvas: None, name: None, state: None };
+        let v = |id, from| Version { id, from, time: 5, what: Default::default(), canvas: None, name: None, dot: None, state: None };
         let h = History::from_file(vec![v(1, None), v(2, Some(1))], Some(1), 2);
         assert_eq!((h.here(), h.versions().len()), (1, 2));
         // Changed while the history was off: a new version.

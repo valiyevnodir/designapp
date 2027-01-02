@@ -13,7 +13,10 @@
 9. The history is shown as a graph, with a button to show it as the list. Not chosen: the list with Light memory use, else the graph (`Settings::history_graph`).
 10. The limit is time, not a number of steps. "30 days in full / Everything" (shown while "Keep in the file" is on) is the document's own: with Everything nothing is ever thinned out (`/KeepAll` in the catalog's `/DesignAppHistory`). Back to 30 days: what is too old goes when the file is opened the next time.
 
-Claude's own choices (no objection): going to a version is one step, Ctrl+Z comes back; "Clear old versions..." says how much smaller the file gets; switching off asks whether to keep or delete what is in the file; quick steps of the same kind share a row; older files open, their history starts then.
+11. **Ctrl+Z follows the lines** (2 Jan 2027): to the step before on the line the document is on, and at the line's start on to the one it came from; Ctrl+Shift+Z goes back the way it came, else along the line. Going to a version is not a step itself. It also works past the moment the file was opened, when its history is kept.
+12. **Deleting** (right click on a dot, its text or the line): "from this step on" or "this whole branch", with everything made from it. Asked first, cannot be undone. When the document is in there, it goes to the step before.
+
+Claude's own choices (no objection): "Clear old versions..." says how much smaller the file gets; switching off asks whether to keep or delete what is in the file; quick steps of the same kind share a row; older files open, their history starts then.
 
 ## Storage (measured 29 Dec on about 60 of the owner's files, `cargo run --release -p document --example history_size -- files`)
 
@@ -24,7 +27,8 @@ Claude's own choices (no objection): going to a version is one step, Ctrl+Z come
 
 ## How it is built
 
-- **The tree** (`document/src/history.rs`): undo and redo work as before; every state is also a `Version` with the one it was made from. Steps that a new step pushes out of the redo list become `Edge`s, so the way to them is known without storing anything. `go_to` swaps the whole document (`Command::SetWhole`).
+- **The tree** (`document/src/history.rs`): every state is a `Version` with the one it was made from. While the app is open, each step is a `Link` whose command always leads AWAY from where the document is; going over it turns it round. So everything that hangs together can be reached without storing anything. States read from the file have no links: then the stored state is swapped in, and whatever was not stored yet is stored first. Ways over 50 steps take that road too when everything is stored.
+- **Deleted versions** are listed as `gone` in the next pack, and the file is written anew without them when it is closed at the latest. Before anything goes (also thinning and clearing), the others keep their places in the graph (`Version::dot`).
 - **Drags that change the document live** must use `History::take_back` to replace their own step, not `undo`: else every mouse movement would leave a line.
 - **`execute_joined`** makes a step of its own when another line starts at the latest step, or after a minute of typing once that text was stored.
 - **Stored states** (`versions.rs`): the document's JSON cut into pieces of about 1 KB, named by their content (FNV-1a, 128 bits), each kept once. Lists and long texts are cut where their content says so, so typing in a long text adds only a few pieces. Every state is read back when it is stored.

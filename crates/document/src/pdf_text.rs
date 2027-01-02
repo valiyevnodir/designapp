@@ -149,8 +149,8 @@ pub(crate) struct FontSet {
     raw: Vec<(TextKey, Vec<u8>)>,
     /// Keep them (the working file; a PDF for print is made once).
     keeps: bool,
-    /// Whole fonts the file holds already (not made again).
-    pub(crate) in_file: std::collections::HashSet<String>,
+    /// Where they are written; whole fonts the file holds are not made again.
+    pub(crate) places: FontPlaces,
 }
 
 impl FontSet {
@@ -228,7 +228,7 @@ impl FontSet {
         let mut whole = false;
         let mut program = None;
         if fonts::sharing(&bytes, run.font_index).allowed() {
-            whole = self.in_file.contains(&file_key) || crate::whole_font::plain_truetype(&bytes, &info);
+            whole = self.places.in_file.contains_key(&file_key) || crate::whole_font::plain_truetype(&bytes, &info);
             if !whole {
                 let names = crate::whole_font::Names { family: &family, postscript: &clean_name(&postscript_name), weight };
                 program = crate::whole_font::program(&bytes, run.font_index, &run.variations, &info, &names).map(std::sync::Arc::new);
@@ -291,10 +291,10 @@ impl FontSet {
 
     /// Adds every font to the PDF; returns the page resources' font list
     /// (F1 -> font), empty without text.
-    pub(crate) fn write(self, pdf: &mut PdfDoc, places: &mut FontPlaces) -> Result<Dictionary, Box<dyn std::error::Error>> {
+    pub(crate) fn write(&mut self, pdf: &mut PdfDoc) -> Result<Dictionary, Box<dyn std::error::Error>> {
         let mut list = Dictionary::new();
-        for font in self.fonts {
-            let id = write_font(pdf, &font, places)?;
+        for font in std::mem::take(&mut self.fonts) {
+            let id = write_font(pdf, &font, &mut self.places)?;
             list.set(font.name.as_bytes().to_vec(), Object::Reference(id));
         }
         Ok(list)

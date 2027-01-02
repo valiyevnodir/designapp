@@ -244,7 +244,7 @@ mod tests {
             let number = set.cid(n, glyph, Some("Ж"));
             assert_eq!(number as u32, if open { glyph } else { 1 });
             let mut pdf = lopdf::Document::with_version("1.7");
-            set.write(&mut pdf, &mut Default::default()).unwrap();
+            set.write(&mut pdf).unwrap();
             let name = pdf.objects.values().find_map(|o| o.as_dict().ok()?.get(b"BaseFont").ok()?.as_name().ok()).unwrap();
             assert_eq!(name.contains(&b'+'), !open);
             let program = pdf.objects.values().find_map(|o| o.as_stream().ok().filter(|s| s.dict.has(b"Length1"))).unwrap().decompressed_content().unwrap();

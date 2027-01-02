@@ -81,6 +81,8 @@ pub struct CanvasState {
     /// The copies of the last Ctrl+D and how far they were moved since.
     pub(crate) duplicate_memory: Option<(Vec<Id>, Length, Length)>,
     pub item_drag: Option<crate::items::ItemDrag>,
+    /// What the selection box being dragged selects, on the whole canvas.
+    pub boxed: Option<editor::area::Boxed>,
     /// A click on the empty canvas let go of everything, also the item and
     /// page being worked in (`App::nothing_selected`).
     pub nothing: bool,
@@ -449,6 +451,13 @@ impl App {
                 let [l, t, r, b] = box_of(g.area);
                 ([l - x, t - y, r - x, b - y], unit.format(g.size))
             }).collect();
+        }
+        // The selection box: what it selects on other pages and canvases.
+        if let (Some(boxed), Some((x, y))) = (&self.canvas.boxed, document::pages::canvas_positions(doc).get(self.viewport.page)) {
+            if tool.selection.ids.is_empty() {
+                let moved = |b: editor::hit::Bounds| box_of(editor::hit::Bounds { left: b.left - *x, right: b.right - *x, top: b.top - *y, bottom: b.bottom - *y });
+                overlay.selected = editor::area::shown(doc, boxed).into_iter().map(moved).collect();
+            }
         }
         // ONE turned object: its blue box and handles turn with it.
         if let Some(corners) = tool.turned_box(doc) {
@@ -940,6 +949,7 @@ impl App {
             keys.shift = true;
         }
         let moved = self.canvas.tool.drag_with(&mut self.session.doc, page, at, threshold, snap, keys);
+        self.box_on_canvas();
         if moved {
             if self.canvas.tool.reordering(&self.session.doc).is_some() {
                 self.slide_moved_items();
@@ -971,6 +981,7 @@ impl App {
             Some(Held::Gap) => self.gap_release(),
             Some(Held::Picture) => self.adjust_release(),
             Some(Held::Select) => {
+                let boxed = self.canvas.boxed.take();
                 let session = &mut self.session;
                 let recorded = self.canvas.tool.release_in(&mut session.doc, &mut session.history);
                 let before = self.canvas.frame_before.take();
@@ -986,6 +997,9 @@ impl App {
                     if let Some(copied) = self.canvas.tool.duplicated.take() {
                         self.canvas.duplicate_memory = Some(copied);
                     }
+                }
+                if let Some(boxed) = boxed {
+                    self.select_boxed(boxed);
                 }
                 self.update_overlay();
             }
@@ -1420,6 +1434,7 @@ impl App {
     }
 
     fn escape(&mut self) {
+        self.canvas.boxed = None;
         if self.canvas.linking.is_some() {
             self.stop_linking();
             self.canvas.draw = None;

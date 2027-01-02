@@ -202,6 +202,46 @@ impl App {
         self.canvas.nothing = self.canvas.tool.selection.ids.is_empty() && !on_page;
     }
 
+    /// While a selection box is dragged: what it selects on the whole canvas.
+    /// (Shift adds on the page worked in; so does a box inside a group or a
+    /// master.)
+    pub fn box_on_canvas(&mut self) {
+        self.canvas.boxed = None;
+        let doc = &self.session.doc;
+        let tool = &self.canvas.tool;
+        let Some((from, to)) = tool.selection_box().filter(|_| !self.canvas.shift && tool.selection.scope.is_none() && doc.editing.is_none()) else { return };
+        let Some(&(x, y)) = document::pages::canvas_positions(doc).get(self.viewport.page) else { return };
+        let on_canvas = |p: (f64, f64)| (Length::from_pt(p.0) + x, Length::from_pt(p.1) + y);
+        let (from, to) = (on_canvas(from), on_canvas(to));
+        let boxed = editor::area::in_box(doc, &editor::hit::Bounds::from_corners(from, to), from);
+        // (Those on this page the tool has selected already.)
+        let here = items::Found { item: doc.place, page: self.viewport.page };
+        if !matches!(&boxed, editor::area::Boxed::Objects(at, _) if *at == here) {
+            self.canvas.tool.selection.ids.clear();
+        }
+        self.canvas.boxed = Some(boxed);
+    }
+
+    /// The selection box was let go: go where its things are.
+    pub fn select_boxed(&mut self, boxed: editor::area::Boxed) {
+        use editor::area::Boxed;
+        let (at, ids) = match boxed {
+            Boxed::Nothing => return,
+            Boxed::Canvas(item) => (items::Found { item, page: 0 }, Vec::new()),
+            Boxed::Page(at) => (at, Vec::new()),
+            Boxed::Objects(at, ref ids) => (at, ids.clone()),
+        };
+        if !self.enter_item(at.item) {
+            return;
+        }
+        self.viewport.set_page(&self.session.doc, at.page);
+        self.canvas.tool.clear();
+        self.canvas.tool.selection.ids = ids;
+        self.canvas.item_selected = matches!(boxed, Boxed::Canvas(_));
+        // (The view stays where it is.)
+        self.viewport.user_view = self.viewport.canvas_view(&self.session.doc);
+    }
+
     /// Work in another item; the view stays where it is. False when that is
     /// not possible.
     pub fn enter_item(&mut self, index: usize) -> bool {

@@ -1572,25 +1572,23 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>, c
         pdf.max_id = r.next_id.saturating_sub(1);
     }
     let mut images = reuse.map(|r| r.images.clone()).unwrap_or_default();
-    let font_files = reuse.map(|r| r.fonts.clone()).unwrap_or_default();
     let mut blob_bytes = 0u64;
     let pages_id = pdf.new_object_id();
 
     // The pages' drawing instructions first: they collect the fonts used.
     let kept = reuse.map(|r| r.kept.clone()).unwrap_or_default();
     let mut fonts = FontSet::going_on(kept.take());
-    fonts.in_file = font_files.keys().cloned().collect();
+    let attached = doc.fonts.iter().filter(|f| f.stored()).map(|f| f.key.clone()).collect();
+    fonts.places = crate::pdf_text::FontPlaces { in_file: reuse.map(|r| r.fonts.clone()).unwrap_or_default(), attached, bytes: 0 };
     let (sizes, contents) = all_contents(doc, &mut fonts);
     kept.put(fonts.to_keep());
     let groups = fonts.groups.clone();
     let mut later = LaterStreams::new();
     let had_images: std::collections::HashSet<String> = images.keys().cloned().collect();
     let older = carry.map_or(&[][..], |c| &c.pictures);
-    let attached = doc.fonts.iter().filter(|f| f.stored()).map(|f| f.key.clone()).collect();
-    let mut places = crate::pdf_text::FontPlaces { in_file: font_files, attached, bytes: 0 };
-    let (resources_id, more) = shared_resources(doc, older, &mut pdf, fonts, &mut places, &mut images, &mut later, None)?;
-    let mut font_files = places.in_file;
-    blob_bytes += places.bytes;
+    let (resources_id, more) = shared_resources(doc, older, &mut pdf, &mut fonts, &mut images, &mut later, None)?;
+    let mut font_files = std::mem::take(&mut fonts.places.in_file);
+    blob_bytes += fonts.places.bytes;
     blob_bytes += more;
 
     // One PDF page per document page, all sharing one resource list.
@@ -1813,8 +1811,7 @@ fn shared_resources(
     doc: &Document,
     older: &[String],
     pdf: &mut PdfDoc,
-    mut fonts: FontSet,
-    places: &mut crate::pdf_text::FontPlaces,
+    fonts: &mut FontSet,
     images: &mut std::collections::BTreeMap<String, (lopdf::ObjectId, Option<lopdf::ObjectId>)>,
     later: &mut LaterStreams,
     spill: Option<&crate::spill::Spill>,
@@ -1825,7 +1822,7 @@ fn shared_resources(
     let soft_masks = std::mem::take(&mut fonts.soft_masks);
     let masks = std::mem::take(&mut fonts.used_masks);
     let packing = fonts.picture_packing;
-    let font_list = fonts.write(pdf, places)?;
+    let font_list = fonts.write(pdf)?;
     let mut resources = if font_list.is_empty() {
         dictionary! {}
     } else {
@@ -2202,7 +2199,7 @@ pub fn write_print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions, 
     }
     let mut images = Default::default();
     let mut later = LaterStreams::new();
-    let (resources_id, _) = shared_resources(doc, &[], &mut pdf, fonts, &mut Default::default(), &mut images, &mut later, spill)?;
+    let (resources_id, _) = shared_resources(doc, &[], &mut pdf, &mut fonts, &mut images, &mut later, spill)?;
     let boxed = |v: &[f64]| -> Vec<Object> { v.iter().map(|&x| real(x)).collect() };
     let mut kids: Vec<Object> = Vec::new();
     for sheet in sheets {

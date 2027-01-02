@@ -1932,7 +1932,8 @@ impl App {
                     // Marked when the canvas itself is selected (a click on
                     // its name), not when something in it is.
                     let active = *index == doc.place && editing.is_none();
-                    let selected = active && self.whole_item_selected();
+                    let chosen = self.session.doc.items().nth(*index).is_some_and(|(i, ..)| self.canvas.tool.selection.ids.contains(&i.id));
+                    let selected = (active && self.whole_item_selected()) || (chosen && editing.is_none());
                     let r = [row[0], row[1].max(top), width - 1.0, row[3].min(bottom)];
                     if r[3] > r[1] && (selected || inside(row, self.mouse)) {
                         out.rects.push((r, if selected { theme.selection } else { theme.hover }));

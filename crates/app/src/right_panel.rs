@@ -387,6 +387,11 @@ impl App {
             }
         }
 
+        // (A canvas among them: it has a place, but no fill or outline.)
+        if self.canvas.tool.selected(&self.session.doc).iter().any(|o| editor::across::is_canvas(o)) {
+            ui::fit_labels(&mut c);
+            return Panel { controls: c };
+        }
         // Text, then auto layout (or the button that adds it).
         y = self.text_controls(&mut c, y + 4.0, left, right);
         self.typography_controls(&mut c);
@@ -539,6 +544,9 @@ impl App {
     /// The last movement of a panel drag, once per picture (`catch_up`): a
     /// mouse reports far more often than anything can be laid out.
     pub fn right_catch_up(&mut self) {
+        if self.right.late.is_some() && self.wide_now() {
+            return self.across(|app| app.right_catch_up());
+        }
         match self.right.late.take() {
             Some(Late::Scrub(id, dx)) => self.right_events(vec![PanelEvent::Scrub(id, dx)]),
             Some(Late::Held(p)) => self.right_moved_now(p),
@@ -642,6 +650,9 @@ impl App {
 
     /// A click outside the panel while typing in a field applies the field.
     pub fn right_commit(&mut self) {
+        if self.wide_now() {
+            return self.across(|app| app.right_commit());
+        }
         let panel = self.right_controls();
         let mut events = Vec::new();
         panel.commit(&mut self.right.state, &mut events);
@@ -1114,6 +1125,9 @@ impl App {
 
     /// Flip the selection as one (Shift+H / Shift+V, the menu, the buttons).
     pub fn flip_selection(&mut self, horizontal: bool) {
+        if self.wide_now() {
+            return self.across(|app| app.flip_selection(horizontal));
+        }
         self.apply_change(Change::Flip(horizontal));
     }
 

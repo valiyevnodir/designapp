@@ -136,11 +136,11 @@ impl App {
         let unit = doc.unit();
         let fmt = |l: Length| format!("{} {}", unit.format(l), unit.name());
         let mut numbers = Vec::new();
-        if let Some((b, count)) = self.canvas.tool.selection_bounds(doc) {
+        if let Some((b, count)) = self.canvas.wide.numbers.or_else(|| self.canvas.tool.selection_bounds(doc)) {
             let (mut rx, mut ry) = self.canvas.tool.reference.of(&b);
             let (mut w, mut h) = (b.width(), b.height());
             // One object: its own numbers (a turned one's own size).
-            if let [o] = self.canvas.tool.selected(doc)[..] {
+            if let (1, [o]) = (count, &self.canvas.tool.selected(doc)[..]) {
                 if let (Some(a), Some(s)) = (editor::rotate::anchor(o, self.canvas.tool.reference), editor::rotate::own_size(o)) {
                     (rx, ry, w, h) = (a.0, a.1, s.0, s.1);
                 }
@@ -173,8 +173,23 @@ impl App {
         self.panel_widgets(&mut out);
         self.menu_widgets(&mut out);
         self.story_widgets(&mut out);
-        self.right_widgets(&mut out);
-        self.font_list_widgets(&mut out);
+        match self.canvas.wide.panel.take() {
+            Some(panel) => {
+                out.bars.extend(panel.bars);
+                out.popups.extend(panel.popups);
+                out.buttons.extend(panel.buttons);
+                out.labels.extend(panel.labels);
+                out.fields.extend(panel.fields);
+                out.rects.extend(panel.rects);
+                out.backs.extend(panel.backs);
+                out.panel.extend(panel.panel);
+                out.icons.extend(panel.icons);
+            }
+            None => {
+                self.right_widgets(&mut out);
+                self.font_list_widgets(&mut out);
+            }
+        }
         self.focus_widgets(&mut out);
         self.guide_widgets(&mut out);
         self.tab_ruler_widgets(&mut out);

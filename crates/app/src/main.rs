@@ -5,6 +5,7 @@
 //! `cargo run -p designapp -- [file.pdf]`; the command-line tools are in `cli.rs`.
 
 mod access;
+mod across;
 mod bars;
 mod canvas;
 mod cli;
@@ -334,6 +335,7 @@ impl App {
         // current zoom, save state, selection and mouse position.
         self.update_hundred();
         self.story_sync();
+        self.prepare_wide_panel();
         self.widgets = self.build_widgets();
         // Screen readers get the description of what this picture shows.
         self.access_update();
@@ -548,11 +550,17 @@ impl ApplicationHandler for App {
         });
     }
 
-    fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _window: WindowId, event: WindowEvent) {
         let factor = self.scale_factor();
         // A key or the button released: the drag goes to its last place first.
         if !matches!(event, WindowEvent::PointerMoved { .. } | WindowEvent::RedrawRequested) {
             self.catch_up();
+        }
+        // The right panel works on a selection across pages as a whole.
+        if self.canvas.wide.on && self.is_for_right_panel(&event) && self.wide_now() {
+            self.across(|app| app.window_event(event_loop, _window, event));
+            self.note_wide_menu();
+            return;
         }
         match event {
             // Files or pictures dragged in from other programs.

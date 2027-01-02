@@ -163,13 +163,29 @@ impl App {
 
     /// Paste a canvas copied in this window.
     pub fn paste_item(&mut self, number: u64) {
-        let Some((_, item)) = self.canvas.copied_item.clone().filter(|(n, _)| *n == number) else {
+        let Some((_, copied)) = self.canvas.copied_item.clone().filter(|(n, _)| *n == number) else {
             self.toast(&tr!("item-paste-elsewhere"));
             return;
         };
         self.end_master_edit();
-        let (command, id) = items::insert_copy(&mut self.session.doc, item, items::CopyTo::Beside);
-        self.new_item_made(command, id);
+        // (Several: one undo step, all selected.)
+        let mut made = Vec::new();
+        for (n, item) in copied.into_iter().enumerate() {
+            let (command, id) = items::insert_copy(&mut self.session.doc, item, items::CopyTo::Beside);
+            if n == 0 {
+                self.new_item_made(command, id);
+                made.push(id);
+            } else {
+                let session = &mut self.session;
+                if session.history.execute_joined(&mut session.doc, command).is_ok() {
+                    made.push(id);
+                }
+            }
+        }
+        if made.len() > 1 {
+            self.select_anywhere(made, None);
+            self.changed();
+        }
     }
 
     /// Dragged layers dropped on another canvas's page (or, None, out of all
@@ -200,46 +216,6 @@ impl App {
     pub fn note_empty_press(&mut self, wx: f64, wy: f64) {
         let on_page = self.canvas_point(wx, wy).is_some_and(|(x, y)| items::page_at(&self.session.doc, x, y).is_some());
         self.canvas.nothing = self.canvas.tool.selection.ids.is_empty() && !on_page;
-    }
-
-    /// While a selection box is dragged: what it selects on the whole canvas.
-    /// (Shift adds on the page worked in; so does a box inside a group or a
-    /// master.)
-    pub fn box_on_canvas(&mut self) {
-        self.canvas.boxed = None;
-        let doc = &self.session.doc;
-        let tool = &self.canvas.tool;
-        let Some((from, to)) = tool.selection_box().filter(|_| !self.canvas.shift && tool.selection.scope.is_none() && doc.editing.is_none()) else { return };
-        let Some(&(x, y)) = document::pages::canvas_positions(doc).get(self.viewport.page) else { return };
-        let on_canvas = |p: (f64, f64)| (Length::from_pt(p.0) + x, Length::from_pt(p.1) + y);
-        let (from, to) = (on_canvas(from), on_canvas(to));
-        let boxed = editor::area::in_box(doc, &editor::hit::Bounds::from_corners(from, to), from);
-        // (Those on this page the tool has selected already.)
-        let here = items::Found { item: doc.place, page: self.viewport.page };
-        if !matches!(&boxed, editor::area::Boxed::Objects(at, _) if *at == here) {
-            self.canvas.tool.selection.ids.clear();
-        }
-        self.canvas.boxed = Some(boxed);
-    }
-
-    /// The selection box was let go: go where its things are.
-    pub fn select_boxed(&mut self, boxed: editor::area::Boxed) {
-        use editor::area::Boxed;
-        let (at, ids) = match boxed {
-            Boxed::Nothing => return,
-            Boxed::Canvas(item) => (items::Found { item, page: 0 }, Vec::new()),
-            Boxed::Page(at) => (at, Vec::new()),
-            Boxed::Objects(at, ref ids) => (at, ids.clone()),
-        };
-        if !self.enter_item(at.item) {
-            return;
-        }
-        self.viewport.set_page(&self.session.doc, at.page);
-        self.canvas.tool.clear();
-        self.canvas.tool.selection.ids = ids;
-        self.canvas.item_selected = matches!(boxed, Boxed::Canvas(_));
-        // (The view stays where it is.)
-        self.viewport.user_view = self.viewport.canvas_view(&self.session.doc);
     }
 
     /// Work in another item; the view stays where it is. False when that is
@@ -372,19 +348,23 @@ impl App {
                 y: oy + r[1],
                 size: ui::text_size(),
                 weight: 400,
-                color: if i == place { render::ui::Rgba(90, 185, 255, 255) } else { render::ui::Rgba(215, 215, 215, 255) },
+                color: if i == place || self.session.doc.items().nth(i).is_some_and(|(it, ..)| self.canvas.tool.selection.ids.contains(&it.id)) { render::ui::Rgba(90, 185, 255, 255) } else { render::ui::Rgba(215, 215, 215, 255) },
                 text,
             })
             .collect()
     }
 
     /// A press on an item's name: work in it, and maybe drag it.
-    pub fn item_name_press(&mut self, wx: f64, wy: f64) -> bool {
+    pub fn item_name_press(&mut self, wx: f64, wy: f64, item: bool) -> bool {
         if self.canvas.draw.is_some() {
             return false;
         }
         let hit = self.item_names().into_iter().find(|(_, r, _)| wx >= r[0] - 2.0 && wx <= r[2] + 4.0 && wy >= r[1] && wy <= r[3]);
         let Some((index, ..)) = hit else { return false };
+        // (With other things selected: it joins them, or moves with them.)
+        if self.shift_canvas(index, item) || self.wide_name_press(index, wx, wy) {
+            return true;
+        }
         if !self.enter_item(index) {
             return false;
         }

@@ -133,6 +133,14 @@ pub struct Targets {
 }
 
 impl Targets {
+    /// Other boxes to line up with, and to keep equal gaps to.
+    pub fn add_more(&mut self, more: &[Bounds]) {
+        for b in more {
+            self.add_box(b);
+        }
+        self.siblings.extend(more);
+    }
+
     /// The three vertical lines (left, center, right) and the three horizontal
     /// lines (top, middle, bottom) of a box.
     fn add_box(&mut self, b: &Bounds) {

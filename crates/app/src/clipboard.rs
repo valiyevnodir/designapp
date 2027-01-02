@@ -222,8 +222,24 @@ impl App {
     /// False if there was nothing to copy.
     pub fn copy_selection(&mut self) -> bool {
         // A whole canvas: kept here, only its number goes on the clipboard.
-        if self.whole_item_selected() {
-            let Some(item) = document::items::snapshot(&self.session.doc) else { return false };
+        let wide = self.wide_now();
+        let (canvases, objects) = if wide { self.split_selection() } else { Default::default() };
+        if wide && !objects.is_empty() {
+            // Of canvases and objects together: the objects.
+            let all = std::mem::replace(&mut self.canvas.tool.selection.ids, objects);
+            let done = if self.wide_now() { self.across(|app| app.copy_selection()) } else { self.copy_gathered() };
+            self.canvas.tool.selection.ids = all;
+            return done;
+        }
+        if self.whole_item_selected() || !canvases.is_empty() {
+            let item: Vec<_> = if canvases.is_empty() {
+                document::items::snapshot(&self.session.doc).into_iter().collect()
+            } else {
+                canvases.iter().filter_map(|id| editor::across::item_by_id(&self.session.doc, *id)).collect()
+            };
+            if item.is_empty() {
+                return false;
+            }
             let number = COPY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let text = format!("{}-{number}", std::process::id());
             self.canvas.copied_item = Some((number, item));
@@ -276,6 +292,17 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Copies objects that all lie on one page, maybe not the one worked in.
+    fn copy_gathered(&mut self) -> bool {
+        let Some(g) = editor::across::gather(&self.session.doc, self.viewport.page, &self.canvas.tool.selection.ids) else { return false };
+        let real = std::mem::replace(&mut self.session.doc, g.doc);
+        self.canvas.wide.inside = true;
+        let done = self.copy_selection();
+        self.canvas.wide.inside = false;
+        self.session.doc = real;
+        done
     }
 
     /// Ctrl+X: copy, then delete what was copied (one undo step).

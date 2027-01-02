@@ -83,14 +83,16 @@ pub struct CanvasState {
     pub item_drag: Option<crate::items::ItemDrag>,
     /// What the selection box being dragged selects, on the whole canvas.
     pub boxed: Option<editor::area::Boxed>,
+    /// A selection across pages and canvases.
+    pub wide: crate::across::Wide,
     /// A click on the empty canvas let go of everything, also the item and
     /// page being worked in (`App::nothing_selected`).
     pub nothing: bool,
     /// The item itself is selected (its name or row was clicked), not just
     /// something on it: Delete, copying and Ctrl+D mean the whole canvas.
     pub item_selected: bool,
-    /// The copied canvas, and its number on the clipboard.
-    pub copied_item: Option<(u64, document::items::Item)>,
+    /// The copied canvases, and their number on the clipboard.
+    pub copied_item: Option<(u64, Vec<document::items::Item>)>,
     /// The object of ANOTHER item under the mouse: its box on the canvas.
     pub hover_elsewhere: Option<editor::hit::Bounds>,
     /// The last paste (a repeated paste after a move repeats the move).
@@ -200,7 +202,7 @@ impl App {
     /// The turning pointer for the selected shape's corner `handle`, drawn
     /// round that corner as it lies on the page (a turned shape's corner may
     /// point elsewhere).
-    fn rotate_cursor(&self, handle: editor::select::Handle) -> Option<winit::cursor::CustomCursor> {
+    pub fn rotate_cursor(&self, handle: editor::select::Handle) -> Option<winit::cursor::CustomCursor> {
         let doc = &self.session.doc;
         let i = match handle {
             editor::select::Handle::TopLeft => 0,
@@ -247,6 +249,11 @@ impl App {
 
     /// The document changed: show it and save it shortly.
     pub fn changed(&mut self) {
+        // (A selection across pages: the real document changes afterwards.)
+        if self.canvas.wide.inside {
+            self.session.history.at_edge = false;
+            return;
+        }
         self.canvas.duplicate_memory = None;
         self.session.mark_changed();
         // Pages a shorter text no longer needs are gone.
@@ -402,6 +409,19 @@ impl App {
     /// Selection boxes, handles, snap lines, the shape being drawn, Alt
     /// distances: the same overlay as in the GTK app (no rulers yet).
     pub fn update_overlay(&mut self) {
+        if self.canvas.wide.inside {
+            return;
+        }
+        if self.wide_now() {
+            self.across(|app| app.make_overlay());
+            let boxes = self.wide_boxes();
+            self.overlay.selected.extend(boxes.iter().map(|b| [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()]));
+            return;
+        }
+        self.make_overlay();
+    }
+
+    fn make_overlay(&mut self) {
         let doc = &self.session.doc;
         let tool = &self.canvas.tool;
         let box_of = |b: editor::hit::Bounds| [b.left.to_pt(), b.top.to_pt(), b.right.to_pt(), b.bottom.to_pt()];
@@ -456,7 +476,7 @@ impl App {
         if let (Some(boxed), Some((x, y))) = (&self.canvas.boxed, document::pages::canvas_positions(doc).get(self.viewport.page)) {
             if tool.selection.ids.is_empty() {
                 let moved = |b: editor::hit::Bounds| box_of(editor::hit::Bounds { left: b.left - *x, right: b.right - *x, top: b.top - *y, bottom: b.bottom - *y });
-                overlay.selected = editor::area::shown(doc, boxed).into_iter().map(moved).collect();
+                overlay.selected = editor::area::shown(doc, &boxed.clone().with(doc, &self.canvas.wide.before)).into_iter().map(moved).collect();
             }
         }
         // ONE turned object: its blue box and handles turn with it.
@@ -750,6 +770,10 @@ impl App {
     /// After a move or a new shape: if the selection's center now lies on
     /// another page, it goes there (part of the same undo step).
     fn settle_on_page(&mut self) {
+        if self.canvas.wide.inside {
+            self.canvas.wide.dropped = true;
+            return;
+        }
         let ids = self.canvas.tool.selection.ids.clone();
         let from = self.viewport.page;
         let session = &mut self.session;
@@ -778,6 +802,7 @@ impl App {
     pub fn press(&mut self, pan: bool) {
         self.pages.focused = false;
         let (wx, wy) = self.pointer;
+        let item = self.whole_item_selected();
         if !pan && !self.canvas.space {
             self.canvas.item_selected = false;
             self.guides.selected = None;
@@ -822,7 +847,7 @@ impl App {
         if count == 2 && self.canvas.draw.is_none() && self.guide_edit(wx, wy) {
             return;
         }
-        if self.item_name_press(wx, wy) {
+        if self.item_name_press(wx, wy, item) {
             return;
         }
         if self.guide_press(wx, wy) {
@@ -831,6 +856,10 @@ impl App {
             return;
         }
         let step = self.session.doc.unit().step();
+        self.canvas.wide.before.clear();
+        if self.wide_press(wx, wy, count, item) {
+            return;
+        }
         self.enter_item_at(wx, wy);
         if self.canvas.draw.is_some() {
             self.canvas.nothing = false;
@@ -899,6 +928,9 @@ impl App {
     }
 
     pub fn moved(&mut self) {
+        if self.canvas.wide.dragging && self.wide_now() {
+            return self.across(|app| app.moved());
+        }
         let (wx, wy) = self.pointer;
         if self.typing.dragging {
             if let Some(at) = self.page_point(wx, wy) {
@@ -970,6 +1002,10 @@ impl App {
 
     /// The button was let go.
     pub fn release(&mut self) {
+        if self.canvas.wide.dragging && self.wide_now() {
+            self.across(|app| app.release());
+            return;
+        }
         self.typing.dragging = false;
         let held = self.canvas.held.take();
         self.canvas.edge_last = None;
@@ -1040,6 +1076,9 @@ impl App {
 
     /// Delete the selected objects (one undo step).
     pub fn delete_selection(&mut self) {
+        if self.wide_now() {
+            return self.across(|app| app.delete_selection());
+        }
         let session = &mut self.session;
         if self.canvas.tool.delete(&mut session.doc, &mut session.history) {
             self.changed();
@@ -1065,6 +1104,9 @@ impl App {
 
     /// The mouse moved without a button: what a click would select, and the pointer.
     fn hover(&mut self, wx: f64, wy: f64) {
+        if self.wide_hover(wx, wy) {
+            return;
+        }
         if self.canvas.adjust.is_some() {
             let cursor = self.page_point(wx, wy).and_then(|at| self.adjust_cursor(at));
             self.set_cursor(cursor.unwrap_or(CursorIcon::Default));
@@ -1235,6 +1277,13 @@ impl App {
             return self.text_key(key, letter);
         }
         let (ctrl, shift, alt) = (self.canvas.ctrl, self.canvas.shift, self.canvas.alt);
+        // With a selection across pages: lining up, distributing, moving
+        // with the arrows, hiding and locking work on all of it.
+        let arrow = matches!(key, Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown));
+        let lines = alt && matches!(letter, Some('a' | 'd' | 'w' | 's' | 'h' | 'v'));
+        if (arrow || lines || (ctrl && shift && matches!(letter, Some('h' | 'l')))) && self.wide_now() {
+            return self.across(|app| app.key(key, letter));
+        }
         if !matches!(key, Key::Named(NamedKey::Alt)) {
             self.canvas.last_alt_tap = None;
         }
@@ -1434,6 +1483,10 @@ impl App {
     }
 
     fn escape(&mut self) {
+        self.canvas.wide.before.clear();
+        if self.canvas.linking.is_none() && self.canvas.draw.is_none() && self.wide_escape() {
+            return;
+        }
         self.canvas.boxed = None;
         if self.canvas.linking.is_some() {
             self.stop_linking();
@@ -1481,6 +1534,13 @@ impl App {
     }
 
     fn group(&mut self, apart: bool) {
+        if self.wide_now() {
+            // (Canvases are not put into groups.)
+            if self.split_selection().0.is_empty() {
+                self.across(|app| app.group(apart));
+            }
+            return;
+        }
         let ids = self.canvas.tool.selection.ids.clone();
         let session = &mut self.session;
         let made = if apart {
@@ -1495,6 +1555,13 @@ impl App {
     }
 
     pub fn auto_layout(&mut self) {
+        if self.wide_now() {
+            // (Canvases are not put into groups.)
+            if self.split_selection().0.is_empty() {
+                self.across(|app| app.auto_layout());
+            }
+            return;
+        }
         let ids = self.canvas.tool.selection.ids.clone();
         let step = self.session.doc.unit().step();
         let session = &mut self.session;
@@ -1509,6 +1576,9 @@ impl App {
     /// Ctrl+D: a copy right above; if the last copies were moved, the new
     /// ones move the same way (like Figma).
     fn duplicate(&mut self) {
+        if self.wide_now() {
+            return self.across(|app| app.duplicate());
+        }
         if self.whole_item_selected() {
             self.duplicate_item();
             return;
@@ -1535,6 +1605,9 @@ impl App {
 
     /// Ctrl+B / Ctrl+I on the selected text frames.
     fn text_style_key(&mut self, bold: bool) {
+        if self.wide_now() {
+            return self.across(|app| app.text_style_key(bold));
+        }
         let ids = self.canvas.tool.selection.ids.clone();
         let session = &mut self.session;
         let (doc, history) = (&mut session.doc, &mut session.history);
@@ -1551,6 +1624,9 @@ impl App {
     /// Ctrl+Shift+> / < on the selected text frames: all their text 1 pt
     /// bigger or smaller.
     fn text_size_key(&mut self, bigger: bool) {
+        if self.wide_now() {
+            return self.across(|app| app.text_size_key(bigger));
+        }
         let ids = self.canvas.tool.selection.ids.clone();
         let change = editor::text_style::CharChange::SizeBy(document::units::Length::from_pt(if bigger { 1.0 } else { -1.0 }));
         let session = &mut self.session;
@@ -1587,14 +1663,20 @@ impl App {
                     self.typing.edit = None;
                     self.typing.preedit = None;
                 }
-                self.canvas.tool.forget_missing(&self.session.doc);
+                let wide = self.canvas.wide.on;
+                if wide {
+                    let ids = std::mem::take(&mut self.canvas.tool.selection.ids);
+                    self.select_anywhere(ids, None);
+                } else {
+                    self.canvas.tool.forget_missing(&self.session.doc);
+                }
                 self.stop_linking();
                 if let Some(e) = &self.typing.edit {
                     self.canvas.tool.selection.ids = vec![e.shown];
                 }
                 // The selection may now be on another page (an undone move).
                 let doc = &self.session.doc;
-                let page = self.canvas.tool.selection.ids.first().and_then(|id| document::pages::page_of_object(doc, *id));
+                let page = self.canvas.tool.selection.ids.first().filter(|_| !wide).and_then(|id| document::pages::page_of_object(doc, *id));
                 match page {
                     Some(p) => self.viewport.set_page(doc, p),
                     None if self.viewport.page >= doc.pages.len() => self.viewport.go_to_page(doc, usize::MAX),

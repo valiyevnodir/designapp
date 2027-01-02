@@ -435,6 +435,9 @@ pub struct SelectTool {
     /// selected (Figma: the selection's angle; 0 turns them back): the
     /// selection it belongs to and the angle (1/1000 degree).
     whole_turn: (Vec<Id>, i64),
+    /// More to line up with (the other pages and what is on them) while a
+    /// selection across pages is worked with (`across`).
+    pub more: Vec<Bounds>,
 }
 
 impl Default for SelectTool {
@@ -449,6 +452,7 @@ impl Default for SelectTool {
             duplicated: None,
             aids: snap::AidSnap::default(),
             whole_turn: (Vec::new(), 0),
+            more: Vec::new(),
         }
     }
 }
@@ -494,6 +498,23 @@ impl SelectTool {
     pub fn clear(&mut self) {
         self.selection = Selection::default();
         self.gesture = Gesture::Idle;
+    }
+
+    fn targets(&self, doc: &Document, page: usize) -> Targets {
+        let mut t = snap::targets_with(doc, page, &self.selection.ids, self.aids);
+        t.add_more(&self.more);
+        t
+    }
+
+    /// A press somewhere in the selection, wherever its objects are: a drag
+    /// moves all of it.
+    pub fn press_selection(&mut self, at: (f64, f64)) {
+        self.gesture = Gesture::Pressed { at, on_selected_object: true, shift: false, before: Vec::new(), enter: None };
+    }
+
+    /// A press on empty space with Shift: a box that adds.
+    pub fn press_empty(&mut self, at: (f64, f64)) {
+        self.gesture = Gesture::Pressed { at, on_selected_object: false, shift: true, before: self.selection.ids.clone(), enter: None };
     }
 
     /// The objects that can be picked right now: inside the entered group, or
@@ -796,7 +817,7 @@ impl SelectTool {
                     start: (p.x, p.y),
                     start_bounds: b,
                     originals: vec![upright],
-                    targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
+                    targets: self.targets(doc, page),
                     changed: false,
                     guides: Vec::new(),
                     gaps: Vec::new(),
@@ -812,7 +833,7 @@ impl SelectTool {
                     start: at,
                     start_bounds: b,
                     originals: self.selected(doc).into_iter().cloned().collect(),
-                    targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
+                    targets: self.targets(doc, page),
                     changed: false,
                     guides: Vec::new(),
                     gaps: Vec::new(),
@@ -941,7 +962,7 @@ impl SelectTool {
                     self.gesture = Gesture::Moving {
                         start,
                         start_bounds: b,
-                        targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
+                        targets: self.targets(doc, page),
                         moved: (Length::default(), Length::default()),
                         guides: Vec::new(),
                         gaps: Vec::new(),
@@ -1014,7 +1035,7 @@ impl SelectTool {
                     Some(b) => Gesture::Moving {
                         start,
                         start_bounds: b,
-                        targets: snap::targets_with(doc, page, &self.selection.ids, self.aids),
+                        targets: self.targets(doc, page),
                         moved: (Length::from_units(0), Length::from_units(0)),
                         guides: Vec::new(),
                         gaps: Vec::new(),

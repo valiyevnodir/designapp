@@ -42,8 +42,9 @@ pub enum Control {
     Button { id: u32, rect: [f64; 4], text: String },
     /// A row of a list: a text, a dim note at its right end; the current one
     /// is marked, a `strong` one stands out.
-    /// `spoken`: what only screen readers add.
-    Row { id: u32, rect: [f64; 4], text: String, note: String, spoken: String, current: bool, strong: bool },
+    /// `spoken`: what only screen readers add. `dot`: a mark beside it that
+    /// can be pressed like the row (the window draws it).
+    Row { id: u32, rect: [f64; 4], dot: Option<[f64; 4]>, text: String, note: String, spoken: String, current: bool, strong: bool },
     /// A slider from `min` to `max` (None = mixed values: no knob).
     Slider { id: u32, rect: [f64; 4], min: f64, max: f64, value: Option<f64> },
 }
@@ -62,6 +63,11 @@ impl Control {
             | Control::Slider { id, .. } => Some(*id),
             _ => None,
         }
+    }
+
+    /// Is a point on it (of a row: also on its dot)?
+    pub fn holds(&self, p: (f64, f64)) -> bool {
+        inside(&self.rect(), p) || matches!(self, Control::Row { dot: Some(d), .. } if inside(d, p))
     }
 
     pub fn rect(&self) -> [f64; 4] {
@@ -368,10 +374,13 @@ impl Panel {
                 Control::Toggle { id, rect, .. }
                 | Control::IconButton { id, rect, .. }
                 | Control::Section { id, rect, .. }
-                | Control::Row { id, rect, .. }
                 | Control::Button { id, rect, .. }
                     if inside(rect, p) =>
                 {
+                    out.push(PanelEvent::Click(*id));
+                    return out;
+                }
+                Control::Row { id, .. } if c.holds(p) => {
                     out.push(PanelEvent::Click(*id));
                     return out;
                 }
@@ -420,7 +429,7 @@ impl Panel {
             out.push(PanelEvent::Color(picker.id, picker.rgb()));
             return out;
         }
-        state.hot = self.controls.iter().find(|c| inside(&c.rect(), p)).and_then(Control::id);
+        state.hot = self.controls.iter().find(|c| c.holds(p)).and_then(Control::id);
         out
     }
 

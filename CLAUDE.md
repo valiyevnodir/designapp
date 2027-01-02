@@ -92,7 +92,7 @@ ROADMAP number 1 (small fixes) is done and merged (pull request 2, 27 Dec 2026, 
 
 ROADMAP number 2 (project canvas: several frames and books in one file) is done and merged (pull request 3, 29 Dec 2026, see `project-canvas.md`).
 
-**Now: version history** (ROADMAP number 3) is built on `feature/version-history` and tested by the owner except the graph view (2 Jan 2027; see `version-history.md`). `fix/text-grid-names-menus` (three small fixes, tested by the owner) is merged into it.
+**Now: version history** (ROADMAP number 3) is built on `feature/version-history` and tested by the owner except the rebuilt, fixed graph (2 Jan 2027; see `version-history.md`). `fix/text-grid-names-menus` (three small fixes, tested by the owner) is merged into it.
 
 **What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 

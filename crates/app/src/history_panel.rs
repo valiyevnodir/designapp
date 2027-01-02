@@ -9,7 +9,7 @@ use crate::App;
 use document::describe::{Did, Kind, What};
 use document::history::Version;
 use document::model::Id;
-use editor::history_view::{graph, local, rows, Filter, Fold, Lanes, Row};
+use editor::history_view::{graph, local, rows, Dot, Filter, Fold, Graph, Row};
 use editor::session::Keeping;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -24,6 +24,9 @@ const CLEAR: u32 = 4003;
 const NAME: u32 = 4004;
 const GRAPH: u32 = 4005;
 const HOW_LONG: u32 = 4006;
+const WIDEN: u32 = 4007;
+const LANES_LEFT: u32 = 4008;
+const LANES_RIGHT: u32 = 4009;
 /// A row, its fold arrow and its menu button: these plus its place.
 const ROW: u32 = 2_000_000;
 const FOLD: u32 = 3_000_000;
@@ -50,21 +53,31 @@ const LANE: f64 = 13.0;
 const LINE_W: f64 = 2.0;
 const DOT: f64 = 3.5;
 /// The lanes' colours, readable on light and dark.
-const COLORS: [render::ui::Rgba; 5] = [
+const COLORS: [render::ui::Rgba; editor::history_view::COLORS] = [
     render::ui::Rgba(0x3d, 0x8b, 0xff, 0xff),
     render::ui::Rgba(0xe8, 0x8a, 0x1a, 0xff),
     render::ui::Rgba(0x2f, 0xa8, 0x6b, 0xff),
     render::ui::Rgba(0xc0, 0x5a, 0xd6, 0xff),
     render::ui::Rgba(0xd9, 0x4f, 0x5c, 0xff),
+    render::ui::Rgba(0x1f, 0xa6, 0xb8, 0xff),
+    render::ui::Rgba(0xa8, 0x8b, 0x2c, 0xff),
+    render::ui::Rgba(0xe0, 0x6a, 0xa8, 0xff),
 ];
+/// The words beside the graph keep at least this much; some lanes are always
+/// shown, and the canvas keeps its part of the window.
+const TEXT_W: f64 = 190.0;
+const LANES_LEAST: usize = 3;
+const CANVAS_LEFT: f64 = 280.0;
 
-/// The rows, and beside each (as a graph) its lanes; how many are used.
-type Rows = Rc<(Vec<Row>, Vec<Lanes>, usize)>;
+/// The rows, with the graph beside them (a list: no lanes).
+type Rows = Rc<Graph>;
 
 #[derive(Default)]
 pub struct HistoryPanel {
     pub open: bool,
     scroll: f64,
+    /// The first lane shown, when not all fit.
+    lane: usize,
     filter: u8,
     folds: HashSet<Fold>,
     /// The version whose name is being typed.
@@ -73,6 +86,12 @@ pub struct HistoryPanel {
     menu_for: Option<(u64, Vec<Id>)>,
     /// The rows as last worked out, and for what.
     known: RefCell<Option<((u64, u64, Filter, bool), Rows)>>,
+}
+
+/// The middle of a dot's lane; of one out of view: at the edge it is past.
+fn lane_x(left: f64, dot: Dot, first: usize, fit: usize) -> f64 {
+    let lane = dot.lane.clamp(first, first + fit.max(1) - 1) - first;
+    left + (lane as f64 + 0.5) * LANE - 2.0
 }
 
 fn kind_word(kind: Kind) -> String {
@@ -179,6 +198,8 @@ impl App {
         if open && self.settings.panels_hidden {
             self.toggle_panels();
         }
+        // (Its width can be another one.)
+        self.canvas_area_changed();
         if open {
             self.history_show_here();
         }
@@ -206,13 +227,14 @@ impl App {
     fn history_rows(&self) -> Rows {
         let h = &self.session.history;
         let as_graph = self.history_as_graph() && self.history_filter() == Filter::All;
-        let key = (h.changes, h.here(), self.history_filter(), as_graph);
+        // (The graph is the same wherever the document is.)
+        let key = (h.changes, if as_graph { 0 } else { h.here() }, self.history_filter(), as_graph);
         if let Some((k, r)) = &*self.history.known.borrow() {
             if *k == key {
                 return r.clone();
             }
         }
-        let made = Rc::new(if as_graph { graph(h, &self.history.folds) } else { (rows(h, self.history_filter(), &self.history.folds), Vec::new(), 0) });
+        let made = Rc::new(if as_graph { graph(h) } else { Graph { rows: rows(h, self.history_filter(), &self.history.folds), ..Graph::default() } });
         *self.history.known.borrow_mut() = Some((key, made.clone()));
         made
     }
@@ -224,18 +246,45 @@ impl App {
         *self.history.known.borrow_mut() = None;
     }
 
+    /// The panel's width while the history is open (its own: a graph of many
+    /// lines needs more room than the properties).
+    pub fn history_width(&self) -> Option<f64> {
+        let wanted = self.settings.history_width.unwrap_or(self.settings.right_panel_width);
+        self.history.open.then(|| wanted.clamp(crate::right_panel::MIN_WIDTH, self.history_widest()))
+    }
+
+    fn history_widest(&self) -> f64 {
+        let window = self.window().map_or(1200.0, |w| w.surface_size().width as f64 / w.scale_factor());
+        (window - self.left_width() - CANVAS_LEFT).max(crate::right_panel::MAX_WIDTH)
+    }
+
+    /// The first lane shown, and how many fit.
+    fn history_lanes(&self) -> (usize, usize) {
+        let lanes = self.history_rows().lanes;
+        let room = self.right_width() - 2.0 * PAD - TEXT_W;
+        let fit = ((room / LANE).floor().max(0.0) as usize).max(LANES_LEAST).min(lanes);
+        (self.history.lane.min(lanes - fit), fit)
+    }
+
     /// The list's top and bottom in the window.
     fn history_area(&self) -> (f64, f64) {
         let lines = if self.session.keeping() == Keeping::Yes { 5.0 } else { 4.0 };
+        let lines = if self.history_lanes().1 < self.history_rows().lanes { lines + 1.0 } else { lines };
         (TOOLBAR_H + 8.0 + lines * 30.0 + 8.0, self.window_size().1)
     }
 
     /// Scrolled so that the current version is in view.
     fn history_show_here(&mut self) {
         let here = self.session.history.here();
-        let at = self.history_rows().0.iter().position(|r| matches!(r, Row::Version { id, .. } if *id == here));
+        let at = self.history_rows().rows.iter().position(|r| matches!(r, Row::Version { id, .. } if *id == here));
         let (top, bottom) = self.history_area();
         let Some(y) = at.map(|i| i as f64 * LINE) else { return };
+        // Its lane too.
+        let dot = at.and_then(|i| *self.history_rows().dots.get(i)?);
+        let (first, fit) = self.history_lanes();
+        if let Some(d) = dot.filter(|d| d.lane < first || d.lane >= first + fit) {
+            self.history.lane = (d.lane + 1).saturating_sub(fit.div_ceil(2));
+        }
         if y < self.history.scroll || y + LINE > self.history.scroll + bottom - top {
             self.history.scroll = (y - (bottom - top) / 3.0).max(0.0);
         }
@@ -244,7 +293,7 @@ impl App {
     /// Scrolls by so many window pixels. False: it was at its end already.
     pub fn history_scroll(&mut self, dy: f64) -> bool {
         let (top, bottom) = self.history_area();
-        let most = (self.history_rows().0.len() as f64 * LINE + 12.0 - (bottom - top)).max(0.0);
+        let most = (self.history_rows().rows.len() as f64 * LINE + 12.0 - (bottom - top)).max(0.0);
         let new = (self.history.scroll + dy).clamp(0.0, most);
         let moved = new != self.history.scroll;
         self.history.scroll = new;
@@ -291,9 +340,27 @@ impl App {
 
         let (top, bottom) = self.history_area();
         let all = self.history_rows();
-        let (rows, lanes, used) = &*all;
-        // (Beside a graph the fold arrows need room only where they are.)
-        let left = left + *used as f64 * LANE;
+        let (rows, dots) = (&all.rows, &all.dots);
+        // Too narrow for all lines: it says so, and can be made wider.
+        let (lane, fit) = self.history_lanes();
+        if fit < all.lanes {
+            y += 30.0;
+            c.push(Control::Note { rect: [left, y, right, y + 28.0], text: tr!("history-too-narrow", count = all.lanes - fit), dim: false });
+            let mut x = right;
+            for (id, glyph, tip, can) in [(LANES_RIGHT, Icon::ChevronRight, tr!("history-lanes-right"), lane + fit < all.lanes), (LANES_LEFT, Icon::ChevronLeft, tr!("history-lanes-left"), lane > 0)] {
+                x -= 26.0;
+                if can {
+                    c.push(Control::IconButton { id, rect: [x, y + 1.0, x + 24.0, y + 27.0], icon: icon(glyph), active: false, tip });
+                }
+            }
+            if self.right_width() + 1.0 < self.history_widest() {
+                let text = tr!("history-widen");
+                let w = ui::small_label_width(&text) + 20.0;
+                c.push(Control::Button { id: WIDEN, rect: [x - 6.0 - w, y + 2.0, x - 6.0, y + 26.0], text });
+            }
+        }
+        let graph_left = left;
+        let left = left + fit as f64 * LANE;
         if rows.is_empty() {
             c.push(Control::Note { rect: [left, top, right, top + LINE], text: tr!("history-none"), dim: true });
         }
@@ -319,9 +386,15 @@ impl App {
                         let arrow = icon(if open { Icon::ChevronDown } else { Icon::ChevronRight });
                         c.push(Control::IconButton { id: FOLD + i as u32, rect: [x, y + 3.0, x + ARROW, y + LINE - 3.0], icon: arrow, active: false, tip: tr!("history-steps", count = more + 1) });
                     }
-                    let aside = if *used == 0 || fold.is_some() { ARROW + 2.0 } else { 0.0 };
+                    let aside = if all.lanes == 0 { ARROW + 2.0 } else { 0.0 };
                     let rect = [x + aside, y, right, y + LINE];
-                    let other_line = lanes.get(i).is_some_and(|l| l.dot != Some(0));
+                    let dot = dots.get(i).copied().flatten();
+                    // (Said by screen readers: which line it is on.)
+                    let spoken = dot.map_or(String::new(), |d| tr!("history-on-line", number = d.lane + 1));
+                    let dot = dot.map(|d| {
+                        let x = lane_x(graph_left, d, lane, fit);
+                        [x - LANE / 2.0 - 1.0, y, x + LANE / 2.0 + 1.0, y + LINE]
+                    });
                     if self.history.naming == Some(id) && self.right.state.editing.as_ref().is_some_and(|(e, _)| *e == NAME) {
                         c.push(Control::Field { id: NAME, rect: [rect[0], y + 1.0, right, y + LINE - 1.0], text: v.name.clone().unwrap_or_default(), label: None, scrub: false });
                         continue;
@@ -331,7 +404,7 @@ impl App {
                     let hot = self.right.state.hot;
                     let with_menu = id == here || self.focus.visible || hot == Some(ROW + i as u32) || hot == Some(MORE + i as u32);
                     let end = if with_menu { right - 26.0 } else { right };
-                    c.push(Control::Row { id: ROW + i as u32, rect: [rect[0], y, end, y + LINE], text: self.version_text(v, fold.map(|f| f.0), more), note: self.version_note(v, several), spoken: if other_line { tr!("history-on-other-line") } else { String::new() }, current: id == here, strong: v.name.is_some() });
+                    c.push(Control::Row { id: ROW + i as u32, rect: [rect[0], y, end, y + LINE], dot, text: self.version_text(v, fold.map(|f| f.0), more), note: self.version_note(v, several), spoken, current: id == here, strong: v.name.is_some() });
                     if with_menu {
                         c.push(Control::IconButton { id: MORE + i as u32, rect: [right - 24.0, y + 2.0, right, y + LINE - 2.0], icon: icon(Icon::Ellipsis), active: false, tip: tr!("history-more") });
                     }
@@ -341,52 +414,72 @@ impl App {
         Panel { controls: c }
     }
 
-    /// The graph beside the rows in view: lines, bends and dots.
+    /// The graph beside the rows in view: the lines, then the dots on them.
     pub fn history_lines(&self, out: &mut Vec<render::ui::UiItem>) {
-        use render::kurbo::{BezPath, Circle, Shape};
+        use render::kurbo::{stroke, BezPath, Circle, Shape, Stroke, StrokeOpts};
         use render::ui::UiItem;
         let all = self.history_rows();
-        let (rows, lanes, _) = &*all;
+        if all.lanes == 0 {
+            return;
+        }
         let (top, bottom) = self.history_area();
         let first = (self.history.scroll / LINE).floor() as usize;
+        let count = ((bottom - top) / LINE).floor() as usize;
         let left = self.window_size().0 - self.right_width() + PAD;
-        let x = |lane: usize| left + (lane as f64 + 0.5) * LANE - 2.0;
+        let (lane, fit) = self.history_lanes();
+        let shown = |l: usize| l >= lane && l < lane + fit;
+        let x = |l: usize| lane_x(left, Dot { lane: l, color: 0 }, lane, fit);
+        // The middle of a row (also of one out of view).
+        let middle = |row: usize| top + (row as f64 - first as f64 + 0.5) * LINE;
+        let end = top + count as f64 * LINE;
+        for e in all.edges.iter().filter(|e| e.top < first + count && e.bottom >= first && (shown(e.at.lane) || shown(e.to))) {
+            let color = COLORS[e.at.color];
+            let (a, b) = (x(e.at.lane), x(e.to));
+            let bend = a != b;
+            // Down its own lane, to the row where it ends.
+            let (from, to) = (middle(e.top), if bend { middle(e.bottom) - LINE / 2.0 } else { middle(e.bottom) });
+            let (from, to) = (from.max(top), to.min(end));
+            if shown(e.at.lane) && to > from {
+                out.push(UiItem::Rect { rect: [a - LINE_W / 2.0, from, a + LINE_W / 2.0, to], color, radius: 0.0 });
+            }
+            if bend && (first..first + count).contains(&e.bottom) {
+                let m = middle(e.bottom);
+                let mut p = BezPath::new();
+                if shown(e.at.lane) {
+                    let r = if a > b { LANE * 0.8 } else { -LANE * 0.8 };
+                    p.move_to((a, m - LINE / 2.0));
+                    p.quad_to((a, m), (a - r, m));
+                } else {
+                    p.move_to((a, m));
+                }
+                p.line_to((b, m));
+                out.push(UiItem::Shape { path: stroke(p, &Stroke::new(LINE_W), &StrokeOpts::default(), 0.1), color });
+            }
+        }
         let here = self.session.history.here();
-        for (i, l) in lanes.iter().enumerate().skip(first) {
-            let y = top + (i - first) as f64 * LINE;
-            if y + LINE > bottom {
-                break;
+        for (i, dot) in all.dots.iter().enumerate().skip(first).take(count) {
+            let Some(d) = *dot else { continue };
+            let (x, y, color) = (x(d.lane), middle(i), COLORS[d.color]);
+            let hot = self.right.state.hot == Some(ROW + i as u32);
+            let is_here = matches!(all.rows[i], Row::Version { id, .. } if id == here);
+            if !shown(d.lane) {
+                // Its line is further to that side: an arrow in its colour.
+                let s = if d.lane < lane { -1.0 } else { 1.0 };
+                let mut p = BezPath::new();
+                p.move_to((x - s * 2.5, y - 4.5));
+                p.line_to((x + s * 3.5, y));
+                p.line_to((x - s * 2.5, y + 4.5));
+                p.close_path();
+                out.push(UiItem::Shape { path: p, color });
+                continue;
             }
-            let middle = y + LINE / 2.0;
-            for (lane, &color) in COLORS.iter().enumerate() {
-                let bit = 1u8 << lane;
-                let (from, to) = (if l.up & bit != 0 { y } else { middle }, if l.down & bit != 0 { y + LINE } else { middle });
-                if to > from {
-                    out.push(UiItem::Rect { rect: [x(lane) - LINE_W / 2.0, from, x(lane) + LINE_W / 2.0, to], color, radius: 0.0 });
-                }
-                if let (true, Some(dot)) = (l.joins & bit != 0, l.dot) {
-                    // From the row's top down into the dot.
-                    let (a, b) = (x(lane), x(dot));
-                    let w = LINE_W / 2.0;
-                    let side = if a > b { 1.0 } else { -1.0 };
-                    let mut p = BezPath::new();
-                    p.move_to((a - side * w, y));
-                    p.quad_to((a - side * w, middle - w), (b, middle - w));
-                    p.line_to((b, middle + w));
-                    p.quad_to((a + side * w, middle + w), (a + side * w, y));
-                    p.close_path();
-                    out.push(UiItem::Shape { path: p, color });
-                }
+            let mut circle = |r: f64, color| out.push(UiItem::Shape { path: Circle::new((x, y), r).to_path(0.1), color });
+            if is_here {
+                // Where the document is: a ring round the dot.
+                circle(DOT + 3.0, self.theme.text);
+                circle(DOT + 1.5, self.theme.bar);
             }
-            if let Some(dot) = l.dot {
-                let mut circle = |r: f64, color| out.push(UiItem::Shape { path: Circle::new((x(dot), middle), r).to_path(0.1), color });
-                if matches!(rows[i], Row::Version { id, .. } if id == here) {
-                    // Where the document is: a ring round the dot.
-                    circle(DOT + 2.5, COLORS[dot]);
-                    circle(DOT + 1.0, self.theme.bar);
-                }
-                circle(DOT, COLORS[dot]);
-            }
+            circle(if hot && !is_here { DOT + 1.5 } else { DOT }, color);
         }
     }
 
@@ -424,6 +517,19 @@ impl App {
                 self.history.scroll = 0.0;
                 self.history_show_here();
             }
+            PanelEvent::Click(WIDEN) => {
+                let needed = 2.0 * PAD + TEXT_W + self.history_rows().lanes as f64 * LANE + 1.0;
+                self.settings.history_width = Some(needed.min(self.history_widest()));
+                if let Err(e) = self.settings.save() {
+                    eprintln!("Could not save the settings: {e}");
+                }
+                self.canvas_area_changed();
+            }
+            PanelEvent::Click(id @ (LANES_LEFT | LANES_RIGHT)) => {
+                let (lane, fit) = self.history_lanes();
+                let step = fit.div_ceil(2);
+                self.history.lane = if id == LANES_LEFT { lane.saturating_sub(step) } else { lane + step };
+            }
             PanelEvent::Choose(HOW_LONG, i) => {
                 self.session.set_keep_all(i == 1);
                 self.changed();
@@ -442,7 +548,7 @@ impl App {
             }
             PanelEvent::Click(id) if id >= ROW => {
                 let index = (id % 1_000_000) as usize;
-                let Some(&row) = self.history_rows().0.get(index) else { return };
+                let Some(&row) = self.history_rows().rows.get(index) else { return };
                 match (row, id / 1_000_000 * 1_000_000) {
                     (Row::Lines { at, .. }, _) => self.history_fold(Fold::Lines(at)),
                     (Row::Version { fold: Some((fold, _)), .. }, FOLD) => self.history_fold(fold),
@@ -460,11 +566,8 @@ impl App {
 
     /// A right click on a row.
     pub fn history_right_click(&mut self, p: (f64, f64)) {
-        let id = self.history_controls().controls.iter().find_map(|c| {
-            let r = c.rect();
-            c.id().filter(|id| (ROW..FOLD).contains(id) && p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3])
-        });
-        let row = id.and_then(|id| self.history_rows().0.get((id - ROW) as usize).copied());
+        let id = self.history_controls().controls.iter().find_map(|c| c.id().filter(|id| (ROW..FOLD).contains(id) && c.holds(p)));
+        let row = id.and_then(|id| self.history_rows().rows.get((id - ROW) as usize).copied());
         if let Some(Row::Version { id, .. }) = row {
             self.open_version_menu(id, p);
         }

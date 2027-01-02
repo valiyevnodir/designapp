@@ -1,8 +1,7 @@
 //! The version history as a list (no drawing): the line the document is on,
 //! newest first; where other lines start, one row that unfolds into them.
 //! So any number of lines fits: the list only gets longer, never wider.
-//! Or as a graph (`graph`): up to five lines side by side, the others folded
-//! the same way.
+//! Or as a graph (`graph`): every version, each line in its own lane.
 
 use document::describe::Did;
 use document::history::{History, Version};
@@ -216,130 +215,85 @@ fn with_days(out: Vec<Row>, versions: &BTreeMap<u64, Version>) -> Vec<Row> {
     with_days
 }
 
-/// At most this many lines run side by side in the graph; the others are
-/// folded into a row where they start.
-pub const LANES: usize = 5;
+/// The graph's colours are numbered; the lines take them in turn.
+pub const COLORS: usize = 8;
 
-/// What the graph shows beside a row; each bit of a number is a lane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Lanes {
-    /// The lane of the row's own version.
-    pub dot: Option<usize>,
-    /// Lines going on upwards and downwards from the row's middle.
-    pub up: u8,
-    pub down: u8,
-    /// Lines that start at this row's version: they bend into its dot.
-    pub joins: u8,
+/// Where a version's dot is: its lane (0 = the leftmost) and colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dot {
+    pub lane: usize,
+    pub color: usize,
 }
 
-/// The history as a graph: every version newest first, each on the lane of
-/// its line (0: the line the document is on). Gives the rows, what is drawn
-/// beside each, and how many lanes are used.
-pub fn graph(history: &History, open: &HashSet<Fold>) -> (Vec<Row>, Vec<Lanes>, usize) {
-    struct Line {
-        members: Vec<u64>,
-        from: u64,
-        lane: usize,
-    }
-    let tree = tree(history, open);
-    let mut shown: Vec<Line> = Vec::new();
-    // Lines waiting for a lane, the one changed last first.
-    let mut waiting = std::collections::BinaryHeap::new();
-    let mut folded: BTreeMap<u64, Vec<Vec<u64>>> = BTreeMap::new();
-    // Which stretches (from, to] of versions each lane holds.
-    let mut taken: Vec<BTreeMap<u64, u64>> = vec![BTreeMap::new(); LANES];
-    let offer = |line: &[u64], waiting: &mut std::collections::BinaryHeap<(u64, u64, Vec<u64>)>| {
-        for (i, id) in line.iter().enumerate() {
-            let on = line.get(i + 1);
-            for start in tree.after.get(id).into_iter().flatten().filter(|s| Some(*s) != on) {
-                let other = tree.line(*start);
-                waiting.push((other[other.len() - 1], *id, other));
+/// The line from a version down to the one it was made from: it runs in the
+/// version's own lane and bends into the other dot at its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Edge {
+    pub at: Dot,
+    /// The rows of the two dots.
+    pub top: usize,
+    pub bottom: usize,
+    /// The lane of the dot below.
+    pub to: usize,
+}
+
+/// The history as a graph: every version, newest first. It is a fixed
+/// picture: lanes and colours are given in the order things were done and
+/// depend only on what came before, so going to another version or adding
+/// one never changes what is already there.
+#[derive(Debug, Clone, Default)]
+pub struct Graph {
+    pub rows: Vec<Row>,
+    /// For each row (none for days).
+    pub dots: Vec<Option<Dot>>,
+    pub edges: Vec<Edge>,
+    /// How many lanes there are.
+    pub lanes: usize,
+}
+
+pub fn graph(history: &History) -> Graph {
+    let versions = history.versions();
+    let mut dots: BTreeMap<u64, Dot> = BTreeMap::new();
+    // Up to which version each lane is in use.
+    let mut until: Vec<u64> = Vec::new();
+    let mut went_on = HashSet::new();
+    let mut lines = 0;
+    for v in versions.values() {
+        let from = v.from.filter(|f| dots.contains_key(f));
+        let below = from.map(|f| dots[&f]);
+        // The first step made from a version goes on with its line, in its
+        // colour; any other starts a line.
+        let first = from.is_some_and(|f| went_on.insert(f));
+        let start = from.unwrap_or(v.id - 1);
+        // Its own lane, unless another line went through there meanwhile;
+        // else the leftmost one that is free from there on.
+        let own = below.map(|d| d.lane).filter(|&l| first && until[l] <= start);
+        let lane = own.or_else(|| until.iter().position(|&u| u <= start)).unwrap_or_else(|| {
+            until.push(0);
+            until.len() - 1
+        });
+        until[lane] = v.id;
+        let color = match below.filter(|_| first) {
+            Some(d) => d.color,
+            None => {
+                lines += 1;
+                (lines - 1) % COLORS
             }
-        }
-    };
-    let main = tree.main_line();
-    for start in tree.other_roots(main[0]) {
-        let line = tree.line(start);
-        waiting.push((line[line.len() - 1], 0, line));
-    }
-    offer(&main, &mut waiting);
-    shown.push(Line { members: main, from: 0, lane: 0 });
-    while let Some((end, from, members)) = waiting.pop() {
-        // (A line with no beginning left takes its room from its first version.)
-        let start = if from == 0 { members[0] - 1 } else { from };
-        let free = (1..LANES).find(|&l| taken[l].range(..end).next_back().is_none_or(|(_, to)| *to <= start));
-        let Some(lane) = free else {
-            folded.entry(from).or_default().push(members);
-            continue;
         };
-        taken[lane].insert(start, end);
-        offer(&members, &mut waiting);
-        shown.push(Line { members, from, lane });
+        dots.insert(v.id, Dot { lane, color });
     }
-    // The rows: every version on a lane, quick steps of one kind together.
-    let mut list: Vec<(u64, Option<(Fold, bool)>, usize)> = Vec::new();
-    for line in &shown {
-        let mut i = line.members.len();
-        while i > 0 {
-            i -= 1;
-            let first = tree.same_before(&line.members, i);
-            let (id, more) = (line.members[i], i - first);
-            let fold = Fold::Same(id);
-            let open = more > 0 && open.contains(&fold);
-            list.push((id, (more > 0).then_some((fold, open)), more));
-            if open {
-                list.extend(line.members[first..i].iter().map(|id| (*id, None, 0)));
-            }
-            i = first;
-        }
-    }
-    list.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
-    let mut out = Vec::with_capacity(list.len() + folded.len());
-    let more_lines = |at: u64, lines: &[Vec<u64>], out: &mut Vec<Row>| {
-        let open = open.contains(&Fold::Lines(at));
-        out.push(Row::Lines { at, depth: 0, count: lines.len(), open });
-        if open {
-            lines.iter().for_each(|l| tree.folded_line(l, 1, out));
-        }
-    };
-    for (id, fold, more) in list {
-        if let Some(lines) = folded.get(&id) {
-            more_lines(id, lines, &mut out);
-        }
-        out.push(Row::Version { id, depth: 0, fold, more });
-    }
-    if let Some(lines) = folded.get(&0) {
-        more_lines(0, lines, &mut out);
-    }
-    let out = with_days(out, tree.versions);
-    // The lines beside them.
-    let at: std::collections::HashMap<u64, usize> = out.iter().enumerate().filter_map(|(i, r)| if let Row::Version { id, depth: 0, .. } = r { Some((*id, i)) } else { None }).collect();
-    let mut lanes = vec![Lanes::default(); out.len()];
-    for line in &shown {
-        let bit = 1u8 << line.lane;
-        let Some(&top) = at.get(&line.members[line.members.len() - 1]) else { continue };
-        let mut last = top;
-        for i in line.members.iter().filter_map(|m| at.get(m)) {
-            lanes[*i].dot = Some(line.lane);
-            last = last.max(*i);
-        }
-        let join = at.get(&line.from).copied();
-        let bottom = join.unwrap_or(last);
-        for (i, l) in lanes.iter_mut().enumerate().take(bottom + 1).skip(top) {
-            if Some(i) == join {
-                l.joins |= bit;
-                continue;
-            }
-            if i > top {
-                l.up |= bit;
-            }
-            if i < bottom {
-                l.down |= bit;
-            }
-        }
-    }
-    let used = shown.iter().map(|l| l.lane + 1).max().unwrap_or(1);
-    (out, lanes, used)
+    let rows = versions.keys().rev().map(|&id| Row::Version { id, depth: 0, fold: None, more: 0 }).collect();
+    let rows = with_days(rows, versions);
+    let id_of = |r: &Row| if let Row::Version { id, .. } = r { Some(*id) } else { None };
+    let at: std::collections::HashMap<u64, usize> = rows.iter().enumerate().filter_map(|(i, r)| Some((id_of(r)?, i))).collect();
+    let edges = versions
+        .values()
+        .filter_map(|v| {
+            let from = v.from?;
+            Some(Edge { at: dots[&v.id], top: at[&v.id], bottom: *at.get(&from)?, to: dots.get(&from)?.lane })
+        })
+        .collect();
+    Graph { dots: rows.iter().map(|r| id_of(r).map(|id| dots[&id])).collect(), rows, edges, lanes: until.len() }
 }
 
 /// A moment on this computer's clock.
@@ -442,49 +396,37 @@ mod tests {
         assert_eq!(rows(&h, Filter::All, &HashSet::from([Fold::Lines(1)])).len(), 19_997 + 4);
     }
 
-    fn graph_ids(rows: &[Row], lanes: &[Lanes]) -> Vec<(u64, usize)> {
-        rows.iter().zip(lanes).filter_map(|(r, l)| if let Row::Version { id, .. } = r { Some((*id, l.dot?)) } else { None }).collect()
+    fn places(g: &Graph) -> Vec<(u64, usize, usize)> {
+        g.rows.iter().zip(&g.dots).filter_map(|(r, d)| if let Row::Version { id, .. } = r { d.map(|d| (*id, d.lane, d.color)) } else { None }).collect()
     }
 
     #[test]
-    fn the_graph_puts_each_line_on_its_lane() {
-        // 1 - 2 - 5 (here); 2 - 3 - 4; 5 is the newest.
+    fn the_graph_gives_each_line_a_lane_and_a_colour() {
+        // 1 - 2 - 3 - 4; from 2: 5 - 6; from 6, after 6 went on to 7: 8.
         let list = vec![
             version(1, None, 1000, Did::Start),
             version(2, Some(1), 1010, Did::Added),
-            version(3, Some(2), 1020, Did::Typed),
-            version(4, Some(3), 1030, Did::Look),
+            version(3, Some(2), 1020, Did::Moved),
+            version(4, Some(3), 1021, Did::Moved),
             version(5, Some(2), 1040, Did::Deleted),
+            version(6, Some(5), 1050, Did::Deleted),
+            version(7, Some(6), 1060, Did::Deleted),
+            version(8, Some(6), 1070, Did::Deleted),
         ];
-        let h = History::from_file(list, Some(5), 5);
-        let (rows, lanes, used) = graph(&h, &HashSet::new());
-        assert_eq!((graph_ids(&rows, &lanes), used), (vec![(5, 0), (4, 1), (3, 1), (2, 0), (1, 0)], 2));
-        // (Row 0 is the day.)
-        assert_eq!(lanes[0], Lanes::default());
-        assert_eq!(lanes[1], Lanes { dot: Some(0), up: 0, down: 1, joins: 0 });
-        assert_eq!(lanes[2], Lanes { dot: Some(1), up: 1, down: 3, joins: 0 });
-        assert_eq!(lanes[3], Lanes { dot: Some(1), up: 3, down: 3, joins: 0 });
-        assert_eq!(lanes[4], Lanes { dot: Some(0), up: 1, down: 1, joins: 2 });
-        assert_eq!(lanes[5], Lanes { dot: Some(0), up: 1, down: 0, joins: 0 });
+        let g = graph(&History::from_file(list, Some(5), 8));
+        // (8 can use the lane of 4 again: that line ended before 6.)
+        assert_eq!(places(&g), [(8, 0, 2), (7, 1, 1), (6, 1, 1), (5, 1, 1), (4, 0, 0), (3, 0, 0), (2, 0, 0), (1, 0, 0)]);
+        assert_eq!(g.lanes, 2);
+        // Row 0 is the day.
+        assert!(g.edges.contains(&Edge { at: Dot { lane: 1, color: 1 }, top: 4, bottom: 7, to: 0 }));
+        assert!(g.edges.contains(&Edge { at: Dot { lane: 0, color: 2 }, top: 1, bottom: 3, to: 1 }));
     }
 
+    /// Trees made by chance, one step at a time, going anywhere in between:
+    /// what is drawn never changes, nothing is missing, and no two lines lie
+    /// on each other.
     #[test]
-    fn more_lines_than_lanes_are_folded_and_open() {
-        let mut list = vec![version(1, None, 100, Did::Start)];
-        list.extend((2..20_000).map(|id| version(id, Some(1), 100 + id, Did::Moved)));
-        let h = History::from_file(list, Some(5), 19_999);
-        let (rows, lanes, used) = graph(&h, &HashSet::new());
-        assert_eq!(used, LANES);
-        assert_eq!(graph_ids(&rows, &lanes), [(19_999, 1), (19_998, 2), (19_997, 3), (19_996, 4), (5, 0), (1, 0)]);
-        assert!(rows.contains(&Row::Lines { at: 1, depth: 0, count: 19_993, open: false }));
-        let (rows, _, _) = graph(&h, &HashSet::from([Fold::Lines(1)]));
-        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Version { .. })).count(), 19_999);
-    }
-
-    /// Trees made by chance: nothing is missing, no two lines share a lane
-    /// at the same row, and every line ends in a dot.
-    #[test]
-    fn any_tree_gives_a_sound_graph() {
+    fn the_graph_is_a_fixed_picture() {
         let mut x: u64 = 88_172_645_463_325_252;
         let mut chance = |n: u64| {
             x ^= x << 13;
@@ -492,39 +434,48 @@ mod tests {
             x ^= x << 17;
             x % n
         };
-        for _ in 0..200 {
-            let n = 2 + chance(60);
+        for _ in 0..60 {
             let mut list = vec![version(1, None, 0, Did::Start)];
-            for id in 2..=n {
-                let from = if chance(3) > 0 { id - 1 } else { 1 + chance(id - 1) };
-                // (Some lost their beginning.)
-                let from = (chance(25) > 0).then_some(from);
-                list.push(version(id, from, id * 50, if chance(2) == 0 { Did::Moved } else { Did::Typed }));
-            }
-            let h = History::from_file(list, Some(1 + chance(n)), n);
-            let mut open = HashSet::new();
-            let (rows, lanes, used) = graph(&h, &open);
-            assert!(used <= LANES && rows.len() == lanes.len());
-            for (i, l) in lanes.iter().enumerate() {
-                let next = lanes.get(i + 1).copied().unwrap_or_default();
-                assert_eq!(l.down, next.up | next.joins, "what goes down arrives below");
-                assert_eq!(next.up & next.joins, 0);
-                if let Some(d) = l.dot {
-                    assert_eq!(l.joins & (1 << d), 0);
-                } else {
-                    assert_eq!((l.up, l.joins), (l.down, 0), "lines only pass");
+            let mut before: Vec<(u64, usize, usize)> = Vec::new();
+            for id in 1..=50u64 {
+                if id > 1 {
+                    let from = if chance(3) > 0 { id - 1 } else { 1 + chance(id - 1) };
+                    list.push(version(id, (chance(25) > 0).then_some(from), id * 50, if chance(2) == 0 { Did::Moved } else { Did::Typed }));
+                }
+                let g = graph(&History::from_file(list.clone(), Some(1 + chance(id)), id));
+                let now = places(&g);
+                assert_eq!(now.len() as u64, id, "every version has its row");
+                assert_eq!(now[1..], before[..], "nothing moved or changed its colour");
+                before = now;
+                // Each lane holds at most one line between any two rows.
+                let mut held = HashSet::new();
+                for e in &g.edges {
+                    assert!(e.top < e.bottom);
+                    assert!((e.top..e.bottom).all(|row| held.insert((e.at.lane, row))));
+                    let passed = g.dots[e.top + 1..e.bottom].iter().flatten();
+                    assert!(passed.into_iter().all(|d| d.lane != e.at.lane), "no line runs through another's dot");
                 }
             }
-            // Everything unfolded: every version once.
-            for id in 0..=n {
-                open.extend([Fold::Same(id), Fold::Lines(id), Fold::Line(id)]);
-            }
-            for rows in [graph(&h, &open).0, super::rows(&h, Filter::All, &open)] {
-                let mut all: Vec<u64> = ids(&rows).iter().map(|r| r.0).collect();
-                all.sort();
-                assert_eq!(all, (1..=n).collect::<Vec<_>>());
-            }
         }
+    }
+
+    #[test]
+    fn a_graph_of_many_lines_is_quick() {
+        let mut list = vec![version(1, None, 100, Did::Start)];
+        list.extend((2..5_000).map(|id| version(id, Some(1), 100 + id, Did::Moved)));
+        let g = graph(&History::from_file(list, Some(5), 4_999));
+        assert_eq!((g.lanes, g.edges.len()), (4_998, 4_998));
+    }
+
+    /// The list, for any tree: every version once when all is unfolded.
+    #[test]
+    fn nothing_is_missing_in_the_list() {
+        let list: Vec<Version> = (1..=60u64).map(|id| version(id, (id % 13 != 1).then(|| if id % 3 == 0 { id / 2 } else { id - 1 }), id * 50, Did::Moved)).collect();
+        let h = History::from_file(list, Some(20), 60);
+        let open = (0..=60).flat_map(|id| [Fold::Same(id), Fold::Lines(id), Fold::Line(id)]).collect();
+        let mut all: Vec<u64> = ids(&rows(&h, Filter::All, &open)).iter().map(|r| r.0).collect();
+        all.sort();
+        assert_eq!(all, (1..=60).collect::<Vec<_>>());
     }
 
     #[test]

@@ -170,7 +170,10 @@ impl App {
         if self.settings.panels_hidden {
             0.0
         } else {
-            self.settings.right_panel_width.clamp(MIN_WIDTH, MAX_WIDTH)
+            match self.history_width() {
+                Some(w) => w,
+                None => self.settings.right_panel_width.clamp(MIN_WIDTH, MAX_WIDTH),
+            }
         }
     }
 
@@ -494,7 +497,12 @@ impl App {
 
     pub fn right_moved(&mut self, p: (f64, f64)) {
         if let Some((start_x, start_w)) = self.right.resizing {
-            self.settings.right_panel_width = (start_w - (p.0 - start_x)).clamp(MIN_WIDTH, MAX_WIDTH);
+            let width = start_w - (p.0 - start_x);
+            if self.history_open() {
+                self.settings.history_width = Some(width.max(MIN_WIDTH));
+            } else {
+                self.settings.right_panel_width = width.clamp(MIN_WIDTH, MAX_WIDTH);
+            }
             self.canvas_area_changed();
             return;
         }

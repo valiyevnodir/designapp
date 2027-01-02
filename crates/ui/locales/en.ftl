@@ -228,7 +228,14 @@ history-30-days = 30 days in full
 history-everything = Everything
 history-show-list = Show as a list
 history-show-graph = Show as a graph
-history-on-other-line = on another line
+history-on-line = line { $number }
+history-too-narrow = { $count ->
+    [one] 1 line doesn’t fit
+   *[other] { $count } lines don’t fit
+}
+history-widen = Widen
+history-lanes-left = Show the lines further left
+history-lanes-right = Show the lines further right
 history-all = All
 history-this-canvas = This canvas
 history-named = Named

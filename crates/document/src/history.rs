@@ -109,6 +109,7 @@ impl Default for History {
         let first = Version { id: 1, from: None, time: now(), what: Did::Start.into(), canvas: None, name: None, state: None };
         History {
             at_edge: false,
+            grow: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             last_serial: 0,

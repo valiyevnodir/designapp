@@ -217,6 +217,125 @@ image-remove = Remove
 image-add = Add image…
 file-save-copy = Save a copy
 
+## Version history
+
+bar-history = Version history
+menu-history = Version history
+history-title = Version history
+history-close = Close the version history
+history-keep = Keep in the file
+history-30-days = 30 days in full
+history-everything = Everything
+history-show-list = Show as a list
+history-show-graph = Show as a graph
+history-on-line = line { $number }
+history-too-narrow = { $count ->
+    [one] 1 line doesn’t fit
+   *[other] { $count } lines don’t fit
+}
+history-widen = Widen
+history-lanes-left = Show the lines further left
+history-lanes-right = Show the lines further right
+history-all = All
+history-this-canvas = This canvas
+history-named = Named
+history-clear = Clear old versions…
+history-none = Nothing here yet
+history-more = More for this version
+history-steps = { $count } steps
+history-times = { $what } × { $count }
+history-line = { $what } ({ $count } steps)
+history-lines = { $count ->
+    [one] 1 other line
+   *[other] { $count } other lines
+}
+history-today = Today
+history-yesterday = Yesterday
+history-day = { $day } { $month }
+history-day-year = { $day } { $month } { $year }
+month-1 = January
+month-2 = February
+month-3 = March
+month-4 = April
+month-5 = May
+month-6 = June
+month-7 = July
+month-8 = August
+month-9 = September
+month-10 = October
+month-11 = November
+month-12 = December
+history-about = { $did }: { $what }
+history-objects = { $count } objects
+history-start = Start
+history-added = Added
+history-deleted = Deleted
+history-moved = Moved
+history-resized = Resized
+history-turned = Turned
+history-look = Look
+history-typed = Typed text
+history-text-look = Text look
+history-renamed = Renamed
+history-switched = Hidden or locked
+history-page-added = Page added
+history-page-deleted = Page deleted
+history-page-moved = Page moved
+history-page-settings = Page settings
+history-text-styles = Text styles
+history-masters = Masters
+history-guides = Guides
+history-canvas-added = Canvas added
+history-canvas-deleted = Canvas deleted
+history-canvas-moved = Canvas moved
+history-canvas-back = Brought back
+history-changed = Changed
+history-kind-group = group
+history-kind-frame = frame
+history-kind-rect = rectangle
+history-kind-ellipse = ellipse
+history-kind-picture = picture
+history-kind-line = line
+history-kind-shape = shape
+history-kind-text = text
+history-kind-object = object
+history-go = Go back to this
+history-only = Bring back only “{ $name }”
+history-beside = Put “{ $name }” beside as a new canvas
+history-set-name = Name this version…
+history-rename = Rename this version…
+history-delete-step = Delete this step…
+history-delete-from = Delete from this step on…
+history-delete-line = Delete this whole branch…
+history-delete-ask = Delete from the history?
+history-delete-text = { $count ->
+    [one] 1 step goes away
+   *[other] { $count } steps go away
+} for good. This cannot be undone.
+history-delete-named = Named versions go too: { $names }.
+history-delete-here = You are on it now, so you go to the step before it.
+history-delete-do = Delete
+history-off = Stop keeping the history in the file?
+history-off-text = The versions already in the file can stay there, or be deleted from it. This window remembers everything until you close the document.
+history-off-keep = Keep them
+history-off-delete = Delete them
+history-clear-ask = Clear old versions?
+history-clear-text = { $count ->
+    [one] 1 version goes away
+   *[other] { $count } versions go away
+} for good. The file gets about { $size } smaller. Named versions and the document as it is now stay.
+history-clear-text-window = { $count ->
+    [one] 1 version goes away
+   *[other] { $count } versions go away
+} for good. Named versions and the document as it is now stay.
+history-clear-do = Clear
+history-nothing-to-clear = There are no old versions to clear.
+history-lost = The version history could not be read any more. The document itself is saved.
+copy-history = Save a copy
+copy-history-text = Should the copy hold the version history? Whoever gets it could then look at earlier versions.
+copy-without-history = Without history
+copy-with-history = With history
+
 ## Save problems
 
 problem-no-library = No library folder has been chosen.

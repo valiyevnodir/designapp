@@ -170,7 +170,10 @@ impl App {
         if self.settings.panels_hidden {
             0.0
         } else {
-            self.settings.right_panel_width.clamp(MIN_WIDTH, MAX_WIDTH)
+            match self.history_width() {
+                Some(w) => w,
+                None => self.settings.right_panel_width.clamp(MIN_WIDTH, MAX_WIDTH),
+            }
         }
     }
 
@@ -232,6 +235,9 @@ impl App {
 
     /// The panel's controls as they are now (scrolled).
     pub fn right_controls(&self) -> Panel {
+        if self.history_open() {
+            return self.history_controls();
+        }
         let mut c = Vec::new();
         let width = self.right_width();
         if width <= 0.0 {
@@ -491,7 +497,12 @@ impl App {
 
     pub fn right_moved(&mut self, p: (f64, f64)) {
         if let Some((start_x, start_w)) = self.right.resizing {
-            self.settings.right_panel_width = (start_w - (p.0 - start_x)).clamp(MIN_WIDTH, MAX_WIDTH);
+            let width = start_w - (p.0 - start_x);
+            if self.history_open() {
+                self.settings.history_width = Some(width.max(MIN_WIDTH));
+            } else {
+                self.settings.right_panel_width = width.clamp(MIN_WIDTH, MAX_WIDTH);
+            }
             self.canvas_area_changed();
             return;
         }
@@ -537,8 +548,9 @@ impl App {
 
     fn right_moved_now(&mut self, p: (f64, f64)) {
         let panel = self.right_controls();
+        let hot = self.right.state.hot;
         let events = panel.moved(&mut self.right.state, p);
-        let had = !events.is_empty();
+        let had = !events.is_empty() || (hot != self.right.state.hot && self.history_open());
         self.right_events(events);
         if had {
             self.redraw();
@@ -612,6 +624,10 @@ impl App {
 
     pub fn right_scroll(&mut self, dy_lines: Option<f64>, dy_pixels: Option<f64>) {
         let dy = dy_lines.map(|l| l * WHEEL_STEP).or(dy_pixels.map(|p| p * TOUCHPAD_SPEED)).unwrap_or(0.0);
+        if self.history_open() {
+            self.history_scroll(-dy);
+            return;
+        }
         self.right.scroll = (self.right.scroll - dy).clamp(0.0, 2000.0);
         // Never further than the last control.
         let (_, h) = self.window_size();
@@ -721,6 +737,10 @@ impl App {
 
     pub fn right_events(&mut self, events: Vec<PanelEvent>) {
         for e in events {
+            if self.history_open() {
+                self.history_event(e);
+                continue;
+            }
             match e {
                 PanelEvent::Commit(id, text) if crate::page_panel::is_page_id(id) => self.page_commit(id, &text),
                 PanelEvent::ScrubStart(id) if crate::page_panel::is_page_id(id) => {
@@ -734,7 +754,7 @@ impl App {
                     // The previous change of this drag is taken back first.
                     let session = &mut self.session;
                     if self.right.live_step {
-                        let _ = session.history.undo(&mut session.doc);
+                        let _ = session.history.take_back(&mut session.doc);
                         self.right.live_step = false;
                     }
                     let command = if let Some(n0) = self.right.scrub_count {
@@ -810,7 +830,7 @@ impl App {
                 PanelEvent::Scrub(id, dx) if crate::layout_panel::is_layout_id(id) => {
                     let session = &mut self.session;
                     if self.right.live_step {
-                        let _ = session.history.undo(&mut session.doc);
+                        let _ = session.history.take_back(&mut session.doc);
                         self.right.live_step = false;
                     }
                     let changes = if let Some(n0) = self.right.scrub_count {
@@ -1133,7 +1153,7 @@ impl App {
         let reference = self.canvas.tool.reference;
         let session = &mut self.session;
         if self.right.live_step {
-            let _ = session.history.undo(&mut session.doc);
+            let _ = session.history.take_back(&mut session.doc);
             self.right.live_step = false;
         }
         match props::apply(&mut session.doc, &mut session.history, &ids, reference, change) {
@@ -1177,6 +1197,9 @@ impl App {
                 })
                 .collect(),
         };
+        if self.history_open() {
+            self.history_lines(&mut out.panel);
+        }
         out.panel.extend(visible.draw(&self.right.state, &self.theme));
         // The drawn pointer of a locked label drag.
         if let (true, Some((x, y))) = (self.right.scrub_locked, self.right.fake_pointer) {

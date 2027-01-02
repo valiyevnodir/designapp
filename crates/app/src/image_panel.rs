@@ -156,7 +156,7 @@ impl App {
     fn apply_objects(&mut self, objects: Vec<Object>, live: bool) {
         let session = &mut self.session;
         if live && self.right.live_step {
-            let _ = session.history.undo(&mut session.doc);
+            let _ = session.history.take_back(&mut session.doc);
             self.right.live_step = false;
         }
         if objects.is_empty() {
@@ -188,7 +188,7 @@ impl App {
         // (A drag: from the objects as they were before it.)
         if live && self.right.live_step {
             let session = &mut self.session;
-            let _ = session.history.undo(&mut session.doc);
+            let _ = session.history.take_back(&mut session.doc);
             self.right.live_step = false;
         }
         let objects = self.each_pictured(|_, o| {

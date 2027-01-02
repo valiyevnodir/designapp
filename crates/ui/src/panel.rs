@@ -40,6 +40,11 @@ pub enum Control {
     Section { id: u32, rect: [f64; 4], text: String, open: bool },
     /// A button with a short text (also a list opener: "A4 · 210 × 297 mm ▾").
     Button { id: u32, rect: [f64; 4], text: String },
+    /// A row of a list: a text, a dim note at its right end; the current one
+    /// is marked, a `strong` one stands out.
+    /// `spoken`: what only screen readers add. `dot`: a mark beside it that
+    /// can be pressed like the row (the window draws it).
+    Row { id: u32, rect: [f64; 4], dot: Option<[f64; 4]>, text: String, note: String, spoken: String, current: bool, strong: bool },
     /// A slider from `min` to `max` (None = mixed values: no knob).
     Slider { id: u32, rect: [f64; 4], min: f64, max: f64, value: Option<f64> },
 }
@@ -54,9 +59,15 @@ impl Control {
             | Control::IconButton { id, .. }
             | Control::Section { id, .. }
             | Control::Button { id, .. }
+            | Control::Row { id, .. }
             | Control::Slider { id, .. } => Some(*id),
             _ => None,
         }
+    }
+
+    /// Is a point on it (of a row: also on its dot)?
+    pub fn holds(&self, p: (f64, f64)) -> bool {
+        inside(&self.rect(), p) || matches!(self, Control::Row { dot: Some(d), .. } if inside(d, p))
     }
 
     pub fn rect(&self) -> [f64; 4] {
@@ -70,6 +81,7 @@ impl Control {
             | Control::IconButton { rect, .. }
             | Control::Section { rect, .. }
             | Control::Button { rect, .. }
+            | Control::Row { rect, .. }
             | Control::Slider { rect, .. } => *rect,
         }
     }
@@ -368,6 +380,10 @@ impl Panel {
                     out.push(PanelEvent::Click(*id));
                     return out;
                 }
+                Control::Row { id, .. } if c.holds(p) => {
+                    out.push(PanelEvent::Click(*id));
+                    return out;
+                }
                 Control::Slider { id, rect, min, max, .. } if inside(rect, p) => {
                     state.slide = Some(*id);
                     out.push(PanelEvent::Slide(*id, slider_value(rect, *min, *max, p.0)));
@@ -413,7 +429,7 @@ impl Panel {
             out.push(PanelEvent::Color(picker.id, picker.rgb()));
             return out;
         }
-        state.hot = self.controls.iter().find(|c| inside(&c.rect(), p)).and_then(Control::id);
+        state.hot = self.controls.iter().find(|c| c.holds(p)).and_then(Control::id);
         out
     }
 
@@ -458,6 +474,20 @@ impl Panel {
                         Some((_, field)) => out.extend(field.draw(*rect, true, theme)),
                         None => out.extend(TextField::small(text.clone()).draw(*rect, false, theme)),
                     }
+                }
+                Control::Row { id, rect, text, note, current, strong, .. } => {
+                    if *current {
+                        out.push(UiItem::Rect { rect: *rect, color: theme.active, radius: 5.0 });
+                    } else if state.hot == Some(*id) {
+                        out.push(UiItem::Rect { rect: *rect, color: theme.hover, radius: 5.0 });
+                    }
+                    let (main, dim) = if *current { (theme.active_text, theme.active_text) } else { (theme.text, theme.dim) };
+                    let note_w = label_width(note);
+                    let x = rect[2] - 6.0 - note_w;
+                    out.push(UiItem::Text { x, y: text_y(rect), size: text_size(), weight: 400, color: dim, text: note.clone() });
+                    let weight = if *strong { 700 } else { 400 };
+                    let text = fit(text, x - 8.0 - rect[0] - 6.0, text_size(), weight as _);
+                    out.push(UiItem::Text { x: rect[0] + 6.0, y: text_y(rect), size: text_size(), weight, color: main, text });
                 }
                 Control::Toggle { rect, label, on, .. } => {
                     // A small switch: a rounded track with a knob.

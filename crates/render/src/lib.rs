@@ -7,12 +7,14 @@ pub use small_text::prepare as prepare_text;
 pub mod ui;
 pub mod viewport;
 pub use viewport::Viewport;
+/// Shapes for `ui::UiItem::Shape`.
+pub use vello_cpu::kurbo;
 
 use document::geometry::{ellipse_segments, rect_segments};
 use document::model::{Color, Document, Object, ObjectKind, Page, Point, Segment, StrokePlace, Style};
 use document::units::Length;
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{self, BezPath, Join, Rect};
+use vello_cpu::kurbo::{BezPath, Join, Rect};
 use vello_cpu::peniko::Fill;
 use std::cell::RefCell;
 use std::collections::HashMap;

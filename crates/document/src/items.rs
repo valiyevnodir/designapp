@@ -325,7 +325,7 @@ impl Document {
     pub(crate) fn before_change(&self, command: &Command) -> Option<Before> {
         fn sets_own(c: &Command) -> bool {
             match c {
-                Command::SetOwn { .. } => true,
+                Command::SetOwn { .. } | Command::SetWhole { .. } => true,
                 Command::Batch(all) => all.iter().any(sets_own),
                 _ => false,
             }
@@ -513,6 +513,137 @@ pub fn snapshot(doc: &Document) -> Option<Item> {
     })
 }
 
+/// New IDs for an item's pages and objects. (Its own versions of masters
+/// keep the shared ones' IDs.) Linked frames keep pointing at each other.
+fn new_ids(doc: &mut Document, item: &mut Item) {
+    let mut new_ids = std::collections::HashMap::new();
+    for page in &mut item.pages {
+        page.id = doc.new_id();
+        for o in &mut page.objects {
+            let mut old = Vec::new();
+            crate::model::for_each_object(std::slice::from_ref(o), &mut |x| old.push(x.id));
+            doc.renumber(o);
+            let mut i = 0;
+            crate::model::for_each_object(std::slice::from_ref(o), &mut |x| {
+                new_ids.insert(old[i], x.id);
+                i += 1;
+            });
+        }
+    }
+    crate::flow::renamed(&mut item.pages, &new_ids);
+}
+
+/// `now` with one item as it was in `then` (another version of the same
+/// file): in the place of the one it is now, or (`beside`: its name) as a
+/// new item. Shared styles, masters, unit and ppi that are different now
+/// become its own; those deleted since come back. None: `then` has no such
+/// item, or (in its place) `now` has none.
+pub fn with_item_from(now: &Document, then: &Document, id: Id, beside: Option<String>) -> Option<Document> {
+    let mut new = now.clone();
+    new.leave_editing();
+    let mut then = then.clone();
+    then.leave_editing();
+    let index = then.item_index(id)?;
+    then.activate(index);
+    let here = new.item_index(id);
+    if beside.is_none() && here.is_none() {
+        return None;
+    }
+    // The versions shared now (the active item may show its own).
+    let shared = |list: &[TextStyle], own: &[TextStyle]| -> Vec<TextStyle> { list.iter().map(|s| own.iter().find(|o| o.id == s.id).unwrap_or(s).clone()).collect() };
+    let styles = shared(&new.text_styles, &new.own.styles);
+    let masters: Vec<Master> = new.masters.iter().map(|m| new.own.masters.iter().find(|o| o.id == m.id).unwrap_or(m).clone()).collect();
+    let unit = new.own.unit.unwrap_or(new.display_unit);
+    let ppi = new.own.ppi.map_or(new.ppi, |p| p.ppi);
+    let own = Own {
+        unit: (then.display_unit != unit).then_some(then.display_unit),
+        ppi: (then.ppi != ppi).then_some(OwnPpi { ppi: then.ppi }),
+        styles: then.text_styles.iter().filter(|s| styles.iter().any(|t| t.id == s.id && t != *s)).cloned().collect(),
+        masters: then.masters.iter().filter(|m| masters.iter().any(|t| t.id == m.id && !same_master(m, t))).cloned().collect(),
+    };
+    new.text_styles.extend(then.text_styles.iter().filter(|s| !styles.iter().any(|t| t.id == s.id)).cloned());
+    let back: Vec<Master> = then.masters.iter().filter(|m| !masters.iter().any(|t| t.id == m.id) && then.pages.iter().any(|p| p.master == Some(m.id))).cloned().collect();
+    new.masters.extend(back);
+    let mut item = Item {
+        info: then.item.clone(),
+        page_size: then.page_size,
+        facing_pages: then.facing_pages,
+        margins: then.margins,
+        grid: then.grid,
+        bleed: then.bleed,
+        pages: then.pages.clone(),
+        own,
+        text_use: TextUse::default(),
+    };
+    if let Some(name) = beside {
+        // (Loose objects have one holder in a file: theirs cannot be beside.)
+        if item.info.loose {
+            return None;
+        }
+        let (command, id) = insert_copy(&mut new, item, CopyTo::Beside);
+        command.apply(&mut new).ok()?;
+        let index = new.item_index(id)?;
+        new.activate(index);
+        new.item.name = name;
+        return Some(new);
+    }
+    let here = here?;
+    // It keeps the place and name it has now.
+    let info = new.items().nth(here)?.0.clone();
+    item.info = info;
+    // Take out what is there now.
+    if here == new.place {
+        new.waiting.insert(here, item);
+        new.activate(here + 1);
+        // (The old one waits where it was.)
+        new.waiting.remove(here);
+        new.place = here;
+    } else {
+        let at = if here < new.place { here } else { here - 1 };
+        new.waiting[at] = item;
+        new.activate(here);
+    }
+    // An object that is on another canvas now cannot have the same ID twice.
+    let mut mine = Vec::new();
+    for p in &new.pages {
+        mine.push(p.id);
+        crate::model::for_each_object(&p.objects, &mut |o| mine.push(o.id));
+    }
+    let mut others = std::collections::HashSet::new();
+    for i in &new.waiting {
+        for p in &i.pages {
+            others.insert(p.id);
+            crate::model::for_each_object(&p.objects, &mut |o| {
+                others.insert(o.id);
+            });
+        }
+    }
+    new.next_id = new.next_id.max(then.next_id);
+    if mine.iter().any(|id| others.contains(id)) {
+        let mut me = snapshot_pages(&mut new);
+        new_ids(&mut new, &mut me);
+        new.pages = me.pages;
+    }
+    let place = new.place;
+    place_text_of(&mut new, place);
+    Some(new)
+}
+
+/// The active item's pages, taken out for `new_ids`.
+fn snapshot_pages(doc: &mut Document) -> Item {
+    Item {
+        info: doc.item.clone(),
+        page_size: doc.page_size,
+        facing_pages: doc.facing_pages,
+        margins: doc.margins,
+        grid: doc.grid,
+        bleed: doc.bleed,
+        pages: std::mem::take(&mut doc.pages),
+        own: Own::default(),
+        text_use: TextUse::default(),
+    }
+}
+
 /// Where a copied item goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyTo {
@@ -527,24 +658,10 @@ pub fn insert_copy(doc: &mut Document, mut item: Item, to: CopyTo) -> (Command, 
     // Masters deleted since it was copied: its pages do without.
     let known: Vec<Id> = doc.masters.iter().map(|m| m.id).collect();
     item.own.masters.retain(|m| known.contains(&m.id));
-    // (Its own versions of masters keep the shared ones' IDs.) Linked frames
-    // keep pointing at each other.
-    let mut new_ids = std::collections::HashMap::new();
     for page in &mut item.pages {
-        page.id = doc.new_id();
         page.master = page.master.filter(|m| known.contains(m));
-        for o in &mut page.objects {
-            let mut old = Vec::new();
-            crate::model::for_each_object(std::slice::from_ref(o), &mut |x| old.push(x.id));
-            doc.renumber(o);
-            let mut i = 0;
-            crate::model::for_each_object(std::slice::from_ref(o), &mut |x| {
-                new_ids.insert(old[i], x.id);
-                i += 1;
-            });
-        }
     }
-    crate::flow::renamed(&mut item.pages, &new_ids);
+    new_ids(doc, &mut item);
     let from = item.area();
     let id = doc.new_id();
     if is_plain_name(&shown_name(&item.info)) {

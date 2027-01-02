@@ -19,6 +19,8 @@ pub struct Viewport {
     /// The canvas size in window pixels.
     pub width: f64,
     pub height: f64,
+    /// Kept free above a page fit to the window (its canvas's name).
+    pub above: f64,
     /// Window pixels per point at 100% = actual size (Step 20c; set by the
     /// window from the screen's real size, or for px documents 1 document
     /// px = 1 screen pixel). 0 = not known: 1 window pixel per point.
@@ -48,7 +50,8 @@ impl Viewport {
                 [x.to_pt(), y.to_pt(), (x + p.width).to_pt(), (y + p.height).to_pt()]
             })
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
-        Some(View::fit_box(self.width, self.height, b))
+        let v = View::fit_box(self.width, self.height - self.above, b);
+        Some(View { top: v.top + self.above, ..v })
     }
 
     /// The view of the current page: page positions <-> window.

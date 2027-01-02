@@ -49,6 +49,19 @@ pub struct FileLayout {
     /// The pages' drawings (written only when they change).
     pub(crate) pages: PageStreams,
     pub(crate) kept: KeptDrawings,
+    /// The version history in the file (None: there is none).
+    pub history: Option<HistoryIn>,
+}
+
+/// Where a file's version history is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryIn {
+    /// Its newest pack (each names the one before it).
+    pub newest: ObjectId,
+    /// Nothing is added to it at the moment.
+    pub paused: bool,
+    /// Nothing is thinned out, however old.
+    pub keep_all: bool,
 }
 
 impl FileLayout {
@@ -140,6 +153,8 @@ pub struct Written {
     pub layout: FileLayout,
     /// Where each stream's bytes land in the file (by object).
     pub streams: BTreeMap<ObjectId, crate::image::Span>,
+    /// The history's packs among them, oldest first.
+    pub packs: Vec<ObjectId>,
 }
 
 /// Counts the bytes going through it.
@@ -161,11 +176,21 @@ impl Write for Counted<'_> {
 
 impl Prepared {
     pub fn whole(doc: &Document) -> Result<Prepared> {
-        Ok(Prepared { built: build(doc, None)?, before: None })
+        Self::whole_with(doc, None)
+    }
+
+    /// A whole file with a version history (`carry` holds all of it).
+    pub fn whole_with(doc: &Document, carry: Option<&crate::versions::Carry>) -> Result<Prepared> {
+        Ok(Prepared { built: build(doc, None, carry)?, before: None })
     }
 
     pub fn update(doc: &Document, layout: &FileLayout) -> Result<Prepared> {
-        Ok(Prepared { built: build(doc, Some(layout))?, before: Some(layout.clone()) })
+        Self::update_with(doc, layout, None)
+    }
+
+    /// `update`, also adding `carry` to the file's version history.
+    pub fn update_with(doc: &Document, layout: &FileLayout, carry: Option<&crate::versions::Carry>) -> Result<Prepared> {
+        Ok(Prepared { built: build(doc, Some(layout), carry)?, before: Some(layout.clone()) })
     }
 
     /// The editable data in it (uncompressed), for checking.
@@ -193,8 +218,9 @@ impl Prepared {
             dead: self.before.as_ref().map_or(0, |l| l.dead + l.tail) + built.dropped,
             pages: built.pages.clone(),
             kept: built.kept.clone(),
+            history: built.history,
         };
-        Ok(Written { layout, streams })
+        Ok(Written { layout, streams, packs: built.packs.clone() })
     }
 }
 
@@ -408,7 +434,7 @@ pub fn startxref(bytes: &[u8]) -> Option<u64> {
 /// The layout of a working file just read (pictures by their keys, font
 /// files by `fonts`: font key -> object). Everything that is not a picture
 /// or font file counts as the newest small parts.
-pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTreeMap<String, ObjectId>) -> FileLayout {
+pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTreeMap<String, ObjectId>, packs: &[ObjectId], history: Option<HistoryIn>) -> FileLayout {
     let mut images = BTreeMap::new();
     for (id, object) in &pdf.objects {
         let Ok(stream) = object.as_stream() else { continue };
@@ -434,7 +460,7 @@ pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTre
     let blob_ids = images.values().flat_map(|&(a, b)| [Some(a), b]).flatten().chain(fonts.values().copied()).chain(originals.values().copied());
     // The pictures' colour profiles are written once too.
     let profiles = pdf.objects.iter().filter(|(_, o)| o.as_stream().is_ok_and(|s| s.dict.has(b"N") && !s.dict.has(b"Type"))).map(|(id, _)| *id);
-    let blob_ids = blob_ids.chain(profiles);
+    let blob_ids = blob_ids.chain(profiles).chain(packs.iter().copied());
     let (mut blob_bytes, mut older_blobs) = (0, 0);
     for id in blob_ids {
         let size = places.left_out.get(&id.0).map(|s| s.1);
@@ -475,6 +501,7 @@ pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTre
         dead,
         pages,
         kept: KeptDrawings::default(),
+        history,
     }
 }
 

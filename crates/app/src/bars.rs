@@ -33,6 +33,7 @@ const SAVE: u32 = 10;
 const UNDO: u32 = 11;
 const REDO: u32 = 12;
 const ZOOM: u32 = 13;
+const HISTORY: u32 = 14;
 /// The reference point's nine squares: 20 .. 28, row by row.
 const REFERENCE: u32 = 20;
 
@@ -105,6 +106,8 @@ impl App {
         let mut right = w - 8.0 - zoom_w;
         out.buttons.push(Button { id: ZOOM, rect: [right, top, right + zoom_w, top + BUTTON], icon: None, label: Some(zoom), active: false, tip: tr!("bar-zoom") });
         right -= GAP + BUTTON;
+        out.buttons.push(button(HISTORY, right, icon(Icon::History), &tr!("bar-history"), self.history_open()));
+        right -= GAP + BUTTON;
         out.buttons.push(button(REDO, right, icon(Icon::Redo2), &tr!("bar-redo"), false));
         right -= GAP + BUTTON;
         out.buttons.push(button(UNDO, right, icon(Icon::Undo2), &tr!("bar-undo"), false));
@@ -168,6 +171,7 @@ impl App {
         }
         // The left panel; a guide's position box, over the canvas.
         self.panel_widgets(&mut out);
+        self.menu_widgets(&mut out);
         self.story_widgets(&mut out);
         self.right_widgets(&mut out);
         self.font_list_widgets(&mut out);
@@ -342,6 +346,7 @@ impl App {
             CLOSE => self.quit_requested = true,
             UNDO => self.undo(false),
             REDO => self.undo(true),
+            HISTORY => self.toggle_history(),
             ZOOM => {
                 if let Some(rect) = self.widgets.buttons.iter().find(|b| b.id == ZOOM).map(|b| b.rect) {
                     self.open_zoom_menu(rect);
@@ -355,6 +360,7 @@ impl App {
             _ if (REFERENCE..REFERENCE + 9).contains(&id) => {
                 let point = REF_POINTS[(id - REFERENCE) as usize];
                 self.canvas.tool.reference = point;
+                self.text_grows_from();
                 self.settings.reference_point = point;
                 if let Err(e) = self.settings.save() {
                     eprintln!("Could not save the settings: {e}");

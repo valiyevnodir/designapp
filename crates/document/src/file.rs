@@ -77,7 +77,12 @@ pub fn save_to_path(doc: &Document, path: &Path) -> Result<(), SaveError> {
 /// later saves to its end). Written safely: a hidden temporary file, forced
 /// to disk, then renamed over the target.
 pub fn save_whole_with_layout(doc: &Document, path: &Path) -> Result<FileLayout, SaveError> {
-    let prepared = Prepared::whole(doc).map_err(|e| SaveError::Build(e.to_string()))?;
+    save_whole_with_history(doc, None, path)
+}
+
+/// The same with a version history (`carry` holds all of it).
+pub fn save_whole_with_history(doc: &Document, carry: Option<&crate::versions::Carry>, path: &Path) -> Result<FileLayout, SaveError> {
+    let prepared = Prepared::whole_with(doc, carry).map_err(|e| SaveError::Build(e.to_string()))?;
     let tmp = temp_path_for(path)?;
     let done = File::create(&tmp).map_err(SaveError::Io).and_then(|f| write_prepared(&prepared, f)).and_then(|written| {
         replace_with(&tmp, path)?;

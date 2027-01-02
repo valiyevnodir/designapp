@@ -14,6 +14,7 @@ mod guides;
 mod image_adjust;
 mod image_panel;
 mod images;
+mod history_panel;
 mod items;
 mod dialogs;
 mod drop;
@@ -127,6 +128,8 @@ struct App {
     find: find_bar::FindBar,
     /// The story editor beside the pages (Step 22).
     story: story_panel::StoryPanel,
+    /// The version history, in the right panel's place.
+    history: history_panel::HistoryPanel,
     title_name_rect: std::cell::Cell<[f64; 4]>,
     /// The mouse is over the document's name (it shows a soft box).
     title_name_hovered: bool,
@@ -812,6 +815,10 @@ impl ApplicationHandler for App {
                         _ => {}
                     }
                 }
+                if state == ElementState::Pressed && which == Some(MouseButton::Right) && self.history_open() && self.on_right_panel(self.mouse) {
+                    self.history_right_click(self.mouse);
+                    return;
+                }
                 // The middle button (a touchpad's middle) works on the panel's
                 // labels like the left one; it never moves the page from there.
                 if state == ElementState::Pressed
@@ -1134,6 +1141,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         doc_rename: None,
         find: Default::default(),
         story: Default::default(),
+        history: Default::default(),
         title_name_rect: Default::default(),
         title_name_hovered: false,
         quit_requested: false,

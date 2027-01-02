@@ -1541,6 +1541,10 @@ pub(crate) struct Built {
     pub pages: crate::update::PageStreams,
     pub dropped: u64,
     pub kept: crate::update::KeptDrawings,
+    /// The history's packs written now (oldest first), and its state in the
+    /// file afterwards.
+    pub packs: Vec<lopdf::ObjectId>,
+    pub history: Option<crate::update::HistoryIn>,
 }
 
 /// The editable data as it is stored.
@@ -1554,7 +1558,10 @@ struct Envelope<'a> {
 /// Builds the PDF objects. With `reuse` (a file already on disk), pictures
 /// and whole font files that the file already holds are referred to, not
 /// written again, and new objects get numbers after the file's own.
-pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -> Result<Built> {
+///
+/// `carry`: what is written of the version history. Without it, a file
+/// added to keeps the history it has, and a whole one gets none.
+pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>, carry: Option<&crate::versions::Carry>) -> Result<Built> {
     let mut pdf = PdfDoc::with_version("1.7");
     if let Some(r) = reuse {
         pdf.max_id = r.next_id.saturating_sub(1);
@@ -1571,7 +1578,9 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     kept.put(fonts.to_keep());
     let groups = fonts.groups.clone();
     let mut later = LaterStreams::new();
-    let (resources_id, more) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later, None)?;
+    let had_images: std::collections::HashSet<String> = images.keys().cloned().collect();
+    let older = carry.map_or(&[][..], |c| &c.pictures);
+    let (resources_id, more) = shared_resources(doc, older, &mut pdf, fonts, &mut images, &mut later, None)?;
     blob_bytes += more;
 
     // One PDF page per document page, all sharing one resource list.
@@ -1675,7 +1684,11 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
     // UTF-8) so opening finds them. Already saved ones are referred to.
     let mut original_files = reuse.map(|r| r.originals.clone()).unwrap_or_default();
     original_files.retain(|key, _| doc.originals.contains_key(key));
-    for key in crate::image::used_images(doc) {
+    let mut with_original = crate::image::used_images(doc);
+    let shown: std::collections::HashSet<String> = with_original.iter().cloned().collect();
+    with_original.extend(older.iter().filter(|k| !shown.contains(*k)).cloned());
+    let mut older_files: Vec<Object> = Vec::new();
+    for key in with_original {
         let Some(original) = doc.originals.get(&key) else { continue };
         let stream_id = match original_files.get(&key) {
             Some(&id) => id,
@@ -1691,6 +1704,10 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
                 id
             }
         };
+        if !shown.contains(&key) {
+            older_files.push(stream_id.into());
+            continue;
+        }
         let name = unique_name(&files, &original.name);
         let spec = pdf.add_object(dictionary! {
             "Type" => "Filespec",
@@ -1710,7 +1727,51 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
         .collect();
     let af: Vec<Object> = files.iter().map(|(_, id)| Object::Reference(*id)).collect();
 
-    let catalog_id = pdf.add_object(dictionary! {
+    // The version history (`versions.rs`): a chain of packs, the newest named
+    // in the catalog. Each names the pictures and font files that came with
+    // it, so that programs writing the file anew keep them.
+    let mut history = reuse.and_then(|r| r.history);
+    let mut packs = Vec::new();
+    if let Some(carry) = carry {
+        let mut older_fonts = Vec::new();
+        for font in carry.fonts.iter().filter(|f| f.stored() && !doc.fonts.iter().any(|d| d.key == f.key)) {
+            let id = match font_files.get(&font.key) {
+                Some(&id) => id,
+                None => {
+                    let Some(bytes) = crate::text::font_bytes(doc, &font.key) else { continue };
+                    let stream = compressed_font_stream(&font.key, &bytes);
+                    blob_bytes += stream.content.len() as u64;
+                    let id = pdf.add_object(stream);
+                    font_files.insert(font.key.clone(), id);
+                    id
+                }
+            };
+            older_fonts.push(Object::Reference(id));
+        }
+        let mut with: Vec<Object> = images.iter().filter(|(k, _)| !had_images.contains(*k)).map(|(_, (id, _))| Object::Reference(*id)).collect();
+        with.append(&mut older_files);
+        let mut newest = history.map(|h: crate::update::HistoryIn| h.newest);
+        for (i, bytes) in carry.packs.iter().enumerate() {
+            let mut dict = dictionary! { "Type" => "DesignAppVersions", "Filter" => "FlateDecode" };
+            if let Some(before) = newest {
+                dict.set("Before", before);
+            }
+            if i + 1 == carry.packs.len() {
+                for (name, list) in [("Pictures", &mut with), ("Fonts", &mut older_fonts)] {
+                    if !list.is_empty() {
+                        dict.set(name, std::mem::take(list));
+                    }
+                }
+            }
+            blob_bytes += bytes.len() as u64;
+            let id = pdf.add_object(Stream::new(dict, bytes.clone()));
+            packs.push(id);
+            newest = Some(id);
+        }
+        history = newest.map(|newest| crate::update::HistoryIn { newest, paused: carry.paused, keep_all: carry.keep_all });
+    }
+
+    let mut catalog = dictionary! {
         "Type" => "Catalog",
         "Pages" => pages_id,
         "AF" => af,
@@ -1719,18 +1780,28 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>) -
                 "Names" => names,
             },
         },
-    });
+    };
+    if let Some(h) = history {
+        let mut dict = dictionary! { "Newest" => h.newest, "Paused" => h.paused };
+        if h.keep_all {
+            dict.set("KeepAll", true);
+        }
+        catalog.set("DesignAppHistory", dict);
+    }
+    let catalog_id = pdf.add_object(catalog);
     pdf.trailer.set("Root", catalog_id);
-    Ok(Built { pdf, json, images, fonts: font_files, originals: original_files, blob_bytes, later, pages: page_streams, dropped, kept })
+    Ok(Built { pdf, json, images, fonts: font_files, originals: original_files, blob_bytes, later, pages: page_streams, dropped, kept, packs, history })
 }
 
 /// The resources every page shares (fonts, opacities, pictures, the groups'
 /// drawings), written into `pdf`; `images` = pictures already in the file
 /// (reused), and gets the ones written now. Returns the resources' object
 /// and about how many bytes the new pictures take; `later` gets the
-/// pictures whose bytes are still to be copied.
+/// pictures whose bytes are still to be copied. `older`: pictures only
+/// earlier versions show (written, but no page's).
 fn shared_resources(
     doc: &Document,
+    older: &[String],
     pdf: &mut PdfDoc,
     mut fonts: FontSet,
     images: &mut std::collections::BTreeMap<String, (lopdf::ObjectId, Option<lopdf::ObjectId>)>,
@@ -1759,7 +1830,11 @@ fn shared_resources(
     }
     // The pictures: /Im1, /Im2 ... in the order `used_images` gives.
     let mut pictures = lopdf::Dictionary::new();
-    let used = crate::image::used_images(doc);
+    let mut used = crate::image::used_images(doc);
+    let shown = used.len();
+    used.extend(older.iter().filter(|k| !images.contains_key(*k)).cloned());
+    let mut known = std::collections::HashSet::new();
+    used.retain(|k| known.insert(k.clone()));
     let todo: Vec<(&String, &std::sync::Arc<crate::image::ImageData>)> =
         used.iter().filter(|k| !images.contains_key(*k)).filter_map(|k| doc.image_data.get(k).map(|d| (k, d))).collect();
     let mut made = picture_streams_at_once(&todo, packing, spill);
@@ -1798,7 +1873,9 @@ fn shared_resources(
             later.insert(id, l);
         }
         images.insert(key.clone(), (id, mask_id));
-        pictures.set(format!("Im{}", i + 1), id);
+        if i < shown {
+            pictures.set(format!("Im{}", i + 1), id);
+        }
     }
     let resources_id = pdf.new_object_id();
     // Photos' see-through channels (`/Ma1` ...), written once like pictures,
@@ -2113,7 +2190,7 @@ pub fn write_print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions, 
     }
     let mut images = Default::default();
     let mut later = LaterStreams::new();
-    let (resources_id, _) = shared_resources(doc, &mut pdf, fonts, &mut images, &mut later, spill)?;
+    let (resources_id, _) = shared_resources(doc, &[], &mut pdf, fonts, &mut images, &mut later, spill)?;
     let boxed = |v: &[f64]| -> Vec<Object> { v.iter().map(|&x| real(x)).collect() };
     let mut kids: Vec<Object> = Vec::new();
     for sheet in sheets {

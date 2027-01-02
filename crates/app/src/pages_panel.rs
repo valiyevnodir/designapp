@@ -1633,6 +1633,7 @@ impl App {
             SECTION_CONTINUE => self.start_numbering(false),
             MASTER_NONE => self.choose_master(None),
             MASTER_FIRST..1000 => self.choose_master(Some((id - MASTER_FIRST) as usize)),
+            _ if crate::history_panel::is_history_menu(id) => self.history_menu_choose(id),
             _ if crate::items::is_item_menu(id) => self.item_menu_choose(id),
             _ if crate::page_panel::is_page_menu(id) => self.page_menu_choose(id),
             _ if crate::text_panel::is_text_menu(id) => self.text_menu_choose(id),
@@ -1657,6 +1658,16 @@ impl App {
     }
 
     // --- Drawing -----------------------------------------------------------------
+
+    /// The open menus and message box (also with the panels hidden).
+    pub fn menu_widgets(&self, out: &mut Widgets) {
+        out.menu = self.pages.menu.clone();
+        out.main_menu = self.main_menu.clone();
+        out.message = self.dialogs.message.clone().map(|mut m| {
+            m.set_window(self.window_size());
+            m
+        });
+    }
 
     /// The panel, added to the widgets of the picture.
     pub fn panel_widgets(&self, out: &mut Widgets) {
@@ -1768,12 +1779,6 @@ impl App {
             }
         }
         self.masters_widgets(out);
-        out.menu = self.pages.menu.clone();
-        out.main_menu = self.main_menu.clone();
-        out.message = self.dialogs.message.clone().map(|mut m| {
-            m.set_window(self.window_size());
-            m
-        });
     }
 }
 

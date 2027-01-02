@@ -525,11 +525,13 @@ impl App {
         self.tidy_on_close();
         self.session = session;
         self.session.history.work_in(self.session.doc.item.id);
+        self.text_grows_from();
         self.dialogs.asked_about_problem = false;
         self.typing.edit = None;
         self.find.current = None;
         self.canvas.document_replaced();
         self.pages = Default::default();
+        self.history_replaced();
         self.right.typography = false;
         self.right.line_style = false;
         self.right.font_list = None;
@@ -623,10 +625,24 @@ impl App {
 
     /// File > Save a copy… (Ctrl+Shift+S): a snapshot anywhere; later changes
     /// go only to the library document.
+    ///
+    /// With a history to give along, a box asks first (the desktop's file
+    /// window has no place for our own choices).
     pub fn save_copy(&mut self) {
+        if self.session.history.versions().len() < 2 {
+            return self.save_copy_with(false);
+        }
+        self.ask(&tr!("copy-history"), &tr!("copy-history-text"), &[tr!("copy-without-history"), tr!("copy-with-history"), tr!("button-cancel")], |app, choice| {
+            if let Some(i @ (0 | 1)) = choice {
+                app.save_copy_with(i == 1);
+            }
+        });
+    }
+
+    fn save_copy_with(&mut self, with_history: bool) {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let name = format!("{}.pdf", self.session.name());
-        self.pick(Pick::SaveAs(name), &tr!("file-save-copy"), home, |app, path| {
+        self.pick(Pick::SaveAs(name), &tr!("file-save-copy"), home, move |app, path| {
             let Some(mut path) = path else { return };
             if path.extension().is_none() {
                 path.set_extension("pdf");
@@ -640,8 +656,8 @@ impl App {
                 app.save_now();
                 return;
             }
-            if let Err(e) = document::file::save_to_path(&app.session.doc.saved_form(), &path) {
-                app.tell(&tr!("ask-could-not-save-copy"), &e.to_string());
+            if let Err(e) = app.session.save_copy(&path, with_history) {
+                app.tell(&tr!("ask-could-not-save-copy"), &problem_text(&e));
             }
         });
     }

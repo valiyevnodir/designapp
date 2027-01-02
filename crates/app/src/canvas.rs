@@ -227,9 +227,18 @@ impl App {
         self.canvas.tool.aids = aids;
         self.canvas.tool.snapping = st.snapping;
         self.canvas.tool.reference = st.reference_point;
+        // Room above a page for its canvas's name, below the ruler.
+        self.viewport.above = if st.show_rulers { 22.0 } else { 4.0 };
         if let Some(d) = self.canvas.draw.as_mut() {
             d.aids = aids;
         }
+        self.text_grows_from();
+    }
+
+    /// Texts that grow by themselves keep the grid's chosen point still.
+    pub fn text_grows_from(&mut self) {
+        let r = self.canvas.tool.reference;
+        self.session.history.grow.from = (r.column() as u8, r.row() as u8);
     }
 
     // --- Changes and saving ------------------------------------------------

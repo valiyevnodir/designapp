@@ -9,6 +9,7 @@ pub mod file;
 pub mod flow;
 pub mod fonts;
 pub mod geometry;
+pub mod grow;
 pub mod history;
 pub mod image;
 pub mod items;

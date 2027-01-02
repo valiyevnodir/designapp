@@ -1658,6 +1658,16 @@ impl App {
 
     // --- Drawing -----------------------------------------------------------------
 
+    /// The open menus and message box (also with the panels hidden).
+    pub fn menu_widgets(&self, out: &mut Widgets) {
+        out.menu = self.pages.menu.clone();
+        out.main_menu = self.main_menu.clone();
+        out.message = self.dialogs.message.clone().map(|mut m| {
+            m.set_window(self.window_size());
+            m
+        });
+    }
+
     /// The panel, added to the widgets of the picture.
     pub fn panel_widgets(&self, out: &mut Widgets) {
         let width = self.left_width();
@@ -1768,12 +1778,6 @@ impl App {
             }
         }
         self.masters_widgets(out);
-        out.menu = self.pages.menu.clone();
-        out.main_menu = self.main_menu.clone();
-        out.message = self.dialogs.message.clone().map(|mut m| {
-            m.set_window(self.window_size());
-            m
-        });
     }
 }
 

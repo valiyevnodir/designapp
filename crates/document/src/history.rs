@@ -10,6 +10,8 @@ pub struct History {
     /// A change went past the end of the canvas and was brought back (the
     /// window says so and clears it).
     pub at_edge: bool,
+    /// Where texts grow from (`crate::grow`).
+    pub grow: crate::grow::Grow,
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// Every step gets a new serial number, never reused (0 = "no step").
@@ -42,7 +44,9 @@ impl History {
 
     /// Apply a command as a new step. Anything that could be redone is dropped.
     pub fn execute(&mut self, doc: &mut Document, command: Command) -> Result<(), EditError> {
+        let points = self.grow.before(doc, &command);
         let undo = command.apply(doc)?;
+        let undo = self.grow.hold(doc, undo, points);
         let undo = settled(doc, undo, &mut self.at_edge);
         self.record_done(undo);
         Ok(())
@@ -73,7 +77,9 @@ impl History {
     /// Apply a command as part of the latest step (one undo takes back both).
     /// Without a latest step it becomes a step of its own.
     pub fn execute_joined(&mut self, doc: &mut Document, command: Command) -> Result<(), EditError> {
+        let points = self.grow.before(doc, &command);
         let undo = command.apply(doc)?;
+        let undo = self.grow.hold(doc, undo, points);
         let undo = settled(doc, undo, &mut self.at_edge);
         match self.undo.pop() {
             // Replacing the same object again (typing letter by letter): the

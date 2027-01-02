@@ -298,11 +298,10 @@ impl App {
     }
 
     /// The names above the items on the canvas: place and box (window
-    /// pixels from the canvas's corner). Only with several items.
+    /// pixels from the canvas's corner).
     fn item_names(&self) -> Vec<(usize, [f64; 4], String)> {
         let doc = &self.session.doc;
-        let real = doc.items().filter(|(i, ..)| !i.loose).count();
-        if doc.editing.is_some() || real < 2 {
+        if doc.editing.is_some() {
             return Vec::new();
         }
         let Some(view) = self.viewport.canvas_view(doc) else { return Vec::new() };

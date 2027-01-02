@@ -42,7 +42,8 @@ pub enum Control {
     Button { id: u32, rect: [f64; 4], text: String },
     /// A row of a list: a text, a dim note at its right end; the current one
     /// is marked, a `strong` one stands out.
-    Row { id: u32, rect: [f64; 4], text: String, note: String, current: bool, strong: bool },
+    /// `spoken`: what only screen readers add.
+    Row { id: u32, rect: [f64; 4], text: String, note: String, spoken: String, current: bool, strong: bool },
     /// A slider from `min` to `max` (None = mixed values: no knob).
     Slider { id: u32, rect: [f64; 4], min: f64, max: f64, value: Option<f64> },
 }
@@ -465,7 +466,7 @@ impl Panel {
                         None => out.extend(TextField::small(text.clone()).draw(*rect, false, theme)),
                     }
                 }
-                Control::Row { id, rect, text, note, current, strong } => {
+                Control::Row { id, rect, text, note, current, strong, .. } => {
                     if *current {
                         out.push(UiItem::Rect { rect: *rect, color: theme.active, radius: 5.0 });
                     } else if state.hot == Some(*id) {

@@ -60,6 +60,8 @@ pub struct HistoryIn {
     pub newest: ObjectId,
     /// Nothing is added to it at the moment.
     pub paused: bool,
+    /// Nothing is thinned out, however old.
+    pub keep_all: bool,
 }
 
 impl FileLayout {

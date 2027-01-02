@@ -1768,7 +1768,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>, c
             packs.push(id);
             newest = Some(id);
         }
-        history = newest.map(|newest| crate::update::HistoryIn { newest, paused: carry.paused });
+        history = newest.map(|newest| crate::update::HistoryIn { newest, paused: carry.paused, keep_all: carry.keep_all });
     }
 
     let mut catalog = dictionary! {
@@ -1782,7 +1782,11 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>, c
         },
     };
     if let Some(h) = history {
-        catalog.set("DesignAppHistory", dictionary! { "Newest" => h.newest, "Paused" => h.paused });
+        let mut dict = dictionary! { "Newest" => h.newest, "Paused" => h.paused };
+        if h.keep_all {
+            dict.set("KeepAll", true);
+        }
+        catalog.set("DesignAppHistory", dict);
     }
     let catalog_id = pdf.add_object(catalog);
     pdf.trailer.set("Root", catalog_id);

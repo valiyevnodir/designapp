@@ -94,6 +94,8 @@ pub struct Session {
     /// Where the states of the version history are stored.
     pieces: Arc<Mutex<Pieces>>,
     keeping: Keeping,
+    /// The history in the file is never thinned out.
+    keep_all: bool,
     /// The version the file's history was at last (see `History::from_file`).
     file_at: u64,
     /// Something was cleared: the file is written anew without it.
@@ -126,6 +128,7 @@ struct Batch {
     at: u64,
     changes: u64,
     pieces: Arc<Mutex<Pieces>>,
+    keep_all: bool,
 }
 
 /// What was stored and written of a `Batch`.
@@ -151,7 +154,7 @@ impl Batch {
         let mut pieces = self.pieces.lock().ok()?;
         let (pictures, fonts) = pieces.needs(written.iter().filter_map(|v| v.state.as_ref()))?;
         let pack = pieces.new_pack(&Head { at: self.at, versions: written.clone() });
-        Some((Carry { packs: vec![pack], pictures, fonts, paused: false }, BatchDone { stored, changes: self.changes, written, at: self.at }))
+        Some((Carry { packs: vec![pack], pictures, fonts, paused: false, keep_all: self.keep_all }, BatchDone { stored, changes: self.changes, written, at: self.at }))
     }
 }
 
@@ -160,6 +163,7 @@ impl Batch {
 struct Whole {
     head: Head,
     paused: bool,
+    keep_all: bool,
     pieces: Arc<Mutex<Pieces>>,
 }
 
@@ -168,7 +172,7 @@ impl Whole {
         let make = || {
             let mut pieces = self.pieces.lock().ok()?;
             let (pictures, fonts) = pieces.needs(self.head.versions.iter().filter_map(|v| v.state.as_ref()))?;
-            Some(Carry { packs: pieces.all_packs(&self.head)?, pictures, fonts, paused: self.paused })
+            Some(Carry { packs: pieces.all_packs(&self.head)?, pictures, fonts, paused: self.paused, keep_all: self.keep_all })
         };
         make().ok_or_else(|| SaveProblem::NotConfirmed("the version history could not be read".to_string()))
     }
@@ -271,6 +275,7 @@ impl Session {
             open_file: None,
             pieces: Arc::default(),
             keeping: Keeping::No,
+            keep_all: false,
             file_at: 0,
             rewrite: false,
             history_lost: false,
@@ -528,6 +533,7 @@ impl Session {
             at: self.history.here(),
             changes: self.history.changes,
             pieces: self.pieces.clone(),
+            keep_all: self.keep_all,
         })
     }
 
@@ -558,7 +564,7 @@ impl Session {
         };
         let new: std::collections::HashSet<u64> = if keeping == Keeping::Paused { self.history.unwritten().iter().map(|v| v.id).collect() } else { Default::default() };
         let versions = self.history.versions().values().filter(|v| v.state.is_some() && !new.contains(&v.id)).cloned().collect();
-        Some(Whole { head: Head { at, versions }, paused: keeping == Keeping::Paused, pieces: self.pieces.clone() })
+        Some(Whole { head: Head { at, versions }, paused: keeping == Keeping::Paused, keep_all: self.keep_all, pieces: self.pieces.clone() })
     }
 
     fn whole_written(&mut self, history: Option<Whole>) {
@@ -577,13 +583,34 @@ impl Session {
         // (Listed again with a new name: the newest counts.)
         let versions: std::collections::BTreeMap<u64, Version> = heads.into_iter().flat_map(|h| h.versions).map(|v| (v.id, v)).collect();
         self.history = History::from_file(versions.into_values().collect(), (!found.paused).then_some(at), at);
-        self.history.thin(document::history::now());
+        self.keep_all = found.keep_all;
+        if !found.keep_all {
+            self.history.thin(document::history::now());
+        }
         self.pieces = Arc::new(Mutex::new(pieces));
         self.keeping = if found.paused { Keeping::Paused } else { Keeping::Yes };
         self.file_at = at;
         for (key, bytes) in found.fonts {
             self.doc.font_data.entry(key).or_insert(bytes);
         }
+    }
+
+    /// Is everything kept, however old (else 30 days, then one an hour)?
+    pub fn keeps_all(&self) -> bool {
+        self.keep_all
+    }
+
+    /// (What is too old goes when the file is opened the next time.)
+    pub fn set_keep_all(&mut self, on: bool) {
+        if self.keep_all == on {
+            return;
+        }
+        self.finish_saving();
+        self.keep_all = on;
+        if let Some(h) = self.layout.as_mut().and_then(|l| l.history.as_mut()) {
+            h.keep_all = on;
+        }
+        self.mark_changed();
     }
 
     pub fn keeping(&self) -> Keeping {
@@ -960,6 +987,7 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
             open_file,
             pieces: Arc::default(),
             keeping: Keeping::No,
+            keep_all: false,
             file_at: 0,
             rewrite: false,
             history_lost: false,
@@ -997,6 +1025,7 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
                     open_file: copy.file,
                     pieces: Arc::default(),
                     keeping: Keeping::No,
+                    keep_all: false,
                     file_at: 0,
                     rewrite: false,
             history_lost: false,
@@ -1025,6 +1054,7 @@ fn open_file(path: &Path, library: Option<&Path>) -> Result<Opened, OpenError> {
         open_file: None,
         pieces: Arc::default(),
         keeping: Keeping::No,
+        keep_all: false,
         file_at: 0,
         rewrite: false,
             history_lost: false,
@@ -1831,5 +1861,37 @@ mod tests {
         s.keep_history(true, false);
         assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
         assert_eq!(reopened(&s, &lib).doc.item_count(), 3);
+    }
+
+    #[test]
+    fn old_versions_are_thinned_when_opening_unless_everything_is_kept() {
+        let lib = test_dir::fresh("history-keep-all");
+        let mut s = Session::new(Document::sample_pages(1), Some(&lib));
+        for k in 0..5 {
+            step(&mut s, 1.0 + k as f64);
+        }
+        // As if all but the last were made 40 days ago, minutes apart.
+        let day = 24 * 3600;
+        let start = (document::history::now() - 40 * day) / 3600 * 3600;
+        s.keep_history(true, false);
+        s.save_now(Some(&lib));
+        let list = s.history.versions().values().cloned().collect::<Vec<_>>();
+        let old: Vec<Version> = list.into_iter().map(|v| Version { time: if v.id == 6 { v.time } else { start + v.id }, ..v }).collect();
+        s.history = History::from_file(old, Some(6), 6);
+        s.history.nothing_written();
+        s.set_keep_all(true);
+        assert_eq!(s.save_now(Some(&lib)), &SaveState::Saved);
+        let mut all = reopened(&s, &lib);
+        assert!(all.keeps_all());
+        assert_eq!(all.history.versions().len(), 6);
+        // Also after the file was written whole.
+        all.rename("Whole", Some(&lib)).unwrap();
+        assert_eq!(all.save_now(Some(&lib)), &SaveState::Saved);
+        let mut all = reopened(&all, &lib);
+        assert_eq!((all.keeps_all(), all.history.versions().len()), (true, 6));
+        all.set_keep_all(false);
+        assert_eq!(all.save_now(Some(&lib)), &SaveState::Saved);
+        let thinned = reopened(&all, &lib);
+        assert_eq!(thinned.history.versions().keys().copied().collect::<Vec<_>>(), [5, 6], "the last of its hour, and now");
     }
 }

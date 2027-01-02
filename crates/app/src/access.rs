@@ -491,8 +491,8 @@ impl App {
                         acts.insert(cid, Act::Panel(center(r)));
                         n
                     }
-                    Control::Row { text, note, current, .. } => {
-                        let mut n = node(Role::Button, &format!("{text}, {note}"), r, f);
+                    Control::Row { text, note, spoken, current, .. } => {
+                        let mut n = node(Role::Button, &if spoken.is_empty() { format!("{text}, {note}") } else { format!("{text}, {note}, {spoken}") }, r, f);
                         n.set_selected(*current);
                         n.add_action(Action::Click);
                         acts.insert(cid, Act::Panel(center(r)));

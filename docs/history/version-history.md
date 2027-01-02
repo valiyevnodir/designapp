@@ -9,6 +9,10 @@
 7. **A:** Ctrl+Shift+S first asks "With history / Without history" (our own box: the desktop's file window has no place for choices).
 8. No limit on the number of lines; only age (answer 5) and storage count. So the list shows ONE line, and a row "N other lines" where others start, which unfolds.
 
+**After the owner's first test (2 Jan 2027):**
+9. The history is shown as a graph, with a button to show it as the list. Not chosen: the list with Light memory use, else the graph (`Settings::history_graph`).
+10. The limit is time, not a number of steps. "30 days in full / Everything" (shown while "Keep in the file" is on) is the document's own: with Everything nothing is ever thinned out (`/KeepAll` in the catalog's `/DesignAppHistory`). Back to 30 days: what is too old goes when the file is opened the next time.
+
 Claude's own choices (no objection): going to a version is one step, Ctrl+Z comes back; "Clear old versions..." says how much smaller the file gets; switching off asks whether to keep or delete what is in the file; quick steps of the same kind share a row; older files open, their history starts then.
 
 ## Storage (measured 29 Dec on about 60 of the owner's files, `cargo run --release -p document --example history_size -- files`)
@@ -28,5 +32,7 @@ Claude's own choices (no objection): going to a version is one step, Ctrl+Z come
 - **Saving** (`editor/src/session.rs`): `Keeping::{No, Yes, Paused}`. The background save stores the new states and writes a pack; whole files (`Whole`) hold only what kept versions need and are read back and compared. If the history cannot be read any more, the document is saved all the same and a message says so.
 - **One canvas** (`items::with_item_from`): settings, styles and masters that differ from the shared ones now become the canvas's own ("detached").
 - **The list**: rows in `editor/src/history_view.rs`, drawn in the right panel's place by `app/src/history_panel.rs`; only the rows in view are made.
+
+- **The graph** (`history_view::graph`): all versions newest first; lane 0 is the line the document is on; the lines changed last get the other four lanes, and a lane is used again when its line has ended; lines without a free lane are folded into "N other lines" where they start, which opens like in the list. `Lanes` says what is drawn beside each row (`App::history_lines`). With "This canvas" or "Named" it is always a plain list.
 
 **Not done:** two lines cannot be merged (copy and paste between them works); on Windows the times will be world time until `history_view::local` gets its own call there.

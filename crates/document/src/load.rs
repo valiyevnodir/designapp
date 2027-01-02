@@ -398,7 +398,7 @@ fn load(bytes: &[u8], file: Option<std::sync::Arc<crate::image::OpenFile>>, ligh
     }
     // The version history: its packs stay in the file like pictures.
     let (history_in, packs) = history_packs(&pdf);
-    let mut history = history_in.map(|h| crate::versions::InFile { paused: h.paused, ..Default::default() });
+    let mut history = history_in.map(|h| crate::versions::InFile { paused: h.paused, keep_all: h.keep_all, ..Default::default() });
     if let Some(h) = &mut history {
         for &id in &packs {
             let Ok(stream) = pdf.get_object(id).and_then(|o| o.as_stream()) else { continue };
@@ -436,7 +436,8 @@ fn history_packs(pdf: &PdfDoc) -> (Option<crate::update::HistoryIn>, Vec<ObjectI
     let found = || {
         let h = dict(pdf, pdf.catalog().ok()?.get(b"DesignAppHistory").ok()?)?;
         let newest = h.get(b"Newest").ok()?.as_reference().ok()?;
-        Some(crate::update::HistoryIn { newest, paused: h.get(b"Paused").ok().and_then(|p| p.as_bool().ok()).unwrap_or(false) })
+        let on = |name: &[u8]| h.get(name).ok().and_then(|p| p.as_bool().ok()).unwrap_or(false);
+        Some(crate::update::HistoryIn { newest, paused: on(b"Paused"), keep_all: on(b"KeepAll") })
     };
     let Some(h) = found() else { return (None, Vec::new()) };
     let (mut packs, mut seen, mut next) = (Vec::new(), std::collections::HashSet::new(), Some(h.newest));

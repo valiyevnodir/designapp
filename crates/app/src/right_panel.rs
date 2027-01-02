@@ -1189,6 +1189,9 @@ impl App {
                 })
                 .collect(),
         };
+        if self.history_open() {
+            self.history_lines(&mut out.panel);
+        }
         out.panel.extend(visible.draw(&self.right.state, &self.theme));
         // The drawn pointer of a locked label drag.
         if let (true, Some((x, y))) = (self.right.scrub_locked, self.right.fake_pointer) {

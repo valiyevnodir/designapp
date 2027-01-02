@@ -15,6 +15,10 @@ pub struct Settings {
     /// Memory use chosen by hand (None = automatic, `memory::effective`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mode: Option<crate::memory::MemoryMode>,
+    /// The version history as a graph (false: as a list). None = not chosen:
+    /// a list with Light memory use, else the graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_graph: Option<bool>,
     /// Snap to the page and other objects while dragging (View > Snapping).
     #[serde(default = "yes")]
     pub snapping: bool,
@@ -112,6 +116,7 @@ impl Default for Settings {
         Settings {
             library: None,
             memory_mode: None,
+            history_graph: None,
             snapping: true,
             reference_point: RefPoint::default(),
             clip_content: false,
@@ -196,6 +201,7 @@ mod tests {
         let settings = Settings {
             library: Some(PathBuf::from("/home/someone/Documents/DesignApp")),
             memory_mode: Some(crate::memory::MemoryMode::Light),
+            history_graph: Some(true),
             snapping: false,
             reference_point: RefPoint::Center,
             clip_content: true,

@@ -141,6 +141,8 @@ pub struct InFile {
     pub packs: Vec<Found>,
     /// Nothing is added to it at the moment (the switch is off).
     pub paused: bool,
+    /// Nothing is thinned out, however old.
+    pub keep_all: bool,
     /// The font files only earlier versions use.
     pub fonts: BTreeMap<String, crate::fonts::FontBytes>,
 }
@@ -155,6 +157,8 @@ pub struct Carry {
     pub pictures: Vec<String>,
     pub fonts: Vec<DocFont>,
     pub paused: bool,
+    /// Nothing is thinned out, however old.
+    pub keep_all: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -27,6 +27,7 @@ pub mod scale;
 pub mod picture_file;
 pub mod print_pictures;
 mod pdf_text;
+mod whole_font;
 pub mod spill;
 pub mod styles;
 pub mod text;

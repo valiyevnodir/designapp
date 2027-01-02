@@ -49,7 +49,9 @@ fn fmt_adjust(v: f64) -> String {
 /// A stored font file as a compressed embedded-file stream. Compressing a
 /// font takes long (about 0.1 s per MB) and auto-save writes the file often,
 /// so each font is compressed once and the result reused.
-fn compressed_font_stream(key: &str, bytes: &[u8]) -> Stream {
+/// `attached`: it is (also) an attachment; the same stream can then serve the
+/// pages as their font, so the font is in the file only once.
+pub(crate) fn compressed_font_stream(key: &str, bytes: &[u8], attached: bool) -> Stream {
     use std::sync::{Mutex, OnceLock};
     static DONE: OnceLock<Mutex<HashMap<String, Stream>>> = OnceLock::new();
     let done = DONE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -57,7 +59,10 @@ fn compressed_font_stream(key: &str, bytes: &[u8]) -> Stream {
         return stream;
     }
     let mut stream = Stream::new(
-        dictionary! { "Type" => "EmbeddedFile", "Subtype" => font_mime(bytes) },
+        match attached {
+            true => dictionary! { "Type" => "EmbeddedFile", "Subtype" => font_mime(bytes), "Length1" => bytes.len() as i64 },
+            false => dictionary! { "Length1" => bytes.len() as i64 },
+        },
         bytes.to_vec(),
     );
     let _ = stream.compress();
@@ -1567,20 +1572,25 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>, c
         pdf.max_id = r.next_id.saturating_sub(1);
     }
     let mut images = reuse.map(|r| r.images.clone()).unwrap_or_default();
-    let mut font_files = reuse.map(|r| r.fonts.clone()).unwrap_or_default();
+    let font_files = reuse.map(|r| r.fonts.clone()).unwrap_or_default();
     let mut blob_bytes = 0u64;
     let pages_id = pdf.new_object_id();
 
     // The pages' drawing instructions first: they collect the fonts used.
     let kept = reuse.map(|r| r.kept.clone()).unwrap_or_default();
     let mut fonts = FontSet::going_on(kept.take());
+    fonts.in_file = font_files.keys().cloned().collect();
     let (sizes, contents) = all_contents(doc, &mut fonts);
     kept.put(fonts.to_keep());
     let groups = fonts.groups.clone();
     let mut later = LaterStreams::new();
     let had_images: std::collections::HashSet<String> = images.keys().cloned().collect();
     let older = carry.map_or(&[][..], |c| &c.pictures);
-    let (resources_id, more) = shared_resources(doc, older, &mut pdf, fonts, &mut images, &mut later, None)?;
+    let attached = doc.fonts.iter().filter(|f| f.stored()).map(|f| f.key.clone()).collect();
+    let mut places = crate::pdf_text::FontPlaces { in_file: font_files, attached, bytes: 0 };
+    let (resources_id, more) = shared_resources(doc, older, &mut pdf, fonts, &mut places, &mut images, &mut later, None)?;
+    let mut font_files = places.in_file;
+    blob_bytes += places.bytes;
     blob_bytes += more;
 
     // One PDF page per document page, all sharing one resource list.
@@ -1660,7 +1670,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>, c
         let stream_id = match font_files.get(&font.key) {
             Some(&id) => id,
             None => {
-                let stream = compressed_font_stream(&font.key, &bytes);
+                let stream = compressed_font_stream(&font.key, &bytes, true);
                 blob_bytes += stream.content.len() as u64;
                 let id = pdf.add_object(stream);
                 font_files.insert(font.key.clone(), id);
@@ -1739,7 +1749,7 @@ pub(crate) fn build(doc: &Document, reuse: Option<&crate::update::FileLayout>, c
                 Some(&id) => id,
                 None => {
                     let Some(bytes) = crate::text::font_bytes(doc, &font.key) else { continue };
-                    let stream = compressed_font_stream(&font.key, &bytes);
+                    let stream = compressed_font_stream(&font.key, &bytes, true);
                     blob_bytes += stream.content.len() as u64;
                     let id = pdf.add_object(stream);
                     font_files.insert(font.key.clone(), id);
@@ -1804,6 +1814,7 @@ fn shared_resources(
     older: &[String],
     pdf: &mut PdfDoc,
     mut fonts: FontSet,
+    places: &mut crate::pdf_text::FontPlaces,
     images: &mut std::collections::BTreeMap<String, (lopdf::ObjectId, Option<lopdf::ObjectId>)>,
     later: &mut LaterStreams,
     spill: Option<&crate::spill::Spill>,
@@ -1814,7 +1825,7 @@ fn shared_resources(
     let soft_masks = std::mem::take(&mut fonts.soft_masks);
     let masks = std::mem::take(&mut fonts.used_masks);
     let packing = fonts.picture_packing;
-    let font_list = fonts.write(pdf)?;
+    let font_list = fonts.write(pdf, places)?;
     let mut resources = if font_list.is_empty() {
         dictionary! {}
     } else {
@@ -2060,7 +2071,8 @@ const INFO_SIZE_PT: f64 = 8.0;
 /// A plain PDF for printing (Step 18b): each page written on its own (also
 /// with facing pages), drawn out into its bleed and cut there, the paper
 /// grown by room for crop marks and the information line; TrimBox = the
-/// page, BleedBox = page + bleed. Fonts embedded (only the letters used),
+/// page, BleedBox = page + bleed. Fonts embedded (whole when the license
+/// allows it, else only the letters used),
 /// pictures at their full resolution, no editable data and nothing attached.
 pub fn print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -2190,7 +2202,7 @@ pub fn write_print_pdf(doc: &Document, pages: &[usize], options: &PrintOptions, 
     }
     let mut images = Default::default();
     let mut later = LaterStreams::new();
-    let (resources_id, _) = shared_resources(doc, &[], &mut pdf, fonts, &mut images, &mut later, spill)?;
+    let (resources_id, _) = shared_resources(doc, &[], &mut pdf, fonts, &mut Default::default(), &mut images, &mut later, spill)?;
     let boxed = |v: &[f64]| -> Vec<Object> { v.iter().map(|&x| real(x)).collect() };
     let mut kids: Vec<Object> = Vec::new();
     for sheet in sheets {
@@ -2818,11 +2830,12 @@ mod tests {
             assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
             assert!(font.get(b"ToUnicode").is_ok());
             let name = font.get(b"BaseFont").unwrap().as_name().unwrap();
-            assert_eq!(name[6], b'+', "subset tag");
+            assert!(!name.contains(&b'+'), "the license allows the whole font: no subset tag");
             let descendants = font.get(b"DescendantFonts").unwrap().as_array().unwrap();
             let cid = pdf.dereference(&descendants[0]).unwrap().1.as_dict().unwrap();
             let descriptor = pdf.dereference(cid.get(b"FontDescriptor").unwrap()).unwrap().1.as_dict().unwrap();
-            assert!(descriptor.get(b"FontFile2").is_ok());
+            let file = pdf.dereference(descriptor.get(b"FontFile2").unwrap()).unwrap().1.as_stream().unwrap().decompressed_content().unwrap();
+            assert!(crate::fonts::glyph_for(&file, 0, 'Ж') != 0, "also letters the text does not use");
         }
         // Saving twice gives the same file.
         assert_eq!(bytes, to_pdf_bytes(&doc).unwrap());

@@ -37,7 +37,8 @@ pub struct FileLayout {
     pub next_id: u32,
     /// The pictures in the file (by key): picture and see-through channel.
     pub images: BTreeMap<String, (ObjectId, Option<ObjectId>)>,
-    /// The whole font files in the file (by font key).
+    /// The whole font files in the file (by font key), and the pages' whole
+    /// fonts (`pdf_text::FontPlaces`).
     pub fonts: BTreeMap<String, ObjectId>,
     /// The pictures' original files in the file (by picture key, Step 15e-2).
     pub originals: BTreeMap<String, ObjectId>,
@@ -434,7 +435,7 @@ pub fn startxref(bytes: &[u8]) -> Option<u64> {
 /// The layout of a working file just read (pictures by their keys, font
 /// files by `fonts`: font key -> object). Everything that is not a picture
 /// or font file counts as the newest small parts.
-pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTreeMap<String, ObjectId>, packs: &[ObjectId], history: Option<HistoryIn>) -> FileLayout {
+pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, mut fonts: BTreeMap<String, ObjectId>, packs: &[ObjectId], history: Option<HistoryIn>) -> FileLayout {
     let mut images = BTreeMap::new();
     for (id, object) in &pdf.objects {
         let Ok(stream) = object.as_stream() else { continue };
@@ -457,7 +458,13 @@ pub(crate) fn layout_of(pdf: &PdfDoc, places: &crate::light::Places, fonts: BTre
     }
     // Every save writes all the small parts anew: those before the newest
     // save are replaced ones. (Pictures and whole fonts are written once.)
-    let blob_ids = images.values().flat_map(|&(a, b)| [Some(a), b]).flatten().chain(fonts.values().copied()).chain(originals.values().copied());
+    // (The pages' whole fonts too; an attached file can serve as one.)
+    let mut font_streams: std::collections::BTreeSet<ObjectId> = fonts.values().copied().collect();
+    for (key, id, file) in crate::pdf_text::whole_fonts(pdf) {
+        fonts.insert(key, id);
+        font_streams.extend(file);
+    }
+    let blob_ids = images.values().flat_map(|&(a, b)| [Some(a), b]).flatten().chain(font_streams).chain(originals.values().copied());
     // The pictures' colour profiles are written once too.
     let profiles = pdf.objects.iter().filter(|(_, o)| o.as_stream().is_ok_and(|s| s.dict.has(b"N") && !s.dict.has(b"Type"))).map(|(id, _)| *id);
     let blob_ids = blob_ids.chain(profiles).chain(packs.iter().copied());
@@ -565,6 +572,29 @@ mod tests {
             assert_eq!((again.len, again.prev_xref, again.images.clone()), (layout.len, layout.prev_xref, layout.images.clone()));
         }
         assert!(layout.dead > 0 && file.len() > first_len);
+    }
+
+    /// The pages' whole fonts are in the file once: a later save adds only
+    /// what changed, also after opening the file again.
+    #[test]
+    fn whole_fonts_are_written_once() {
+        let mut doc = crate::text::sample_document();
+        let (mut file, layout) = crate::pdf::to_pdf_with_layout(&doc).unwrap();
+        let mut from = layout;
+        for save in 0..3 {
+            doc.pages[0].objects[0].name = Some(format!("save {save}"));
+            let update = update_bytes(&doc, &from).unwrap();
+            assert!(update.bytes.len() < 40 * 1024, "save {save} added {} bytes", update.bytes.len());
+            file.extend(&update.bytes);
+            let back = crate::load::from_pdf_bytes_checked(&file).unwrap();
+            assert_eq!(back.status, crate::load::ContentStatus::Unchanged);
+            let read = back.layout.unwrap();
+            assert_eq!(read.fonts, update.layout.fonts);
+            assert_eq!(read.fonts.keys().filter(|k| k.starts_with("page:")).count(), 5);
+            // (Little counts as replaced: the fonts are still in use.)
+            assert!(read.dead < 200 * 1024 && update.layout.dead < 200 * 1024, "{} {}", read.dead, update.layout.dead);
+            from = read;
+        }
     }
 
     #[test]

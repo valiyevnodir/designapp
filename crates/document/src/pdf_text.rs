@@ -4,8 +4,8 @@
 //!
 //! Each font face at each variable setting becomes one PDF font ("Type 0"
 //! with a CID font inside, the way PDF holds modern fonts): the font program
-//! is cut down to the glyphs used (or holds all glyphs when the whole font is
-//! kept) and variable fonts are fixed at the setting used (subsetter, Typst
+//! is whole when the font's license allows sharing it (`whole_font`), else cut
+//! down to the glyphs used, and variable fonts are fixed at the setting used (subsetter, Typst
 //! Each line is one piece of text (one `TJ`): the glyphs with small
 //! corrections between them, so every glyph lands at its exact position
 //! (within 0.0005/1000 of the type size, never adding up) and other programs
@@ -45,6 +45,24 @@ struct PdfFont {
     family: String,
     weight: u16,
     italic: bool,
+    /// Every glyph under its own number (`whole_font`), not only those used.
+    whole: bool,
+    /// The whole font made by `face`, until it is written.
+    program: Option<std::sync::Arc<Vec<u8>>>,
+    /// Names this face at this setting in the file (`FileLayout::fonts`).
+    key: String,
+}
+
+/// Where the fonts of the pages are written, and what the file has already.
+#[derive(Default)]
+pub(crate) struct FontPlaces {
+    /// Attached font files by font key, and the pages' whole fonts by
+    /// `PdfFont::key` (their CID font objects): written once per file.
+    pub(crate) in_file: BTreeMap<String, ObjectId>,
+    /// The fonts attached to this file (their stream can serve the pages).
+    pub(crate) attached: std::collections::HashSet<String>,
+    /// About how many bytes were written that later saves refer to.
+    pub(crate) bytes: u64,
 }
 
 /// How a run of glyphs goes into the PDF.
@@ -131,6 +149,8 @@ pub(crate) struct FontSet {
     raw: Vec<(TextKey, Vec<u8>)>,
     /// Keep them (the working file; a PDF for print is made once).
     keeps: bool,
+    /// Whole fonts the file holds already (not made again).
+    pub(crate) in_file: std::collections::HashSet<String>,
 }
 
 impl FontSet {
@@ -143,7 +163,7 @@ impl FontSet {
     pub(crate) fn to_keep(&mut self) -> Kept {
         let (keys, raw): (Vec<TextKey>, Vec<Vec<u8>>) = std::mem::take(&mut self.raw).into_iter().unzip();
         self.now.extend(keys.into_iter().zip(packed_at_once(&raw)));
-        Kept { fonts: self.fonts.clone(), by_face: self.by_face.clone(), texts: std::mem::take(&mut self.now) }
+        Kept { fonts: self.fonts.iter().map(|f| PdfFont { program: None, ..f.clone() }).collect(), by_face: self.by_face.clone(), texts: std::mem::take(&mut self.now) }
     }
 
     /// A frame's drawing from the save before (or from earlier in this one).
@@ -193,16 +213,34 @@ impl FontSet {
         if info.embedding == Embedding::Restricted {
             return FaceUse::Shapes(bytes);
         }
-        // The pages get only the glyphs used (the whole font files are
-        // stored separately, see `DocFont::stored`), unless the font says it
-        // must not be cut down.
+        let postscript_name = face_name(&bytes, run, &info);
+        let family = if info.family == crate::text::BUILTIN_FILE_FAMILY { fonts::BUILTIN_FAMILY.to_string() } else { info.family.clone() };
+        let weight = run
+            .variations
+            .iter()
+            .find(|(t, _)| t == b"wght")
+            .map_or(info.weight.0, |(_, v)| *v)
+            .round()
+            .clamp(1.0, 1000.0) as u16;
+        // The whole font when its license allows that; else only the glyphs
+        // used, unless the font says it must not be cut down.
+        let file_key = format!("page:{}:{}:{:?}", run.font_key, run.font_index, run.coords);
+        let mut whole = false;
+        let mut program = None;
+        if fonts::sharing(&bytes, run.font_index).allowed() {
+            whole = self.in_file.contains(&file_key) || crate::whole_font::plain_truetype(&bytes, &info);
+            if !whole {
+                let names = crate::whole_font::Names { family: &family, postscript: &clean_name(&postscript_name), weight };
+                program = crate::whole_font::program(&bytes, run.font_index, &run.variations, &info, &names).map(std::sync::Arc::new);
+                whole = program.is_some();
+            }
+        }
         let mut remapper = GlyphRemapper::new();
-        if info.no_subsetting {
+        if info.no_subsetting && !whole {
             for gid in 0..info.glyph_count {
                 remapper.remap(gid);
             }
         }
-        let postscript_name = face_name(&bytes, run, &info);
         let i = self.fonts.len();
         self.fonts.push(PdfFont {
             name: format!("F{}", i + 1),
@@ -214,15 +252,12 @@ impl FontSet {
             remapper,
             texts: BTreeMap::new(),
             widths: BTreeMap::new(),
-            family: if info.family == crate::text::BUILTIN_FILE_FAMILY { fonts::BUILTIN_FAMILY.to_string() } else { info.family.clone() },
-            weight: run
-                .variations
-                .iter()
-                .find(|(t, _)| t == b"wght")
-                .map_or(info.weight.0, |(_, v)| *v)
-                .round()
-                .clamp(1.0, 1000.0) as u16,
+            family,
+            weight,
             italic: info.italic,
+            whole,
+            program,
+            key: file_key,
         });
         self.by_face.insert(key, i);
         FaceUse::Text(i)
@@ -237,7 +272,8 @@ impl FontSet {
     /// embedded font), remembering what characters it stands for.
     pub(crate) fn cid(&mut self, font: usize, glyph: u32, text: Option<&str>) -> u16 {
         let f = &mut self.fonts[font];
-        let cid = f.remapper.remap(u16::try_from(glyph).unwrap_or(0));
+        let glyph_number = u16::try_from(glyph).unwrap_or(0);
+        let cid = if f.whole { glyph_number } else { f.remapper.remap(glyph_number) };
         if !f.widths.contains_key(&cid) {
             let width = advance(&f.bytes, f.index, &f.coords, glyph);
             f.widths.insert(cid, width);
@@ -255,10 +291,10 @@ impl FontSet {
 
     /// Adds every font to the PDF; returns the page resources' font list
     /// (F1 -> font), empty without text.
-    pub(crate) fn write(self, pdf: &mut PdfDoc) -> Result<Dictionary, Box<dyn std::error::Error>> {
+    pub(crate) fn write(self, pdf: &mut PdfDoc, places: &mut FontPlaces) -> Result<Dictionary, Box<dyn std::error::Error>> {
         let mut list = Dictionary::new();
         for font in self.fonts {
-            let id = write_font(pdf, &font)?;
+            let id = write_font(pdf, &font, places)?;
             list.set(font.name.as_bytes().to_vec(), Object::Reference(id));
         }
         Ok(list)
@@ -341,7 +377,34 @@ fn clean_name(name: &str) -> String {
     name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
 }
 
-fn write_font(pdf: &mut PdfDoc, font: &PdfFont) -> Result<ObjectId, Box<dyn std::error::Error>> {
+/// One font of the pages. A whole one is written once per file (its glyphs,
+/// widths and description never change): later saves only add the small
+/// object that names it and the characters used.
+fn write_font(pdf: &mut PdfDoc, font: &PdfFont, places: &mut FontPlaces) -> Result<ObjectId, Box<dyn std::error::Error>> {
+    let name = if font.whole { clean_name(&font.postscript_name) } else { format!("{}+{}", subset_tag(font), clean_name(&font.postscript_name)) };
+    let cid_font = match places.in_file.get(&font.key).filter(|_| font.whole) {
+        Some(&id) => id,
+        None => {
+            let id = write_cid_font(pdf, font, &name, places)?;
+            if font.whole {
+                places.in_file.insert(font.key.clone(), id);
+            }
+            id
+        }
+    };
+    let to_unicode = pdf.add_object(Stream::new(dictionary! {}, to_unicode(&font.texts).into_bytes()));
+    Ok(pdf.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => Object::Name(name.into_bytes()),
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![Object::Reference(cid_font)],
+        "ToUnicode" => to_unicode,
+    }))
+}
+
+/// The glyphs, widths and description of a font.
+fn write_cid_font(pdf: &mut PdfDoc, font: &PdfFont, name: &str, places: &mut FontPlaces) -> Result<ObjectId, Box<dyn std::error::Error>> {
     use skrifa::instance::{LocationRef, Size};
     use skrifa::MetadataProvider;
 
@@ -350,8 +413,18 @@ fn write_font(pdf: &mut PdfDoc, font: &PdfFont) -> Result<ObjectId, Box<dyn std:
         font.coords.iter().map(|c| skrifa::raw::types::F2Dot14::from_bits(*c)).collect();
     let location = LocationRef::new(&coords);
 
-    // The font program: only the glyphs used (or all), fixed at the setting.
-    let program = if font.variations.is_empty() {
+    // The font program: the whole font, or only the glyphs used, fixed at the
+    // setting.
+    let info = fonts::face_info(&font.bytes, font.index).ok_or("not a font")?;
+    let as_it_is = font.whole && crate::whole_font::plain_truetype(&font.bytes, &info);
+    let program = if as_it_is {
+        Vec::new()
+    } else if let Some(made) = &font.program {
+        made.to_vec()
+    } else if font.whole {
+        let names = crate::whole_font::Names { family: &font.family, postscript: name, weight: font.weight };
+        crate::whole_font::program(&font.bytes, font.index, &font.variations, &info, &names).ok_or("the font cannot be written")?
+    } else if font.variations.is_empty() {
         subsetter::subset(&font.bytes, font.index, &font.remapper)?
     } else {
         let variations: Vec<(Tag, f32)> = font.variations.iter().map(|(t, v)| (Tag::new(t), *v)).collect();
@@ -361,8 +434,6 @@ fn write_font(pdf: &mut PdfDoc, font: &PdfFont) -> Result<ObjectId, Box<dyn std:
         .ok()
         .and_then(|f| f.table_data(skrifa::Tag::new(b"CFF ")))
         .is_some();
-
-    let name = format!("{}+{}", subset_tag(font), clean_name(&font.postscript_name));
 
     // Sizes in 1/1000 of the type size (PDF's glyph space).
     let metrics = original.metrics(Size::unscaled(), location);
@@ -381,12 +452,31 @@ fn write_font(pdf: &mut PdfDoc, font: &PdfFont) -> Result<ObjectId, Box<dyn std:
     if cff {
         file_dict.set("Subtype", "OpenType");
     }
-    let mut file = Stream::new(file_dict, program);
-    let _ = file.compress();
-    let file_id = pdf.add_object(file);
+    let attached = font.key.split(':').nth(1).filter(|k| as_it_is && places.attached.contains(*k)).map(str::to_string);
+    let file_id = match attached.as_ref().and_then(|k| places.in_file.get(k)) {
+        Some(&id) => id,
+        None => {
+            let file = if as_it_is {
+                crate::pdf::compressed_font_stream(&font.key, &font.bytes, attached.is_some())
+            } else {
+                file_dict.set("Length1", program.len() as i64);
+                let mut file = Stream::new(file_dict, program);
+                let _ = file.compress();
+                file
+            };
+            if font.whole {
+                places.bytes += file.content.len() as u64;
+            }
+            let id = pdf.add_object(file);
+            if let Some(k) = attached {
+                places.in_file.insert(k, id);
+            }
+            id
+        }
+    };
     let descriptor = pdf.add_object(dictionary! {
         "Type" => "FontDescriptor",
-        "FontName" => Object::Name(name.clone().into_bytes()),
+        "FontName" => Object::Name(name.as_bytes().to_vec()),
         "FontFamily" => Object::string_literal(font.family.as_str()),
         "FontWeight" => font.weight as i64,
         "Flags" => flags,
@@ -401,7 +491,11 @@ fn write_font(pdf: &mut PdfDoc, font: &PdfFont) -> Result<ObjectId, Box<dyn std:
 
     // Glyph widths, so viewers select and copy text in the right places.
     let mut widths = Vec::new();
-    for (cid, old) in font.remapper.remapped_gids().enumerate() {
+    if font.whole {
+        let all = crate::whole_font::widths(&font.bytes, font.index, &font.coords, info.glyph_count);
+        widths = vec![Object::Integer(0), Object::Array(all.into_iter().map(Object::Integer).collect())];
+    }
+    for (cid, old) in font.remapper.remapped_gids().enumerate().filter(|_| !font.whole) {
         let width = font.widths.get(&(cid as u16)).copied().unwrap_or_else(|| advance(&font.bytes, font.index, &font.coords, old as u32));
         widths.push(Object::Integer(cid as i64));
         widths.push(Object::Array(vec![Object::Integer(width)]));
@@ -410,7 +504,7 @@ fn write_font(pdf: &mut PdfDoc, font: &PdfFont) -> Result<ObjectId, Box<dyn std:
     let mut cid_font = dictionary! {
         "Type" => "Font",
         "Subtype" => if cff { "CIDFontType0" } else { "CIDFontType2" },
-        "BaseFont" => Object::Name(name.clone().into_bytes()),
+        "BaseFont" => Object::Name(name.as_bytes().to_vec()),
         "CIDSystemInfo" => dictionary! {
             "Registry" => Object::string_literal("Adobe"),
             "Ordering" => Object::string_literal("Identity"),
@@ -422,16 +516,27 @@ fn write_font(pdf: &mut PdfDoc, font: &PdfFont) -> Result<ObjectId, Box<dyn std:
     if !cff {
         cid_font.set("CIDToGIDMap", "Identity");
     }
-    let cid_font = pdf.add_object(cid_font);
-    let to_unicode = pdf.add_object(Stream::new(dictionary! {}, to_unicode(&font.texts).into_bytes()));
-    Ok(pdf.add_object(dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type0",
-        "BaseFont" => Object::Name(name.into_bytes()),
-        "Encoding" => "Identity-H",
-        "DescendantFonts" => vec![Object::Reference(cid_font)],
-        "ToUnicode" => to_unicode,
-    }))
+    if font.whole {
+        // (So the next save after opening finds it.)
+        cid_font.set(PAGE_FONT, Object::string_literal(font.key.as_str()));
+    }
+    Ok(pdf.add_object(cid_font))
+}
+
+/// Marks the whole fonts of a working file's pages with `PdfFont::key`.
+const PAGE_FONT: &str = "DesignAppFont";
+
+/// The whole fonts the pages of a file just read have: key, CID font, and
+/// the stream with the glyphs.
+pub(crate) fn whole_fonts(pdf: &PdfDoc) -> Vec<(String, ObjectId, Option<ObjectId>)> {
+    let found = pdf.objects.iter().filter_map(|(id, o)| {
+        let d = o.as_dict().ok()?;
+        let key = d.get(PAGE_FONT.as_bytes()).ok()?.as_str().ok()?;
+        let about = pdf.get_dictionary(d.get(b"FontDescriptor").ok()?.as_reference().ok()?).ok();
+        let file = about.and_then(|a| a.get(b"FontFile2").or_else(|_| a.get(b"FontFile3")).ok()?.as_reference().ok());
+        Some((String::from_utf8_lossy(key).to_string(), *id, file))
+    });
+    found.collect()
 }
 
 /// The ToUnicode table: glyph number -> characters (UTF-16, as PDF wants).
@@ -489,6 +594,9 @@ mod tests {
             family: "X".into(),
             weight: 400,
             italic: false,
+            whole: false,
+            program: None,
+            key: String::new(),
         };
         let tag = subset_tag(&font);
         assert_eq!(tag.len(), 6);

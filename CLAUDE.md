@@ -92,7 +92,9 @@ ROADMAP number 1 (small fixes) is done and merged (pull request 2, 27 Dec 2026, 
 
 ROADMAP number 2 (project canvas: several frames and books in one file) is done and merged (pull request 3, 29 Dec 2026, see `project-canvas.md`).
 
-**Now: version history** (ROADMAP number 3) is built on `feature/version-history`, with a pull request open (3 rounds of the owner's tests, 2 Jan 2027; not merged; see `version-history.md`). `fix/text-grid-names-menus` (three small fixes, tested by the owner) is merged into it.
+ROADMAP number 3 (version history, with three small fixes) is done and merged (pull request 4, 2 Jan 2027, see `version-history.md`).
+
+**Now: hyphenation with the baseline grid** (ROADMAP number 4). Its questions come first (among others: which languages).
 
 **What comes next:** `ROADMAP.md`, "The order of work" (approved 24-26 Dec), in that order. New plans go there, not here.
 
